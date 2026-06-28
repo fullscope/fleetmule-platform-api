@@ -15,7 +15,13 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    Vehicle,
+    VehicleStatus,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import list_carrier_members
@@ -56,6 +62,7 @@ async def _build_admin_carrier_read_bulk(
         .where(
             col(Driver.client_id).in_(carrier_ids),
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.status == DriverStatus.active,
             Driver.archived_at.is_(None),
         )
         .group_by(col(Driver.client_id))
@@ -212,6 +219,7 @@ async def get_platform_statistics(
         .select_from(Driver)
         .where(
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.status == DriverStatus.active,
             Driver.archived_at.is_(None),
         )
     )

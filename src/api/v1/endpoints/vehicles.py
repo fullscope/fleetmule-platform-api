@@ -1,7 +1,6 @@
 from datetime import UTC, datetime
 
-import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import VehicleStatus, VehicleType
@@ -25,8 +24,6 @@ from src.schemas.vehicle import (
     VehicleUpdate,
 )
 
-logger = structlog.get_logger()
-
 router = APIRouter()
 
 
@@ -47,6 +44,7 @@ class UnassignDriver(BaseModel):
     "/",
     response_model=FleetPage[VehicleListItem],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="list_vehicles",
 )
 async def list_vehicles(
     client: ClientDep,
@@ -94,8 +92,8 @@ async def list_vehicles(
 @router.post(
     "/",
     response_model=VehicleRead,
-    status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="create_vehicle",
 )
 async def create_vehicle(
     client: ClientDep,
@@ -111,60 +109,30 @@ async def create_vehicle(
             client_id=client.id,
             data=vehicle_in.model_dump(),
         )
-    except HTTPException:
-        raise
     except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "create_vehicle_failed",
-            client_id=client.id,
-            user_id=current_user.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create vehicle: {exc}",
-        ) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get(
     "/{vehicle_id}",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="get_vehicle",
 )
 async def get_vehicle_detail(
     vehicle: VehicleDep,
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
-    try:
-        response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
-        return VehicleRead.model_validate(response_data)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "get_vehicle_detail_failed",
-            vehicle_id=vehicle.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load vehicle detail: {exc}",
-        ) from exc
+    response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
+    return VehicleRead.model_validate(response_data)
 
 
 @router.patch(
     "/{vehicle_id}",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="update_vehicle",
 )
 async def update_vehicle(
     vehicle: VehicleDep,
@@ -190,29 +158,15 @@ async def update_vehicle(
             vehicle=vehicle,
             data=data,
         )
-    except HTTPException:
-        raise
     except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "update_vehicle_failed",
-            vehicle_id=vehicle.id,
-            user_id=current_user.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update vehicle: {exc}",
-        ) from exc
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post(
     "/{vehicle_id}/archive",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="archive_vehicle",
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
@@ -233,6 +187,7 @@ async def archive_vehicle(
     "/{vehicle_id}/restore",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="restore_vehicle",
 )
 async def restore_vehicle(
     client: ClientDep,
@@ -256,6 +211,7 @@ async def restore_vehicle(
     "/{vehicle_id}/odometer",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="update_vehicle_odometer",
 )
 async def update_odometer(
     vehicle: VehicleDep,
@@ -282,6 +238,7 @@ async def update_odometer(
     "/{vehicle_id}/assignments",
     response_model=list[VehicleAssignmentRead],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="list_vehicle_assignments",
 )
 async def list_assignments(
     vehicle: VehicleDep,
@@ -296,6 +253,7 @@ async def list_assignments(
     "/{vehicle_id}/assign",
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
+    operation_id="assign_driver_to_vehicle",
 )
 async def assign_driver(
     vehicle: VehicleDep,
@@ -323,6 +281,7 @@ async def assign_driver(
     "/{vehicle_id}/unassign",
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
+    operation_id="unassign_driver_from_vehicle",
 )
 async def unassign_driver(
     vehicle: VehicleDep,

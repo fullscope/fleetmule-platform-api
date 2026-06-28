@@ -2812,17 +2812,19 @@ async def sign_esign_document(
     if signature_in.signer_name.strip().lower() != signer.name.strip().lower():
         raise HTTPException(status_code=400, detail="Signer name mismatch")
 
-    # Validate turn - all lower order signers must be signed
-    result = await db.exec(
-        select(EsignSigner).where(
-            EsignSigner.agreement_id == agreement.id,
-            EsignSigner.order < signer.order,
-            EsignSigner.status != EsignSignerStatus.signed,
+    # Validate turn - in sequential mode, all lower-order signers must have signed first.
+    # In parallel mode this check is skipped: all signers can sign simultaneously.
+    if agreement.signer_order_mode != "parallel":
+        result = await db.exec(
+            select(EsignSigner).where(
+                EsignSigner.agreement_id == agreement.id,
+                EsignSigner.order < signer.order,
+                EsignSigner.status != EsignSignerStatus.signed,
+            )
         )
-    )
-    pending_lower_signers = result.all()
-    if pending_lower_signers:
-        raise HTTPException(status_code=400, detail="Not your turn to sign")
+        pending_lower_signers = result.all()
+        if pending_lower_signers:
+            raise HTTPException(status_code=400, detail="Not your turn to sign")
 
     # 2b. Process field values (for form-based templates)
     if signature_in.field_values:
@@ -3435,60 +3437,67 @@ async def sign_esign_document(
                         )
 
     else:
-        # More signers left -> mark partially signed and email the next one
+        # More signers left -> mark partially signed.
+        # Sequential: email the next signer to notify them it's their turn.
+        # Parallel: skip re-notification — all signers already received their
+        #           individual signing links when the agreement was created.
         agreement.status = EsignAgreementStatus.partially_signed
         db.add(agreement)
         await db.flush()
 
-        next_signer = remaining_signers[0]
-        template = await EsignTemplate.find(db, agreement.template_id)
-        agreement_title = template.name if template else "Document"
+        is_parallel_agreement = agreement.signer_order_mode == "parallel"
 
-        # Extract values before commit (safety against attribute expiration)
-        next_signer_name = next_signer.name
-        next_signer_email = next_signer.email
-        signing_url = (
-            f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
-        )
-        next_signer_carrier = await Carrier.find(db, agreement.client_id)
-        next_signer_carrier_name = (
-            next_signer_carrier.name if next_signer_carrier else None
-        )
+        if not is_parallel_agreement:
+            next_signer = remaining_signers[0]
+            template = await EsignTemplate.find(db, agreement.template_id)
+            agreement_title = template.name if template else "Document"
 
-        next_signer_email_event = EsignEvent(
-            agreement_id=agreement.id,
-            type=EsignEventType.email_sent,
-            description=f"Sent for signature to {next_signer.name} ({next_signer.email})",
-            ip_address=request.client.host if request.client else None,
-        )
-        db.add(next_signer_email_event)
-        await db.flush()
+            # Extract values before commit (safety against attribute expiration)
+            next_signer_name = next_signer.name
+            next_signer_email = next_signer.email
+            signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
+            next_signer_carrier = await Carrier.find(db, agreement.client_id)
+            next_signer_carrier_name = (
+                next_signer_carrier.name if next_signer_carrier else None
+            )
+
+            next_signer_email_event = EsignEvent(
+                agreement_id=agreement.id,
+                type=EsignEventType.email_sent,
+                description=f"Sent for signature to {next_signer.name} ({next_signer.email})",
+                ip_address=request.client.host if request.client else None,
+            )
+            db.add(next_signer_email_event)
+            await db.flush()
 
         # === ATOMIC COMMIT ===
         await db.commit()
 
-        # Send next-signer email (non-blocking). Wrap in try/except so that
-        # an email failure after commit does not return a 500 to the signer.
-        try:
-            from src.utils.email_compat import idem_kwargs
+        if not is_parallel_agreement:
+            # Send next-signer email (non-blocking). Wrap in try/except so that
+            # an email failure after commit does not return a 500 to the signer.
+            try:
+                from src.utils.email_compat import idem_kwargs
 
-            await asyncio.get_running_loop().run_in_executor(
-                None,
-                partial(
-                    email_service.send_esign_request,
-                    signer_name=next_signer_name,
-                    signer_email=next_signer_email,
-                    agreement_title=agreement_title,
-                    signing_url=signing_url,
-                    client_name=next_signer_carrier_name,
-                    **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"),
-                ),
-            )
-        except Exception:
-            logger.exception(
-                "send_next_signer_email_failed",
-                agreement_id=agreement.id,
-            )
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    partial(
+                        email_service.send_esign_request,
+                        signer_name=next_signer_name,
+                        signer_email=next_signer_email,
+                        agreement_title=agreement_title,
+                        signing_url=signing_url,
+                        client_name=next_signer_carrier_name,
+                        **idem_kwargs(
+                            f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"
+                        ),
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "send_next_signer_email_failed",
+                    agreement_id=agreement.id,
+                )
 
     return {"status": "success"}
 

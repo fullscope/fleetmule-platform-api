@@ -15,7 +15,6 @@ if TYPE_CHECKING:
     from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import JSONResponse
-from fleetmule_core.integrations.permits.http_base import PermitOperationError
 from fleetmule_core.integrations.permits.registry import (
     PORTAL_REGISTRY,
     PortalCapability,
@@ -68,6 +67,7 @@ _PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
     "/portals",
     response_model=list[PortalInfoRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_portals",
 )
 async def list_portals(current_user: CurrentUser) -> Any:
     """List all portals with their capabilities from the registry."""
@@ -89,6 +89,7 @@ async def list_portals(current_user: CurrentUser) -> Any:
     "/portals/{permit_type}/capabilities",
     response_model=PortalInfoRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_portal_capabilities",
 )
 async def get_portal_capabilities(
     permit_type: PermitType,
@@ -120,6 +121,7 @@ async def get_portal_capabilities(
     "/config",
     response_model=list[CarrierPermitConfigRead],
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="list_permit_configs",
 )
 async def list_permit_configs(
     db: AsyncSessionDep,
@@ -137,6 +139,7 @@ async def list_permit_configs(
     response_model=CarrierPermitConfigRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="create_permit_config",
 )
 async def create_permit_config(
     db: AsyncSessionDep,
@@ -174,42 +177,11 @@ async def create_permit_config(
     return config
 
 
-@router.delete(
-    "/config/{config_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_carrier_permission("permits.credentials"))],
-)
-async def delete_permit_config(
-    config_id: int,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> None:
-    """Delete a carrier permit config.
-
-    The config must belong to the requesting carrier — tenant isolation is
-    enforced by checking ``client_id``.  Returns 204 on success, 404 if the
-    config does not exist or belongs to another carrier.
-    """
-    config = await CarrierPermitConfig.find(db, config_id)
-    if not config or config.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Permit config not found",
-        )
-    await config.delete(db)
-    logger.info(
-        "carrier_permit_config_deleted",
-        config_id=config_id,
-        client_id=client.id,
-        user_id=current_user.id,
-    )
-
-
 @router.patch(
     "/config/{config_id}",
     response_model=CarrierPermitConfigRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="update_permit_config",
 )
 async def update_permit_config(
     config_id: int,
@@ -259,6 +231,7 @@ async def update_permit_config(
     response_model=SyncResultRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="trigger_sync",
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -305,6 +278,7 @@ async def trigger_sync(
     response_model=list[PortalVehicleRead],
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_portal_inventory",
 )
 async def get_portal_inventory(
     db: AsyncSessionDep,
@@ -367,27 +341,14 @@ async def get_portal_inventory(
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
     cache = await _get_cookie_cache()
-    try:
-        await portal_client.ensure_session(
-            cookie_cache=cache,
-            carrier_id=client.id,
-            portal_name=permit_type.value,
-        )
-        raw_vehicles = await portal_client.list_vehicles()
-    except PermitOperationError as exc:
-        logger.warning(
-            "permit_list_vehicles_failed",
-            client_id=client.id,
-            permit_type=permit_type,
-            category=exc.summary.category,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=exc.summary.detail,
-        ) from None
-    finally:
-        if cache and hasattr(cache, "_redis"):
-            await cache._redis.aclose()
+    await portal_client.ensure_session(
+        cookie_cache=cache,
+        carrier_id=client.id,
+        portal_name=permit_type.value,
+    )
+    if cache:
+        await cache._redis.aclose()
+    raw_vehicles = await portal_client.list_vehicles()
 
     return [
         PortalVehicleRead(
@@ -408,6 +369,7 @@ async def get_portal_inventory(
 @router.post(
     "/portal/add-vehicle",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="add_vehicle_to_portal",
 )
 async def add_vehicle_to_portal(
     db: AsyncSessionDep,
@@ -454,17 +416,6 @@ async def add_vehicle_to_portal(
                 carrier_id=client.id,
                 portal_name=permit_type.value,
             )
-        except PermitOperationError as exc:
-            logger.warning(
-                "permit_add_vehicle_login_failed",
-                client_id=client.id,
-                permit_type=permit_type,
-                category=exc.summary.category,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=exc.summary.detail,
-            ) from None
         finally:
             if cache and hasattr(cache, "_redis"):
                 await cache._redis.aclose()
@@ -541,6 +492,7 @@ async def add_vehicle_to_portal(
     response_model=SyncResultRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="remove_vehicle_from_portal",
 )
 async def remove_vehicle_from_portal(
     db: AsyncSessionDep,
@@ -593,6 +545,7 @@ async def remove_vehicle_from_portal(
 @router.get(
     "/portal/export/csv",
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="export_portal_csv",
 )
 async def export_portal_csv(
     db: AsyncSessionDep,
@@ -615,27 +568,14 @@ async def export_portal_csv(
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
     cache = await _get_cookie_cache()
-    try:
-        await portal_client.ensure_session(
-            cookie_cache=cache,
-            carrier_id=client.id,
-            portal_name=permit_type.value,
-        )
-        csv_bytes = await portal_client.export_csv()
-    except PermitOperationError as exc:
-        logger.warning(
-            "permit_export_csv_failed",
-            client_id=client.id,
-            permit_type=permit_type,
-            category=exc.summary.category,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=exc.summary.detail,
-        ) from None
-    finally:
-        if cache and hasattr(cache, "_redis"):
-            await cache._redis.aclose()
+    await portal_client.ensure_session(
+        cookie_cache=cache,
+        carrier_id=client.id,
+        portal_name=permit_type.value,
+    )
+    if cache:
+        await cache._redis.aclose()
+    csv_bytes = await portal_client.export_csv()
 
     return Response(
         content=csv_bytes,
@@ -651,6 +591,7 @@ async def export_portal_csv(
 @router.get(
     "/portal/export/pdf",
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="export_portal_pdf",
 )
 async def export_portal_pdf(
     db: AsyncSessionDep,
@@ -673,27 +614,14 @@ async def export_portal_pdf(
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
     cache = await _get_cookie_cache()
-    try:
-        await portal_client.ensure_session(
-            cookie_cache=cache,
-            carrier_id=client.id,
-            portal_name=permit_type.value,
-        )
-        pdf_bytes = await portal_client.export_pdf()
-    except PermitOperationError as exc:
-        logger.warning(
-            "permit_export_pdf_failed",
-            client_id=client.id,
-            permit_type=permit_type,
-            category=exc.summary.category,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=exc.summary.detail,
-        ) from None
-    finally:
-        if cache and hasattr(cache, "_redis"):
-            await cache._redis.aclose()
+    await portal_client.ensure_session(
+        cookie_cache=cache,
+        carrier_id=client.id,
+        portal_name=permit_type.value,
+    )
+    if cache:
+        await cache._redis.aclose()
+    pdf_bytes = await portal_client.export_pdf()
 
     return Response(
         content=pdf_bytes,
@@ -711,6 +639,7 @@ async def export_portal_pdf(
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     response_model=EntityDocumentRead | None,
     responses={202: {"model": SyncResultRead}},
+    operation_id="get_permit_document",
 )
 async def get_permit_document(
     db: AsyncSessionDep,
@@ -904,6 +833,7 @@ async def get_permit_document(
     response_model=SyncResultRead,
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="verify_portal_credentials",
 )
 async def verify_portal_credentials(
     db: AsyncSessionDep,
@@ -1003,6 +933,7 @@ async def verify_portal_credentials(
     "/portal/pay-past-due-fee",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     responses={202: {"model": SyncResultRead}},
+    operation_id="pay_past_due_fee",
 )
 async def pay_past_due_fee(
     db: AsyncSessionDep,
@@ -1072,6 +1003,7 @@ async def pay_past_due_fee(
     "/portal/task/{task_id}",
     response_model=PermitTaskStatusResponse,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_permit_task_status",
 )
 async def get_permit_task_status(
     task_id: str,

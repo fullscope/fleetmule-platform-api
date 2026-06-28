@@ -1,6 +1,6 @@
 import time
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -20,10 +20,8 @@ from fleetmule_core.models.fmcsa import (
     FmcsaInspection,
     FmcsaInsurance,
     FmcsaViolation,
-    ViolationType,
 )
 from fleetmule_core.services.compliance_service import generate_client_alerts
-from sqlalchemy.exc import IntegrityError
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -37,25 +35,19 @@ from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
-    BasicCsaTrend,
-    BasicTrendWindow,
     CarrierProfileRead,
     CarrierSafetyOverview,
     ComplianceBasicsResponse,
     CrashRead,
-    CsaTrendResponse,
-    InspectionCsaImpact,
     InspectionDriverAssign,
     InspectionRead,
     InspectionUpdate,
     InspectionVehicleAssign,
     InsuranceRecordRead,
     LinkingResultRead,
-    ManualInspectionCreate,
     SyncResponse,
     SyncStatusRead,
     ViolationRead,
-    ViolationWithBasic,
 )
 
 logger = structlog.get_logger(__name__)
@@ -115,16 +107,7 @@ async def list_alerts(
         },
         default_column=Alert.created_at,
     )
-    try:
-        return await paginate(db, stmt)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("list_alerts_failed", client_id=client.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load alerts: {exc}",
-        ) from exc
+    return await paginate(db, stmt)
 
 
 @alerts_router.post(
@@ -230,6 +213,7 @@ async def alerts_summary(
     "/basics",
     response_model=ComplianceBasicsResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_basic_scores",
 )
 async def get_basic_scores(
     current_user: CurrentUser,
@@ -392,6 +376,7 @@ def _enrich_inspection(
     "/inspections",
     response_model=list[InspectionRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspections",
 )
 async def get_inspections(
     db: AsyncSessionDep,
@@ -453,6 +438,7 @@ async def get_inspections(
     "/inspections/{inspection_id}",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_detail",
 )
 async def get_inspection_detail(
     inspection_id: int,
@@ -461,58 +447,46 @@ async def get_inspection_detail(
     client: ClientDep,
 ) -> Any:
     """Get a single inspection record with driver/vehicle denormalization."""
-    try:
-        has_dispute_expr = (
-            select(1)
-            .select_from(Dispute)
-            .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
-            .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
-            .exists()
-            .label("has_dispute")
+    has_dispute_expr = (
+        select(1)
+        .select_from(Dispute)
+        .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
+        .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .exists()
+        .label("has_dispute")
+    )
+    stmt = (
+        select(
+            FmcsaInspection,
+            Driver.first_name,
+            Driver.last_name,
+            Vehicle.unit_number,
+            has_dispute_expr,
         )
-        stmt = (
-            select(
-                FmcsaInspection,
-                Driver.first_name,
-                Driver.last_name,
-                Vehicle.unit_number,
-                has_dispute_expr,
-            )
-            .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
-            .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
-            .where(
-                FmcsaInspection.id == inspection_id,
-                FmcsaInspection.client_id == client.id,
-            )
+        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
+        .where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
         )
-        result = await db.execute(stmt)
-        row = result.one_or_none()
-        if not row:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
-            )
-        insp, first_name, last_name, unit_number, has_dispute = row
-        return _enrich_inspection(
-            insp, first_name, last_name, unit_number, bool(has_dispute)
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception(
-            "get_inspection_detail_failed",
-            inspection_id=inspection_id,
-            error=str(exc),
-        )
+    )
+    result = await db.execute(stmt)
+    row = result.one_or_none()
+    if not row:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load inspection: {exc}",
-        ) from exc
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+    insp, first_name, last_name, unit_number, has_dispute = row
+    return _enrich_inspection(
+        insp, first_name, last_name, unit_number, bool(has_dispute)
+    )
 
 
 @router.patch(
     "/inspections/{inspection_id}",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="update_inspection",
 )
 async def update_inspection(
     inspection_id: int,
@@ -561,6 +535,7 @@ async def update_inspection(
     "/inspections/{inspection_id}/link-driver",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="link_driver_to_inspection",
 )
 async def link_driver_to_inspection(
     inspection_id: int,
@@ -624,6 +599,7 @@ async def link_driver_to_inspection(
     "/inspections/{inspection_id}/link-driver",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="unlink_driver_from_inspection",
 )
 async def unlink_driver_from_inspection(
     inspection_id: int,
@@ -658,6 +634,7 @@ async def unlink_driver_from_inspection(
     "/inspections/{inspection_id}/link-vehicle",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="link_vehicle_to_inspection",
 )
 async def link_vehicle_to_inspection(
     inspection_id: int,
@@ -707,6 +684,7 @@ async def link_vehicle_to_inspection(
     "/inspections/{inspection_id}/link-vehicle",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="unlink_vehicle_from_inspection",
 )
 async def unlink_vehicle_from_inspection(
     inspection_id: int,
@@ -741,6 +719,7 @@ async def unlink_vehicle_from_inspection(
     "/inspections/{inspection_id}/relink",
     response_model=LinkingResultRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="relink_inspection",
 )
 async def relink_inspection(
     inspection_id: int,
@@ -773,6 +752,7 @@ async def relink_inspection(
     "/inspections/{inspection_id}/violations",
     response_model=list[ViolationRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_violations",
 )
 async def get_inspection_violations(
     inspection_id: int,
@@ -798,447 +778,11 @@ async def get_inspection_violations(
     return result.all()
 
 
-# ---------------------------------------------------------------------------
-# #6 — Manual inspection entry
-# ---------------------------------------------------------------------------
-
-
-@router.post(
-    "/inspections",
-    response_model=InspectionRead,
-    status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
-    tags=["agent:compliance"],
-)
-async def create_manual_inspection(
-    body: ManualInspectionCreate,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Create a manually-entered inspection record for this carrier.
-
-    The record is flagged with ``raw_payload.source = "manual"`` so it is
-    distinguishable from FMCSA-synced inspections.
-
-    De-dup guard: ``report_number`` has a UNIQUE constraint on the
-    ``fmcsa_inspections`` table (enforced by the existing schema).  If a
-    later FMCSA sync attempts to import the same report number it will hit
-    the same unique constraint and the sync code de-dupes via upsert/skip —
-    meaning no duplicate is created.  If the caller tries to POST the same
-    report_number twice, this endpoint returns 409 Conflict.
-
-    Optionally accepts a list of ``violations`` to attach in the same
-    request; violation counts are derived from that list automatically.
-    """
-    if not client.usdot_number:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Client has no DOT number configured",
-        )
-
-    # De-dup check: report_number has a table-wide UNIQUE constraint, so we
-    # check globally (not just for this carrier) to guarantee a clean 409
-    # instead of a 500 from an IntegrityError on cross-carrier duplicates.
-    existing = await db.exec(
-        select(FmcsaInspection).where(
-            FmcsaInspection.report_number == body.report_number,
-        )
-    )
-    if existing.one_or_none():
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Inspection with report_number '{body.report_number}' already exists",
-        )
-
-    # Validate driver belongs to this carrier (if supplied)
-    driver: Driver | None = None
-    if body.driver_id is not None:
-        drv_result = await db.exec(
-            select(Driver).where(
-                Driver.id == body.driver_id,
-                Driver.client_id == client.id,
-            )
-        )
-        driver = drv_result.one_or_none()
-        if not driver:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Driver not found",
-            )
-
-    # Validate vehicle belongs to this carrier (if supplied)
-    vehicle: Vehicle | None = None
-    if body.vehicle_id is not None:
-        veh_result = await db.exec(
-            select(Vehicle).where(
-                Vehicle.id == body.vehicle_id,
-                Vehicle.client_id == client.id,
-            )
-        )
-        vehicle = veh_result.one_or_none()
-        if not vehicle:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Vehicle not found",
-            )
-
-    total_viol = len(body.violations)
-    driver_viol = sum(1 for v in body.violations if v.violation_type == "driver")
-    vehicle_viol = sum(1 for v in body.violations if v.violation_type != "driver")
-    oos_total = sum(1 for v in body.violations if v.oos_status)
-
-    inspection = FmcsaInspection(
-        client_id=client.id,
-        carrier_usdot=client.usdot_number,
-        report_number=body.report_number,
-        inspection_date=body.inspection_date,
-        state=body.state,
-        level=body.level,
-        level_description=body.level_description,
-        vin=body.vin,
-        vehicle_make=body.vehicle_make,
-        vehicle_type=body.vehicle_type,
-        oos_vehicle=body.oos_vehicle,
-        oos_driver=body.oos_driver,
-        hazmat=body.hazmat,
-        total_violations_count=total_viol,
-        driver_violations_count=driver_viol,
-        vehicle_violations_count=vehicle_viol,
-        oos_total=oos_total,
-        driver_id=body.driver_id,
-        vehicle_id=body.vehicle_id,
-        notes=body.notes,
-        # Flag as manual via raw_payload so the field survives FMCSA-sync
-        # upserts (the sync code merges raw_payload, not overwrites).
-        raw_payload={"source": "manual"},
-        # Link tracking — manual entry by the current user
-        link_method="manual" if (body.driver_id or body.vehicle_id) else None,
-        linked_by_user_id=current_user.id
-        if (body.driver_id or body.vehicle_id)
-        else None,
-        linked_at=datetime.now(UTC) if (body.driver_id or body.vehicle_id) else None,
-    )
-    try:
-        await inspection.save(db)
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=f"Inspection with report_number '{body.report_number}' already exists",
-        ) from None
-
-    # Create attached violations
-    for v in body.violations:
-        viol = FmcsaViolation(
-            inspection_id=inspection.id,
-            violation_code=v.violation_code,
-            violation_description=v.violation_description,
-            violation_type=ViolationType(v.violation_type),
-            oos_status=v.oos_status,
-            basic_category=v.basic_category,
-            severity=v.severity,
-            citation_number=v.citation_number,
-            unit_number=v.unit_number,
-        )
-        await viol.save(db)
-
-    logger.info(
-        "manual_inspection_created",
-        inspection_id=inspection.id,
-        report_number=body.report_number,
-        client_id=client.id,
-        created_by=current_user.id,
-    )
-
-    return _enrich_inspection(
-        inspection,
-        first_name=driver.first_name if driver else None,
-        last_name=driver.last_name if driver else None,
-        unit_number=vehicle.unit_number if vehicle else None,
-    )
-
-
-# ---------------------------------------------------------------------------
-# #8 — Inspection CSA impact detail
-# ---------------------------------------------------------------------------
-
-
-@router.get(
-    "/inspections/{inspection_id}/csa-impact",
-    response_model=InspectionCsaImpact,
-    dependencies=[Depends(require_carrier_permission("compliance.view"))],
-    tags=["agent:compliance"],
-)
-async def get_inspection_csa_impact(
-    inspection_id: int,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Return the CSA impact for a single inspection.
-
-    Surfaces the linked driver, all violations with their BASIC categories
-    and OOS indicators, and a list of distinct BASIC categories affected.
-    The frontend can use this to show "this inspection affects BASIC X".
-    """
-    # Fetch inspection + driver/vehicle names via JOIN
-    stmt = (
-        select(
-            FmcsaInspection,
-            Driver.first_name,
-            Driver.last_name,
-            Vehicle.unit_number,
-        )
-        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
-        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
-        .where(
-            FmcsaInspection.id == inspection_id,
-            FmcsaInspection.client_id == client.id,
-        )
-    )
-    result = await db.execute(stmt)
-    row = result.one_or_none()
-    if not row:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
-        )
-    insp, first_name, last_name, unit_number = row
-
-    # Fetch violations
-    viol_result = await db.exec(
-        select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
-    )
-    violations = viol_result.all()
-
-    # Determine if this was manually entered
-    is_manual = bool(insp.raw_payload and insp.raw_payload.get("source") == "manual")
-
-    viol_items: list[ViolationWithBasic] = [
-        ViolationWithBasic(
-            id=v.id,
-            violation_code=v.violation_code,
-            violation_description=v.violation_description,
-            violation_type=v.violation_type,
-            oos_status=v.oos_status,
-            basic_category=v.basic_category,
-            severity=v.severity,
-            citation_number=v.citation_number,
-            unit_number=v.unit_number,
-        )
-        for v in violations
-    ]
-
-    affected_basics = sorted({v.basic_category for v in viol_items if v.basic_category})
-    oos_count = sum(1 for v in viol_items if v.oos_status)
-
-    driver_name = (
-        f"{first_name} {last_name}".strip() if first_name or last_name else None
-    )
-
-    return InspectionCsaImpact(
-        inspection_id=insp.id,
-        inspection_date=insp.inspection_date,
-        report_number=insp.report_number,
-        state=insp.state,
-        oos_driver=insp.oos_driver,
-        oos_vehicle=insp.oos_vehicle,
-        driver_id=insp.driver_id,
-        driver_name=driver_name,
-        vehicle_id=insp.vehicle_id,
-        vehicle_unit_number=unit_number,
-        violations=viol_items,
-        affected_basics=affected_basics,
-        has_oos_violation=oos_count > 0,
-        oos_violation_count=oos_count,
-        is_manual=is_manual,
-    )
-
-
-# ---------------------------------------------------------------------------
-# #9 — CSA score prediction (time-weighted, 6/9/12-month trend)
-# ---------------------------------------------------------------------------
-
-# Canonical BASIC category names used in violation.basic_category
-_BASIC_CATEGORIES: list[str] = [
-    "Unsafe Driving",
-    "Hours-of-Service Compliance",
-    "Driver Fitness",
-    "Controlled Substances/Alcohol",
-    "Vehicle Maintenance",
-    "Hazardous Materials Compliance",
-    "Crash Indicator",
-]
-
-# Look-back windows in months
-_TREND_WINDOWS: list[int] = [6, 9, 12]
-
-
-def _compute_basic_trend(
-    violations: list[tuple[date, int | None, bool]],  # (inspection_date, severity, oos)
-    reference_date: date,
-    window_months: int,
-) -> BasicTrendWindow:
-    """Compute a time-weighted CSA score for one BASIC in one window.
-
-    Algorithm (deterministic):
-    1. Filter violations whose inspection_date falls within [reference_date -
-       window_months, reference_date].
-    2. For each violation, compute a linear recency weight:
-         weight = max(0.01, 1.0 - days_ago / window_days)
-       The most recent event has weight ~1.0; the oldest event in the window
-       has weight ~0.01 (floored).
-    3. Weighted score = sum(effective_severity * weight) where
-       effective_severity = (severity or 1).  Normalised to a monthly rate:
-         weighted_score = total_weight_sum / window_months
-    4. Trend direction: split the window in half; compare first-half vs
-       second-half weighted score.  If second-half is >=10% higher →
-       "worsening"; <=10% lower → "improving"; else → "stable".
-    5. Projection: linear extrapolation forward by window_months/2 months
-       using the half-period slope.
-    """
-    window_days = window_months * 30  # approximate
-    cutoff = reference_date - timedelta(days=window_days)
-
-    windowed = [
-        (d, sev, oos) for d, sev, oos in violations if cutoff <= d <= reference_date
-    ]
-
-    if not windowed:
-        return BasicTrendWindow(
-            window_months=window_months,
-            weighted_score=0.0,
-            raw_violation_count=0,
-            oos_count=0,
-            trend="stable",
-            projected_score=0.0,
-        )
-
-    oos_count = sum(1 for _, _, oos in windowed if oos)
-
-    # Weighted score
-    total_weighted = 0.0
-    half_days = window_days / 2
-    first_half_w = 0.0
-    second_half_w = 0.0
-
-    for insp_date, sev, _oos in windowed:
-        days_ago = (reference_date - insp_date).days
-        weight = max(0.01, 1.0 - days_ago / window_days)
-        effective_sev = sev if sev and sev > 0 else 1
-        contribution = effective_sev * weight
-        total_weighted += contribution
-        if days_ago <= half_days:
-            second_half_w += contribution
-        else:
-            first_half_w += contribution
-
-    weighted_score = round(total_weighted / window_months, 4)
-
-    # Trend direction
-    if first_half_w == 0 and second_half_w == 0:
-        trend = "stable"
-    elif first_half_w == 0:
-        trend = "worsening"
-    elif second_half_w == 0:
-        trend = "improving"
-    else:
-        ratio = second_half_w / first_half_w
-        if ratio >= 1.10:
-            trend = "worsening"
-        elif ratio <= 0.90:
-            trend = "improving"
-        else:
-            trend = "stable"
-
-    # Projection: slope = (second_half - first_half) / half_months
-    half_months = window_months / 2
-    slope = (second_half_w - first_half_w) / half_months if half_months > 0 else 0.0
-    projected = round(max(0.0, weighted_score + slope * half_months / window_months), 4)
-
-    return BasicTrendWindow(
-        window_months=window_months,
-        weighted_score=weighted_score,
-        raw_violation_count=len(windowed),
-        oos_count=oos_count,
-        trend=trend,
-        projected_score=projected,
-    )
-
-
-@router.get(
-    "/csa-trend",
-    response_model=CsaTrendResponse,
-    dependencies=[Depends(require_carrier_permission("compliance.view"))],
-    tags=["agent:compliance"],
-)
-async def get_csa_trend(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Return time-weighted CSA/BASIC trend and projection over 6/9/12-month windows.
-
-    Computed on-the-fly from the stored violation + inspection history.
-    No ML model — pure deterministic time-weighted algorithm (see
-    ``_compute_basic_trend`` docstring for the full spec).
-
-    Each BASIC category that has at least one violation in any of the three
-    windows is included in the response.  Categories with zero violations in
-    all windows are omitted for brevity.
-    """
-    reference_date = datetime.now(UTC).date()
-    max_window_days = max(_TREND_WINDOWS) * 30
-    cutoff = reference_date - timedelta(days=max_window_days)
-
-    # Fetch violations for this carrier within the maximum look-back window.
-    # Pushing the date filter into SQL avoids pulling all historical rows into
-    # Python when the table is large.
-    stmt = (
-        select(
-            FmcsaViolation.basic_category,
-            FmcsaInspection.inspection_date,
-            FmcsaViolation.severity,
-            FmcsaViolation.oos_status,
-        )
-        .join(FmcsaInspection, FmcsaViolation.inspection_id == FmcsaInspection.id)
-        .where(
-            FmcsaInspection.client_id == client.id,
-            FmcsaInspection.inspection_date >= cutoff,
-        )
-    )
-    result = await db.execute(stmt)
-    rows = result.all()
-
-    # Group by basic_category → list of (date, severity, oos)
-    by_basic: dict[str, list[tuple[date, int | None, bool]]] = {}
-    for basic_cat, insp_date, severity, oos_status in rows:
-        # Normalise None basic_category to a sentinel
-        key = basic_cat or "Unknown"
-        by_basic.setdefault(key, []).append((insp_date, severity, bool(oos_status)))
-
-    basics_out: list[BasicCsaTrend] = []
-    for basic_cat, viol_list in by_basic.items():
-        windows_out: list[BasicTrendWindow] = []
-        for wm in _TREND_WINDOWS:
-            windows_out.append(_compute_basic_trend(viol_list, reference_date, wm))
-
-        basics_out.append(BasicCsaTrend(basic_category=basic_cat, windows=windows_out))
-
-    # Sort deterministically by category name
-    basics_out.sort(key=lambda b: b.basic_category)
-
-    return CsaTrendResponse(
-        carrier_id=client.id,
-        computed_at=datetime.now(UTC),
-        basics=basics_out,
-    )
-
-
 @router.get(
     "/crashes",
     response_model=list[CrashRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_crashes",
 )
 async def get_crashes(
     db: AsyncSessionDep,
@@ -1246,99 +790,88 @@ async def get_crashes(
     client: ClientDep,
 ) -> Any:
     """Get crash records for this client from the cached database."""
-    try:
-        if not client.usdot_number:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Client has no DOT number configured",
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    stmt = (
+        select(FmcsaCrash)
+        .where(FmcsaCrash.client_id == client.id)
+        .order_by(FmcsaCrash.crash_date.desc())
+    )
+    result = await db.exec(stmt)
+    crashes = result.all()
+
+    enriched: list[CrashRead] = []
+    for crash in crashes:
+        data = CrashRead.model_validate(crash, from_attributes=True)
+        if crash.raw_payload:
+            data.city = crash.raw_payload.get("city")
+
+            # Decode numeric condition IDs to human-readable strings
+            data.light_condition_decoded = decode_crash_condition(
+                "light_condition_id", crash.raw_payload.get("light_condition_id")
+            )
+            data.weather_condition_decoded = decode_crash_condition(
+                "weather_condition_id", crash.raw_payload.get("weather_condition_id")
+            )
+            data.road_surface_condition_decoded = decode_crash_condition(
+                "road_surface_condition_id",
+                crash.raw_payload.get("road_surface_condition_id"),
+            )
+            data.vehicle_configuration = decode_crash_condition(
+                "vehicle_configuration_id",
+                crash.raw_payload.get("vehicle_configuration_id"),
+            )
+            data.cargo_body_type = decode_crash_condition(
+                "cargo_body_type_id", crash.raw_payload.get("cargo_body_type_id")
             )
 
-        stmt = (
-            select(FmcsaCrash)
-            .where(FmcsaCrash.client_id == client.id)
-            .order_by(FmcsaCrash.crash_date.desc())
-        )
-        result = await db.exec(stmt)
-        crashes = result.all()
+            # Populate the backward-compatible fields too with decoded values
+            data.light_condition = data.light_condition_decoded
+            data.weather_condition = data.weather_condition_decoded
+            data.road_surface_condition = data.road_surface_condition_decoded
 
-        enriched: list[CrashRead] = []
-        for crash in crashes:
-            data = CrashRead.model_validate(crash, from_attributes=True)
-            if crash.raw_payload:
-                data.city = crash.raw_payload.get("city")
+            # Additional context
+            data.report_time = crash.raw_payload.get("report_time")
+            data.location = crash.raw_payload.get("location")
+            data.agency = crash.raw_payload.get("agency")
+            data.crash_event_seq_id_desc = crash.raw_payload.get(
+                "crash_event_seq_id_desc"
+            )
+            data.truck_bus_ind = crash.raw_payload.get("truck_bus_ind")
+            data.federal_recordable = crash.raw_payload.get("federal_recordable") == "Y"
 
-                # Decode numeric condition IDs to human-readable strings
-                data.light_condition_decoded = decode_crash_condition(
-                    "light_condition_id", crash.raw_payload.get("light_condition_id")
-                )
-                data.weather_condition_decoded = decode_crash_condition(
-                    "weather_condition_id",
-                    crash.raw_payload.get("weather_condition_id"),
-                )
-                data.road_surface_condition_decoded = decode_crash_condition(
-                    "road_surface_condition_id",
-                    crash.raw_payload.get("road_surface_condition_id"),
-                )
-                data.vehicle_configuration = decode_crash_condition(
-                    "vehicle_configuration_id",
-                    crash.raw_payload.get("vehicle_configuration_id"),
-                )
-                data.cargo_body_type = decode_crash_condition(
-                    "cargo_body_type_id", crash.raw_payload.get("cargo_body_type_id")
-                )
+            # Vehicles in accident
+            veh_count = crash.raw_payload.get("vehicles_in_accident")
+            if veh_count is not None:
+                try:
+                    data.vehicles_in_accident = int(veh_count)
+                except (ValueError, TypeError):
+                    logger.debug("compliance_value_parse_failed", exc_info=True)
 
-                # Populate the backward-compatible fields too with decoded values
-                data.light_condition = data.light_condition_decoded
-                data.weather_condition = data.weather_condition_decoded
-                data.road_surface_condition = data.road_surface_condition_decoded
+            # Vehicle license (fix existing logic - actual Socrata field names)
+            data.vehicle_license_number = crash.raw_payload.get(
+                "vehicle_license_number"
+            ) or crash.raw_payload.get("license_number")
+            data.vehicle_license_state = (
+                crash.raw_payload.get("vehicle_license_state")
+                or crash.raw_payload.get("vehicle_lic_state")
+                or crash.raw_payload.get("license_state")
+            )
 
-                # Additional context
-                data.report_time = crash.raw_payload.get("report_time")
-                data.location = crash.raw_payload.get("location")
-                data.agency = crash.raw_payload.get("agency")
-                data.crash_event_seq_id_desc = crash.raw_payload.get(
-                    "crash_event_seq_id_desc"
-                )
-                data.truck_bus_ind = crash.raw_payload.get("truck_bus_ind")
-                data.federal_recordable = (
-                    crash.raw_payload.get("federal_recordable") == "Y"
-                )
+        enriched.append(data)
 
-                # Vehicles in accident
-                veh_count = crash.raw_payload.get("vehicles_in_accident")
-                if veh_count is not None:
-                    try:
-                        data.vehicles_in_accident = int(veh_count)
-                    except (ValueError, TypeError):
-                        logger.debug("compliance_value_parse_failed", exc_info=True)
-
-                # Vehicle license (fix existing logic - actual Socrata field names)
-                data.vehicle_license_number = crash.raw_payload.get(
-                    "vehicle_license_number"
-                ) or crash.raw_payload.get("license_number")
-                data.vehicle_license_state = (
-                    crash.raw_payload.get("vehicle_license_state")
-                    or crash.raw_payload.get("vehicle_lic_state")
-                    or crash.raw_payload.get("license_state")
-                )
-
-            enriched.append(data)
-
-        return enriched
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("get_crashes_failed", client_id=client.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load crashes: {exc}",
-        ) from exc
+    return enriched
 
 
 @router.get(
     "/violations",
     response_model=list[ViolationRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_violations",
 )
 async def get_violations(
     db: AsyncSessionDep,
@@ -1369,6 +902,7 @@ async def get_violations(
     "/carrier-profile",
     response_model=CarrierProfileRead | None,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_carrier_profile",
 )
 async def get_carrier_profile(
     db: AsyncSessionDep,
@@ -1386,6 +920,7 @@ async def get_carrier_profile(
     "/insurance",
     response_model=list[InsuranceRecordRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_insurance_records",
 )
 async def get_insurance_records(
     db: AsyncSessionDep,
@@ -1405,6 +940,7 @@ async def get_insurance_records(
     "/sync-status",
     response_model=list[SyncStatusRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_sync_status",
 )
 async def get_sync_status(
     db: AsyncSessionDep,
@@ -1427,6 +963,7 @@ async def get_sync_status(
     "/sync",
     response_model=SyncResponse,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="sync_compliance_data",
 )
 async def sync_compliance_data(
     db: AsyncSessionDep,

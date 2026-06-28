@@ -185,19 +185,30 @@ class SecuritySettings(BaseSettings):
     # Env var: APP_MCP_RATE_LIMIT=100/minute
     MCP_RATE_LIMIT: str = "100/minute"
 
-    # ── Tag-based MCP tool visibility (P5.7) ─────────────────────────────────
-    # Controls which FastAPI route tags are hidden from MCP clients via the
-    # TagFilter Transform (replaces the ad-hoc .disable(tags=...) call).
+    # ── Tag-based MCP tool visibility (P5.7, updated A1) ─────────────────────
+    # Controls which FastAPI route tags are exposed to MCP clients via the
+    # TagFilter Transform.
+    #
+    # A1 change: switched from a denylist ("mcp_exclude") to an agent:-prefix
+    # allowlist.  An endpoint is exposed iff it carries at least one tag that
+    # starts with the "agent:" prefix (e.g. agent:hiring, agent:fleet).
+    # Routes without any agent:* tag are excluded automatically.
     #
     # MCP_DENY_TAGS  — tags whose tools are always hidden (denylist).
-    #                  Default: {"mcp_exclude"} — preserves legacy behaviour.
-    # MCP_ALLOW_TAGS — when non-empty, ONLY tools with these tags are visible.
-    #                  Default: empty set (no allowlist — all non-denied shown).
-    # MCP_TAGFILTER_STRICT — when True, startup fails if any configured tag
-    #                  matches no registered tool (fail-fast on typos).
+    #                  Default: empty set (mcp_exclude tag is no longer used;
+    #                  kept for backward-compat env-var overrides in legacy
+    #                  deployments).
+    # MCP_ALLOW_TAGS — exact tag allowlist (no-op when MCP_ALLOW_TAG_PREFIXES
+    #                  is used instead).  Default: empty set.
+    # MCP_ALLOW_TAG_PREFIXES — prefix-based allowlist.  Any tool whose tags
+    #                  include a tag starting with any of these prefixes is
+    #                  exposed.  Default: {"agent:"} — the production rule.
+    # MCP_TAGFILTER_STRICT — when True, startup fails if any configured exact
+    #                  tag matches no registered tool (fail-fast on typos).
     #                  Default: False (log-only mode for initial rollout).
-    MCP_DENY_TAGS: set[str] = Field(default_factory=lambda: {"mcp_exclude"})
+    MCP_DENY_TAGS: set[str] = Field(default_factory=set)
     MCP_ALLOW_TAGS: set[str] = Field(default_factory=set)
+    MCP_ALLOW_TAG_PREFIXES: set[str] = Field(default_factory=lambda: {"agent:"})
     MCP_TAGFILTER_STRICT: bool = False
 
     @model_validator(mode="after")

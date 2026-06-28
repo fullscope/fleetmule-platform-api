@@ -20,11 +20,11 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
+    DriverListItem,
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
 )
-from src.schemas.driver_list import DriverListItemExtended, _derive_medical_card_status
 from src.schemas.vehicle import VehicleAssignmentRead
 from src.utils.recruiter import resolve_recruiter_assignment
 
@@ -35,7 +35,7 @@ router = APIRouter()
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
-@router.get("/", response_model=FleetPage[DriverListItemExtended])
+@router.get("/", response_model=FleetPage[DriverListItem], operation_id="list_drivers")
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -55,16 +55,8 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
-
-    Response items include:
-    - ``dot_medical_expiration`` — DOT medical card expiry from the driver's uploaded Medical-card document
-    - ``medical_card_status`` — ``"valid"`` / ``"expiring_soon"`` / ``"expired"`` / ``null``
-    - ``drug_test_status`` — pre-employment drug test status
-    - ``clearinghouse_status`` — FMCSA Clearinghouse query status
-    - ``mvr_status`` — provider-agnostic MVR screening status
     """
     from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
-    from sqlmodel import select
 
     stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
     status_enum = DriverStatus(driver_status) if driver_status else None
@@ -102,65 +94,9 @@ async def list_drivers(
     async def transform(items: list) -> list:
         driver_dicts = [d.model_dump() for d in items]
         enriched = await fleet_service.enrich_drivers_with_vehicle(db, driver_dicts)
+        return [DriverListItem.model_validate(d) for d in enriched]
 
-        # Batch-load Medical-card document expiry from entity_documents to avoid
-        # N+1.  driver_ids already come from the carrier-scoped list_for_client
-        # query, so filtering entity_id IN driver_ids provides no cross-tenant
-        # leakage.
-        driver_ids = [d["id"] for d in enriched]
-        medical_map: dict[int, object] = {}
-        if driver_ids:
-            from fleetmule_core.models.document import EntityDocument, EntityType
-            from sqlalchemy import func
-
-            # Select the single latest expiry_date per driver.  Using a
-            # scalar-aggregate here avoids a subquery while still being a
-            # single round-trip.  Both "Medical card" and "Medical Card" (and
-            # any other casing variants) are matched case-insensitively.
-            med_stmt = (
-                select(
-                    EntityDocument.entity_id,
-                    func.max(EntityDocument.expiry_date).label("max_expiry"),
-                )
-                .where(
-                    EntityDocument.entity_type == EntityType.driver,
-                    EntityDocument.entity_id.in_(driver_ids),  # type: ignore[union-attr]
-                    func.lower(EntityDocument.document_type) == "medical card",
-                    EntityDocument.expiry_date.isnot(None),  # type: ignore[union-attr]
-                )
-                .group_by(EntityDocument.entity_id)
-            )
-            med_result = await db.exec(med_stmt)
-            for row in med_result.all():
-                # expiry_date is a timezone-aware datetime; convert to date so
-                # _derive_medical_card_status can compare it to date.today().
-                raw = row.max_expiry
-                medical_map[row.entity_id] = raw.date() if hasattr(raw, "date") else raw
-
-        result = []
-        for d in enriched:
-            # expiry_date from the Medical-card EntityDocument (None when no
-            # document with an expiry exists — do NOT fall back to application).
-            expiry = medical_map.get(d["id"])
-            d["dot_medical_expiration"] = expiry
-            d["medical_card_status"] = _derive_medical_card_status(expiry)
-            result.append(DriverListItemExtended.model_validate(d))
-        return result
-
-    try:
-        return await paginate(db, stmt, transformer=transform)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception("list_drivers_failed", client_id=client.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load drivers: {exc}",
-        ) from exc
+    return await paginate(db, stmt, transformer=transform)
 
 
 @router.post(
@@ -168,6 +104,7 @@ async def list_drivers(
     response_model=DriverRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("drivers.create"))],
+    operation_id="create_driver",
 )
 async def create_driver(
     db: AsyncSessionDep,
@@ -176,68 +113,37 @@ async def create_driver(
     client: ClientDep,
 ) -> Any:
     """Create a new driver under this client."""
-    try:
-        data = driver_in.model_dump()
-        await resolve_recruiter_assignment(db, client.id, data)
-        return await driver_service.create_driver(
-            db,
-            actor=current_user,
-            client_id=client.id,
-            data=data,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "create_driver_failed",
-            client_id=client.id,
-            user_id=current_user.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to create driver: {exc}",
-        ) from exc
+    data = driver_in.model_dump()
+    await resolve_recruiter_assignment(db, client.id, data)
+    return await driver_service.create_driver(
+        db,
+        actor=current_user,
+        client_id=client.id,
+        data=data,
+    )
 
 
-@router.get("/{driver_id}", response_model=DriverRead)
+@router.get("/{driver_id}", response_model=DriverRead, operation_id="get_driver")
 async def get_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     driver: DriverDep,
 ) -> Any:
     """Get driver detail."""
-    try:
-        vehicle_id, unit_number = await fleet_service.get_driver_current_vehicle(
-            db, driver.id
-        )
-        response_data = driver.model_dump()
-        response_data["current_vehicle_id"] = vehicle_id
-        response_data["current_vehicle_unit_number"] = unit_number
-        return DriverRead.model_validate(response_data)
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
-    except Exception as exc:
-        logger.exception("get_driver_failed", driver_id=driver.id, error=str(exc))
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to load driver: {exc}",
-        ) from exc
+    vehicle_id, unit_number = await fleet_service.get_driver_current_vehicle(
+        db, driver.id
+    )
+    response_data = driver.model_dump()
+    response_data["current_vehicle_id"] = vehicle_id
+    response_data["current_vehicle_unit_number"] = unit_number
+    return DriverRead.model_validate(response_data)
 
 
 @router.get(
     "/{driver_id}/vehicle-assignments",
     response_model=list[VehicleAssignmentRead],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="list_driver_vehicle_assignments",
 )
 async def list_driver_vehicle_assignments(
     driver: DriverDep,
@@ -253,6 +159,7 @@ async def list_driver_vehicle_assignments(
     "/{driver_id}",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="update_driver",
 )
 async def update_driver(
     db: AsyncSessionDep,
@@ -289,33 +196,13 @@ async def update_driver(
     compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
     cdl_changed = bool(CDL_FIELDS & data.keys())
 
-    try:
-        result = await driver_service.update_driver(
-            db,
-            actor=current_user,
-            driver=driver,
-            data=data,
-            defer_side_effects=True,
-        )
-    except HTTPException:
-        raise
-    except DomainValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
-        ) from exc
-    except Exception as exc:
-        logger.exception(
-            "update_driver_failed",
-            driver_id=driver.id,
-            client_id=driver.client_id,
-            user_id=current_user.id,
-            error=str(exc),
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to update driver: {exc}",
-        ) from exc
+    result = await driver_service.update_driver(
+        db,
+        actor=current_user,
+        driver=driver,
+        data=data,
+        defer_side_effects=True,
+    )
 
     # Dispatch heavy post-save work to Celery background tasks.
     # Wrapped in try/except so a Redis outage doesn't turn a successful
@@ -354,6 +241,7 @@ async def update_driver(
     "/{driver_id}/review",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="annual_review_driver",
 )
 async def annual_review_driver(
     db: AsyncSessionDep,
@@ -463,6 +351,7 @@ async def annual_review_driver(
     "/{driver_id}/archive",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
+    operation_id="archive_driver_post",
 )
 async def archive_driver_post(
     db: AsyncSessionDep,
@@ -477,6 +366,7 @@ async def archive_driver_post(
     "/{driver_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
+    operation_id="archive_driver",
 )
 async def archive_driver(
     db: AsyncSessionDep,
@@ -491,6 +381,7 @@ async def archive_driver(
     "/{driver_id}/restore",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
+    operation_id="restore_driver",
 )
 async def restore_driver(
     db: AsyncSessionDep,
@@ -518,6 +409,7 @@ async def restore_driver(
     "/{driver_id}/terminate",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="terminate_driver",
 )
 async def terminate_driver(
     db: AsyncSessionDep,
@@ -527,22 +419,9 @@ async def terminate_driver(
     terminate_in: DriverTerminateRequest,
 ) -> Any:
     """Terminate a driver: update status/lifecycle, end active vehicle assignments,
-    optionally send insurance emails, log activity, and auto-create follow-up tasks.
-
-    Auto-created follow-up tasks:
-    - AP / final-pay closeout task
-    - Insurance-removal task
-
-    Both follow-up tasks are created non-fatally (failures are logged and
-    swallowed) and are idempotent (duplicate terminations do not create
-    duplicate tasks).
-    """
-    from src.services.termination_followup_service import (
-        create_termination_followup_tasks,
-    )
-
+    optionally send insurance emails, and log activity."""
     try:
-        result = await driver_service.terminate_driver(
+        return await driver_service.terminate_driver(
             db,
             actor=current_user,
             client_id=client.id,
@@ -556,29 +435,12 @@ async def terminate_driver(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
 
-    # Auto-create follow-up tasks (AP closeout + insurance removal).
-    # Wrapped in try/except so a failure here never breaks the termination.
-    try:
-        await create_termination_followup_tasks(
-            db,
-            driver=driver,
-            actor_id=current_user.id,
-        )
-    except Exception:
-        logger.warning(
-            "termination_followup_tasks_failed",
-            driver_id=driver.id,
-            client_id=client.id,
-            exc_info=True,
-        )
-
-    return result
-
 
 @router.post(
     "/scan-cdl",
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("drivers.create"))],
+    operation_id="scan_cdl",
 )
 async def scan_cdl(
     current_user: CurrentUser,
