@@ -218,12 +218,18 @@ async def alerts_summary(
 async def get_basic_scores(
     current_user: CurrentUser,
     client: ClientDep,
+    db: AsyncSessionDep,
 ) -> Any:
     """Get BASIC scores for this client from FMCSA SMS.
 
     Results are cached in-process for 30 minutes — FMCSA data changes at most
     daily, so this eliminates the 1-1.3 s cold-path cost for repeat callers.
     Stale cache is returned as a fallback when FMCSA is unreachable.
+
+    When the FMCSA QCMobile API returns empty BASIC scores, the endpoint falls
+    back to locally-computed measures derived from synced inspection and
+    violation data.  The ``source`` field in the response indicates whether
+    scores came from ``"fmcsa"`` or were ``"computed"`` locally.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -245,6 +251,41 @@ async def get_basic_scores(
             carrier.basics,
             is_passenger_carrier=carrier.is_passenger_carrier or False,
         )
+        source: str | None = "fmcsa" if basic_scores else None
+
+        # Fallback: compute locally if FMCSA returned empty BASIC scores.
+        if not basic_scores:
+            logger.info(
+                "fmcsa_basics_empty_using_local_computation",
+                dot=dot,
+                client_id=client.id,
+            )
+            try:
+                from fleetmule_core.services.basic_measure_service import (
+                    compute_basic_measures,
+                )
+
+                basic_scores = await compute_basic_measures(
+                    db,
+                    client.id,
+                    total_power_units=carrier.total_power_units,
+                    mcs150_mileage=carrier.mcs150_mileage,
+                )
+                if basic_scores:
+                    source = "computed"
+                    logger.info(
+                        "fmcsa_basics_computed_locally",
+                        dot=dot,
+                        client_id=client.id,
+                        count=len(basic_scores),
+                    )
+            except Exception:
+                logger.warning(
+                    "fmcsa_basics_local_computation_failed",
+                    dot=dot,
+                    exc_info=True,
+                )
+
         carrier_overview = CarrierSafetyOverview(
             safety_rating=carrier.safety_rating,
             safety_rating_date=carrier.safety_rating_date,
@@ -271,6 +312,7 @@ async def get_basic_scores(
             crashes_injury=carrier.crashes_injury,
             crashes_tow=carrier.crashes_tow,
             carrier_overview=carrier_overview,
+            source=source,
         )
 
         # Store in cache for 30 minutes.
