@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.integrations.fmcsa import (
@@ -22,7 +23,6 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
 )
 from fleetmule_core.services.compliance_service import generate_client_alerts
-import sqlalchemy as sa
 from sqlmodel import func, select
 
 from src.api.deps import (
