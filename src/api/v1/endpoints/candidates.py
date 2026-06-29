@@ -71,6 +71,7 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
+from src.schemas.billing import BalanceAlert
 from src.schemas.candidate import (
     AdvanceResult,
     AiReviewAcceptedResponse,
@@ -107,6 +108,7 @@ from src.schemas.driver import (
     DriverCreate,
     DriverRead,
     DriverUpdate,
+    ScreeningRunResult,
 )
 from src.schemas.driver_application import (
     AccidentCreate,
@@ -141,6 +143,148 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+async def _debit_screening(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    candidate,
+    kind: str,
+    actor,
+    reference: str | None = None,
+) -> BalanceAlert | None:
+    """Debit the carrier-owner's prepaid balance for a screening run.
+
+    The balance is allowed to go negative — this never blocks the screening,
+    and any failure here is logged but swallowed so a billing hiccup can't break
+    a compliance operation.  ``kind`` is ``"mvr"``, ``"psp"``, or ``"ch"``
+    (Clearinghouse limited query).
+
+    Returns a :class:`BalanceAlert` when the debit left the owner's balance
+    negative (so the caller can surface it inline to the actor), otherwise
+    ``None``.  ``can_topup`` is set only when *actor* is the billing owner whose
+    balance was debited; non-owner members instead get a "Notify owner" button.
+    """
+    from fleetmule_core.models.billing import LedgerEntryType  # noqa: PLC0415
+    from fleetmule_core.services.billing import balance_service  # noqa: PLC0415
+
+    from src.core.billing_constants import (  # noqa: PLC0415
+        CH_PRICE_CENTS,
+        MVR_PRICE_CENTS,
+        PSP_PRICE_CENTS,
+    )
+
+    _PRICING = {
+        "mvr": (MVR_PRICE_CENTS, LedgerEntryType.mvr, "MVR screening"),
+        "psp": (PSP_PRICE_CENTS, LedgerEntryType.psp, "PSP screening"),
+        "ch": (
+            CH_PRICE_CENTS,
+            LedgerEntryType.clearinghouse,
+            "Clearinghouse limited query",
+        ),
+    }
+
+    try:
+        if kind not in _PRICING:
+            logger.warning("screening_debit_unknown_kind", kind=kind)
+            return None
+        amount_cents, entry_type, label = _PRICING[kind]
+        if amount_cents <= 0:
+            return None
+
+        owner = await balance_service.resolve_billing_owner(db, client_id)
+        if owner is None:
+            logger.warning("screening_debit_no_owner", client_id=client_id, kind=kind)
+            return None
+
+        name = (
+            " ".join(
+                p for p in [candidate.first_name, candidate.last_name] if p
+            ).strip()
+            or f"driver #{candidate.id}"
+        )
+        entry = await balance_service.debit(
+            db,
+            owner.id,
+            amount_cents,
+            entry_type=entry_type,
+            description=f"{label} for {name}",
+            carrier_id=client_id,
+            driver_id=candidate.id,
+            reference=reference,
+            created_by=actor.id,
+        )
+
+        # Auto top-up: if the owner has it configured and this debit dropped them
+        # to/below their threshold, charge their saved card off-session now so
+        # the balance is restored before we evaluate delinquency or alert anyone.
+        effective_balance = entry.balance_after_cents
+        from src.services import billing_service  # noqa: PLC0415
+
+        auto = await billing_service.maybe_trigger_auto_topup(
+            db, owner.id, actor_id=actor.id
+        )
+        if auto is not None:
+            refreshed = await balance_service.get_account(db, owner.id)
+            if refreshed is not None:
+                effective_balance = refreshed.balance_cents
+
+        # Re-evaluate the owner's delinquency step now that the balance moved.
+        # (Crossing into negative advances Active → Grace, which fires the
+        # owner's in-app + email "add funds" alert with a /settings/balance link.
+        # A successful auto top-up restores Active via finalize_topup_succeeded.)
+        from fleetmule_core.services.billing import (  # noqa: PLC0415
+            delinquency_service,
+        )
+
+        await delinquency_service.evaluate_for_owner(db, owner.id)
+
+        if effective_balance < 0:
+            return BalanceAlert(
+                balance_cents=effective_balance,
+                is_negative=True,
+                # Only the billing owner whose balance was debited can top it up;
+                # everyone else gets a "Notify owner" button instead.
+                can_topup=(actor.id == owner.id),
+            )
+        return None
+    except Exception:
+        logger.warning(
+            "screening_debit_failed",
+            client_id=client_id,
+            candidate_id=getattr(candidate, "id", None),
+            kind=kind,
+            exc_info=True,
+        )
+        return None
+
+
+async def ensure_can_charge(db: AsyncSession, client_id: int) -> None:
+    """Block paid screenings when the carrier-owner is in a restricted step.
+
+    Resolves the carrier's billing owner and their current delinquency step; if
+    that step has ``blocks_charges`` set (Restricted / Suspended by default),
+    raise **402 Payment Required** before any external order is placed.  When no
+    owner / account / step applies, the charge is allowed (fail-open).
+    """
+    from fleetmule_core.services.billing import (  # noqa: PLC0415
+        balance_service,
+        delinquency_service,
+    )
+
+    owner = await balance_service.resolve_billing_owner(db, client_id)
+    if owner is None:
+        return
+    status_info = await delinquency_service.evaluate_user_status(db, owner)
+    if status_info["blocks_charges"]:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=(
+                "Screenings are restricted because this account's balance is "
+                f"past due ({status_info['step']}). Settle the balance to resume."
+            ),
+        )
 
 
 def _parse_mc_number(raw: str | None) -> int | None:
@@ -1418,7 +1562,7 @@ async def export_candidate_consent_pdf(
 
 @router.post(
     "/{candidate_id}/run-mvr",
-    response_model=DriverRead,
+    response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_mvr",
 )
@@ -1430,12 +1574,25 @@ async def run_mvr(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate an MVR (Motor Vehicle Report) check."""
+    await ensure_can_charge(db, client.id)
     try:
-        return await hiring_service.run_mvr(
+        result = await hiring_service.run_mvr(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    # Debit the carrier-owner's prepaid balance (never blocks the run).
+    alert = await _debit_screening(
+        db,
+        client_id=client.id,
+        candidate=candidate,
+        kind="mvr",
+        actor=current_user,
+        reference=getattr(candidate, "mvr_order_id", None),
+    )
+    out = ScreeningRunResult.model_validate(result)
+    out.balance_alert = alert
+    return out
 
 
 @router.post(
@@ -1540,6 +1697,10 @@ async def query_clearinghouse_check(
 
     query_type = body.query_type if body else ClearinghouseQueryType.limited
 
+    # Only limited queries are billed; block them when the owner is restricted.
+    if query_type == ClearinghouseQueryType.limited:
+        await ensure_can_charge(db, candidate.client_id)
+
     if query_type == ClearinghouseQueryType.limited:
         app = await candidate.get_application(db)
         if not app or not app.clearinghouse_consent:
@@ -1593,12 +1754,26 @@ async def query_clearinghouse_check(
             detail="Clearinghouse queue is unavailable, please retry shortly",
         )
 
+    # Debit the carrier-owner's prepaid balance for a limited query (never
+    # blocks the dispatch). Full queries are not billed through this path.
+    alert: BalanceAlert | None = None
+    if query_type == ClearinghouseQueryType.limited:
+        alert = await _debit_screening(
+            db,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            kind="ch",
+            actor=current_user,
+            reference=task_id,
+        )
+
     return JSONResponse(
         status_code=202,
         content={
             "task_id": task_id,
             "status": ClearinghouseSubmissionStatus.dispatched.value,
             "message": f"Clearinghouse {query_type.value} check dispatched",
+            "balance_alert": alert.model_dump() if alert else None,
         },
     )
 
@@ -2127,7 +2302,7 @@ async def record_drug_test_result(
 
 @router.post(
     "/{candidate_id}/run-psp",
-    response_model=DriverRead,
+    response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_psp",
 )
@@ -2138,6 +2313,7 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
+    await ensure_can_charge(db, client.id)
     if candidate.psp_ordered_at is not None:
         raise HTTPException(
             status_code=409,
@@ -2269,6 +2445,19 @@ async def run_psp(
     )
     await activity.save(db)
 
+    # Debit the carrier-owner's prepaid balance for the PSP run (the order
+    # was placed unless the provider returned an error). Never blocks.
+    alert: BalanceAlert | None = None
+    if order.status != "error":
+        alert = await _debit_screening(
+            db,
+            client_id=client.id,
+            candidate=candidate,
+            kind="psp",
+            actor=current_user,
+            reference=order.order_id,
+        )
+
     # Enqueue AI review + notification for terminal statuses
     if order.status in ("clear", "review", "not-found", "error"):
         from src.workers.tasks.screening_ai_review import run_screening_ai_review
@@ -2292,7 +2481,9 @@ async def run_psp(
             exc_info=True,
         )
 
-    return candidate
+    out = ScreeningRunResult.model_validate(candidate)
+    out.balance_alert = alert
+    return out
 
 
 @router.post(

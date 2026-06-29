@@ -92,6 +92,10 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.driver_scoring_sync.nightly_recompute_driver_scores",
         "schedule": crontab(hour=2, minute=0),  # Run daily at 2:00 AM UTC
     },
+    "scan-delinquency-daily": {
+        "task": "src.workers.tasks.delinquency_scan.scan_delinquency",
+        "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
+    },
 }
 
 app.conf.include = [
@@ -133,6 +137,10 @@ app.conf.include = [
     "src.workers.tasks.quickmanage_poll",
     # Driver composite score recompute (nightly batch + on-demand single-driver)
     "src.workers.tasks.driver_scoring_sync",
+    # Billing — topup receipt PDF generation + email
+    "src.workers.tasks.topup_receipt",
+    # Billing — daily delinquency-flow scan
+    "src.workers.tasks.delinquency_scan",
 ]
 
 app.conf.task_routes = {
