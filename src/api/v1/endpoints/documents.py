@@ -102,20 +102,10 @@ async def get_required_document_types(
     fleet managers, etc.) to display missing-document indicators.
     """
     from fleetmule_core.constants.required_documents import (
-        DEFAULT_REQUIRED_DOCUMENTS,
+        get_configured_required_documents,
     )
 
-    if client.settings and "required_documents" in client.settings:
-        custom = client.settings["required_documents"]
-        result = {}
-        for entity_type, default_docs in DEFAULT_REQUIRED_DOCUMENTS.items():
-            if entity_type in custom and custom[entity_type] is not None:
-                result[entity_type] = custom[entity_type]
-            else:
-                result[entity_type] = default_docs
-        return result
-
-    return DEFAULT_REQUIRED_DOCUMENTS
+    return get_configured_required_documents(client.settings)
 
 
 @router.get(
