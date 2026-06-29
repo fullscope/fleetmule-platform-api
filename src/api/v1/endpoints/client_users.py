@@ -53,7 +53,9 @@ async def _build_client_user_read(
     return ClientUserRead(**u_dict)
 
 
-@router.get("/", response_model=FleetPage[ClientUserRead], operation_id="list_carrier_members")
+@router.get(
+    "/", response_model=FleetPage[ClientUserRead], operation_id="list_carrier_members"
+)
 async def list_client_users(
     db: AsyncSessionDep,
     current_user: CurrentUser,

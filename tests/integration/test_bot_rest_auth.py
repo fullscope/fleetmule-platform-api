@@ -183,9 +183,9 @@ class TestBotRestAuthValidKey:
         log_events = [r.getMessage() for r in caplog.records]
         assert any(
             "agents_rest_auth_resolved" in e or "agents_rest" in e for e in log_events
-        ) or any("agents_rest_auth_resolved" in str(r.__dict__) for r in caplog.records), (
-            "Expected agents_rest_auth_resolved log event"
-        )
+        ) or any(
+            "agents_rest_auth_resolved" in str(r.__dict__) for r in caplog.records
+        ), "Expected agents_rest_auth_resolved log event"
 
 
 # ---------------------------------------------------------------------------

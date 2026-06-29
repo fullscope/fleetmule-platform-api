@@ -475,6 +475,9 @@ class EmploymentHistoryCreate(BaseModel):
     employer_email: str | None = Field(
         default=None, description="Employer's email address"
     )
+    employer_dot: str | None = Field(
+        default=None, description="Employer USDOT number when known"
+    )
     position_held: str | None = Field(
         default=None, description="Position held by the driver"
     )
@@ -636,6 +639,25 @@ class UnemploymentPeriodUpdate(UnemploymentPeriodCreate):
 
 class EmploymentHistoryRead(EmploymentHistoryCreate):
     id: int
+    source: str | None = None
+
+
+class PspEmployerRefRead(BaseModel):
+    dot: str
+    carrier_name: str
+
+
+class PspEmploymentMismatchRead(BaseModel):
+    missing_from_application: list[PspEmployerRefRead] = Field(default_factory=list)
+    extra_on_application: list[EmploymentHistoryRead] = Field(default_factory=list)
+
+
+class PspEmploymentStatusRead(BaseModel):
+    available: bool = False
+    matches: bool | None = None
+    mismatches: PspEmploymentMismatchRead = Field(
+        default_factory=PspEmploymentMismatchRead
+    )
 
 
 class AddressHistoryRead(AddressHistoryCreate):

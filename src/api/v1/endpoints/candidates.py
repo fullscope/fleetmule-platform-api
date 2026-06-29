@@ -2236,6 +2236,25 @@ async def run_psp(
 
     await candidate.save(db)
 
+    # Branch 1: audit task when application was already submitted.
+    try:
+        from fleetmule_core.services.psp_employment_service import (
+            process_psp_employment_after_check,
+        )
+
+        await process_psp_employment_after_check(
+            db,
+            driver=candidate,
+            order=order,
+            actor_id=current_user.id,
+        )
+    except Exception:
+        logger.exception(
+            "psp_employment_after_check_failed",
+            candidate_id=candidate.id,
+            order_id=order.order_id,
+        )
+
     # Audit trail
     activity = CandidateActivity(
         driver_id=candidate.id,
