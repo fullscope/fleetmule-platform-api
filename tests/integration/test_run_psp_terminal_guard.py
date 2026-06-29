@@ -1,13 +1,13 @@
-"""Integration tests -- POST /{candidate_id}/run-psp terminal-status guard.
+"""Integration tests -- POST /{candidate_id}/run-psp re-run guard.
 
-Verifies that the endpoint rejects re-running PSP when the candidate already
-has a terminal result (clear, review, not-found, not_found) with HTTP 409,
-while still allowing retries for error / None statuses.
+Verifies that the endpoint rejects re-running PSP once psp_ordered_at is set,
+regardless of the current psp_status value.  Only candidates that have never
+had PSP ordered (psp_ordered_at is None) are allowed through.
 """
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -63,6 +63,7 @@ async def _make_candidate(
     client_id: int,
     *,
     psp_status: str | None = None,
+    psp_ordered_at: datetime | None = None,
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
@@ -73,6 +74,7 @@ async def _make_candidate(
         date_of_birth=date(1990, 1, 1),
         lifecycle_stage=LifecycleStage.screening,
         psp_status=psp_status,
+        psp_ordered_at=psp_ordered_at,
     )
     await driver.save(db)
     return driver
@@ -100,11 +102,16 @@ class TestRunPspTerminalGuard:
         admin_token: str,
         locked_status: str,
     ):
-        """PSP with a terminal psp_status must be rejected with 409."""
+        """PSP with a terminal psp_status and psp_ordered_at set must be rejected with 409."""
         carrier = await _make_carrier_with_membership(
             db, admin_user, usdot=f"GUARD{locked_status[:5].upper()}"
         )
-        candidate = await _make_candidate(db, carrier.id, psp_status=locked_status)
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            psp_status=locked_status,
+            psp_ordered_at=datetime.now(UTC),
+        )
 
         resp = await client.post(
             f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
@@ -115,48 +122,35 @@ class TestRunPspTerminalGuard:
         assert "already been run" in resp.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_run_psp_allowed_when_status_is_error(
+    async def test_run_psp_returns_409_when_status_is_error_but_was_ordered(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """A candidate with psp_status='error' should NOT be blocked by the guard."""
+        """A candidate with psp_status='error' but psp_ordered_at set must be blocked with 409.
+
+        Once PSP has been ordered (psp_ordered_at is set), it cannot be re-ordered
+        even if the result came back as an error.
+        """
         carrier = await _make_carrier_with_membership(
             db, admin_user, usdot="GUARDERR01"
         )
-        candidate = await _make_candidate(db, carrier.id, psp_status="error")
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            psp_status="error",
+            psp_ordered_at=datetime.now(UTC),
+        )
 
-        mock_psp = MagicMock()
-        mock_psp.order_psp = AsyncMock(return_value=_FAKE_ORDER)
-        mock_psp.download_report_pdf = AsyncMock(return_value=None)
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
 
-        mock_s3 = MagicMock()
-        mock_s3.upload_file = MagicMock(return_value=True)
-
-        with (
-            patch(
-                "fleetmule_core.services.psp_service.get_psp_service",
-                return_value=mock_psp,
-            ),
-            patch(
-                "fleetmule_core.integrations.s3.get_s3_service",
-                return_value=mock_s3,
-            ),
-            patch(
-                "fleetmule_core.services.notification_service.notify_screening_complete",
-                new_callable=AsyncMock,
-            ),
-        ):
-            resp = await client.post(
-                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        # Should proceed past the guard (200, not 409)
-        assert resp.status_code == 200
-        assert resp.json()["psp_status"] == "clear"
+        assert resp.status_code == 409
+        assert "already been run" in resp.json()["detail"]
 
     @pytest.mark.asyncio
     async def test_run_psp_allowed_when_status_is_none(
@@ -166,10 +160,11 @@ class TestRunPspTerminalGuard:
         admin_user: User,
         admin_token: str,
     ):
-        """A candidate with psp_status=None (never run) should NOT be blocked."""
+        """A candidate with psp_status=None and no psp_ordered_at (never run) should NOT be blocked."""
         carrier = await _make_carrier_with_membership(
             db, admin_user, usdot="GUARDNULL1"
         )
+        # psp_ordered_at is deliberately NOT set — first-time run
         candidate = await _make_candidate(db, carrier.id, psp_status=None)
 
         mock_psp = MagicMock()
@@ -201,3 +196,63 @@ class TestRunPspTerminalGuard:
         # Should proceed past the guard (200, not 409)
         assert resp.status_code == 200
         assert resp.json()["psp_status"] == "clear"
+
+    @pytest.mark.asyncio
+    async def test_run_psp_returns_409_after_undo(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate with psp_status=None but psp_ordered_at set must be blocked with 409.
+
+        Simulates the (now-blocked) post-undo state where psp_status was cleared but
+        psp_ordered_at persists, proving the timestamp guard fires regardless of status.
+        """
+        carrier = await _make_carrier_with_membership(
+            db, admin_user, usdot="GUARDUNDO1"
+        )
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            psp_status=None,
+            psp_ordered_at=datetime.now(UTC),
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/run-psp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 409
+        assert "already been run" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_undo_psp_returns_error_when_already_ordered(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Undoing a PSP step must be rejected once psp_ordered_at is set."""
+        carrier = await _make_carrier_with_membership(
+            db, admin_user, usdot="GUARDUND02"
+        )
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            psp_status="clear",
+            psp_ordered_at=datetime.now(UTC),
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/undo-step",
+            json={"step": "psp"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # DomainValidationError → _raise_domain_error → 400
+        assert resp.status_code == 400
+        assert "cannot be undone" in resp.json()["detail"]
