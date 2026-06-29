@@ -1434,9 +1434,16 @@ async def _get_document_browser(
                 }
 
             # Resolve registration/title state.  OSCAR's Title State and
-            # Plate Jurisdiction selects are required; fall back to the
-            # carrier base state when the vehicle has no plate state.
-            ny_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
+            # Plate Jurisdiction selects are required and keyed by 2-letter
+            # code, so normalize ("New York"/"new york"/"N.Y." → "NY"); fall
+            # back to the carrier base state when the vehicle has no plate state.
+            from fleetmule_core.integrations.permits.us_states import (
+                normalize_permit_state,
+            )
+
+            ny_reg_state = normalize_permit_state(
+                vehicle_license_plate_state.strip() or carrier_state.strip()
+            )
 
             payment_card = {
                 "card_number": _payment_cards_raw[0]["card_number"],
@@ -1539,6 +1546,18 @@ async def _get_document_browser(
                             "success": False,
                             "error": "enrolled_but_no_pdf",
                             "message": "Vehicle is enrolled on NY OSCAR but the credential PDF could not be downloaded. Try again in a few minutes.",
+                            # Attach a structured failure so the frontend opens
+                            # the Get Permit result modal (with a portal-issue
+                            # banner) instead of a bare toast — the vehicle IS
+                            # enrolled; only the PDF is held up on OSCAR's side.
+                            "failure": {
+                                "title": "Vehicle is enrolled on New York OSCAR, but the credential PDF isn't ready yet",
+                                "detail": "The vehicle is enrolled on NY OSCAR (the HUT certificate exists), but the OSCAR portal has not made the certificate PDF available for download yet. This is timing on the portal side, not a problem with the vehicle's data.",
+                                "category": "document_not_ready",
+                                "suggested_action": "Wait a few minutes and try Get Permit again — the certificate usually becomes available shortly after enrollment.",
+                                "portal_issue": "New York OSCAR portal has some issues now",
+                                "evidence": {"error_code": "enrolled_but_no_pdf"},
+                            },
                         }
                 else:
                     logger.warning(
@@ -1613,7 +1632,13 @@ async def _get_document_browser(
             if _nm_capsolver_key:
                 nm_payment_card["capsolver_api_key"] = _nm_capsolver_key
 
-            nm_reg_state = vehicle_license_plate_state.strip() or carrier_state.strip()
+            from fleetmule_core.integrations.permits.us_states import (
+                normalize_permit_state,
+            )
+
+            nm_reg_state = normalize_permit_state(
+                vehicle_license_plate_state.strip() or carrier_state.strip()
+            )
             nm_vehicle_info = {
                 "vin": vehicle_vin,
                 "unit_number": vehicle_unit_number,
@@ -1776,10 +1801,24 @@ async def _get_document_browser(
             vin=vehicle_vin,
         )
         if action == "enrolled_and_fetched":
+            _portal_display = _PORTAL_DISPLAY_NAMES.get(
+                permit_type, permit_type.replace("_", " ").title()
+            )
             return {
                 "success": False,
                 "error": "enrolled_but_no_pdf",
-                "message": "Vehicle was enrolled on the portal but the permit PDF is not available yet. Try again in a few minutes.",
+                "message": f"Vehicle was enrolled on {_portal_display} but the permit PDF is not available yet. Try again in a few minutes.",
+                # Structured failure → frontend opens the result modal with a
+                # portal-issue banner rather than a bare toast. The vehicle IS
+                # enrolled; only the document is held up on the portal side.
+                "failure": {
+                    "title": f"Vehicle is enrolled on {_portal_display}, but the permit PDF isn't ready yet",
+                    "detail": f"The vehicle was enrolled on {_portal_display}, but the portal has not made the permit document available for download yet. This is timing on the portal side, not a problem with the vehicle's data.",
+                    "category": "document_not_ready",
+                    "suggested_action": "Wait a few minutes and try Get Permit again — the document usually becomes available shortly after enrollment.",
+                    "portal_issue": f"{_portal_display} portal has some issues now",
+                    "evidence": {"error_code": "enrolled_but_no_pdf"},
+                },
             }
         return {
             "success": False,
