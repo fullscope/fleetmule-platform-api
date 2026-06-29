@@ -432,6 +432,16 @@ _mcp_auth = None
 if settings.MCP_BASE_URL:
     from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
     from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
+    from key_value.aio.stores.redis import RedisStore  # noqa: E402
+
+    # Use Redis-backed client storage so OAuth client registrations are shared
+    # across all ECS task instances.  Without this, registration lands on Task A
+    # while the browser's /authorize request may hit Task B (via ALB round-robin),
+    # which returns 400 "Unregistered" because its in-memory dict is empty.
+    _mcp_client_storage = RedisStore(
+        url=settings.REDIS_URL or "redis://localhost:6379/0",
+        default_collection="mcp_oauth_clients",
+    )
 
     _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
@@ -441,6 +451,7 @@ if settings.MCP_BASE_URL:
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
+        client_storage=_mcp_client_storage,
     )
     _mcp_auth = MultiAuth(
         server=_google_provider,
