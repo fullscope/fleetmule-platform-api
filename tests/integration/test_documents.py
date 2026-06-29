@@ -826,8 +826,112 @@ class TestRequiredDocumentTypesEndpoint:
 
         # All other entity types should fall back to global defaults
         assert data["vehicle"] == DEFAULT_REQUIRED_DOCUMENTS["vehicle"]
+        assert data["truck"] == DEFAULT_REQUIRED_DOCUMENTS["truck"]
+        assert data["trailer"] == DEFAULT_REQUIRED_DOCUMENTS["trailer"]
+        assert data["global_driver"] == []
+        assert data["global_vehicle"] == []
         assert data["carrier"] == DEFAULT_REQUIRED_DOCUMENTS["carrier"]
         assert data["candidate"] == DEFAULT_REQUIRED_DOCUMENTS["candidate"]
+
+    @pytest.mark.asyncio
+    async def test_required_types_global_lists(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Global driver/vehicle lists are returned alongside entity defaults."""
+        from fleetmule_core.constants.required_documents import (
+            DEFAULT_REQUIRED_DOCUMENTS,
+        )
+        from sqlalchemy.orm.attributes import flag_modified
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="5000010"
+        )
+        c.settings = {
+            "required_documents": {
+                "global_driver": ["Fleet Handbook"],
+                "global_vehicle": ["Fleet Permit"],
+            }
+        }
+        flag_modified(c, "settings")
+        await c.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/required-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["global_driver"] == ["Fleet Handbook"]
+        assert data["global_vehicle"] == ["Fleet Permit"]
+        assert data["driver"] == DEFAULT_REQUIRED_DOCUMENTS["driver"]
+        assert data["truck"] == DEFAULT_REQUIRED_DOCUMENTS["truck"]
+
+    @pytest.mark.asyncio
+    async def test_required_types_legacy_vehicle_copies_to_truck_and_trailer(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Legacy ``vehicle`` override is exposed on both truck and trailer keys."""
+        from sqlalchemy.orm.attributes import flag_modified
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="5000011"
+        )
+        c.settings = {"required_documents": {"vehicle": ["Legacy Vehicle Doc"]}}
+        flag_modified(c, "settings")
+        await c.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/required-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["vehicle"] == ["Legacy Vehicle Doc"]
+        assert data["truck"] == ["Legacy Vehicle Doc"]
+        assert data["trailer"] == ["Legacy Vehicle Doc"]
+
+    @pytest.mark.asyncio
+    async def test_required_types_separate_truck_and_trailer(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Truck and trailer lists can be configured independently."""
+        from sqlalchemy.orm.attributes import flag_modified
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="5000012"
+        )
+        c.settings = {
+            "required_documents": {
+                "truck": ["Truck Insurance"],
+                "trailer": ["Trailer Registration"],
+            }
+        }
+        flag_modified(c, "settings")
+        await c.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/required-types",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["truck"] == ["Truck Insurance"]
+        assert data["trailer"] == ["Trailer Registration"]
 
     @pytest.mark.asyncio
     async def test_required_types_unauthorized(
