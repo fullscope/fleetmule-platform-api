@@ -86,7 +86,6 @@ async def get_balance(owner: CarrierOwnerDep, db: AsyncSessionDep) -> BalanceRea
     account = await balance_service.get_or_create_account(db, owner)
     return BalanceRead(
         balance_cents=account.balance_cents,
-        stripe_customer_id=account.stripe_customer_id,
         default_payment_method_id=account.default_payment_method_id,
         has_payment_method=bool(account.default_payment_method_id),
         min_topup_cents=MIN_TOPUP_CENTS,
@@ -265,9 +264,20 @@ async def delete_payment_method(
     payment_method_id: str, owner: CarrierOwnerDep, db: AsyncSessionDep
 ) -> None:
     svc = _require_stripe()
-    await asyncio.to_thread(svc.detach_payment_method, payment_method_id)
     account = await balance_service.get_account(db, owner.id)
-    if account and account.default_payment_method_id == payment_method_id:
+    # Verify the card belongs to this owner's customer before detaching — Stripe
+    # detaches by global PM id, so without this check any owner could detach
+    # another customer's saved card by id.
+    if not account or not account.stripe_customer_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Card not found")
+    methods = await asyncio.to_thread(
+        svc.list_payment_methods, account.stripe_customer_id
+    )
+    if payment_method_id not in {m["id"] for m in methods}:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Card not found")
+
+    await asyncio.to_thread(svc.detach_payment_method, payment_method_id)
+    if account.default_payment_method_id == payment_method_id:
         account.default_payment_method_id = None
         await account.save(db)
 
