@@ -269,12 +269,16 @@ async def delete_payment_method(
     # detaches by global PM id, so without this check any owner could detach
     # another customer's saved card by id.
     if not account or not account.stripe_customer_id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Card not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Card not found"
+        )
     methods = await asyncio.to_thread(
         svc.list_payment_methods, account.stripe_customer_id
     )
     if payment_method_id not in {m["id"] for m in methods}:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Card not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Card not found"
+        )
 
     await asyncio.to_thread(svc.detach_payment_method, payment_method_id)
     if account.default_payment_method_id == payment_method_id:
