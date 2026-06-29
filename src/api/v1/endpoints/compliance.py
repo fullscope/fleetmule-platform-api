@@ -22,6 +22,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
 )
 from fleetmule_core.services.compliance_service import generate_client_alerts
+import sqlalchemy as sa
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -87,7 +88,13 @@ async def list_alerts(
     severity: AlertSeverity | None = None,
     category: str | None = None,
 ) -> Any:
-    """List alerts for a client, with optional filters."""
+    """List alerts for a client, with optional filters.
+
+    Default ordering is severity (critical → warning → info) then newest
+    first, so the most urgent alerts always appear on page 1 even when
+    there are thousands.  Callers can override via ``?sort_by=created_at``
+    to get pure chronological order.
+    """
     stmt = select(Alert).where(Alert.client_id == client.id)
 
     if status_filter is not None:
@@ -97,16 +104,29 @@ async def list_alerts(
     if category is not None:
         stmt = stmt.where(Alert.category == category)
 
-    stmt = apply_sorting(
-        stmt,
-        sort,
-        allowed_columns={
-            "created_at": Alert.created_at,
-            "severity": Alert.severity,
-            "category": Alert.category,
-        },
-        default_column=Alert.created_at,
-    )
+    if sort.sort_by:
+        # Explicit caller-requested sort — honour it as before.
+        stmt = apply_sorting(
+            stmt,
+            sort,
+            allowed_columns={
+                "created_at": Alert.created_at,
+                "severity": Alert.severity,
+                "category": Alert.category,
+            },
+            default_column=Alert.created_at,
+        )
+    else:
+        # Default: severity rank (critical=0, warning=1, info=2, NULL=3)
+        # then newest first within each severity band.
+        severity_rank = sa.case(
+            (Alert.severity == AlertSeverity.critical, 0),
+            (Alert.severity == AlertSeverity.warning, 1),
+            (Alert.severity == AlertSeverity.info, 2),
+            else_=3,
+        )
+        stmt = stmt.order_by(severity_rank.asc(), Alert.created_at.desc())
+
     return await paginate(db, stmt)
 
 
@@ -218,12 +238,18 @@ async def alerts_summary(
 async def get_basic_scores(
     current_user: CurrentUser,
     client: ClientDep,
+    db: AsyncSessionDep,
 ) -> Any:
     """Get BASIC scores for this client from FMCSA SMS.
 
     Results are cached in-process for 30 minutes — FMCSA data changes at most
     daily, so this eliminates the 1-1.3 s cold-path cost for repeat callers.
     Stale cache is returned as a fallback when FMCSA is unreachable.
+
+    When the FMCSA QCMobile API returns empty BASIC scores, the endpoint falls
+    back to locally-computed measures derived from synced inspection and
+    violation data.  The ``source`` field in the response indicates whether
+    scores came from ``"fmcsa"`` or were ``"computed"`` locally.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -245,6 +271,41 @@ async def get_basic_scores(
             carrier.basics,
             is_passenger_carrier=carrier.is_passenger_carrier or False,
         )
+        source: str | None = "fmcsa" if basic_scores else None
+
+        # Fallback: compute locally if FMCSA returned empty BASIC scores.
+        if not basic_scores:
+            logger.info(
+                "fmcsa_basics_empty_using_local_computation",
+                dot=dot,
+                client_id=client.id,
+            )
+            try:
+                from fleetmule_core.services.basic_measure_service import (
+                    compute_basic_measures,
+                )
+
+                basic_scores = await compute_basic_measures(
+                    db,
+                    client.id,
+                    total_power_units=carrier.total_power_units,
+                    mcs150_mileage=carrier.mcs150_mileage,
+                )
+                if basic_scores:
+                    source = "computed"
+                    logger.info(
+                        "fmcsa_basics_computed_locally",
+                        dot=dot,
+                        client_id=client.id,
+                        count=len(basic_scores),
+                    )
+            except Exception:
+                logger.warning(
+                    "fmcsa_basics_local_computation_failed",
+                    dot=dot,
+                    exc_info=True,
+                )
+
         carrier_overview = CarrierSafetyOverview(
             safety_rating=carrier.safety_rating,
             safety_rating_date=carrier.safety_rating_date,
@@ -271,6 +332,7 @@ async def get_basic_scores(
             crashes_injury=carrier.crashes_injury,
             crashes_tow=carrier.crashes_tow,
             carrier_overview=carrier_overview,
+            source=source,
         )
 
         # Store in cache for 30 minutes.

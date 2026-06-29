@@ -2,6 +2,7 @@ from datetime import date, datetime
 from typing import Literal
 
 from fleetmule_core.models.carrier import AlertSeverity, AlertStatus
+from fleetmule_core.schemas.compliance import BasicScoreItem
 from pydantic import BaseModel, ConfigDict, field_validator
 from sqlmodel import SQLModel
 
@@ -51,17 +52,6 @@ class AlertGenerateResponse(SQLModel):
     auto_resolved: int = 0
 
 
-class BasicScoreItem(BaseModel):
-    category: str
-    category_key: str
-    measure: float | None = None
-    percentile: float | None = None
-    exceeds_threshold: bool = False
-    threshold: int = 65
-    road_side_inspections: int | None = None
-    road_side_violations: int | None = None
-
-
 class CarrierSafetyOverview(BaseModel):
     safety_rating: str | None = None
     safety_rating_date: str | None = None
@@ -89,6 +79,7 @@ class ComplianceBasicsResponse(BaseModel):
     crashes_injury: int | None = None
     crashes_tow: int | None = None
     carrier_overview: CarrierSafetyOverview | None = None
+    source: Literal["fmcsa", "computed"] | None = None
 
 
 class InspectionRead(SQLModel):
