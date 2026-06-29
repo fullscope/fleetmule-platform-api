@@ -66,14 +66,18 @@ dev = [
 ]
 
 
+[tool.uv]
+# fleetmule-agents pins an older fleetmule-core tag; force the api pin instead.
+override-dependencies = ["fleetmule-core"]
+
 [tool.uv.sources]
 # Production: pin to a tagged release so deployments are reproducible and the
 # Docker build in CI does not need access to a local sibling directory.
 # For local development against unreleased sibling-package changes, swap to
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.6.2" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.12.10" }
+fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.6.0" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.12.9" }
 
 [tool.ruff]
 line-length = 88

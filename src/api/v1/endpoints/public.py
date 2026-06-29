@@ -60,6 +60,11 @@ from fleetmule_core.services.employment_validation import (
     compute_employment_validation,
     employment_effective_end,
 )
+from fleetmule_core.services.psp_employment_service import (
+    compare_employers,
+    extract_psp_employers,
+    sync_psp_employment_to_application,
+)
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -501,6 +506,62 @@ def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
             )
 
 
+def _build_psp_employment_status(driver: Driver, app) -> dict:
+    """Build PSP employment comparison block for apply UI (Branch 2)."""
+    psp_refs = extract_psp_employers(driver.psp_raw_response)
+    if not psp_refs:
+        return {
+            "available": False,
+            "matches": None,
+            "mismatches": {
+                "missing_from_application": [],
+                "extra_on_application": [],
+            },
+        }
+
+    comparison = compare_employers(psp_refs, list(app.employment_history))
+    return {
+        "available": True,
+        "matches": comparison.matches,
+        "mismatches": {
+            "missing_from_application": [
+                {"dot": ref.dot, "carrier_name": ref.carrier_name}
+                for ref in comparison.missing_from_application
+            ],
+            "extra_on_application": [
+                {
+                    "id": e.id,
+                    "employer_name": e.employer_name,
+                    "employer_dot": e.employer_dot,
+                }
+                for e in comparison.extra_on_application
+            ],
+        },
+    }
+
+
+def _validate_psp_employment_for_submit(driver: Driver, app) -> None:
+    """Block submit when PSP employers do not match application employment (Branch 2)."""
+    psp_refs = extract_psp_employers(driver.psp_raw_response)
+    if not psp_refs:
+        return
+
+    comparison = compare_employers(psp_refs, list(app.employment_history))
+    if comparison.matches:
+        return
+
+    status = _build_psp_employment_status(driver, app)
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "message": (
+                "Your employment history must match the employers on your PSP record."
+            ),
+            "psp_employment": status,
+        },
+    )
+
+
 def _build_app_response(driver, app):
     progress, _, missing_fields = app.get_progress()
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
@@ -522,6 +583,7 @@ def _build_app_response(driver, app):
     res["employment_validation"] = compute_employment_validation(
         app.employment_history, app.unemployment_periods
     )
+    res["psp_employment"] = _build_psp_employment_status(driver, app)
     return res
 
 
@@ -975,6 +1037,28 @@ async def add_employment(
     )
     _validate_employment_no_overlap(app.employment_history, entry)
     await entry.save(db)
+    await db.refresh(app, ["employment_history"])
+
+    await _persist_progress(driver, app, db)
+
+    return _build_app_response(driver, app)
+
+
+@router.post("/apply/{token}/application/employment/from-psp")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def sync_employment_from_psp(
+    request: Request,
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """Pre-fill employment history from stored PSP inspection data (Branch 2).
+
+    Idempotent: skips rows when a matching DOT already exists on the application.
+    """
+    driver, app = await _get_app_by_token(db, token)
+    await sync_psp_employment_to_application(
+        db, driver=driver, raw=driver.psp_raw_response
+    )
     await db.refresh(app, ["employment_history"])
 
     await _persist_progress(driver, app, db)
@@ -1517,6 +1601,17 @@ async def get_driver_application(
 ) -> Any:
     """Get full driver application by token."""
     driver, app = await _get_app_by_token(db, token)
+    await db.refresh(
+        app,
+        [
+            "employment_history",
+            "unemployment_periods",
+            "address_history",
+            "violations",
+            "accidents",
+            "driving_experience",
+        ],
+    )
     return _build_app_response(driver, app)
 
 
@@ -1539,6 +1634,9 @@ async def sign_application(
             status_code=422,
             detail=f"Application incomplete. Missing fields: {missing_fields_str}",
         )
+
+    await db.refresh(app_obj, ["employment_history"])
+    _validate_psp_employment_for_submit(driver, app_obj)
 
     # Save signature (old behavior)
     signature = ApplicationSignature(
