@@ -1,6 +1,6 @@
 [project]
 name = "fleetmule-api"
-version = "2.8.0"
+version = "2.10.0"
 description = "FastAPI backend for the Fleetmule trucking safety and compliance platform"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -77,8 +77,8 @@ override-dependencies = ["fleetmule-core"]
 # For local development against unreleased sibling-package changes, swap to
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.6.0" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.12.9" }
+fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.6.3" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.14.0" }
 
 [tool.ruff]
 line-length = 88
