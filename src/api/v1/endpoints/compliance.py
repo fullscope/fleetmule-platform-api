@@ -22,6 +22,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
 )
 from fleetmule_core.services.compliance_service import generate_client_alerts
+import sqlalchemy as sa
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -87,7 +88,13 @@ async def list_alerts(
     severity: AlertSeverity | None = None,
     category: str | None = None,
 ) -> Any:
-    """List alerts for a client, with optional filters."""
+    """List alerts for a client, with optional filters.
+
+    Default ordering is severity (critical → warning → info) then newest
+    first, so the most urgent alerts always appear on page 1 even when
+    there are thousands.  Callers can override via ``?sort_by=created_at``
+    to get pure chronological order.
+    """
     stmt = select(Alert).where(Alert.client_id == client.id)
 
     if status_filter is not None:
@@ -97,16 +104,29 @@ async def list_alerts(
     if category is not None:
         stmt = stmt.where(Alert.category == category)
 
-    stmt = apply_sorting(
-        stmt,
-        sort,
-        allowed_columns={
-            "created_at": Alert.created_at,
-            "severity": Alert.severity,
-            "category": Alert.category,
-        },
-        default_column=Alert.created_at,
-    )
+    if sort.sort_by:
+        # Explicit caller-requested sort — honour it as before.
+        stmt = apply_sorting(
+            stmt,
+            sort,
+            allowed_columns={
+                "created_at": Alert.created_at,
+                "severity": Alert.severity,
+                "category": Alert.category,
+            },
+            default_column=Alert.created_at,
+        )
+    else:
+        # Default: severity rank (critical=0, warning=1, info=2, NULL=3)
+        # then newest first within each severity band.
+        severity_rank = sa.case(
+            (Alert.severity == AlertSeverity.critical, 0),
+            (Alert.severity == AlertSeverity.warning, 1),
+            (Alert.severity == AlertSeverity.info, 2),
+            else_=3,
+        )
+        stmt = stmt.order_by(severity_rank.asc(), Alert.created_at.desc())
+
     return await paginate(db, stmt)
 
 
