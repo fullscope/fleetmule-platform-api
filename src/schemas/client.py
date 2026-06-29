@@ -63,9 +63,23 @@ class RequiredDocumentsSettings(SQLModel):
     driver: list[str] | None = None
     candidate: list[str] | None = None
     vehicle: list[str] | None = None
+    truck: list[str] | None = None
+    trailer: list[str] | None = None
+    global_driver: list[str] | None = None
+    global_vehicle: list[str] | None = None
     carrier: list[str] | None = None
 
-    @field_validator("driver", "candidate", "vehicle", "carrier", mode="before")
+    @field_validator(
+        "driver",
+        "candidate",
+        "vehicle",
+        "truck",
+        "trailer",
+        "global_driver",
+        "global_vehicle",
+        "carrier",
+        mode="before",
+    )
     @classmethod
     def deduplicate_and_strip(cls, v: list[str] | None) -> list[str] | None:
         if v is None:
