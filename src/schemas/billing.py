@@ -11,7 +11,6 @@ from sqlmodel import SQLModel
 class BalanceRead(BaseModel):
     balance_cents: int
     currency: str = "usd"
-    stripe_customer_id: str | None = None
     default_payment_method_id: str | None = None
     has_payment_method: bool = False
     min_topup_cents: int
