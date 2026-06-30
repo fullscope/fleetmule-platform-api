@@ -31,11 +31,42 @@ Strict mode (``MCP_TAGFILTER_STRICT``):
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+
 import structlog
 from fastmcp import FastMCP
 from fastmcp.server.transforms import Transform, Visibility
 
 logger = structlog.get_logger(__name__)
+
+
+def _list_tools_sync(server: FastMCP) -> list:
+    """Run ``server.list_tools()`` synchronously without touching the caller's event loop.
+
+    ``apply_to_server()`` is called at import time and from synchronous
+    contexts (no running loop).  However, test harnesses and some embedding
+    patterns may have a loop running or may expect the current-thread's default
+    event loop to remain intact after the call.
+
+    To avoid both scenarios we always spin up a *dedicated* event loop inside a
+    worker thread.  This guarantees:
+
+    * No conflict with a running loop on the caller's thread.
+    * The main-thread's default event loop policy is never modified or closed,
+      so code that subsequently calls ``asyncio.get_event_loop()`` still works.
+    """
+
+    def _run_in_thread() -> list:
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(server.list_tools())
+        finally:
+            loop.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_run_in_thread)
+        return future.result()
 
 
 class UnknownTagError(ValueError):
@@ -132,24 +163,26 @@ class TagFilter(Transform):
     def _collect_all_tool_tags(self, server: FastMCP) -> set[str]:
         """Synchronously collect the union of all tool tags from *server*.
 
-        FastMCP's ``list_tools()`` is async, but the tool objects are stored
-        synchronously on the local provider's ``_components`` dict and are
-        accessible without an event loop.  We reach into the provider to avoid
-        spinning up an async context just for validation.
+        Uses the public async ``server.list_tools()`` API so that it works for
+        both decorator-registered servers and ``FastMCP.from_fastapi(...)``
+        servers (which store tools in an ``OpenAPIProvider``, not
+        ``local_provider._components``).
+
+        The coroutine is driven to completion synchronously via
+        ``_list_tools_sync()``.  On failure the method returns an empty set and
+        logs ``mcp.tagfilter.provider_introspection_failed`` so that callers
+        degrade gracefully rather than crashing at import time.
         """
         all_tags: set[str] = set()
         try:
-            provider = server.local_provider
-            # _components keys are "tool:<name>@[version]"; values are Tool objects.
-            components = provider._components  # type: ignore[attr-defined]
-            for component in components.values():
-                if component.tags:
-                    all_tags.update(component.tags)
-        except AttributeError:
-            # If FastMCP internals change, fall back gracefully.
+            tools = _list_tools_sync(server)
+            for tool in tools:
+                if tool.tags:
+                    all_tags.update(tool.tags)
+        except Exception:
             logger.warning(
                 "mcp.tagfilter.provider_introspection_failed",
-                reason="Cannot access local_provider._components; skipping tag validation",
+                reason="list_tools() failed; skipping tag validation",
             )
         return all_tags
 
@@ -195,8 +228,26 @@ class TagFilter(Transform):
           1. If allowlist (exact or prefix) is set: disable everything, then
              re-enable components matching exact allow_tags or allow_tag_prefixes.
           2. Disable deny_tags (always applied; overrides step 1 re-enables).
+
+        Important: prefix-matched tags must be collected BEFORE any Visibility
+        transform is added to the server.  ``server.list_tools()`` (used by
+        ``_collect_prefix_matched_tags`` → ``_collect_all_tool_tags``) respects
+        installed transforms, so adding ``Visibility(False, match_all=True)``
+        first would cause a second ``list_tools()`` call to return an empty list.
         """
         has_allowlist = bool(self.allow_tags) or bool(self.allow_tag_prefixes)
+
+        # Pre-compute prefix-matched tags before any transforms are installed so
+        # that server.list_tools() still returns the full unfiltered tool list.
+        prefix_matched: set[str] = set()
+        if has_allowlist and self.allow_tag_prefixes:
+            prefix_matched = self._collect_prefix_matched_tags(server)
+            if not prefix_matched:
+                logger.warning(
+                    "mcp.tagfilter.no_prefix_matched_tags",
+                    prefixes=sorted(self.allow_tag_prefixes),
+                    reason="No registered tool tags match any allowed prefix",
+                )
 
         if has_allowlist:
             # Step 1a: hide everything.
@@ -207,16 +258,8 @@ class TagFilter(Transform):
                 server.add_transform(Visibility(True, tags=self.allow_tags))
 
             # Step 1c: reveal components that carry a prefix-matched tag.
-            if self.allow_tag_prefixes:
-                prefix_matched = self._collect_prefix_matched_tags(server)
-                if prefix_matched:
-                    server.add_transform(Visibility(True, tags=prefix_matched))
-                else:
-                    logger.warning(
-                        "mcp.tagfilter.no_prefix_matched_tags",
-                        prefixes=sorted(self.allow_tag_prefixes),
-                        reason="No registered tool tags match any allowed prefix",
-                    )
+            if prefix_matched:
+                server.add_transform(Visibility(True, tags=prefix_matched))
 
         if self.deny_tags:
             # Step 2: deny-tags are hidden regardless of allowlist.

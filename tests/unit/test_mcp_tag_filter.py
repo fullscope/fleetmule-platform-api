@@ -539,3 +539,91 @@ class TestTagFilterAgentPrefixAllowlist:
         assert "compliance_admin_tool" not in visible, (
             "Tool without agent: tag must be hidden"
         )
+
+
+# ---------------------------------------------------------------------------
+# Regression test: TagFilter must work on FastMCP.from_fastapi() servers.
+#
+# from_fastapi() builds tools via OpenAPIProvider, not local_provider._components.
+# The old _collect_all_tool_tags() read local_provider._components and therefore
+# returned an empty set for from_fastapi servers — causing "hide everything"
+# (step-1 Visibility(False, match_all=True)) to never be undone and the MCP
+# server to expose ZERO tools.
+# ---------------------------------------------------------------------------
+
+
+class TestTagFilterFromFastapiServer:
+    """TagFilter(allow_tag_prefixes={"agent:"}) must work on from_fastapi servers."""
+
+    @pytest.mark.asyncio
+    async def test_from_fastapi_agent_tool_visible(self):
+        """The agent:hiring route must be visible after applying the prefix allowlist."""
+        from fastapi import FastAPI
+
+        fast_app = FastAPI()
+
+        @fast_app.get("/hiring", tags=["agent:hiring"])
+        def get_hiring():
+            return {"ok": True}
+
+        @fast_app.get("/admin", tags=["admin"])
+        def get_admin():
+            return {"ok": True}
+
+        mcp = FastMCP.from_fastapi(fast_app, name="from-fastapi-test")
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(mcp)
+
+        tools = await mcp.list_tools()
+        tool_names = {t.name for t in tools}
+
+        assert any("hiring" in name for name in tool_names), (
+            f"Expected a tool with 'hiring' in its name to be visible; got {tool_names}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_from_fastapi_admin_tool_hidden(self):
+        """The admin-only route must be hidden after applying the agent: prefix allowlist."""
+        from fastapi import FastAPI
+
+        fast_app = FastAPI()
+
+        @fast_app.get("/hiring", tags=["agent:hiring"])
+        def get_hiring():
+            return {"ok": True}
+
+        @fast_app.get("/admin", tags=["admin"])
+        def get_admin():
+            return {"ok": True}
+
+        mcp = FastMCP.from_fastapi(fast_app, name="from-fastapi-test-hidden")
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(mcp)
+
+        tools = await mcp.list_tools()
+        tool_names = {t.name for t in tools}
+
+        assert not any("admin" in name for name in tool_names), (
+            f"Expected no admin tool to be visible; got {tool_names}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_from_fastapi_exactly_one_tool_visible(self):
+        """Only the agent:hiring tool is exposed — the admin tool is absent."""
+        from fastapi import FastAPI
+
+        fast_app = FastAPI()
+
+        @fast_app.get("/hiring", tags=["agent:hiring"])
+        def get_hiring():
+            return {"ok": True}
+
+        @fast_app.get("/admin", tags=["admin"])
+        def get_admin():
+            return {"ok": True}
+
+        mcp = FastMCP.from_fastapi(fast_app, name="from-fastapi-exact")
+        TagFilter(allow_tag_prefixes={"agent:"}).apply_to_server(mcp)
+
+        tools = await mcp.list_tools()
+        assert len(tools) == 1, (
+            f"Expected exactly 1 visible tool (agent:hiring), got {[t.name for t in tools]}"
+        )
