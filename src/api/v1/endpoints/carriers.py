@@ -30,6 +30,7 @@ from fleetmule_core.models.driver import (
     VehicleStatus,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_admin_service import (
     create_custom_carrier_role,
     delete_custom_carrier_role,
@@ -909,6 +910,34 @@ async def revoke_member_role(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),
         ) from exc
+
+    # Clean up the legacy UserClientMembership row when the user has no
+    # remaining carrier roles.  Without this, stale rows cause the ghost-carrier
+    # bug: /me re-includes a carrier the user was removed from.
+    remaining_stmt = (
+        select(UserCarrierRole)
+        .where(
+            UserCarrierRole.user_id == user_id,
+            UserCarrierRole.carrier_id == carrier_id,
+        )
+        .limit(1)
+    )
+    has_remaining = (await db.exec(remaining_stmt)).first() is not None
+    if not has_remaining:
+        stale_membership_result = await db.exec(
+            select(UserClientMembership).where(
+                UserClientMembership.user_id == user_id,
+                UserClientMembership.client_id == carrier_id,
+            )
+        )
+        stale_membership = stale_membership_result.one_or_none()
+        if stale_membership:
+            await db.delete(stale_membership)
+            log.info(
+                "carrier_member_legacy_membership_removed",
+                user_id=user_id,
+                carrier_id=carrier_id,
+            )
 
     await db.commit()
 
