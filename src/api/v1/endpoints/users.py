@@ -57,11 +57,17 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
     user_data["totp_configured"] = bool(user.totp_secret)
 
     # RBV2.6: build carriers list with carrier-tier roles
+    # Exclude soft-deleted carriers so /me matches the carriers list endpoint
+    # (list_clients_for_user also filters Client.deleted_at IS NULL). Without
+    # this, a soft-deleted carrier the user still holds a role for resurfaces.
     carrier_roles_stmt = (
         select(UserCarrierRole.carrier_id, Client.name, CarrierRole.name)
         .join(Client, Client.id == UserCarrierRole.carrier_id)
         .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
-        .where(UserCarrierRole.user_id == user.id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            Client.deleted_at.is_(None),
+        )
     )
     carrier_roles_result = await db.execute(carrier_roles_stmt)
     carrier_map: dict[int, dict] = {}
