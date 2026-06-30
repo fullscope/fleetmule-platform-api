@@ -995,10 +995,10 @@ class TestGenerateClientAlerts:
             assert alert.metadata_ is not None
             assert alert.metadata_["check"] == "missing_document"
 
-    async def test_global_driver_included_in_missing_alerts(
+    async def test_global_driver_checked_at_carrier_not_per_driver(
         self, sqlmodel_db: AsyncSession
     ):
-        """Compliance scan includes global_driver docs in driver missing alerts."""
+        """Global driver docs generate one carrier-level alert, not per-driver."""
         from sqlalchemy.orm.attributes import flag_modified
 
         db = sqlmodel_db
@@ -1021,10 +1021,7 @@ class TestGenerateClientAlerts:
 
         await generate_client_alerts(carrier.id, db)
 
-        required_docs = _get_required_doc_types(carrier, "driver")
-        assert required_docs == ["CDL Front", "Fleet Handbook"]
-
-        alerts_result = await db.exec(
+        driver_alerts_result = await db.exec(
             select(Alert).where(
                 Alert.client_id == carrier.id,
                 Alert.status == AlertStatus.active,
@@ -1032,11 +1029,20 @@ class TestGenerateClientAlerts:
                 Alert.entity_id == driver.id,
             )
         )
-        driver_alerts = list(alerts_result.all())
-        assert len(driver_alerts) == 2
-        titles = {a.title for a in driver_alerts}
-        assert "Missing CDL Front" in titles
-        assert "Missing Fleet Handbook" in titles
+        driver_titles = {a.title for a in driver_alerts_result.all()}
+        assert "Missing CDL Front" in driver_titles
+        assert "Missing Fleet Handbook" not in driver_titles
+
+        carrier_alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.status == AlertStatus.active,
+                Alert.entity_type == "carrier",
+                Alert.entity_id == carrier.id,
+            )
+        )
+        carrier_titles = {a.title for a in carrier_alerts_result.all()}
+        assert "Missing Fleet Handbook" in carrier_titles
 
     async def test_truck_and_trailer_use_separate_required_lists(
         self, sqlmodel_db: AsyncSession
@@ -1093,10 +1099,10 @@ class TestGenerateClientAlerts:
         assert "Missing Trailer Registration" in trailer_titles
         assert "Missing Truck Insurance" not in trailer_titles
 
-    async def test_global_vehicle_included_in_vehicle_missing_alerts(
+    async def test_global_vehicle_checked_at_carrier_not_per_vehicle(
         self, sqlmodel_db: AsyncSession
     ):
-        """Compliance scan includes global_vehicle docs for every active vehicle."""
+        """Global vehicle docs generate one carrier-level alert, not per-vehicle."""
         from fleetmule_core.models.driver import VehicleType
         from sqlalchemy.orm.attributes import flag_modified
 
@@ -1120,12 +1126,7 @@ class TestGenerateClientAlerts:
 
         await generate_client_alerts(carrier.id, db)
 
-        required_docs = _get_required_doc_types(
-            carrier, "vehicle", vehicle_type=VehicleType.tractor
-        )
-        assert required_docs == ["Truck Insurance", "Fleet-wide Permit"]
-
-        alerts_result = await db.exec(
+        vehicle_alerts_result = await db.exec(
             select(Alert).where(
                 Alert.client_id == carrier.id,
                 Alert.entity_type == "vehicle",
@@ -1133,9 +1134,20 @@ class TestGenerateClientAlerts:
                 Alert.status == AlertStatus.active,
             )
         )
-        titles = {a.title for a in alerts_result.all()}
-        assert "Missing Truck Insurance" in titles
-        assert "Missing Fleet-wide Permit" in titles
+        vehicle_titles = {a.title for a in vehicle_alerts_result.all()}
+        assert "Missing Truck Insurance" in vehicle_titles
+        assert "Missing Fleet-wide Permit" not in vehicle_titles
+
+        carrier_alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.entity_type == "carrier",
+                Alert.entity_id == carrier.id,
+                Alert.status == AlertStatus.active,
+            )
+        )
+        carrier_titles = {a.title for a in carrier_alerts_result.all()}
+        assert "Missing Fleet-wide Permit" in carrier_titles
 
 
 # ---------------------------------------------------------------------------
