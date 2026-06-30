@@ -7,7 +7,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import (
     DVIRDefect,
     DVIRDefectStatus,
@@ -439,11 +439,13 @@ async def list_work_orders(
 
     async def transform(items: list) -> list:
         # Batch vehicle lookup — one query instead of one per work order (PGFU-002)
+        # Scope by client.id to prevent cross-tenant unit_number leakage.
         vehicle_ids = list({wo.vehicle_id for wo in items if wo.vehicle_id is not None})
         unit_map: dict[int, str | None] = {}
         if vehicle_ids:
             v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
-                Vehicle.id.in_(vehicle_ids)
+                Vehicle.id.in_(vehicle_ids),
+                Vehicle.client_id == client.id,
             )
             v_result = await db.exec(v_stmt)
             unit_map = {row[0]: row[1] for row in v_result.all()}
@@ -845,14 +847,30 @@ async def list_dvir_reports(
 
     async def transform(items: list) -> list:
         # Batch vehicle lookup — one query instead of one per report (PGFU-003)
+        # Scope by client.id to prevent cross-tenant unit_number leakage.
         vehicle_ids = list({r.vehicle_id for r in items if r.vehicle_id is not None})
         unit_map: dict[int, str | None] = {}
         if vehicle_ids:
             v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
-                Vehicle.id.in_(vehicle_ids)
+                Vehicle.id.in_(vehicle_ids),
+                Vehicle.client_id == client.id,
             )
             v_result = await db.exec(v_stmt)
             unit_map = {row[0]: row[1] for row in v_result.all()}
+
+        # Batch driver lookup — one query instead of one per report.
+        # Scope by client.id to prevent cross-tenant driver_name leakage.
+        driver_ids = list({r.driver_id for r in items if r.driver_id is not None})
+        driver_name_map: dict[int, str] = {}
+        if driver_ids:
+            d_stmt = select(Driver.id, Driver.first_name, Driver.last_name).where(
+                Driver.id.in_(driver_ids),
+                Driver.client_id == client.id,
+            )
+            d_result = await db.exec(d_stmt)
+            driver_name_map = {
+                row[0]: f"{row[1]} {row[2]}".strip() for row in d_result.all()
+            }
 
         # Batch defect counts — one GROUP BY query instead of one COUNT per report (PGFU-003)
         report_ids = [r.id for r in items if r.id is not None]
@@ -870,6 +888,7 @@ async def list_dvir_reports(
         for r in items:
             data = DVIRReportRead.model_validate(r)
             data.vehicle_unit_number = unit_map.get(r.vehicle_id)
+            data.driver_name = driver_name_map.get(r.driver_id) if r.driver_id else None
             data.defect_count = defect_map.get(r.id, 0)
             enriched.append(data)
         return enriched
@@ -949,9 +968,24 @@ async def get_dvir_detail(
     dvir: DVIRReportDep,
     db: AsyncSessionDep,
 ):
-    v = await Vehicle.find(db, dvir.vehicle_id)
+    # Scope by dvir.client_id (== validated client.id) to prevent
+    # cross-tenant vehicle and driver name leakage.
+    v_stmt = select(Vehicle).where(
+        Vehicle.id == dvir.vehicle_id,
+        Vehicle.client_id == dvir.client_id,
+    )
+    v_result = await db.exec(v_stmt)
+    v = v_result.first()
     resp = DVIRReportRead.model_validate(dvir)
     resp.vehicle_unit_number = v.unit_number if v else None
+    if dvir.driver_id is not None:
+        d_stmt = select(Driver).where(
+            Driver.id == dvir.driver_id,
+            Driver.client_id == dvir.client_id,
+        )
+        d_result = await db.exec(d_stmt)
+        d = d_result.first()
+        resp.driver_name = f"{d.first_name} {d.last_name}".strip() if d else None
     cnt_stmt = (
         select(func.count())
         .select_from(DVIRDefect)

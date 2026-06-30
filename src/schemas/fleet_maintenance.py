@@ -211,7 +211,7 @@ class WorkOrderRead(SQLModel):
     priority: WorkOrderPriority
     source: WorkOrderSource = WorkOrderSource.manual
     source_ref_id: str | None = None
-    assigned_to: int | None = None
+    assigned_to: str | None = None
     vendor_name: str | None = None
     estimated_cost: float | None = None
     actual_cost: float | None = None
@@ -363,6 +363,7 @@ class DVIRReportRead(SQLModel):
 
     # Enrichment
     vehicle_unit_number: str | None = None
+    driver_name: str | None = None
     defect_count: int | None = None
 
 
