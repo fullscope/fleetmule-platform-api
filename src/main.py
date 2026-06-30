@@ -447,7 +447,16 @@ if settings.MCP_BASE_URL:
         client_id=settings.GOOGLE_CLIENT_ID,
         client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
         base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
-        issuer_url=settings.MCP_BASE_URL,
+        # issuer_url must match base_url so that RFC 8414 §3.3 is satisfied:
+        # the protected-resource metadata advertises
+        #   authorization_servers: ["{MCP_BASE_URL}{MCP_PATH}"]
+        # and FastMCP registers the AS discovery doc at
+        #   /.well-known/oauth-authorization-server/mcp   (path-aware form)
+        # with issuer == base_url == "{MCP_BASE_URL}{MCP_PATH}".
+        # Using MCP_BASE_URL (root) here causes a mismatch — the protected-resource
+        # doc points to the root issuer but the AS metadata doc (also served at root)
+        # declares issuer = base_url (.../mcp), which strict clients (Claude.ai) reject.
+        issuer_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
