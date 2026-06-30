@@ -3,7 +3,6 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -57,23 +56,6 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
     user_data["totp_enabled"] = bool(user.totp_enabled)
     user_data["totp_configured"] = bool(user.totp_secret)
 
-    # Legacy client memberships (pre-RBV2)
-    membership_stmt = (
-        select(UserClientMembership, Client.name)
-        .join(Client, Client.id == UserClientMembership.client_id)
-        .where(UserClientMembership.user_id == user.id)
-    )
-    membership_result = await db.execute(membership_stmt)
-    client_memberships = [
-        {
-            "client_id": row[0].client_id,
-            "client_name": row[1],
-            "access_scope": row[0].access_scope,
-        }
-        for row in membership_result.all()
-    ]
-    user_data["client_memberships"] = client_memberships
-
     # RBV2.6: build carriers list with carrier-tier roles
     carrier_roles_stmt = (
         select(UserCarrierRole.carrier_id, Client.name, CarrierRole.name)
@@ -92,16 +74,6 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
                 "permissions": [],
             }
         carrier_map[carrier_id]["roles"].append(role_name)
-
-    # Include carriers from legacy memberships that don't have v2 roles yet
-    for cm in client_memberships:
-        if cm["client_id"] not in carrier_map:
-            carrier_map[cm["client_id"]] = {
-                "carrier_id": cm["client_id"],
-                "carrier_name": cm["client_name"],
-                "roles": [],
-                "permissions": [],
-            }
 
     # Populate per-carrier permissions (RBV2 task #9).
     # Admin/super_admin bypass: return all carrier permission keys for every carrier.
