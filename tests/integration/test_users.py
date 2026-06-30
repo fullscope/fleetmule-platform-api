@@ -2,7 +2,7 @@
 Integration tests for user endpoints.
 """
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
@@ -498,3 +498,51 @@ class TestCarrierPermissionsInMeEndpoint:
         data = response.json()
         # Carrier must not appear because there is no user_carrier_roles row.
         assert data["carriers"] == []
+
+    @pytest.mark.asyncio
+    async def test_soft_deleted_carrier_excluded_from_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+    ):
+        """A soft-deleted carrier must not appear in /me carriers[], even when
+        the user still holds a valid UserCarrierRole for it.
+
+        Regression for the ghost-carrier bug: /me joined UserCarrierRole ->
+        Client without filtering Client.deleted_at, so a soft-deleted carrier
+        (which the carriers list endpoint correctly hides) still surfaced in
+        /me — e.g. ABC 3 appearing in MuleSign after deletion.
+        """
+        user = await _make_carrier_user(db, email="soft_deleted_carrier@example.com")
+
+        # Active carrier the user owns — must appear.
+        carrier_active = await _make_carrier(db, name="Active Owned Carrier")
+        await _give_membership(db, user, carrier_active)
+        await assign_carrier_role(
+            db, user, carrier_active.id, "fleet_manager", super_admin_user
+        )
+
+        # Soft-deleted carrier the user still has a role for — must NOT appear.
+        carrier_deleted = await _make_carrier(db, name="Soft Deleted Carrier")
+        await _give_membership(db, user, carrier_deleted)
+        await assign_carrier_role(
+            db, user, carrier_deleted.id, "carrier_owner", super_admin_user
+        )
+        carrier_deleted.deleted_at = datetime.now(UTC)
+        db.add(carrier_deleted)
+        await db.commit()
+
+        response = await client.get(
+            "/api/v1/users/me",
+            headers={"Authorization": f"Bearer {_token(user)}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        carrier_ids = {c["carrier_id"] for c in data["carriers"]}
+
+        assert carrier_active.id in carrier_ids, "Active owned carrier must appear"
+        assert carrier_deleted.id not in carrier_ids, (
+            "Soft-deleted carrier must not appear in carriers[] even with a role"
+        )
