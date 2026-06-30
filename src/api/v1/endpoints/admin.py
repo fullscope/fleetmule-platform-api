@@ -1,17 +1,10 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.rbac import (
-    Permission,
-    Role,
-    RolePermission,
-    UserRoleAssignment,
-)
 from fleetmule_core.models.user import SystemRoleEnum, User
-from sqlalchemy import func
 from sqlmodel import delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
@@ -21,13 +14,8 @@ from src.core.security import (
     get_password_hash,
     validate_password_strength,
 )
-from src.deps.rbac import require_system_permission
 from src.schemas.admin import (
     PasswordReset,
-    PermissionRead,
-    RoleCreate,
-    RolePermissionsUpdate,
-    RoleRead,
     UserAdminCreate,
     UserAdminRead,
     UserAdminUpdate,
@@ -303,188 +291,6 @@ async def reset_password(
 
     user.hashed_password = get_password_hash(data.new_password)
     db.add(user)
-    await db.commit()
-    return None
-
-
-@router.get("/roles", response_model=list[RoleRead])
-async def list_roles(db: AsyncSessionDep, current_user: AdminUser) -> Any:
-    """List all available roles."""
-    # Single OUTER JOIN query — avoids N+1 (one query per role) that caused
-    # slow admin dashboard responses under connection pool pressure.
-    stmt = (
-        select(Role, Permission)
-        .outerjoin(RolePermission, RolePermission.role_id == Role.id)
-        .outerjoin(Permission, Permission.id == RolePermission.permission_id)
-        .order_by(Role.id)
-    )
-    result = await db.execute(stmt)
-    rows = result.all()
-
-    # Group permissions by role in Python.
-    roles_map: dict[int, tuple[Role, list[Permission]]] = {}
-    for role, perm in rows:
-        if role.id not in roles_map:
-            roles_map[role.id] = (role, [])
-        if perm is not None:
-            roles_map[role.id][1].append(perm)
-
-    ret = []
-    for role, perms in roles_map.values():
-        r_dict = role.model_dump()
-        r_dict["permissions"] = [p.model_dump() for p in perms]
-        ret.append(RoleRead(**r_dict))
-
-    return ret
-
-
-@router.get("/permissions", response_model=dict[str, list[PermissionRead]])
-async def list_permissions(
-    db: AsyncSessionDep,
-    current_user: AdminUser,
-    include_inactive: bool = Query(
-        False,
-        description="Include soft-retired permissions in the response",
-    ),
-) -> Any:
-    """List all available permissions."""
-    stmt = select(Permission)
-    if not include_inactive:
-        stmt = stmt.where(Permission.is_active == True)  # noqa: E712
-
-    result = await db.exec(stmt)
-    perms = result.all()
-
-    grouped: dict[str, list[PermissionRead]] = {}
-    for p in perms:
-        cat = p.category
-        if cat not in grouped:
-            grouped[cat] = []
-        grouped[cat].append(PermissionRead.model_validate(p))
-    return grouped
-
-
-@router.put(
-    "/roles/{role_id}/permissions",
-    response_model=RoleRead,
-    dependencies=[Depends(require_system_permission("system.roles.manage"))],
-)
-async def update_role_permissions(
-    *,
-    db: AsyncSessionDep,
-    current_user: AdminUser,
-    role_id: int,
-    data: RolePermissionsUpdate,
-) -> Any:
-    """Update permissions assigned to a role."""
-    role = await db.get(Role, role_id)
-    if not role:
-        raise HTTPException(status_code=404, detail="Role not found")
-
-    if role.is_system:
-        raise HTTPException(
-            status_code=403,
-            detail="System roles cannot have their permissions modified",
-        )
-
-    stmt = select(RolePermission).where(RolePermission.role_id == role_id)
-    result = await db.exec(stmt)
-    existing_rps = result.all()
-    for rp in existing_rps:
-        await db.delete(rp)
-
-    for pid in data.permission_ids:
-        db.add(RolePermission(role_id=role_id, permission_id=pid))
-
-    await db.commit()
-
-    perm_result = await db.exec(
-        select(Permission)
-        .join(RolePermission, RolePermission.permission_id == Permission.id)
-        .where(RolePermission.role_id == role.id)
-    )
-    perms = perm_result.all()
-
-    r_dict = role.model_dump()
-    r_dict["permissions"] = [p.model_dump() for p in perms]
-    return RoleRead(**r_dict)
-
-
-@router.post(
-    "/roles",
-    response_model=RoleRead,
-    dependencies=[Depends(require_system_permission("system.roles.manage"))],
-)
-async def create_role(
-    *, db: AsyncSessionDep, current_user: AdminUser, data: RoleCreate
-) -> Any:
-    """Create a new role."""
-    existing = await db.exec(select(Role).where(Role.key == data.key))
-    if existing.one_or_none():
-        raise HTTPException(status_code=409, detail="Role key already exists")
-
-    role = Role(
-        key=data.key,
-        name=data.name,
-        description=data.description,
-        is_system=False,
-    )
-    db.add(role)
-    await db.commit()
-    await db.refresh(role)
-
-    for pid in data.permission_ids:
-        db.add(RolePermission(role_id=role.id, permission_id=pid))
-
-    await db.commit()
-
-    perm_result = await db.exec(
-        select(Permission)
-        .join(RolePermission, RolePermission.permission_id == Permission.id)
-        .where(RolePermission.role_id == role.id)
-    )
-    perms = perm_result.all()
-
-    r_dict = role.model_dump()
-    r_dict["permissions"] = [p.model_dump() for p in perms]
-    return RoleRead(**r_dict)
-
-
-@router.delete(
-    "/roles/{role_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-    dependencies=[Depends(require_system_permission("system.roles.manage"))],
-)
-async def delete_role(
-    *,
-    db: AsyncSessionDep,
-    current_user: AdminUser,
-    role_id: int,
-) -> None:
-    """Delete a role."""
-    role = await db.get(Role, role_id)
-    if not role:
-        raise HTTPException(status_code=404, detail="Role not found")
-
-    if role.is_system:
-        raise HTTPException(
-            status_code=403,
-            detail="System roles cannot be deleted",
-        )
-
-    count_result = await db.execute(
-        select(func.count()).where(UserRoleAssignment.role_id == role_id)
-    )
-    assigned_count = count_result.scalar_one()
-    if assigned_count > 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Cannot delete: {assigned_count} user(s) still assigned this role",
-        )
-
-    # Delete role_permissions rows first (CASCADE also handles this, but explicit is safer)
-    await db.execute(delete(RolePermission).where(RolePermission.role_id == role_id))
-    await db.delete(role)
     await db.commit()
     return None
 

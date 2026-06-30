@@ -40,7 +40,7 @@ Tech stack: Python 3.10+, FastAPI, SQLModel, PostgreSQL/SQLite, Alembic, JWT + G
 | Schemas | `src/schemas/{domain}.py` ({Model}Create, {Model}Update, {Model}Read) |
 | Services | `src/services/{domain}_service.py` |
 | Security/Auth | `src/core/security.py` (JWT, password hashing, ADMIN_ROLES) |
-| RBAC definitions | `fleetmule_core.auth.permissions` (PERMISSIONS class); `fleetmule_core.models.rbac` (Permission/Role models) |
+| RBAC definitions | `fleetmule_core.auth.permissions` (PERMISSIONS class); v2 models in `fleetmule_core.models.system_role`, `fleetmule_core.models.carrier_role`, etc. |
 | Settings | `src/settings/settings.py`, `security.py`, `infra.py` |
 | Tests | `tests/{unit\|integration\|e2e}/test_{domain}.py` |
 | Test fixtures | `tests/conftest.py` |

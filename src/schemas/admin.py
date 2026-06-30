@@ -6,35 +6,6 @@ from pydantic import ConfigDict, field_validator
 from sqlmodel import Field, SQLModel
 
 
-class PermissionRead(SQLModel):
-    id: int
-    key: str
-    name: str
-    description: str | None = None
-    category: str
-    is_active: bool
-
-
-class RoleRead(SQLModel):
-    id: int
-    key: str
-    name: str
-    description: str | None = None
-    is_system: bool
-    permissions: list[PermissionRead] = []
-
-
-class RoleCreate(SQLModel):
-    key: str
-    name: str
-    description: str | None = None
-    permission_ids: list[int]
-
-
-class RolePermissionsUpdate(SQLModel):
-    permission_ids: list[int]
-
-
 class UserAdminRead(SQLModel):
     id: int
     email: str
