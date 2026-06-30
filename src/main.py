@@ -584,28 +584,6 @@ _mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
 )
 app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
 
-# P5.8 — Deprecation alias: keep the old obscured path alive for one release
-# so that stale Claude Desktop / Cursor configs can still connect while ops
-# identifies them via the structured WARNING log and migrates them to /mcp.
-# Operators can disable the alias immediately by setting MCP_DEPRECATED_PATH=""
-# in their environment.
-if settings.MCP_DEPRECATED_PATH and settings.MCP_DEPRECATED_PATH != settings.MCP_PATH:
-    from src.mcp.deprecated_path_middleware import (
-        DeprecatedPathMiddleware,  # noqa: E402
-    )
-
-    _deprecated_mcp_app = DeprecatedPathMiddleware(
-        _mcp_http_app_with_rate_limit,
-        canonical_path=settings.MCP_PATH,
-        sunset_date=settings.MCP_DEPRECATED_SUNSET_DATE,
-    )
-    app.mount(settings.MCP_DEPRECATED_PATH, _deprecated_mcp_app)
-    logger.info(
-        "mcp.deprecated_path.mounted",
-        deprecated_path=settings.MCP_DEPRECATED_PATH,
-        canonical_path=settings.MCP_PATH,
-    )
-
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that
 # returns these routes — we insert them at the top of the parent app's route list so

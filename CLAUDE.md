@@ -79,7 +79,7 @@ Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classif
 
 ### MCP Server (src/mcp/)
 
-A FastMCP server is mounted at `settings.MCP_PATH` (plus `MCP_DEPRECATED_PATH` alias for one release). It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
+A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
 - **OAuth 2.1 (Claude Desktop)** — enabled when `MCP_BASE_URL` is set; `GoogleProvider` with JWT signing key = `SECRET_KEY`.
 - **Bot API key (`fleetmule-agent-tgbot`)** — `BotApiKeyAuthMiddleware` converts `X-Bot-Api-Key` + `X-Telegram-User-Id` headers into signed synthetic JWTs that `BotTokenVerifier` accepts via FastMCP `MultiAuth`.
 
