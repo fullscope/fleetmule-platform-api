@@ -433,13 +433,29 @@ if settings.MCP_BASE_URL:
     from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
     from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
     from key_value.aio.stores.redis import RedisStore  # noqa: E402
+    from redis.asyncio import Redis as AsyncRedis  # noqa: E402
 
     # Use Redis-backed client storage so OAuth client registrations are shared
     # across all ECS task instances.  Without this, registration lands on Task A
     # while the browser's /authorize request may hit Task B (via ALB round-robin),
     # which returns 400 "Unregistered" because its in-memory dict is empty.
+    #
+    # IMPORTANT: build the client ourselves via `Redis.from_url()` and inject it
+    # with `client=` rather than passing `url=` directly to `RedisStore`.
+    # RedisStore's `url=` path (`_create_redis_client_from_url`) parses out
+    # host/port/user/pass but never inspects the URL scheme, so a `rediss://`
+    # URL silently connects in plaintext and hangs forever against a TLS-only
+    # endpoint (e.g. ElastiCache with transit encryption enabled). `Redis.from_url()`
+    # handles `rediss://` correctly. Explicit socket timeouts also make
+    # `/mcp/register` and `/mcp/authorize` fail fast (5xx) instead of hanging
+    # indefinitely when Redis is unreachable.
+    _mcp_redis_client = AsyncRedis.from_url(
+        settings.REDIS_URL or "redis://localhost:6379/0",
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
     _mcp_client_storage = RedisStore(
-        url=settings.REDIS_URL or "redis://localhost:6379/0",
+        client=_mcp_redis_client,
         default_collection="mcp_oauth_clients",
     )
 
