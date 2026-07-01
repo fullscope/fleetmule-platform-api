@@ -477,7 +477,12 @@ async def global_ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config, _input_tokens, _output_tokens = await detect_overlay_fields(
+        (
+            overlay_config,
+            _input_tokens,
+            _output_tokens,
+            detect_meta,
+        ) = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
@@ -498,6 +503,8 @@ async def global_ai_detect_overlay_fields(
         overlay_config=overlay_config,
         detected_fields_count=fields_count,
         pages_analyzed=overlay_config.get("page_count", 0),
+        field_summary=detect_meta.get("field_summary"),
+        page_dimensions=detect_meta.get("page_dimensions"),
     )
 
 
@@ -3810,7 +3817,12 @@ async def ai_detect_overlay_fields(
             )
 
         try:
-            overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
+            (
+                overlay_config,
+                input_tokens,
+                output_tokens,
+                detect_meta,
+            ) = await detect_overlay_fields(
                 pdf_bytes=pdf_bytes,
                 fields_definition=request.fields_definition,
             )
@@ -3852,6 +3864,8 @@ async def ai_detect_overlay_fields(
             overlay_config=overlay_config,
             detected_fields_count=fields_count,
             pages_analyzed=overlay_config.get("page_count", 0),
+            field_summary=detect_meta.get("field_summary"),
+            page_dimensions=detect_meta.get("page_dimensions"),
         )
     except HTTPException:
         raise

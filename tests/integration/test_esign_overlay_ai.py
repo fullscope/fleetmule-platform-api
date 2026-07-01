@@ -22,6 +22,11 @@ from tests.conftest import give_carrier_access
 _PATCH_S3 = "fleetmule_core.integrations.s3.get_s3_service"
 _PATCH_DETECT = "src.services.overlay_ai_service.detect_overlay_fields"
 
+_DETECT_META = {
+    "field_summary": {"0": 4},
+    "page_dimensions": [{"width": 612.0, "height": 792.0}],
+}
+
 _SAMPLE_OVERLAY_CONFIG = {
     "page_count": 1,
     "fields": {
@@ -85,7 +90,9 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META)
+                ),
             ),
         ):
             response = await client.post(
@@ -147,7 +154,7 @@ class TestAIDetectOverlayEndpoint:
         ) -> tuple[dict, int, int]:
             captured_args["pdf_bytes"] = pdf_bytes
             captured_args["fields_definition"] = fields_definition
-            return _SAMPLE_OVERLAY_CONFIG, 100, 50
+            return _SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META
 
         with (
             patch(_PATCH_S3, return_value=mock_s3),
@@ -431,7 +438,9 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META)
+                ),
             ),
         ):
             response = await client.post(
@@ -470,7 +479,9 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META)
+                ),
             ),
         ):
             response = await client.post(
