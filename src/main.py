@@ -449,10 +449,21 @@ if settings.MCP_BASE_URL:
     # handles `rediss://` correctly. Explicit socket timeouts also make
     # `/mcp/register` and `/mcp/authorize` fail fast (5xx) instead of hanging
     # indefinitely when Redis is unreachable.
+    #
+    # decode_responses=True is REQUIRED: py-key-value-aio's RedisStore reads
+    # via `client.get()` and does `isinstance(redis_response, str)` before
+    # deserializing (key_value/aio/stores/redis/store.py::_get_managed_entry).
+    # Without decode_responses, redis-py returns raw `bytes`, that isinstance
+    # check always fails, and RedisStore._get_managed_entry silently returns
+    # None — so get_client() never finds a client that register_client() just
+    # wrote (the write path doesn't care about str vs bytes, only the read
+    # path does), producing "Client ID '<id>' is not registered with this
+    # server" on every /mcp/authorize call even though the key exists in Redis.
     _mcp_redis_client = AsyncRedis.from_url(
         settings.REDIS_URL or "redis://localhost:6379/0",
         socket_connect_timeout=5,
         socket_timeout=5,
+        decode_responses=True,
     )
     _mcp_client_storage = RedisStore(
         client=_mcp_redis_client,
