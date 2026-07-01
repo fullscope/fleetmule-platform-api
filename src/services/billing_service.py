@@ -359,12 +359,6 @@ async def maybe_trigger_auto_topup(
     return None
 
 
-# Carrier role whose holders own the prepaid balance (mirrors
-# ``src.deps.rbac.CARRIER_OWNER_ROLE``; duplicated as a literal to avoid pulling
-# the FastAPI dependency module into this service layer).
-_CARRIER_OWNER_ROLE = "carrier_owner"
-
-
 def _low_balance_email_html(balance_cents: int, requester_name: str) -> str:
     owed = f"${abs(balance_cents) / 100:,.2f}"
     from src.settings.settings import get_settings  # noqa: PLC0415
@@ -385,27 +379,34 @@ def _low_balance_email_html(balance_cents: int, requester_name: str) -> str:
 async def notify_billing_owner_low_balance(
     db: AsyncSession, *, carrier_id: int, requested_by: User
 ) -> int:
-    """Email the carrier's billing owner(s) that the prepaid balance is negative.
+    """Email the carrier's single billing owner that the prepaid balance is negative.
 
     Triggered by a non-owner member via the post-screening "Notify owner" button.
-    Only owners whose balance is actually negative are emailed, and the send is
-    throttled to once per owner per day through a date-stamped idempotency key so
-    repeated clicks can't spam them.  Returns the number of owners emailed.
+    Targets the single billing owner resolved via ``carriers.owner_id``
+    (RBV2.9 — single-carrier-owner) rather than every ``carrier_owner``-role
+    holder. A no-op (returns 0) if the carrier has no owner, or the owner's
+    balance is not actually negative. The send is throttled to once per owner
+    per day through a date-stamped idempotency key so repeated clicks can't
+    spam them. Returns 1 if the owner was emailed, 0 otherwise.
     """
-    from fleetmule_core.rbac.carrier_role_service import (  # noqa: PLC0415
-        list_carrier_members,
-    )
-
     from src.utils.email_compat import idem_kwargs  # noqa: PLC0415
 
-    members = await list_carrier_members(db, carrier_id)
-    owners = [
-        user
-        for user, roles in members
-        if any(role.name == _CARRIER_OWNER_ROLE for role in roles)
-    ]
-    if not owners:
+    owner = await balance_service.resolve_billing_owner(db, carrier_id)
+    if owner is None:
         logger.warning("notify_owner_no_owner", carrier_id=carrier_id)
+        return 0
+
+    account = await balance_service.get_account(db, owner.id)
+    balance_cents = account.balance_cents if account else 0
+    if balance_cents >= 0:
+        # Owner already topped up (or never went negative) — nothing to nudge.
+        logger.info(
+            "notify_owner_low_balance",
+            carrier_id=carrier_id,
+            requested_by=requested_by.id,
+            owner_id=owner.id,
+            notified=0,
+        )
         return 0
 
     today = datetime.now(UTC).date().isoformat()
@@ -418,35 +419,29 @@ async def notify_billing_owner_low_balance(
     )
 
     notified = 0
-    for owner in owners:
-        account = await balance_service.get_account(db, owner.id)
-        balance_cents = account.balance_cents if account else 0
-        if balance_cents >= 0:
-            # Owner already topped up (or never went negative) — nothing to nudge.
-            continue
-        try:
-            await asyncio.to_thread(
-                email_service._send_email_raw,
-                to=owner.email,
-                subject="Action needed: your Fleetmule balance is negative",
-                html=_low_balance_email_html(balance_cents, requester_name),
-                from_email=email_service.get_inbox("notifications"),
-                **idem_kwargs(f"balance-nudge:{owner.id}:{today}"),
-            )
-            notified += 1
-        except Exception:
-            logger.warning(
-                "notify_owner_email_failed",
-                carrier_id=carrier_id,
-                owner_id=owner.id,
-                exc_info=True,
-            )
+    try:
+        await asyncio.to_thread(
+            email_service._send_email_raw,
+            to=owner.email,
+            subject="Action needed: your Fleetmule balance is negative",
+            html=_low_balance_email_html(balance_cents, requester_name),
+            from_email=email_service.get_inbox("notifications"),
+            **idem_kwargs(f"balance-nudge:{owner.id}:{today}"),
+        )
+        notified = 1
+    except Exception:
+        logger.warning(
+            "notify_owner_email_failed",
+            carrier_id=carrier_id,
+            owner_id=owner.id,
+            exc_info=True,
+        )
 
     logger.info(
         "notify_owner_low_balance",
         carrier_id=carrier_id,
         requested_by=requested_by.id,
-        owners=len(owners),
+        owner_id=owner.id,
         notified=notified,
     )
     return notified

@@ -74,6 +74,11 @@ async def _give_carrier_role(
 
     actor must hold system.users.manage (super_admin / admin) so that
     assign_carrier_role's permission gate passes without a carrier-level role.
+
+    ``carrier_owner`` is transfer-only (RBV2.9) — ``assign_carrier_role``
+    rejects it directly, so route that case through
+    ``auto_assign_carrier_owner`` instead (idempotent seed, used elsewhere for
+    the same purpose).
     """
     membership = UserClientMembership(
         user_id=user.id,
@@ -81,6 +86,9 @@ async def _give_carrier_role(
         access_scope="full",
     )
     await membership.save(db)
+    if role_slug == "carrier_owner":
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+        return
     await assign_carrier_role(
         db,
         user=user,

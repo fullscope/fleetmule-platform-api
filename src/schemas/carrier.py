@@ -35,6 +35,19 @@ class CarrierCreate(SQLModel):
     authority_status: AuthorityStatus = AuthorityStatus.active
 
 
+class OwnerSummary(BaseModel):
+    """Lightweight summary of a carrier's single billing owner.
+
+    Nested on :class:`CarrierRead` so the frontend can render "Owned by ..."
+    and the Transfer Ownership UI without an extra round trip.
+    """
+
+    id: int
+    email: str
+    first_name: str
+    last_name: str | None = None
+
+
 class CarrierRead(SQLModel):
     """Response schema for carrier endpoints."""
 
@@ -53,6 +66,8 @@ class CarrierRead(SQLModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     settings: dict | None = None
+    owner_id: int | None = None
+    owner: OwnerSummary | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +101,14 @@ class CarrierMemberInvite(BaseModel):
 
     email: str
     carrier_role_name: str
+
+
+class CarrierTransferOwnership(BaseModel):
+    """Body for POST /carriers/{carrier_id}/transfer-ownership."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    new_owner_user_id: int
 
 
 class AdminCarrierRead(CarrierRead):
