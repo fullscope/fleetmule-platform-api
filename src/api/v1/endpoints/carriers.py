@@ -99,8 +99,8 @@ router = APIRouter()
 # dedicated transfer endpoint instead of a raw 403.
 _OWNER_ROLE_NAME = "carrier_owner"
 _OWNER_ROLE_ASSIGN_MESSAGE = (
-    "Ownership is managed via Transfer Ownership, not direct role assignment. "
-    "Use POST /carriers/{carrier_id}/transfer-ownership instead."
+    "The Owner role can't be assigned here. Use “Transfer Ownership” in "
+    "the carrier's Advanced settings to change who owns this carrier."
 )
 
 
