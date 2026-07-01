@@ -404,6 +404,45 @@ class TestAIDetectOverlayEndpoint:
         assert "Access denied" in response.json()["detail"]
 
     @pytest.mark.asyncio
+    async def test_ai_detect_overlay_accepts_attachment_upload_prefix(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 200 for esign/attachments/{carrier_id}/... (template PDF upload path)."""
+        carrier = Client(
+            name="CarrierAttachment",
+            usdot_number="9990013",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        attachment_key = f"esign/attachments/{carrier.id}/abc123/form.pdf"
+        fake_pdf_bytes = b"%PDF-1.4 attachment upload pdf"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = fake_pdf_bytes
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(
+                _PATCH_DETECT,
+                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": attachment_key},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+
+    @pytest.mark.asyncio
     async def test_ai_detect_overlay_accepts_own_tenant_clients_prefix(
         self,
         client: AsyncClient,

@@ -3762,7 +3762,12 @@ async def ai_detect_overlay_fields(
             raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
         # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
-        _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
+        # Template PDFs are uploaded via /attachments/upload → esign/attachments/{id}/...
+        _TENANT_PREFIXES = (
+            f"clients/{client.id}/",
+            f"esign/{client.id}/",
+            f"esign/attachments/{client.id}/",
+        )
         if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
             raise HTTPException(
                 status_code=403,
