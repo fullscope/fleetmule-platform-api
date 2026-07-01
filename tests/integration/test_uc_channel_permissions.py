@@ -19,7 +19,10 @@ from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import ChannelType, MessageType, UcMessage
 from fleetmule_core.models.user import SystemRoleEnum, User
-from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -177,13 +180,10 @@ class TestChannelRolePermissionsPersistence:
     ):
         carrier = await _make_carrier(db, "9990001")
         owner = await _make_user(db, "owner1@example.com")
-        await assign_carrier_role(
-            db,
-            user=owner,
-            carrier_id=carrier.id,
-            role_name="carrier_owner",
-            actor=super_admin_user,
-        )
+        # carrier_owner is transfer-only (RBV2.9) — assign_carrier_role
+        # rejects it directly; auto_assign_carrier_owner is the idempotent
+        # seed path used by create_carrier for the same purpose.
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
 
         payload = {
             "name": "Inbox",
@@ -212,13 +212,7 @@ class TestChannelRolePermissionsPersistence:
     ):
         carrier = await _make_carrier(db, "9990002")
         owner = await _make_user(db, "owner2@example.com")
-        await assign_carrier_role(
-            db,
-            user=owner,
-            carrier_id=carrier.id,
-            role_name="carrier_owner",
-            actor=super_admin_user,
-        )
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
         inbox = await _make_inbox(
             db,
             carrier.id,
@@ -276,13 +270,7 @@ class TestSendEnforcement:
         config, but never with our 403)."""
         carrier = await _make_carrier(db, "9990004")
         owner = await _make_user(db, "owner4@example.com")
-        await assign_carrier_role(
-            db,
-            user=owner,
-            carrier_id=carrier.id,
-            role_name="carrier_owner",
-            actor=super_admin_user,
-        )
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
         inbox = await _make_inbox(db, carrier.id, phone_number="+15551230001")
         contact = await _make_contact(db, carrier.id)
         conv = await _make_conversation(db, inbox.id, contact.id, carrier.id)
@@ -441,13 +429,7 @@ class TestChannelPermissionHelpers:
         carrier = await _make_carrier(db, "9990007")
         owner = await _make_user(db, "owner7@example.com")
         recruiter = await _make_user(db, "recruiter7@example.com")
-        await assign_carrier_role(
-            db,
-            user=owner,
-            carrier_id=carrier.id,
-            role_name="carrier_owner",
-            actor=super_admin_user,
-        )
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
         await assign_carrier_role(
             db,
             user=recruiter,

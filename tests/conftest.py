@@ -328,6 +328,19 @@ async def give_carrier_access(db, user: User, carrier: Client) -> None:
     explicit ``user_carrier_roles`` row to pass ``require_carrier_permission``
     and ``get_client`` / ``get_carrier`` checks.  Call this helper in test
     setup whenever an admin or any user needs to interact with a carrier.
+
+    Also sets ``carrier.owner_id = user.id`` (RBV2.9 — single-carrier-owner):
+    billing resolution (``balance_service.resolve_billing_owner``) and
+    delinquency now read ``carriers.owner_id`` directly rather than deriving
+    the owner from ``carrier_owner`` role rows, so tests that expect this user
+    to be the billing owner need it set explicitly.
+
+    Note: ``owner_id`` is only set when it is currently ``None``. Calling this
+    helper a second time for a different user on the same carrier will NOT
+    silently reassign ownership (that would be a last-writer-wins bug) —
+    tests that need to move ownership between users must do so explicitly
+    (e.g. via the transfer-ownership endpoint or by setting
+    ``carrier.owner_id`` directly).
     """
     membership = UserClientMembership(
         user_id=user.id,
@@ -336,6 +349,9 @@ async def give_carrier_access(db, user: User, carrier: Client) -> None:
     )
     await membership.save(db)
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+    if carrier.owner_id is None:
+        carrier.owner_id = user.id
+        await carrier.save(db)
 
 
 @pytest.fixture

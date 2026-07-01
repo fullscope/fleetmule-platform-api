@@ -31,6 +31,7 @@ from fleetmule_core.models.driver import (
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.rbac import carrier_ownership_service
 from fleetmule_core.rbac.carrier_role_admin_service import (
     create_custom_carrier_role,
     delete_custom_carrier_role,
@@ -74,6 +75,8 @@ from src.schemas.carrier import (
     CarrierRoleCreate,
     CarrierRoleRead,
     CarrierRoleUpdate,
+    CarrierTransferOwnership,
+    OwnerSummary,
 )
 from src.schemas.client import (
     ClientSettingsRead,
@@ -89,6 +92,16 @@ from src.schemas.client import (
 log = structlog.get_logger()
 
 router = APIRouter()
+
+# The single-owner role name — assigning/revoking it directly through the
+# member-management endpoints is blocked at the core layer (RBV2.9); this
+# module maps that specific rejection to a clean 400 pointing callers at the
+# dedicated transfer endpoint instead of a raw 403.
+_OWNER_ROLE_NAME = "carrier_owner"
+_OWNER_ROLE_ASSIGN_MESSAGE = (
+    "Ownership is managed via Transfer Ownership, not direct role assignment. "
+    "Use POST /carriers/{carrier_id}/transfer-ownership instead."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -121,10 +134,22 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
     active_drivers = (await db.execute(driver_count_stmt)).scalar_one()
     active_vehicles = (await db.execute(vehicle_count_stmt)).scalar_one()
 
+    owner_summary = None
+    if carrier.owner_id is not None:
+        owner_user = await User.find(db, carrier.owner_id)
+        if owner_user is not None:
+            owner_summary = OwnerSummary(
+                id=owner_user.id,
+                email=owner_user.email,
+                first_name=owner_user.first_name,
+                last_name=owner_user.last_name,
+            )
+
     return CarrierRead(
         **carrier.model_dump(),
         active_driver_count=active_drivers,
         active_vehicle_count=active_vehicles,
+        owner=owner_summary,
     )
 
 
@@ -168,11 +193,32 @@ async def _build_carrier_read_bulk(
     driver_counts: dict[int, int] = {row[0]: row[1] for row in driver_rows}
     vehicle_counts: dict[int, int] = {row[0]: row[1] for row in vehicle_rows}
 
+    # Batch-fetch owner summaries in a single query (avoids N+1).
+    owner_ids = {c.owner_id for c in carriers if c.owner_id is not None}
+    owner_by_id: dict[int, User] = {}
+    if owner_ids:
+        owner_rows = (
+            await db.execute(select(User).where(col(User.id).in_(owner_ids)))
+        ).scalars()
+        owner_by_id = {u.id: u for u in owner_rows}
+
+    def _owner_summary(carrier_id: int | None) -> OwnerSummary | None:
+        owner_user = owner_by_id.get(carrier_id) if carrier_id is not None else None
+        if owner_user is None:
+            return None
+        return OwnerSummary(
+            id=owner_user.id,
+            email=owner_user.email,
+            first_name=owner_user.first_name,
+            last_name=owner_user.last_name,
+        )
+
     return [
         CarrierRead(
             **c.model_dump(),
             active_driver_count=driver_counts.get(c.id, 0),
             active_vehicle_count=vehicle_counts.get(c.id, 0),
+            owner=_owner_summary(c.owner_id),
         )
         for c in carriers
     ]
@@ -314,6 +360,14 @@ async def create_carrier(
     # Auto-assign the creating user as carrier_owner (idempotent).
     # Runs in the same uncommitted transaction — any failure rolls back carrier.
     await auto_assign_carrier_owner(db, user=current_user, carrier=carrier)
+
+    # Seed the single billing owner (RBV2.9 — single-carrier-owner). Set the
+    # attribute directly rather than calling
+    # ``carrier_ownership_service.set_initial_owner`` — that helper commits
+    # internally (via ``Carrier.save()``), which would break the atomicity of
+    # this transaction. The final ``db.commit()`` below persists it together
+    # with everything else.
+    carrier.owner_id = current_user.id
 
     # Also create legacy membership row for backward compat with ClientDep.
     membership = UserClientMembership(
@@ -752,6 +806,14 @@ async def invite_member(
 
         background_tasks.add_task(_send_invite)
 
+    # Ownership is transfer-only (RBV2.9) — reject before calling the core
+    # service so the caller gets a clean 400 instead of a raw 403.
+    if data.carrier_role_name == _OWNER_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+        )
+
     # Assign the carrier role (idempotent).
     try:
         await assign_carrier_role(
@@ -818,6 +880,14 @@ async def assign_member_role(
     if target_user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
+        )
+
+    # Ownership is transfer-only (RBV2.9) — reject before calling the core
+    # service so the caller gets a clean 400 instead of a raw 403.
+    if data.carrier_role_name == _OWNER_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
         )
 
     try:
@@ -940,6 +1010,85 @@ async def revoke_member_role(
             )
 
     await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Ownership transfer (RBV2.9 — single carrier owner)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{carrier_id}/transfer-ownership",
+    response_model=CarrierRead,
+    dependencies=[Depends(require_carrier_permission("carriers.transfer_ownership"))],
+    operation_id="transfer_carrier_ownership",
+)
+async def transfer_carrier_ownership(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier: CarrierDep,
+    data: CarrierTransferOwnership,
+) -> Any:
+    """Transfer the carrier's single billing ownership to another member.
+
+    Only the sitting owner (``carrier.owner_id``) — or a system
+    ``super_admin``/``admin`` — may initiate a transfer; the
+    ``carriers.transfer_ownership`` permission gate above is necessary but not
+    sufficient, since a custom role could in principle be granted that
+    permission without actually holding ``carrier.owner_id``.
+
+    The new owner must already be a member of the carrier (any carrier role).
+    On success, every other ``carrier_owner`` on the carrier is demoted to
+    ``carrier_admin`` and loses billing access; the transfer is future-only —
+    no retroactive settlement occurs.
+
+    Returns 400 if the target user is not a carrier member, 403 if the actor
+    is not the sitting owner (or admin/super_admin).
+    """
+    is_system_admin = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    if carrier.owner_id != current_user.id and not is_system_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the current carrier owner can transfer ownership.",
+        )
+
+    try:
+        carrier = await carrier_ownership_service.transfer_carrier_owner(
+            db,
+            carrier,
+            data.new_owner_user_id,
+            actor=current_user,
+        )
+    except ValueError as exc:
+        # new_owner_user_id is not an existing carrier member.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
+        # Authorization failure (e.g. a custom role grants
+        # ``carriers.transfer_ownership`` without ``members.assign_role``,
+        # so the core service can't demote the prior owner) — not a resource
+        # conflict, so this maps to 403 like the other authz checks above.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+    await db.refresh(carrier)
+
+    log.info(
+        "carrier_ownership_transferred",
+        carrier_id=carrier.id,
+        new_owner_id=data.new_owner_user_id,
+        actor_id=current_user.id,
+    )
+
+    return await _build_carrier_read(db, carrier)
 
 
 # ---------------------------------------------------------------------------
