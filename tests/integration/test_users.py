@@ -322,9 +322,10 @@ class TestCarrierPermissionsInMeEndpoint:
         user = await _make_carrier_user(db, email="owner_perms@example.com")
         carrier = await _make_carrier(db, name="Owner Carrier")
         await _give_membership(db, user, carrier)
-        await assign_carrier_role(
-            db, user, carrier.id, "carrier_owner", super_admin_user
-        )
+        # carrier_owner is transfer-only (RBV2.9) — assign_carrier_role
+        # rejects it directly; auto_assign_carrier_owner is the idempotent
+        # seed path used by create_carrier for the same purpose.
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier)
 
         response = await client.get(
             "/api/v1/users/me",
@@ -528,9 +529,10 @@ class TestCarrierPermissionsInMeEndpoint:
         # Soft-deleted carrier the user still has a role for — must NOT appear.
         carrier_deleted = await _make_carrier(db, name="Soft Deleted Carrier")
         await _give_membership(db, user, carrier_deleted)
-        await assign_carrier_role(
-            db, user, carrier_deleted.id, "carrier_owner", super_admin_user
-        )
+        # carrier_owner is transfer-only (RBV2.9) — assign_carrier_role
+        # rejects it directly; auto_assign_carrier_owner is the idempotent
+        # seed path used by create_carrier for the same purpose.
+        await auto_assign_carrier_owner(db, user=user, carrier=carrier_deleted)
         carrier_deleted.deleted_at = datetime.now(UTC)
         db.add(carrier_deleted)
         await db.commit()

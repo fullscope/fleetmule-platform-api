@@ -59,6 +59,10 @@ async def _make_carrier(db: AsyncSession, owner: User, *, usdot: str) -> Client:
     )
     await m.save(db)
     await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+    # RBV2.9 — single-carrier-owner: billing resolution reads
+    # ``carriers.owner_id`` directly, not just the carrier_owner role.
+    carrier.owner_id = owner.id
+    await carrier.save(db)
     return carrier
 
 

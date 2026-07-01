@@ -433,13 +433,40 @@ if settings.MCP_BASE_URL:
     from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
     from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
     from key_value.aio.stores.redis import RedisStore  # noqa: E402
+    from redis.asyncio import Redis as AsyncRedis  # noqa: E402
 
     # Use Redis-backed client storage so OAuth client registrations are shared
     # across all ECS task instances.  Without this, registration lands on Task A
     # while the browser's /authorize request may hit Task B (via ALB round-robin),
     # which returns 400 "Unregistered" because its in-memory dict is empty.
+    #
+    # IMPORTANT: build the client ourselves via `Redis.from_url()` and inject it
+    # with `client=` rather than passing `url=` directly to `RedisStore`.
+    # RedisStore's `url=` path (`_create_redis_client_from_url`) parses out
+    # host/port/user/pass but never inspects the URL scheme, so a `rediss://`
+    # URL silently connects in plaintext and hangs forever against a TLS-only
+    # endpoint (e.g. ElastiCache with transit encryption enabled). `Redis.from_url()`
+    # handles `rediss://` correctly. Explicit socket timeouts also make
+    # `/mcp/register` and `/mcp/authorize` fail fast (5xx) instead of hanging
+    # indefinitely when Redis is unreachable.
+    #
+    # decode_responses=True is REQUIRED: py-key-value-aio's RedisStore reads
+    # via `client.get()` and does `isinstance(redis_response, str)` before
+    # deserializing (key_value/aio/stores/redis/store.py::_get_managed_entry).
+    # Without decode_responses, redis-py returns raw `bytes`, that isinstance
+    # check always fails, and RedisStore._get_managed_entry silently returns
+    # None — so get_client() never finds a client that register_client() just
+    # wrote (the write path doesn't care about str vs bytes, only the read
+    # path does), producing "Client ID '<id>' is not registered with this
+    # server" on every /mcp/authorize call even though the key exists in Redis.
+    _mcp_redis_client = AsyncRedis.from_url(
+        settings.REDIS_URL or "redis://localhost:6379/0",
+        socket_connect_timeout=5,
+        socket_timeout=5,
+        decode_responses=True,
+    )
     _mcp_client_storage = RedisStore(
-        url=settings.REDIS_URL or "redis://localhost:6379/0",
+        client=_mcp_redis_client,
         default_collection="mcp_oauth_clients",
     )
 
@@ -447,7 +474,16 @@ if settings.MCP_BASE_URL:
         client_id=settings.GOOGLE_CLIENT_ID,
         client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
         base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
-        issuer_url=settings.MCP_BASE_URL,
+        # issuer_url must match base_url so that RFC 8414 §3.3 is satisfied:
+        # the protected-resource metadata advertises
+        #   authorization_servers: ["{MCP_BASE_URL}{MCP_PATH}"]
+        # and FastMCP registers the AS discovery doc at
+        #   /.well-known/oauth-authorization-server/mcp   (path-aware form)
+        # with issuer == base_url == "{MCP_BASE_URL}{MCP_PATH}".
+        # Using MCP_BASE_URL (root) here causes a mismatch — the protected-resource
+        # doc points to the root issuer but the AS metadata doc (also served at root)
+        # declares issuer = base_url (.../mcp), which strict clients (Claude.ai) reject.
+        issuer_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
