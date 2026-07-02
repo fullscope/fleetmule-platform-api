@@ -5,6 +5,10 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.constants.required_documents import (
+    global_applies_to,
+    is_global_doc_type,
+)
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import (
@@ -57,6 +61,92 @@ from src.utils.filenames import sanitize_filename, sanitize_s3_segment
 logger = structlog.get_logger(__name__)
 
 router = APIRouter()
+
+
+def _entity_type_str(entity_type: Any) -> str:
+    """Normalize an EntityType enum member or plain string to its string value."""
+    return entity_type.value if hasattr(entity_type, "value") else str(entity_type)
+
+
+def _reject_global_type_for_entity_upload(entity_type: Any, document_type: str) -> None:
+    """Block uploading a global-prefixed document type directly on a
+    driver/candidate/vehicle entity (ENG-310).
+
+    Global documents are uploaded exactly once, from the Carrier Documents
+    tab (``entity_type == "carrier"``); the same file is then surfaced
+    read-only on every matching driver/vehicle/candidate listing (see
+    ``_fetch_global_documents_for_entity`` below). Allowing a second,
+    per-entity upload of a global type would create an out-of-band copy
+    that never gets surfaced anywhere else, so it's rejected here.
+    """
+    et = _entity_type_str(entity_type)
+    normalized_doc_type = document_type.strip() if document_type else document_type
+    if is_global_doc_type(normalized_doc_type) and et in (
+        "driver",
+        "vehicle",
+        "candidate",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Global documents must be uploaded from the Carrier Documents tab",
+        )
+
+
+async def _fetch_global_documents_for_entity(
+    db: AsyncSession,
+    client: Client,
+    entity_type: str,
+    entity_id: int,
+) -> list[EntityDocumentRead]:
+    """Return the carrier's global-typed documents that apply to the given
+    driver/candidate/vehicle (ENG-310), pre-serialized to ``EntityDocumentRead``
+    with ``is_global=True`` / ``global_source_entity_type`` set.
+
+    Global documents are stored once at the carrier level
+    (``entity_type == "carrier"``); this surfaces the SAME row onto the
+    matching entity's listing so the frontend can render it read-only
+    alongside the entity's own documents. We build ``EntityDocumentRead``
+    instances directly (rather than mutating the ``EntityDocument`` ORM rows)
+    because ``is_global``/``global_source_entity_type`` are read-schema-only
+    fields — SQLModel table models reject assignment of undeclared attributes.
+    """
+    if entity_type not in ("driver", "candidate", "vehicle"):
+        return []
+
+    vehicle_type: str | None = None
+    if entity_type == "vehicle":
+        vehicle = await Vehicle.find(db, entity_id)
+        if vehicle is None or vehicle.client_id != client.id:
+            return []
+        vehicle_type = (
+            vehicle.type.value if hasattr(vehicle.type, "value") else vehicle.type
+        )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == EntityType.carrier,
+            EntityDocument.entity_id == client.id,
+        )
+        .options(selectinload(EntityDocument.files))
+    )
+    result = await db.exec(stmt)
+    carrier_docs = list(result.all())
+
+    matches: list[EntityDocumentRead] = []
+    for doc in carrier_docs:
+        if not is_global_doc_type(doc.document_type):
+            continue
+        if not global_applies_to(
+            doc.document_type, entity_type, vehicle_type=vehicle_type
+        ):
+            continue
+        read_doc = EntityDocumentRead.model_validate(doc)
+        read_doc.is_global = True
+        read_doc.global_source_entity_type = EntityType.carrier.value
+        matches.append(read_doc)
+    return matches
 
 
 async def _resolve_entity_display_name(
@@ -143,7 +233,27 @@ async def list_documents(
         },
         default_column=EntityDocument.created_at,
     )
-    return await paginate(db, stmt)
+    page = await paginate(db, stmt)
+
+    # ENG-310: surface the carrier's matching "global" documents (uploaded
+    # once at the carrier level) onto this driver/candidate/vehicle listing,
+    # read-only. Only applies when listing a specific entity — not the
+    # unscoped/carrier listing, which already sees its own rows normally.
+    # Only prepend on the first page: with >50 entity-owned docs, prepending
+    # on every page would duplicate the same global rows across pages and
+    # make `total`/`size`/`pages` inconsistent with the actual item count.
+    if entity_type and entity_id and page.page == 1:
+        global_docs = await _fetch_global_documents_for_entity(
+            db, client, entity_type, entity_id
+        )
+        if global_docs:
+            existing_ids = {item.id for item in page.items}
+            new_globals = [d for d in global_docs if d.id not in existing_ids]
+            if new_globals:
+                page.items = [*new_globals, *page.items]
+                page.total = (page.total or 0) + len(new_globals)
+
+    return page
 
 
 @router.get(
@@ -194,6 +304,8 @@ async def generate_presigned_url(
     client: ClientDep,
 ) -> Any:
     """Generate a presigned S3 URL for upload."""
+    _reject_global_type_for_entity_upload(request.entity_type, request.document_type)
+
     s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{sanitize_s3_segment(request.document_type)}/{request.filename}"
 
     s3_service = get_s3_service()
@@ -224,6 +336,10 @@ async def create_document(
     client: ClientDep,
 ) -> Any:
     """Record a document upload in the database."""
+    _reject_global_type_for_entity_upload(
+        document_in.entity_type, document_in.document_type
+    )
+
     # Create document record
     document = EntityDocument(client_id=client.id, **document_in.model_dump())
     await document.save(db)
@@ -284,7 +400,7 @@ async def upload_document(
     file: UploadFile = File(...),
     entity_type: str = Form(...),
     entity_id: int = Form(...),
-    document_type: str = Form("Other"),
+    document_type: str = Form("Other", max_length=50),
     use_ai: bool = Form(True),
 ) -> Any:
     """Upload a document file directly to the backend.
@@ -308,6 +424,8 @@ async def upload_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid entity_type: {entity_type}. Must be one of: {[e.value for e in ET]}",
         ) from e
+
+    _reject_global_type_for_entity_upload(et, document_type)
 
     # Read file content
     file_content = await file.read()

@@ -316,6 +316,99 @@ class TestVehiclesListEndpoint:
         assert len(matched) == 1
         assert matched[0]["current_driver"] is None
 
+    @pytest.mark.asyncio
+    async def test_list_vehicles_with_active_driver_floats_to_top(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SUP-19: vehicles with an active driver assignment sort ahead of
+        unassigned vehicles, even when the assigned vehicle is OLDER than the
+        unassigned one.
+
+        NOTE: the original version of this test created the unassigned
+        vehicle first and the assigned vehicle second. Since the default
+        sort_order is "desc" and the default tiebreaker column is
+        created_at, that setup passed regardless of whether the
+        has_active_driver ordering was applied at all -- created_at DESC
+        alone already puts the more-recently-created (assigned) vehicle on
+        top, so the assertion was a false positive that couldn't catch a
+        regression. This version creates the assigned vehicle FIRST (older)
+        so the assertion can only pass if has_active_driver genuinely
+        outranks created_at.
+        """
+        tc = await _make_client(db, "VL999999", "Driver Floats Top")
+        await _add_membership(db, admin_user, tc)
+
+        assigned = await _make_vehicle(db, tc.id, "HAS-DRIVER")
+        driver = await _make_driver(db, tc.id, "FloatDriver", "float@example.com")
+        assignment = VehicleAssignment(
+            vehicle_id=assigned.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        # Created AFTER the assigned vehicle, so it is newer -- under a bare
+        # created_at DESC sort it would rank first. It must NOT.
+        await _make_vehicle(db, tc.id, "NO-DRIVER")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        unit_numbers = [v["unit_number"] for v in response.json()["items"]]
+        assert unit_numbers.index("HAS-DRIVER") < unit_numbers.index("NO-DRIVER")
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_older_assigned_floats_above_newer_unassigned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Reproduces the QA-reported repro shape directly: an older,
+        currently-assigned truck (T-AL-1006 w/ a driver) must float above
+        newer, unassigned trucks (QA-TEST-001/002) created after it -- even
+        though the unassigned trucks are more recent and would otherwise
+        win under the default created_at DESC sort."""
+        tc = await _make_client(db, "VLQAREPRO", "QA Repro Order")
+        await _add_membership(db, admin_user, tc)
+
+        assigned = await _make_vehicle(db, tc.id, "T-AL-1006")
+        driver = await _make_driver(db, tc.id, "Jennifer", "jennifer@example.com")
+        assignment = VehicleAssignment(
+            vehicle_id=assigned.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        await _make_vehicle(db, tc.id, "QA-TEST-001")
+        await _make_vehicle(db, tc.id, "QA-TEST-002")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        unit_numbers = [v["unit_number"] for v in items]
+        assert unit_numbers.index("T-AL-1006") < unit_numbers.index("QA-TEST-001")
+        assert unit_numbers.index("T-AL-1006") < unit_numbers.index("QA-TEST-002")
+
 
 # ---------------------------------------------------------------------------
 # TestVehiclesCreateEndpoint

@@ -228,6 +228,71 @@ class TestDriversListEndpoint:
         desc_numbers = [d["license_number"] for d in resp_desc.json()["items"]]
         assert desc_numbers == ["C300", "B200", "A100"]
 
+    @pytest.mark.asyncio
+    async def test_list_drivers_co_driver_resolves_current_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SUP-11: a driver whose only active assignment is co_driver must
+        still surface the assigned unit in the list, with
+        current_vehicle_role == "co_driver"."""
+        test_client = Client(
+            name="List Co-Driver Test",
+            usdot_number="2222221",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="ListCo",
+            last_name="Driver",
+            email="listco@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+        vehicle = Vehicle(
+            client_id=test_client.id,
+            unit_number="LIST-CO-001",
+            type=VehicleType.tractor,
+            status=VehicleStatus.active,
+        )
+        await vehicle.save(db)
+        assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=test_client.id,
+            role=AssignmentRole.co_driver,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        items = response.json()["items"]
+        matched = [d for d in items if d["id"] == driver.id]
+        assert len(matched) == 1
+        assert matched[0]["current_vehicle_id"] == vehicle.id
+        assert matched[0]["current_vehicle_unit_number"] == "LIST-CO-001"
+        assert matched[0]["current_vehicle_role"] == "co_driver"
+
 
 class TestDriversCreateEndpoint:
     """Test POST /api/v1/carriers/{client_id}/drivers/ endpoint"""
@@ -1214,6 +1279,61 @@ class TestDriverGetEnrichment:
         assert data["id"] == driver.id
         assert data["current_vehicle_id"] == vehicle.id
         assert data["current_vehicle_unit_number"] == "ENRICH-001"
+        assert data["current_vehicle_role"] == "primary"
+
+    @pytest.mark.asyncio
+    async def test_get_driver_with_co_driver_assignment_includes_current_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SUP-11: co-drivers must resolve to their assigned vehicle instead of
+        None, with current_vehicle_role reflecting "co_driver"."""
+        carrier = await self._setup_carrier_with_admin_membership(
+            db, admin_user, "DE333333", "Driver Co-Driver Enrichment Test"
+        )
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="CoEnrich",
+            last_name="Driver",
+            email="co_enrich_driver@example.com",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="CO-ENRICH-001",
+            type=VehicleType.tractor,
+            status=VehicleStatus.active,
+        )
+        await vehicle.save(db)
+
+        assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=driver.id,
+            client_id=carrier.id,
+            role=AssignmentRole.co_driver,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == driver.id
+        assert data["current_vehicle_id"] == vehicle.id
+        assert data["current_vehicle_unit_number"] == "CO-ENRICH-001"
+        assert data["current_vehicle_role"] == "co_driver"
 
     @pytest.mark.asyncio
     async def test_get_driver_without_assignment_current_vehicle_fields_are_none(
@@ -1249,6 +1369,7 @@ class TestDriverGetEnrichment:
         assert data["id"] == driver.id
         assert data["current_vehicle_id"] is None
         assert data["current_vehicle_unit_number"] is None
+        assert data["current_vehicle_role"] is None
 
 
 class TestDriverIsReviewedToggle:
