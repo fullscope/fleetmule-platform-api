@@ -2237,6 +2237,10 @@ async def _save_failure_proof(
         # Structured, user-facing failure summary so the frontend can render a
         # specific failure modal instead of an opaque toast.
         base["failure"] = failure
+    # Whether we have a real captured artifact (portal screenshot / PDF / HTML)
+    # rather than the synthesized plain-text fallback below. Only real artifacts
+    # are worth linking into the failure modal for the operator to look at.
+    has_visual_proof = proof_bytes is not None
     if not proof_bytes:
         # Create a plain-text fallback so the vehicle always gets a failure record
         proof_bytes = (
@@ -2277,6 +2281,25 @@ async def _save_failure_proof(
         if not upload_ok:
             logger.warning("permit_failure_proof_upload_failed", s3_key=s3_key)
             return base
+
+        # Surface a direct, viewable link to the failure screenshot inside the
+        # structured failure summary so the result modal can show the operator
+        # exactly what the portal was showing when it failed — instead of making
+        # them hunt through the vehicle's documents. Inline disposition so the
+        # browser renders the image rather than downloading it. Skipped for the
+        # plain-text fallback (nothing visual to look at).
+        if has_visual_proof and isinstance(base.get("failure"), dict):
+            screenshot_url = s3_service.get_presigned_download_url(
+                s3_key,
+                expiration=86400,
+                filename=filename,
+                content_type=content_type,
+                disposition="inline",
+            )
+            if screenshot_url:
+                evidence = base["failure"].setdefault("evidence", {})
+                if isinstance(evidence, dict):
+                    evidence["screenshot_url"] = screenshot_url
 
         async with get_async_db() as db:
             document = EntityDocument(
