@@ -53,7 +53,9 @@ def _token_for(user: User) -> str:
     return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
 
 
-async def _make_carrier(db: AsyncSession, *, name: str = "Ownership Test Carrier") -> Client:
+async def _make_carrier(
+    db: AsyncSession, *, name: str = "Ownership Test Carrier"
+) -> Client:
     global _usdot_counter
     _usdot_counter += 1
     carrier = Client(
@@ -116,9 +118,7 @@ class TestTransferOwnership:
         carrier = await _make_carrier(db, name="Transfer Happy Path Carrier")
         await give_carrier_access(db, test_user, carrier)
         await _give_membership(db, new_owner, carrier)
-        await assign_carrier_role(
-            db, new_owner, carrier.id, "viewer", actor=test_user
-        )
+        await assign_carrier_role(db, new_owner, carrier.id, "viewer", actor=test_user)
         await db.commit()
 
         resp = await client.post(
@@ -171,7 +171,9 @@ class TestTransferOwnership:
         check.
         """
         owner_a = await _make_user(db, email="sitting_owner_a@example.com")
-        role_holder_b = await _make_user(db, email="role_holder_not_owner_b@example.com")
+        role_holder_b = await _make_user(
+            db, email="role_holder_not_owner_b@example.com"
+        )
         target = await _make_user(db, email="transfer_target_role_holder@example.com")
         carrier = await _make_carrier(db, name="Role Holder Not Owner Carrier")
 
@@ -284,7 +286,9 @@ class TestTransferOwnership:
         target = await _make_user(db, email="core_denied_target@example.com")
         carrier = await _make_carrier(db, name="Core Service Permission Denied Carrier")
 
-        await give_carrier_access(db, owner_a, carrier)  # owner_a: carrier_owner + owner_id
+        await give_carrier_access(
+            db, owner_a, carrier
+        )  # owner_a: carrier_owner + owner_id
         await _give_membership(db, actor_b, carrier)
         await _give_membership(db, target, carrier)
         await assign_carrier_role(db, target, carrier.id, "viewer", actor=owner_a)
