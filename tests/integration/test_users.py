@@ -446,7 +446,9 @@ class TestCarrierPermissionsInMeEndpoint:
         # Carrier A — user has a valid UserCarrierRole (fleet_manager).
         carrier_a = await _make_carrier(db, name="Active Carrier")
         await _give_membership(db, user, carrier_a)
-        await assign_carrier_role(db, user, carrier_a.id, "fleet_manager", super_admin_user)
+        await assign_carrier_role(
+            db, user, carrier_a.id, "fleet_manager", super_admin_user
+        )
 
         # Carrier B — user has ONLY a stale UserClientMembership (no UserCarrierRole).
         # This simulates a carrier from which the user was removed (UserCarrierRole

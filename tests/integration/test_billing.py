@@ -1,7 +1,8 @@
 """Integration tests for carrier-owner billing (balance / topup / ledger)."""
 
 import pytest
-from fleetmule_core.models.billing import LedgerEntryType, TopupStatus
+import stripe
+from fleetmule_core.models.billing import LedgerEntryType, Topup, TopupStatus
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.services.billing import balance_service
 from httpx import AsyncClient
@@ -336,3 +337,434 @@ class TestAutoTopupTrigger:
 
         topup = await billing_service.maybe_trigger_auto_topup(db, test_user.id)
         assert topup is None
+
+    async def test_trigger_throttled_within_cooldown(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """A recent attempt inside the cooldown window suppresses a re-charge."""
+        from datetime import UTC, datetime
+
+        from src.services import billing_service
+
+        carrier = await _make_carrier(db, usdot="9990032")
+        await give_carrier_access(db, test_user, carrier)
+
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 2000
+        account.auto_topup_amount_cents = 10000
+        account.auto_topup_payment_method_id = "pm_saved"
+        # Last attempt just happened — inside AUTO_TOPUP_COOLDOWN_SECONDS.
+        account.auto_topup_last_attempt_at = datetime.now(UTC)
+        await account.save(db)
+
+        await balance_service.debit(
+            db,
+            test_user.id,
+            5000,
+            entry_type=LedgerEntryType.psp,
+            description="PSP screening",
+            carrier_id=carrier.id,
+        )
+
+        # Fail loudly if the throttle is skipped and a charge is attempted.
+        def _boom():
+            raise AssertionError("stripe should not be called while throttled")
+
+        monkeypatch.setattr(billing_service, "get_stripe_service", _boom)
+
+        topup = await billing_service.maybe_trigger_auto_topup(db, test_user.id)
+        assert topup is None
+
+    async def test_trigger_card_declined_records_last_error(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        """A declined off-session charge records last_error and doesn't credit."""
+        from src.services import billing_service
+
+        carrier = await _make_carrier(db, usdot="9990033")
+        await give_carrier_access(db, test_user, carrier)
+
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.auto_topup_enabled = True
+        account.auto_topup_threshold_cents = 2000
+        account.auto_topup_amount_cents = 10000
+        account.auto_topup_payment_method_id = "pm_saved"
+        await account.save(db)
+
+        await balance_service.debit(
+            db,
+            test_user.id,
+            5000,
+            entry_type=LedgerEntryType.psp,
+            description="PSP screening",
+            carrier_id=carrier.id,
+        )
+
+        monkeypatch.setattr(
+            billing_service, "get_stripe_service", lambda: _DecliningStripe()
+        )
+
+        topup = await billing_service.maybe_trigger_auto_topup(db, test_user.id)
+        assert topup is None
+
+        refreshed = await balance_service.get_account(db, test_user.id)
+        # Balance is untouched by a failed charge and the error is surfaced.
+        assert refreshed.balance_cents == -5000
+        assert refreshed.auto_topup_last_error is not None
+
+
+# ---------------------------------------------------------------------------
+# Configurable Stripe stand-ins for the topup endpoint tests
+# ---------------------------------------------------------------------------
+class _DecliningStripe:
+    """Stripe stand-in whose charge always raises a CardError."""
+
+    configured = True
+
+    def get_payment_method(self, pm_id):
+        return {"brand": "visa", "last4": "0341"}
+
+    def create_payment_intent(self, **kwargs):
+        raise stripe.CardError(
+            "Your card was declined.", param="number", code="card_declined"
+        )
+
+
+class _EndpointStripe:
+    """Configurable stand-in for the Stripe service used by the topup endpoint.
+
+    Patches over both the endpoint's and core's ``get_stripe_service`` so no
+    real Stripe calls happen (this test env has live test keys).
+    """
+
+    configured = True
+
+    def __init__(self, *, intent_status="succeeded", charge_error=None, methods=None):
+        self._intent_status = intent_status
+        self._charge_error = charge_error
+        self._methods = methods if methods is not None else []
+        self.detached: list[str] = []
+
+    def ensure_customer(self, **kwargs):
+        return "cus_endpoint"
+
+    def get_payment_method(self, pm_id):
+        return {"brand": "visa", "last4": "4242"}
+
+    def list_payment_methods(self, customer_id):
+        return self._methods
+
+    def create_payment_intent(self, **kwargs):
+        if self._charge_error is not None:
+            raise self._charge_error
+        return _FakeIntent("pi_endpoint_test", self._intent_status)
+
+    def detach_payment_method(self, pm_id):
+        self.detached.append(pm_id)
+
+
+def _patch_stripe(monkeypatch, fake) -> None:
+    """Point both the endpoint and core at *fake* so no real Stripe calls run."""
+    import fleetmule_core.integrations.stripe as core_stripe
+
+    from src.api.v1.endpoints import billing as billing_ep
+
+    monkeypatch.setattr(billing_ep, "get_stripe_service", lambda: fake)
+    monkeypatch.setattr(core_stripe, "get_stripe_service", lambda: fake)
+
+
+class TestTopupCharge:
+    """POST /topup — the server-side charge + credit flow."""
+
+    async def _owner(self, db, user, usdot):
+        carrier = await _make_carrier(db, usdot=usdot)
+        await give_carrier_access(db, user, carrier)
+
+    async def test_successful_topup_credits_balance(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        await self._owner(db, test_user, "9990040")
+        _patch_stripe(monkeypatch, _EndpointStripe(intent_status="succeeded"))
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_card"},
+        )
+        assert res.status_code == 201
+        body = res.json()
+        assert body["status"] == TopupStatus.succeeded
+        assert body["amount_cents"] == 5000
+        assert body["is_auto"] is False
+        assert body["card_last4"] == "4242"
+
+        # Balance credited exactly once.
+        balance = await client.get("/api/v1/users/me/billing/balance", headers=headers)
+        assert balance.json()["balance_cents"] == 5000
+
+        # A topup ledger entry and a history row now exist.
+        ledger = await client.get("/api/v1/users/me/billing/ledger", headers=headers)
+        entries = ledger.json()["items"]
+        assert [e["entry_type"] for e in entries] == ["topup"]
+        assert entries[0]["amount_cents"] == 5000
+
+        history = await client.get("/api/v1/users/me/billing/topups", headers=headers)
+        assert history.json()["total"] == 1
+
+    async def test_save_card_sets_default_payment_method(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        await self._owner(db, test_user, "9990041")
+        _patch_stripe(monkeypatch, _EndpointStripe(intent_status="succeeded"))
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={
+                "amount_cents": 5000,
+                "payment_method_id": "pm_new",
+                "save_card": True,
+            },
+        )
+        assert res.status_code == 201
+
+        balance = await client.get("/api/v1/users/me/billing/balance", headers=headers)
+        body = balance.json()
+        assert body["has_payment_method"] is True
+        assert body["default_payment_method_id"] == "pm_new"
+
+    async def test_requires_action_returns_402_and_no_credit(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        # 3-D Secure isn't completed server-side, so a non-succeeded intent fails.
+        await self._owner(db, test_user, "9990042")
+        _patch_stripe(monkeypatch, _EndpointStripe(intent_status="requires_action"))
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_3ds"},
+        )
+        assert res.status_code == 402
+
+        balance = await client.get("/api/v1/users/me/billing/balance", headers=headers)
+        assert balance.json()["balance_cents"] == 0
+
+        history = await client.get("/api/v1/users/me/billing/topups", headers=headers)
+        items = history.json()["items"]
+        assert len(items) == 1
+        assert items[0]["status"] == TopupStatus.failed
+
+    async def test_card_declined_returns_402(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        await self._owner(db, test_user, "9990043")
+        _patch_stripe(
+            monkeypatch,
+            _EndpointStripe(
+                charge_error=stripe.CardError(
+                    "Your card was declined.", param="number", code="card_declined"
+                )
+            ),
+        )
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        res = await client.post(
+            "/api/v1/users/me/billing/topup",
+            headers=headers,
+            json={"amount_cents": 5000, "payment_method_id": "pm_bad"},
+        )
+        assert res.status_code == 402
+
+        balance = await client.get("/api/v1/users/me/billing/balance", headers=headers)
+        assert balance.json()["balance_cents"] == 0
+
+
+class TestPaymentMethods:
+    async def test_list_returns_saved_cards(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="9990050")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        account.default_payment_method_id = "pm_1"
+        await account.save(db)
+
+        _patch_stripe(
+            monkeypatch,
+            _EndpointStripe(
+                methods=[
+                    {
+                        "id": "pm_1",
+                        "brand": "visa",
+                        "last4": "4242",
+                        "exp_month": 12,
+                        "exp_year": 2030,
+                    },
+                    {
+                        "id": "pm_2",
+                        "brand": "mastercard",
+                        "last4": "4444",
+                        "exp_month": 1,
+                        "exp_year": 2031,
+                    },
+                ]
+            ),
+        )
+
+        res = await client.get(
+            "/api/v1/users/me/billing/payment-methods",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        cards = res.json()
+        assert {c["id"] for c in cards} == {"pm_1", "pm_2"}
+        default = next(c for c in cards if c["id"] == "pm_1")
+        assert default["is_default"] is True
+
+    async def test_delete_unknown_card_returns_404(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="9990051")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        await account.save(db)
+
+        _patch_stripe(monkeypatch, _EndpointStripe(methods=[]))
+
+        res = await client.delete(
+            "/api/v1/users/me/billing/payment-methods/pm_nope",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 404
+
+
+class TestReceipt:
+    async def test_receipt_missing_topup_returns_404(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        carrier = await _make_carrier(db, usdot="9990060")
+        await give_carrier_access(db, test_user, carrier)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/topups/999999/receipt",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 404
+
+    async def test_receipt_for_unsucceeded_topup_returns_409(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        carrier = await _make_carrier(db, usdot="9990061")
+        await give_carrier_access(db, test_user, carrier)
+        topup = Topup(
+            user_id=test_user.id,
+            amount_cents=5000,
+            status=TopupStatus.pending,
+        )
+        await topup.save(db)
+
+        res = await client.get(
+            f"/api/v1/users/me/billing/topups/{topup.id}/receipt",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 409
+
+
+class TestFinalizeTopupIdempotency:
+    async def test_double_finalize_credits_once(self, db: AsyncSession, test_user):
+        from src.services import billing_service
+
+        topup = Topup(
+            user_id=test_user.id,
+            amount_cents=7000,
+            status=TopupStatus.pending,
+            stripe_payment_intent_id="pi_idem",
+            created_by=test_user.id,
+        )
+        await topup.save(db)
+
+        first = await billing_service.finalize_topup_succeeded(db, "pi_idem")
+        second = await billing_service.finalize_topup_succeeded(db, "pi_idem")
+        assert first is not None and second is not None
+        assert first.status == TopupStatus.succeeded
+
+        # Credited exactly once despite two confirmations.
+        account = await balance_service.get_account(db, test_user.id)
+        assert account.balance_cents == 7000
+
+    async def test_finalize_unknown_intent_returns_none(
+        self, db: AsyncSession, test_user
+    ):
+        from src.services import billing_service
+
+        result = await billing_service.finalize_topup_succeeded(db, "pi_unknown")
+        assert result is None
+
+
+class TestAutoTopupCardValidation:
+    """PUT /auto-topup verifies the chosen card is still a saved method."""
+
+    async def test_enable_with_unsaved_card_rejected(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="9990070")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        await account.save(db)
+
+        # The customer has no saved cards, so the chosen pm can't be charged.
+        _patch_stripe(monkeypatch, _EndpointStripe(methods=[]))
+
+        res = await client.put(
+            "/api/v1/users/me/billing/auto-topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "enabled": True,
+                "threshold_cents": 2000,
+                "amount_cents": 10000,
+                "payment_method_id": "pm_gone",
+            },
+        )
+        assert res.status_code == 422
+
+    async def test_enable_with_saved_card_activates(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="9990071")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.stripe_customer_id = "cus_test"
+        await account.save(db)
+
+        _patch_stripe(
+            monkeypatch,
+            _EndpointStripe(
+                methods=[{"id": "pm_ok", "brand": "visa", "last4": "4242"}]
+            ),
+        )
+
+        res = await client.put(
+            "/api/v1/users/me/billing/auto-topup",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "enabled": True,
+                "threshold_cents": 2000,
+                "amount_cents": 10000,
+                "payment_method_id": "pm_ok",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["enabled"] is True
+        assert body["is_active"] is True
+        assert body["payment_method_id"] == "pm_ok"
