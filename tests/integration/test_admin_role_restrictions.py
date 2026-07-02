@@ -705,5 +705,3 @@ class TestHardDeleteUserEndpoint:
 
         assert response.status_code == 404
         assert "User not found" in response.json()["detail"]
-
-
