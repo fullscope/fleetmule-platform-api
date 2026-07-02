@@ -759,6 +759,552 @@ class TestUploadDocumentSecurity:
         assert "passwd" in s3_key_used
 
 
+# ---------------------------------------------------------------------------
+# ENG-310 "global documents"
+# ---------------------------------------------------------------------------
+
+
+class TestGlobalDocumentUploadBlocked:
+    """Global-prefixed document types must be rejected on driver/vehicle/
+    candidate uploads, and allowed only on entity_type='carrier'."""
+
+    @pytest.mark.asyncio
+    async def test_create_document_blocks_global_type_on_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Global",
+            last_name="Blocked",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "document_type": "Global Drivers Document::Fleet Handbook",
+            },
+        )
+
+        assert resp.status_code == 400
+        assert "Carrier Documents tab" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_document_blocks_global_type_on_candidate(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000002"
+        )
+        candidate = Driver(
+            client_id=c.id,
+            first_name="Global",
+            last_name="Candidate",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "candidate",
+                "entity_id": candidate.id,
+                "document_type": "Global Drivers Document::Fleet Handbook",
+            },
+        )
+
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_create_document_blocks_global_type_on_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000003"
+        )
+        vehicle = Vehicle(client_id=c.id, unit_number="V-GLOBAL")
+        await vehicle.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "vehicle",
+                "entity_id": vehicle.id,
+                "document_type": "Global Trucks Document::IFTA",
+            },
+        )
+
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_create_document_allows_global_type_on_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000004"
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "carrier",
+                "entity_id": c.id,
+                "document_type": "Global Trucks Document::IFTA",
+            },
+        )
+
+        assert resp.status_code == 201
+        assert resp.json()["document_type"] == "Global Trucks Document::IFTA"
+
+    @pytest.mark.asyncio
+    async def test_upload_document_blocks_global_type_on_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000005"
+        )
+        vehicle = Vehicle(client_id=c.id, unit_number="V-UPLOAD")
+        await vehicle.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={"file": ("ifta.pdf", b"fakepdf", "application/pdf")},
+            data={
+                "entity_type": "vehicle",
+                "entity_id": str(vehicle.id),
+                "document_type": "Global Trucks Document::IFTA",
+            },
+        )
+
+        assert resp.status_code == 400
+        assert "Carrier Documents tab" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_presign_blocks_global_type_on_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000006"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Presign",
+            last_name="Blocked",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/presign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "filename": "handbook.pdf",
+                "content_type": "application/pdf",
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "document_type": "Global Drivers Document::Fleet Handbook",
+            },
+        )
+
+        assert resp.status_code == 400
+        assert "Carrier Documents tab" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_document_allows_non_global_type_on_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Sanity check: regular (non-global) document types are unaffected."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7000007"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Regular",
+            last_name="Doc",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "document_type": "CDL Front",
+            },
+        )
+
+        assert resp.status_code == 201
+
+
+class TestDocumentTypeLengthValidation:
+    """``document_type`` is stored in a DB column with ``max_length=50``.
+
+    Oversized input must be rejected at the schema layer (422), not bubble
+    up as a raw Postgres ``DataError`` (500). This matters now that the
+    ENG-310 global-doc prefixes (e.g. ``"Global Trailers Document::"`` = 26
+    chars) leave little room before hitting the limit.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_document_document_type_over_50_chars_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7200001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Too",
+            last_name="Long",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "document_type": "x" * 51,
+            },
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_presign_document_type_over_50_chars_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7200002"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Too",
+            last_name="Long",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/presign",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "filename": "handbook.pdf",
+                "content_type": "application/pdf",
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "document_type": "x" * 51,
+            },
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_upload_document_type_over_50_chars_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7200003"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Too",
+            last_name="Long",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/documents/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={"file": ("test.pdf", b"fakepdf", "application/pdf")},
+            data={
+                "entity_type": "driver",
+                "entity_id": str(driver.id),
+                "document_type": "x" * 51,
+            },
+        )
+
+        assert resp.status_code == 422
+
+
+class TestListDocumentsSurfacesGlobalDocuments:
+    """The carrier's global-typed documents must be surfaced (read-only) on
+    matching driver/candidate/vehicle listings, flagged via is_global."""
+
+    @pytest.mark.asyncio
+    async def test_driver_listing_includes_matching_carrier_global(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Surface",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        global_doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Drivers Document::Fleet Handbook",
+            status=DocumentStatus.valid,
+        )
+        await global_doc.save(db)
+
+        own_doc = await _make_linked_doc(db, c.id, driver.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={"entity_type": "driver", "entity_id": driver.id},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        items_by_id = {item["id"]: item for item in data["items"]}
+
+        assert own_doc.id in items_by_id
+        assert items_by_id[own_doc.id]["is_global"] is False
+
+        assert global_doc.id in items_by_id
+        global_item = items_by_id[global_doc.id]
+        assert global_item["is_global"] is True
+        assert global_item["global_source_entity_type"] == "carrier"
+        assert global_item["document_type"] == "Global Drivers Document::Fleet Handbook"
+
+    @pytest.mark.asyncio
+    async def test_tractor_listing_includes_trucks_and_fleet_globals_only(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100002"
+        )
+        tractor = Vehicle(client_id=c.id, unit_number="TRACTOR-1", type="tractor")
+        await tractor.save(db)
+
+        truck_doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Trucks Document::IFTA",
+            status=DocumentStatus.valid,
+        )
+        await truck_doc.save(db)
+
+        fleet_doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Fleet Document::Safety Policy",
+            status=DocumentStatus.valid,
+        )
+        await fleet_doc.save(db)
+
+        trailer_doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Trailers Document::Inspection",
+            status=DocumentStatus.valid,
+        )
+        await trailer_doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={"entity_type": "vehicle", "entity_id": tractor.id},
+        )
+
+        assert resp.status_code == 200
+        ids = {item["id"] for item in resp.json()["items"]}
+
+        assert truck_doc.id in ids
+        assert fleet_doc.id in ids
+        assert trailer_doc.id not in ids
+
+    @pytest.mark.asyncio
+    async def test_carrier_own_listing_does_not_flag_is_global(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Viewing the Carrier Documents tab itself shows the global doc as a
+        normal (non-flagged) carrier document — it IS the source, not a
+        surfaced copy."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100003"
+        )
+        global_doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Trucks Document::IFTA",
+            status=DocumentStatus.valid,
+        )
+        await global_doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={"entity_type": "carrier", "entity_id": c.id},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["id"] == global_doc.id
+        assert items[0]["is_global"] is False
+
+    @pytest.mark.asyncio
+    async def test_global_doc_only_prepended_on_first_page_not_duplicated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """With more entity docs than fit on one page, the carrier global
+        must appear on page 1 only — not duplicated onto page 2 (ENG-310
+        review fix)."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="7100004"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Paged",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        global_doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id,
+            document_type="Global Drivers Document::Fleet Handbook",
+            status=DocumentStatus.valid,
+        )
+        await global_doc.save(db)
+
+        # Two of the driver's own docs so a size=1 page split has a page 2.
+        own_doc_1 = await _make_linked_doc(db, c.id, driver.id)
+        own_doc_2 = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="Medical Card",
+            status=DocumentStatus.valid,
+        )
+        await own_doc_2.save(db)
+
+        resp_page1 = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "size": 1,
+                "page": 1,
+            },
+        )
+        resp_page2 = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={
+                "entity_type": "driver",
+                "entity_id": driver.id,
+                "size": 1,
+                "page": 2,
+            },
+        )
+
+        assert resp_page1.status_code == 200
+        assert resp_page2.status_code == 200
+        page1 = resp_page1.json()
+        page2 = resp_page2.json()
+
+        page1_ids = [item["id"] for item in page1["items"]]
+        page2_ids = [item["id"] for item in page2["items"]]
+
+        # The global doc is surfaced once, on page 1 only.
+        assert global_doc.id in page1_ids
+        assert global_doc.id not in page2_ids
+        # No item appears on both pages.
+        assert set(page1_ids).isdisjoint(page2_ids)
+        assert own_doc_1.id in page1_ids + page2_ids
+        assert own_doc_2.id in page1_ids + page2_ids
+
+
 class TestRequiredDocumentTypesEndpoint:
     """Test GET /api/v1/carriers/{client_id}/documents/required-types"""
 

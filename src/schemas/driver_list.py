@@ -85,6 +85,7 @@ class DriverListItemExtended(SQLModel):
     archived_at: datetime | None = None
     current_vehicle_id: int | None = None
     current_vehicle_unit_number: str | None = None
+    current_vehicle_role: str | None = None  # "primary" | "co_driver"
     datatruck_id: int | None = None
     quickmanage_id: str | None = None
 

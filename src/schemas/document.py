@@ -14,7 +14,7 @@ from fleetmule_core.schemas.document import (  # noqa: F401
     TelegramShareResponse,
 )
 from pydantic import AnyUrl, field_validator
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 from src.utils.filenames import sanitize_filename
 
@@ -50,7 +50,7 @@ class PresignedUrlRequest(SQLModel):
     content_type: str
     entity_type: EntityType
     entity_id: int
-    document_type: str
+    document_type: str = Field(max_length=50)
 
     @field_validator("content_type")
     @classmethod
