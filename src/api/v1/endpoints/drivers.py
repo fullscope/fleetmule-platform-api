@@ -130,12 +130,13 @@ async def get_driver(
     driver: DriverDep,
 ) -> Any:
     """Get driver detail."""
-    vehicle_id, unit_number = await fleet_service.get_driver_current_vehicle(
+    vehicle_id, unit_number, role = await fleet_service.get_driver_current_vehicle(
         db, driver.id
     )
     response_data = driver.model_dump()
     response_data["current_vehicle_id"] = vehicle_id
     response_data["current_vehicle_unit_number"] = unit_number
+    response_data["current_vehicle_role"] = role
     return DriverRead.model_validate(response_data)
 
 
