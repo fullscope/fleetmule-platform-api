@@ -9,6 +9,7 @@ channel config. Provider selection happens upstream via
 
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
@@ -270,6 +271,82 @@ class RingCentralService:
         }
         response = await self._request("POST", path, json=payload)
         return self._handle_response(response, action="sms_send", to=formatted_to)
+
+    async def send_mms(
+        self,
+        to_phone: str,
+        body: str,
+        attachments: list[tuple[str, bytes, str]],
+        from_phone: str | None = None,
+    ) -> dict[str, Any]:
+        """Send an outbound MMS via the multipart ``/mms`` endpoint.
+
+        ``attachments`` is a list of ``(filename, content, mime_type)``.
+        RingCentral caps a message at 1.5 MB total across at most 10
+        attachments. Returns the parsed RC message resource (same shape as
+        :meth:`send_sms`).
+        """
+        if not to_phone:
+            raise RingCentralInvalidNumberError("No destination phone number provided")
+        if not attachments:
+            raise RingCentralDeliveryError("No media attachments provided for MMS")
+
+        from_number = from_phone or self.from_number
+        if not _is_filled(from_number):
+            raise RingCentralNotConfiguredError(
+                "RingCentral from-number is not configured."
+            )
+
+        formatted_to = BaseSmsService.format_phone_number(to_phone)
+        formatted_from = BaseSmsService.format_phone_number(from_number)
+
+        request_payload = json.dumps(
+            {
+                "from": {"phoneNumber": formatted_from},
+                "to": [{"phoneNumber": formatted_to}],
+                "text": body or "",
+            }
+        )
+        # RC multipart/form-data: a JSON ``request`` part plus one ``attachment``
+        # part per file (matches the documented cURL ``-F`` form).
+        files: list[tuple[str, tuple[str | None, bytes | str, str]]] = [
+            ("request", (None, request_payload, "application/json")),
+        ]
+        for filename, content, mime in attachments:
+            files.append(
+                ("attachment", (filename, content, mime or "application/octet-stream"))
+            )
+
+        token = await self._get_access_token()
+        path = f"/restapi/v1.0/account/~/extension/{self.extension}/mms"
+        url = f"{self.server_url}{path}"
+        async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT) as client:
+            response = await client.post(
+                url,
+                files=files,
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/json",
+                },
+            )
+        return self._handle_response(response, action="mms_send", to=formatted_to)
+
+    async def fetch_attachment_media(self, uri: str) -> bytes:
+        """Download an inbound MMS attachment's bytes from its RC ``uri``.
+
+        ``uri`` is the absolute, account-scoped URL RC provides on the message
+        attachment; only the bearer token is required.
+        """
+        token = await self._get_access_token()
+        async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT) as client:
+            response = await client.get(
+                uri, headers={"Authorization": f"Bearer {token}"}
+            )
+        if response.status_code >= 400:
+            raise RingCentralDeliveryError(
+                f"RingCentral attachment fetch failed: {response.status_code}"
+            )
+        return response.content
 
     # ------------------------------------------------------------------
     # Voice — RingOut (server-initiated) and WebRTC (browser-initiated)

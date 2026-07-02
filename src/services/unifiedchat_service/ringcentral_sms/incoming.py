@@ -111,6 +111,31 @@ class RingCentralSmsIncomingService:
 
         content, content_type, content_attributes = self._extract_content(body)
 
+        # Copy RingCentral-hosted MMS media to S3 so it renders in the inbox
+        # (RC attachment URIs need a bearer token). ``self.inbox`` owns the
+        # carrier's RC credentials.
+        raw_media = content_attributes.get("attachments")
+        if raw_media:
+            from src.services.unifiedchat_service.providers import (
+                get_ringcentral_service_for_inbox,
+            )
+            from src.services.unifiedchat_service.ringcentral_sms.media import (
+                persist_inbound_rc_mms_media,
+            )
+
+            stored = await persist_inbound_rc_mms_media(
+                service=get_ringcentral_service_for_inbox(self.inbox),
+                carrier_id=record_inbox.carrier_id,
+                inbox_id=record_inbox.id,
+                media=raw_media,
+            )
+            if stored:
+                content_attributes["attachments"] = stored
+            else:
+                # Nothing persisted — drop unusable raw RC URIs so the UI shows
+                # the text (if any) instead of a broken media card.
+                content_attributes.pop("attachments", None)
+
         msg_builder = MessageBuilder(
             db=self.db,
             conversation_id=conversation.id,

@@ -417,6 +417,106 @@ async def proxy_email_attachment(
         )
 
 
+async def _authorize_attachment_message(
+    db: AsyncSession,
+    main_db: AsyncSession,
+    current_user,
+    attachment_id: str,
+) -> UcMessage:
+    """Find the message owning ``attachment_id`` and enforce tenant isolation.
+
+    Mirrors the access rules in ``proxy_email_attachment``: carrier-scoped
+    messages require explicit ``user_carrier_roles`` membership; ``carrier_id
+    IS NULL`` (platform primary inbox) messages are additionally visible to
+    ``super_admin``/``admin``. Raises 404 on miss or denial (never leaks
+    existence).
+    """
+    import sqlalchemy as sa
+    from fleetmule_core.models.user import SystemRoleEnum
+
+    result = await db.exec(
+        select(UcMessage).where(
+            sa.cast(UcMessage.content_attributes["attachments"], sa.Text).contains(
+                attachment_id
+            )
+        )
+    )
+    msg = result.first()
+    if not msg:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
+
+    if msg.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+            )
+    else:
+        membership_result = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == msg.carrier_id,
+            )
+        )
+        if membership_result.first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+            )
+    return msg
+
+
+@router.get("/sms/{attachment_id}")
+async def proxy_sms_attachment(
+    attachment_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """Serve an SMS/MMS attachment that was copied to S3 at ingest/send time.
+
+    Twilio media is persisted to S3 (see ``sms/media.py``), so this streams the
+    stored object directly by its ``s3_key`` — there is no provider to re-fetch
+    from.
+    """
+    current_user = await authenticate_request(request)
+    msg = await _authorize_attachment_message(db, main_db, current_user, attachment_id)
+
+    attrs = msg.content_attributes or {}
+    att_meta: dict = {}
+    for att in attrs.get("attachments") or []:
+        if att.get("attachment_id") == attachment_id:
+            att_meta = att
+            break
+
+    s3_key = att_meta.get("s3_key")
+    if not s3_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
+
+    from fleetmule_core.integrations.s3.s3_service import get_s3_service
+
+    from src.utils.filename import sanitize_filename
+
+    content = await get_s3_service().download_object(s3_key)
+    if content is None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to download attachment",
+        )
+    content_type = att_meta.get("content_type") or "application/octet-stream"
+    filename = sanitize_filename(att_meta.get("filename", "attachment"))
+    return Response(
+        content=content,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": f'inline; filename="{filename}"',
+        },
+    )
+
+
 async def _persist_file_path(db: AsyncSession, file_id: str, file_path: str) -> None:
     """Update the cached telegram_file_path in the message content_attributes."""
     result = await db.exec(
