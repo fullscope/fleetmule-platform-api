@@ -381,6 +381,10 @@ async def create_file_message(
         return await _create_telegram_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
         )
+    if channel_type == ChannelType.sms:
+        return await _create_sms_file_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
 
     raise HTTPException(
         status.HTTP_400_BAD_REQUEST,
@@ -411,6 +415,54 @@ async def _create_telegram_file_message(
         )
     else:
         message = await service.send_media_group(
+            files=files,
+            caption=caption,
+            sender_id=current_user.id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
+
+
+async def _create_sms_file_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    files: list[UploadFile],
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send one or more files as an MMS via the inbox's phone provider."""
+    transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
+    sender_name, sender_email = _resolve_sender_info(current_user)
+
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        rc_service = RingCentralSendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await rc_service.send_media(
+            files=files,
+            caption=caption,
+            sender_id=current_user.id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+    else:
+        service = SendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await service.send_media(
             files=files,
             caption=caption,
             sender_id=current_user.id,
