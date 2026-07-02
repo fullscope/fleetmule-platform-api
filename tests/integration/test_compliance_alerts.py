@@ -5,6 +5,7 @@ Integration tests for the compliance alert generation system.
 from datetime import UTC, datetime, timedelta
 
 import pytest_asyncio
+from fleetmule_core.constants.required_documents import resolve_effective_required_types
 from fleetmule_core.models.carrier import (
     CDL_CATEGORY,
     Alert,
@@ -995,10 +996,12 @@ class TestGenerateClientAlerts:
             assert alert.metadata_ is not None
             assert alert.metadata_["check"] == "missing_document"
 
-    async def test_global_driver_included_in_missing_alerts(
+    async def test_legacy_global_driver_key_no_longer_merged(
         self, sqlmodel_db: AsyncSession
     ):
-        """Compliance scan includes global_driver docs in driver missing alerts."""
+        """PR #126's additive ``global_driver`` settings key is neutralized by
+        ENG-310 — it's no longer merged into the per-driver required list or
+        scanned for compliance."""
         from sqlalchemy.orm.attributes import flag_modified
 
         db = sqlmodel_db
@@ -1022,7 +1025,7 @@ class TestGenerateClientAlerts:
         await generate_client_alerts(carrier.id, db)
 
         required_docs = _get_required_doc_types(carrier, "driver")
-        assert required_docs == ["CDL Front", "Fleet Handbook"]
+        assert required_docs == ["CDL Front"]
 
         alerts_result = await db.exec(
             select(Alert).where(
@@ -1033,10 +1036,76 @@ class TestGenerateClientAlerts:
             )
         )
         driver_alerts = list(alerts_result.all())
-        assert len(driver_alerts) == 2
+        assert len(driver_alerts) == 1
         titles = {a.title for a in driver_alerts}
-        assert "Missing CDL Front" in titles
-        assert "Missing Fleet Handbook" in titles
+        assert titles == {"Missing CDL Front"}
+
+    async def test_global_prefixed_carrier_type_generates_single_carrier_alert(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """ENG-310: a ``Global Drivers Document::`` prefixed entry in the
+        carrier's own required-documents list produces exactly one
+        carrier-level missing-doc alert — not a per-driver one — even though
+        it's also included in the driver's *display* required-types list."""
+        from fleetmule_core.constants.required_documents import (
+            GLOBAL_DRIVERS_DOC_PREFIX,
+        )
+        from sqlalchemy.orm.attributes import flag_modified
+
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880053")
+        global_type = f"{GLOBAL_DRIVERS_DOC_PREFIX}Fleet Handbook"
+        carrier.settings = {
+            "required_documents": {
+                "driver": ["CDL Front"],
+                "vehicle": [],
+                "carrier": [global_type],
+            }
+        }
+        flag_modified(carrier, "settings")
+        await carrier.save(db)
+
+        driver = await _make_driver(
+            db,
+            carrier.id,
+            status=DriverStatus.active,
+            lifecycle_stage=LifecycleStage.active,
+        )
+
+        # Display list (used by the frontend) includes the matching global.
+        display_required_docs = resolve_effective_required_types(
+            carrier.settings, "driver"
+        )
+        assert display_required_docs == ["CDL Front", global_type]
+
+        # Compliance-scan list (used internally) excludes it — the global
+        # file's presence is checked once, at the carrier level.
+        scan_required_docs = _get_required_doc_types(carrier, "driver")
+        assert scan_required_docs == ["CDL Front"]
+
+        await generate_client_alerts(carrier.id, db)
+
+        driver_alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.status == AlertStatus.active,
+                Alert.entity_type == "driver",
+                Alert.entity_id == driver.id,
+            )
+        )
+        driver_alerts = list(driver_alerts_result.all())
+        assert {a.title for a in driver_alerts} == {"Missing CDL Front"}
+
+        carrier_alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.status == AlertStatus.active,
+                Alert.entity_type == "carrier",
+            )
+        )
+        carrier_alerts = list(carrier_alerts_result.all())
+        assert len(carrier_alerts) == 1
+        assert carrier_alerts[0].title == "Missing Fleet Handbook"
 
     async def test_truck_and_trailer_use_separate_required_lists(
         self, sqlmodel_db: AsyncSession
@@ -1093,10 +1162,12 @@ class TestGenerateClientAlerts:
         assert "Missing Trailer Registration" in trailer_titles
         assert "Missing Truck Insurance" not in trailer_titles
 
-    async def test_global_vehicle_included_in_vehicle_missing_alerts(
+    async def test_legacy_global_vehicle_key_no_longer_merged(
         self, sqlmodel_db: AsyncSession
     ):
-        """Compliance scan includes global_vehicle docs for every active vehicle."""
+        """PR #126's additive ``global_vehicle`` settings key is neutralized
+        by ENG-310 — it's no longer merged into the per-vehicle required list
+        or scanned for compliance."""
         from fleetmule_core.models.driver import VehicleType
         from sqlalchemy.orm.attributes import flag_modified
 
@@ -1123,7 +1194,7 @@ class TestGenerateClientAlerts:
         required_docs = _get_required_doc_types(
             carrier, "vehicle", vehicle_type=VehicleType.tractor
         )
-        assert required_docs == ["Truck Insurance", "Fleet-wide Permit"]
+        assert required_docs == ["Truck Insurance"]
 
         alerts_result = await db.exec(
             select(Alert).where(
@@ -1134,8 +1205,69 @@ class TestGenerateClientAlerts:
             )
         )
         titles = {a.title for a in alerts_result.all()}
-        assert "Missing Truck Insurance" in titles
-        assert "Missing Fleet-wide Permit" in titles
+        assert titles == {"Missing Truck Insurance"}
+
+    async def test_global_fleet_prefixed_type_generates_single_carrier_alert(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """ENG-310: a ``Global Fleet Document::`` prefixed entry in the
+        carrier's required-documents list produces exactly one carrier-level
+        missing-doc alert covering the whole fleet — not one per vehicle."""
+        from fleetmule_core.constants.required_documents import (
+            GLOBAL_FLEET_DOC_PREFIX,
+        )
+        from fleetmule_core.models.driver import VehicleType
+        from sqlalchemy.orm.attributes import flag_modified
+
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "8880054")
+        global_type = f"{GLOBAL_FLEET_DOC_PREFIX}Safety Policy"
+        carrier.settings = {
+            "required_documents": {
+                "driver": [],
+                "vehicle": [],
+                "truck": ["Truck Insurance"],
+                "trailer": [],
+                "carrier": [global_type],
+            }
+        }
+        flag_modified(carrier, "settings")
+        await carrier.save(db)
+
+        tractor = await _make_vehicle(db, carrier.id, unit_number="TRK-3")
+        tractor.type = VehicleType.tractor
+        await tractor.save(db)
+        trailer = await _make_vehicle(db, carrier.id, unit_number="TRL-1")
+        trailer.type = VehicleType.trailer
+        await trailer.save(db)
+
+        display_required_docs = resolve_effective_required_types(
+            carrier.settings, "vehicle", vehicle_type="tractor"
+        )
+        assert display_required_docs == ["Truck Insurance", global_type]
+
+        await generate_client_alerts(carrier.id, db)
+
+        vehicle_alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.entity_type == "vehicle",
+                Alert.status == AlertStatus.active,
+            )
+        )
+        vehicle_titles = {a.title for a in vehicle_alerts_result.all()}
+        assert vehicle_titles == {"Missing Truck Insurance"}
+
+        carrier_alerts_result = await db.exec(
+            select(Alert).where(
+                Alert.client_id == carrier.id,
+                Alert.entity_type == "carrier",
+                Alert.status == AlertStatus.active,
+            )
+        )
+        carrier_alerts = list(carrier_alerts_result.all())
+        assert len(carrier_alerts) == 1
+        assert carrier_alerts[0].title == "Missing Safety Policy"
 
 
 # ---------------------------------------------------------------------------
