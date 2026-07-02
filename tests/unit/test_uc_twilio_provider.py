@@ -5,6 +5,7 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import pytest
+from fleetmule_core.models.uc_inbox import UcInboxType
 from pydantic import SecretStr
 from twilio.base.exceptions import TwilioRestException
 
@@ -15,6 +16,7 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
     TwilioNotConfiguredError,
     TwilioService,
     build_twilio_client,
+    get_twilio_basic_auth_for_inbox,
 )
 
 _MODULE = "src.services.unifiedchat_service.providers.twilio_provider"
@@ -368,3 +370,90 @@ class TestTwilioServiceInitiateCall:
             pytest.raises(TwilioDeliveryError, match="Unexpected"),
         ):
             await svc.initiate_call("+15559876", "+15551234", "APtest")
+
+
+# ---------------------------------------------------------------------------
+# get_twilio_basic_auth_for_inbox
+# ---------------------------------------------------------------------------
+
+_CREDS_PATCH = "src.services.unifiedchat_service.inbox_channels.get_phone_credentials"
+
+
+def _primary_inbox() -> MagicMock:
+    inbox = MagicMock()
+    inbox.type = UcInboxType.primary
+    return inbox
+
+
+def _custom_inbox() -> MagicMock:
+    inbox = MagicMock()
+    inbox.type = UcInboxType.custom
+    return inbox
+
+
+class TestGetTwilioBasicAuthForInbox:
+    @patch(f"{_MODULE}.get_settings")
+    def test_primary_prefers_api_key_over_auth_token(self, mock_settings):
+        mock_settings.return_value = _mock_settings(
+            auth_token="auth_token_val",
+            api_key_sid="SKkey",
+            api_key_secret="keysecret",
+        )
+        assert get_twilio_basic_auth_for_inbox(_primary_inbox()) == (
+            "SKkey",
+            "keysecret",
+        )
+
+    @patch(f"{_MODULE}.get_settings")
+    def test_primary_falls_back_to_auth_token(self, mock_settings):
+        mock_settings.return_value = _mock_settings(
+            auth_token="auth_token_val", api_key_sid="", api_key_secret=""
+        )
+        assert get_twilio_basic_auth_for_inbox(_primary_inbox()) == (
+            "ACtest123",
+            "auth_token_val",
+        )
+
+    @patch(f"{_MODULE}.get_settings")
+    def test_primary_returns_none_when_no_usable_creds(self, mock_settings):
+        mock_settings.return_value = _mock_settings(
+            auth_token="", api_key_sid="", api_key_secret=""
+        )
+        assert get_twilio_basic_auth_for_inbox(_primary_inbox()) is None
+
+    @patch(f"{_MODULE}.get_settings")
+    def test_primary_api_key_sid_without_secret_uses_auth_token(self, mock_settings):
+        # A dangling API Key SID without its secret must not be returned.
+        mock_settings.return_value = _mock_settings(
+            auth_token="auth_token_val", api_key_sid="SKkey", api_key_secret=""
+        )
+        assert get_twilio_basic_auth_for_inbox(_primary_inbox()) == (
+            "ACtest123",
+            "auth_token_val",
+        )
+
+    def test_custom_inbox_uses_stored_api_key(self):
+        creds = {
+            "twilio_account_sid": "ACcustom",
+            "twilio_auth_token": "",
+            "twilio_api_key_sid": "SKcustom",
+            "twilio_api_key_secret": "customsecret",
+        }
+        with patch(_CREDS_PATCH, return_value=creds):
+            assert get_twilio_basic_auth_for_inbox(_custom_inbox()) == (
+                "SKcustom",
+                "customsecret",
+            )
+
+    def test_custom_inbox_falls_back_to_auth_token(self):
+        creds = {
+            "twilio_account_sid": "ACcustom",
+            "twilio_auth_token": "customtoken",
+            "twilio_api_key_sid": "",
+            "twilio_api_key_secret": "",
+        }
+        with patch(_CREDS_PATCH, return_value=creds):
+            assert get_twilio_basic_auth_for_inbox(_custom_inbox()) == (
+                "ACcustom",
+                "customtoken",
+            )

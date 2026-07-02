@@ -25,6 +25,13 @@ _HTTPX_PATCH = f"{_MODULE}.httpx.AsyncClient"
 _AGENTMAIL_PATCH = (
     "src.services.unifiedchat_service.providers.get_agentmail_email_service"
 )
+_S3_PATCH = "fleetmule_core.integrations.s3.s3_service.get_s3_service"
+
+
+def _mock_s3(download_return: bytes | None = b"s3-bytes") -> MagicMock:
+    s3 = MagicMock()
+    s3.download_object = AsyncMock(return_value=download_return)
+    return s3
 
 
 # ---------------------------------------------------------------------------
@@ -923,3 +930,91 @@ class TestProxyEmailAttachment:
 
         assert resp.status_code == 200
         assert resp.headers["content-type"] == "application/octet-stream"
+
+
+# ===========================================================================
+# TestProxySmsAttachment
+# ===========================================================================
+
+
+class TestProxySmsAttachment:
+    def _sms_message(self) -> MagicMock:
+        # carrier_id=None so the super_admin auth path applies deterministically.
+        msg = _make_uc_message(
+            {
+                "attachments": [
+                    {
+                        "attachment_id": "sms-att-1",
+                        "s3_key": "clients/platform/unifiedchat/inbox/1/"
+                        "received/sms-att-1/mms_0.jpg",
+                        "content_type": "image/jpeg",
+                        "filename": "mms_0.jpg",
+                    }
+                ]
+            }
+        )
+        msg.carrier_id = None
+        return msg
+
+    def test_returns_401_when_not_authenticated(self):
+        db = _mock_db_no_message()
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with _auth_raises_401():
+            resp = client.get("/attachments/sms/sms-att-1")
+
+        assert resp.status_code == 401
+
+    def test_returns_404_when_no_message_contains_attachment_id(self):
+        db = _mock_db_no_message()
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with _auth_ok():
+            resp = client.get("/attachments/sms/missing")
+
+        assert resp.status_code == 404
+
+    def test_returns_404_when_attachment_has_no_s3_key(self):
+        msg = _make_uc_message({"attachments": [{"attachment_id": "sms-att-2"}]})
+        msg.carrier_id = None
+        db = _mock_db_with_message(msg)
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with _auth_ok():
+            resp = client.get("/attachments/sms/sms-att-2")
+
+        assert resp.status_code == 404
+
+    def test_serves_stored_object_from_s3(self):
+        db = _mock_db_with_message(self._sms_message())
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            _auth_ok(),
+            patch(_S3_PATCH, return_value=_mock_s3(b"jpeg-bytes")),
+        ):
+            resp = client.get("/attachments/sms/sms-att-1")
+
+        assert resp.status_code == 200
+        assert resp.content == b"jpeg-bytes"
+        assert resp.headers["content-type"] == "image/jpeg"
+        assert resp.headers["content-disposition"].startswith("inline")
+        assert "mms_0.jpg" in resp.headers["content-disposition"]
+        assert "max-age=86400" in resp.headers["cache-control"]
+
+    def test_returns_502_when_s3_download_fails(self):
+        db = _mock_db_with_message(self._sms_message())
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            _auth_ok(),
+            patch(_S3_PATCH, return_value=_mock_s3(None)),
+        ):
+            resp = client.get("/attachments/sms/sms-att-1")
+
+        assert resp.status_code == 502
