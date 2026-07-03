@@ -77,6 +77,8 @@ def test_settings():
     # UnifiedChat routes 404 via require_unifiedchat_enabled when this is off.
     # Local .env sets it, but CI runs without a .env, so force-enable here.
     os.environ["APP_UNIFIEDCHAT_ENABLED"] = "true"
+    # Same story for the self-service password-reset flow.
+    os.environ["APP_PASSWORD_RESET_ENABLED"] = "true"
     # Use a proper 32-byte test secret key to avoid JWT warnings
     os.environ["APP_SECRET_KEY"] = (
         "test-secret-key-32-bytes-minimum-length-1234567890abcdef"
