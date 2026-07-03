@@ -4,18 +4,22 @@ Integration tests for Notification endpoints.
 Covers:
   GET  /api/v1/notifications/
   GET  /api/v1/notifications/unread-count
+  GET  /api/v1/notifications/calendar
+  GET  /api/v1/notifications/category-counts
   POST /api/v1/notifications/{notification_id}/read
   POST /api/v1/notifications/read-all
   DELETE /api/v1/notifications/{notification_id}
 """
 
 import pytest
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.notification import (
     NotificationPriority,
     NotificationType,
     UserNotification,
 )
 from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -45,6 +49,20 @@ async def _create_notification(
     )
     await n.save(db)
     return n
+
+
+async def _give_carrier_access(db: AsyncSession, user: User, carrier: Client) -> None:
+    """Assign carrier_owner role to *user* on *carrier* (canonical membership row)."""
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+
+
+async def _make_carrier(
+    db: AsyncSession, *, usdot: str, name: str = "Test Co"
+) -> Client:
+    """Create and persist a minimal carrier for a single test."""
+    carrier = Client(name=name, usdot_number=usdot, driver_count=0, vehicle_count=0)
+    await carrier.save(db)
+    return carrier
 
 
 # ---------------------------------------------------------------------------
@@ -532,3 +550,238 @@ class TestDeleteNotificationEndpoint:
         notification = await _create_notification(db, test_user.id)
         response = await client.delete(f"/api/v1/notifications/{notification.id}")
         assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestNotificationsCarrierScoping (ENG-314)
+#
+# A UserNotification is visible only when client_id IS NULL (global) or
+# client_id is in the caller's CURRENT user_carrier_roles membership set.
+# There is no admin bypass: membership is required for every carrier-scoped
+# notification, regardless of system role. The same predicate must be applied
+# consistently to list, unread-count, calendar and category-counts so the
+# unread badge never counts notifications the list endpoint hides.
+# ---------------------------------------------------------------------------
+
+
+class TestNotificationsCarrierScoping:
+    """Carrier-access scoping for list / unread-count / calendar / category-counts."""
+
+    @pytest.mark.asyncio
+    async def test_list_excludes_notification_for_non_member_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """User is a member of carrier A but not carrier B: B's notification is
+        excluded from the list; A's and the global (client_id=None) one are kept.
+        """
+        carrier_a = await _make_carrier(db, usdot="1000001", name="Carrier A")
+        carrier_b = await _make_carrier(db, usdot="1000002", name="Carrier B")
+        await _give_carrier_access(db, test_user, carrier_a)
+
+        await _create_notification(
+            db, test_user.id, title="Carrier A notif", client_id=carrier_a.id
+        )
+        await _create_notification(
+            db, test_user.id, title="Carrier B notif", client_id=carrier_b.id
+        )
+        await _create_notification(
+            db, test_user.id, title="Global notif", client_id=None
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        titles = {item["title"] for item in data["items"]}
+        assert titles == {"Carrier A notif", "Global notif"}
+        assert data["total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_list_excludes_notification_for_unassigned_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """A notification for a carrier the user was later unassigned from is hidden."""
+        from fleetmule_core.models.user_carrier_role import UserCarrierRole
+        from sqlmodel import select as sm_select
+
+        carrier = await _make_carrier(db, usdot="1000003", name="Removed Carrier")
+        await _give_carrier_access(db, test_user, carrier)
+
+        await _create_notification(
+            db, test_user.id, title="Soon to be hidden", client_id=carrier.id
+        )
+
+        # Revoke membership — simulate the user being removed from the carrier.
+        result = await db.execute(
+            sm_select(UserCarrierRole).where(
+                UserCarrierRole.user_id == test_user.id,
+                UserCarrierRole.carrier_id == carrier.id,
+            )
+        )
+        for role_row in result.scalars().all():
+            await role_row.delete(db)
+
+        response = await client.get(
+            "/api/v1/notifications/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_unread_count_excludes_non_member_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Unread badge count matches the visible-list scoping."""
+        carrier_a = await _make_carrier(db, usdot="1000004", name="Carrier A")
+        carrier_b = await _make_carrier(db, usdot="1000005", name="Carrier B")
+        await _give_carrier_access(db, test_user, carrier_a)
+
+        await _create_notification(
+            db, test_user.id, is_read=False, title="A unread", client_id=carrier_a.id
+        )
+        await _create_notification(
+            db, test_user.id, is_read=False, title="B unread", client_id=carrier_b.id
+        )
+        await _create_notification(
+            db, test_user.id, is_read=False, title="Global unread", client_id=None
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_calendar_excludes_non_member_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """The calendar aggregate only counts notifications from accessible carriers."""
+        from datetime import UTC, datetime
+
+        carrier_a = await _make_carrier(db, usdot="1000006", name="Carrier A")
+        carrier_b = await _make_carrier(db, usdot="1000007", name="Carrier B")
+        await _give_carrier_access(db, test_user, carrier_a)
+
+        today = datetime.now(UTC)
+        month_str = today.strftime("%Y-%m")
+
+        await _create_notification(
+            db, test_user.id, title="A notif", client_id=carrier_a.id
+        )
+        await _create_notification(
+            db, test_user.id, title="B notif", client_id=carrier_b.id
+        )
+        await _create_notification(
+            db, test_user.id, title="Global notif", client_id=None
+        )
+
+        response = await client.get(
+            f"/api/v1/notifications/calendar?month={month_str}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["count"] == 2  # Carrier A + global, not Carrier B
+
+    @pytest.mark.asyncio
+    async def test_category_counts_excludes_non_member_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Category totals only reflect notifications from accessible carriers."""
+        carrier_a = await _make_carrier(db, usdot="1000008", name="Carrier A")
+        carrier_b = await _make_carrier(db, usdot="1000009", name="Carrier B")
+        await _give_carrier_access(db, test_user, carrier_a)
+
+        await _create_notification(
+            db,
+            test_user.id,
+            is_read=False,
+            title="A notif",
+            client_id=carrier_a.id,
+        )
+        await _create_notification(
+            db,
+            test_user.id,
+            is_read=False,
+            title="B notif",
+            client_id=carrier_b.id,
+        )
+        await _create_notification(
+            db,
+            test_user.id,
+            is_read=False,
+            title="Global notif",
+            client_id=None,
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/category-counts",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        system_category = next(item for item in data if item["category"] == "system")
+        # Default NotificationType.system → "system" category.
+        # Only Carrier A + global count; Carrier B is excluded.
+        assert system_category["total"] == 2
+        assert system_category["unread"] == 2
+
+    @pytest.mark.asyncio
+    async def test_admin_without_membership_does_not_see_carrier_notification(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """No admin bypass: an admin lacking explicit carrier membership does
+        not see that carrier's notification, even though it targets them.
+        """
+        carrier = await _make_carrier(db, usdot="1000010", name="No Access Carrier")
+        await _create_notification(
+            db, admin_user.id, title="Carrier notif", client_id=carrier.id
+        )
+        await _create_notification(
+            db, admin_user.id, title="Global notif", client_id=None
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+        assert data["items"][0]["title"] == "Global notif"

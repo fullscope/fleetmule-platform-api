@@ -420,7 +420,8 @@ async def terminate_driver(
     terminate_in: DriverTerminateRequest,
 ) -> Any:
     """Terminate a driver: update status/lifecycle, end active vehicle assignments,
-    optionally send insurance emails, and log activity."""
+    optionally send insurance emails and/or a driver-facing termination email, and
+    log activity."""
     try:
         return await driver_service.terminate_driver(
             db,
@@ -430,6 +431,7 @@ async def terminate_driver(
             termination_date=terminate_in.termination_date,
             reason=terminate_in.reason,
             send_insurance_email=terminate_in.send_insurance_email,
+            send_driver_email=terminate_in.send_driver_email,
         )
     except DomainValidationError as exc:
         raise HTTPException(

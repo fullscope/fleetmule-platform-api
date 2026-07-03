@@ -44,6 +44,7 @@ from src.api.v1.endpoints import (
     scheduled_tasks,
     search,
     tasks,
+    telegram,
     telegram_auth,
     uc_attachments,
     uc_contacts,
@@ -308,6 +309,11 @@ api_router.include_router(
     bot_dms.router,
     prefix="/carriers/{client_id}/bot-dms",
     tags=["bot-dms", "agent:settings"],
+)
+api_router.include_router(
+    telegram.router,
+    prefix="/carriers/{client_id}/telegram",
+    tags=["telegram", "agent:settings"],
 )
 # scheduled_tasks: self-evident
 api_router.include_router(
