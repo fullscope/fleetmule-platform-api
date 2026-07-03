@@ -3,6 +3,7 @@ Integration tests for the POST /{driver_id}/terminate endpoint.
 """
 
 from datetime import date
+from unittest.mock import Mock
 
 import pytest
 from fleetmule_core.models.carrier import (
@@ -858,3 +859,135 @@ class TestDriverTerminateInsuranceNotification:
         result = await db.exec(stmt)
         tasks = result.all()
         assert len(tasks) == 2
+
+
+# ===========================================================================
+# TestDriverTerminateDriverEmail
+# ===========================================================================
+
+
+class TestDriverTerminateDriverEmail:
+    """POST /terminate accepts send_driver_email and threads it to the service.
+
+    The email service is mocked (APP_DEBUG_MOCK_EMAIL_SERVICE=true in tests),
+    so these assertions focus on the request being accepted and the driver
+    email service method being invoked (or not), rather than actual delivery.
+    """
+
+    @pytest.mark.asyncio
+    async def test_terminate_with_send_driver_email_true_and_email_present_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """send_driver_email=True with driver.email set reaches the email service."""
+        from fleetmule_core.integrations.email import base as email_base
+
+        mock_send = Mock()
+        monkeypatch.setattr(
+            email_base.BaseEmailService,
+            "send_driver_termination_email",
+            mock_send,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900060")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Nina", last_name="Reyes"
+        )
+        driver.email = "nina.reyes@example.com"
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "termination_date": "2026-03-01",
+                "send_driver_email": True,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "terminated"
+        mock_send.assert_called_once()
+        call_kwargs = mock_send.call_args.kwargs
+        assert call_kwargs["to_email"] == "nina.reyes@example.com"
+        assert call_kwargs["driver_first_name"] == "Nina"
+        assert "reason" not in call_kwargs
+
+    @pytest.mark.asyncio
+    async def test_terminate_with_send_driver_email_true_and_no_email_skips(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """send_driver_email=True but driver has no email: request still succeeds
+        and the driver email service method is not called."""
+        from fleetmule_core.integrations.email import base as email_base
+
+        mock_send = Mock()
+        monkeypatch.setattr(
+            email_base.BaseEmailService,
+            "send_driver_termination_email",
+            mock_send,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900061")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Omar", last_name="Diallo"
+        )
+        assert driver.email is None
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "termination_date": "2026-03-01",
+                "send_driver_email": True,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "terminated"
+        mock_send.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_terminate_without_send_driver_email_flag_does_not_send(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Default (send_driver_email omitted / False) never sends the driver email,
+        even when the driver has an email on file — confirming opt-in default."""
+        from fleetmule_core.integrations.email import base as email_base
+
+        mock_send = Mock()
+        monkeypatch.setattr(
+            email_base.BaseEmailService,
+            "send_driver_termination_email",
+            mock_send,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900062")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Priya", last_name="Nair"
+        )
+        driver.email = "priya.nair@example.com"
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+        mock_send.assert_not_called()
