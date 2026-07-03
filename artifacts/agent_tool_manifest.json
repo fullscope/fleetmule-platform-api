@@ -1,5 +1,5 @@
 {
-  "entry_count": 375,
+  "entry_count": 374,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -22107,51 +22107,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/{subtask_id}/toggle",
       "summary": "Toggle Subtask"
-    },
-    {
-      "agent_domains": [
-        "settings"
-      ],
-      "method": "POST",
-      "operation_id": "transfer_carrier_ownership",
-      "parameters_json_schema": {
-        "properties": {
-          "carrier_id": {
-            "title": "Carrier Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "new_owner_user_id": {
-            "title": "New Owner User Id",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "carrier_id",
-          "new_owner_user_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{carrier_id}/transfer-ownership",
-      "summary": "Transfer Carrier Ownership"
     },
     {
       "agent_domains": [
