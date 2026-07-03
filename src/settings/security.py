@@ -61,6 +61,18 @@ class SecuritySettings(BaseSettings):
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
 
+    # ── Password reset (self-service "Forgot password" flow) ─────────────────
+    # Gates POST /auth/forgot-password and POST /auth/reset-password.  When
+    # False both endpoints return 404 so the feature appears absent, mirroring
+    # ``require_unifiedchat_enabled`` / ``require_chat_enabled``.
+    #
+    # TODO: flip to True later on.
+    PASSWORD_RESET_ENABLED: bool = False
+
+    # Lifetime of the signed reset token emailed to the user.  Kept short to
+    # limit exposure if the reset email is intercepted.
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 30
+
     # ── Webhook endpoint rate limits ─────────────────────────────────────────
     # Per-IP limits for unauthenticated public webhook endpoints.  These
     # endpoints are called by external services (Checkr, TazWorks, Resend,

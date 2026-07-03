@@ -3214,6 +3214,7 @@
             "x-param-in": "path"
           },
           "document_type": {
+            "maxLength": 50,
             "title": "Document Type",
             "type": "string"
           },
@@ -10043,6 +10044,7 @@
             "type": "string"
           },
           "document_type": {
+            "maxLength": 50,
             "title": "Document Type",
             "type": "string"
           },
@@ -26212,6 +26214,7 @@
           "document_type": {
             "anyOf": [
               {
+                "maxLength": 50,
                 "type": "string"
               },
               {
@@ -30776,6 +30779,7 @@
           },
           "document_type": {
             "default": "Other",
+            "maxLength": 50,
             "title": "Document Type",
             "type": "string"
           },
