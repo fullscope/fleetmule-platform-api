@@ -24,3 +24,16 @@ def require_unifiedchat_enabled() -> None:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="UnifiedChat feature is not enabled",
         )
+
+
+def require_password_reset_enabled() -> None:
+    """Raise 404 when APP_PASSWORD_RESET_ENABLED=False.
+
+    Gates the self-service forgot-password flow (POST /auth/forgot-password
+    and POST /auth/reset-password) so the feature can be dark-launched.
+    """
+    if not _settings_module.get_settings().PASSWORD_RESET_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Password reset is not enabled",
+        )
