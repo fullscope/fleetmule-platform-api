@@ -2,11 +2,12 @@ import calendar
 from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.notification import NotificationType, UserNotification
 from sqlmodel import func, select
 
-from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.deps import AsyncSessionDep, CarrierScope, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.notification import (
     BulkReadResponse,
@@ -69,12 +70,35 @@ NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
 _VALID_CATEGORIES = set(NOTIFICATION_CATEGORY_MAP.keys())
 
 
+def _visible_notifications_filter(carrier_ids: list[int]) -> "sa.ColumnElement[bool]":
+    """Build the carrier-access predicate shared by all notification endpoints.
+
+    A ``UserNotification`` row is visible only when either:
+      - ``client_id IS NULL`` (platform/global notifications), or
+      - ``client_id`` is in the caller's current accessible carrier-id set,
+        resolved from explicit ``user_carrier_roles`` membership
+        (``get_carrier_ids`` / ``CarrierScope`` — the same canonical
+        membership query used by every other carrier-scoped dependency).
+
+    There is no admin bypass here: a notification for a carrier the caller
+    no longer belongs to must never be returned, since its ``action_url``
+    would route to a carrier page the caller cannot open.
+    """
+    if carrier_ids:
+        return sa.or_(
+            UserNotification.client_id.is_(None),
+            UserNotification.client_id.in_(carrier_ids),
+        )
+    return UserNotification.client_id.is_(None)
+
+
 @router.get(
     "/", response_model=FleetPage[NotificationRead], operation_id="list_notifications"
 )
 async def list_notifications(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_ids: CarrierScope,
     sort: SortParams = Depends(),
     is_read: bool | None = Query(default=None),
     category: str | None = Query(default=None, description="Filter by category"),
@@ -91,8 +115,16 @@ async def list_notifications(
     - ``is_read``: filter by read/unread status
     - ``category``: one of compliance, monitoring, system, hiring, documents, tasks, safety
     - ``date_from`` / ``date_to``: ISO 8601 datetime range
+
+    Only notifications the caller can currently access are returned: global
+    (``client_id IS NULL``) notifications plus notifications scoped to a
+    carrier the caller currently holds ``user_carrier_roles`` membership in.
     """
-    stmt = select(UserNotification).where(UserNotification.user_id == current_user.id)
+    stmt = (
+        select(UserNotification)
+        .where(UserNotification.user_id == current_user.id)
+        .where(_visible_notifications_filter(carrier_ids))
+    )
 
     if is_read is not None:
         stmt = stmt.where(UserNotification.is_read == is_read)
@@ -128,12 +160,18 @@ async def list_notifications(
 async def get_unread_count(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_ids: CarrierScope,
 ) -> Any:
-    """Get unread notification count for the current user."""
+    """Get unread notification count for the current user.
+
+    Scoped to accessible notifications only (see ``_visible_notifications_filter``)
+    so the badge count matches the list the user can actually see.
+    """
     result = await db.execute(
         select(func.count(UserNotification.id)).where(
             UserNotification.user_id == current_user.id,
             UserNotification.is_read == False,  # noqa: E712
+            _visible_notifications_filter(carrier_ids),
         )
     )
     count = result.scalar_one()
@@ -148,6 +186,7 @@ async def get_unread_count(
 async def get_notification_calendar(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_ids: CarrierScope,
     month: str = Query(
         ...,
         description="Month to aggregate in YYYY-MM format, e.g. 2026-06",
@@ -157,7 +196,8 @@ async def get_notification_calendar(
     """Aggregate notifications by day for a given month.
 
     Returns one entry per day that has at least one notification, with a count
-    and whether any are unread.
+    and whether any are unread. Scoped to accessible notifications only (see
+    ``_visible_notifications_filter``).
     """
     try:
         year, month_num = int(month[:4]), int(month[5:7])
@@ -181,6 +221,7 @@ async def get_notification_calendar(
             UserNotification.user_id == current_user.id,
             UserNotification.created_at >= range_start,
             UserNotification.created_at <= range_end,
+            _visible_notifications_filter(carrier_ids),
         )
     )
     rows = result.all()
@@ -231,11 +272,13 @@ async def get_notification_calendar(
 async def get_category_counts(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_ids: CarrierScope,
 ) -> Any:
     """Return total and unread notification counts per category.
 
     Uses a SQL GROUP BY aggregate over (type, is_read) to avoid loading all
-    notification rows into Python memory.
+    notification rows into Python memory. Scoped to accessible notifications
+    only (see ``_visible_notifications_filter``).
     """
     # Build a reverse map: NotificationType → category name
     type_to_category: dict[NotificationType, str] = {
@@ -249,7 +292,10 @@ async def get_category_counts(
             UserNotification.is_read,
             func.count(UserNotification.id),
         )
-        .where(UserNotification.user_id == current_user.id)
+        .where(
+            UserNotification.user_id == current_user.id,
+            _visible_notifications_filter(carrier_ids),
+        )
         .group_by(UserNotification.type, UserNotification.is_read)
     )
     agg_rows = agg_result.all()
