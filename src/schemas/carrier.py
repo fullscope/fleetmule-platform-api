@@ -32,6 +32,7 @@ class CarrierCreate(SQLModel):
     city: str | None = None
     state: str | None = None
     zip_code: str | None = None
+    phone: str | None = Field(default=None, max_length=32)
     authority_status: AuthorityStatus = AuthorityStatus.active
 
 
@@ -59,6 +60,7 @@ class CarrierRead(SQLModel):
     city: str | None = None
     state: str | None = None
     zip_code: str | None = None
+    phone: str | None = Field(default=None, max_length=32)
     authority_status: AuthorityStatus
     active_driver_count: int = 0
     active_vehicle_count: int = 0
