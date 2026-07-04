@@ -19,6 +19,7 @@ class ClientCreate(SQLModel):
     city: str | None = None
     state: str | None = None
     zip_code: str | None = None
+    phone: str | None = Field(default=None, max_length=32)
     authority_status: AuthorityStatus = AuthorityStatus.active
 
 
@@ -32,6 +33,7 @@ class ClientUpdate(SQLModel):
     city: str | None = None
     state: str | None = None
     zip_code: str | None = None
+    phone: str | None = Field(default=None, max_length=32)
     authority_status: AuthorityStatus | None = None
     driver_count: int | None = None
     vehicle_count: int | None = None
@@ -46,6 +48,7 @@ class ClientRead(SQLModel):
     city: str | None = None
     state: str | None = None
     zip_code: str | None = None
+    phone: str | None = None
     authority_status: AuthorityStatus
     driver_count: int
     vehicle_count: int

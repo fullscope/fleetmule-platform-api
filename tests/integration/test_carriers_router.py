@@ -845,3 +845,112 @@ class TestUpdateCarrierPermission:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Class: carrier `phone` field (ENG-345)
+# ---------------------------------------------------------------------------
+
+
+class TestCarrierPhoneField:
+    """ENG-345: carrier `phone` is settable on create/update and round-trips
+    on read schemas (CarrierRead / ClientRead)."""
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_with_phone_returns_phone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """POST /carriers with a phone persists and returns it."""
+        user = await _make_user(db, email="phone_creator@example.com")
+        await db.commit()
+        token = _token_for(user)
+
+        import uuid
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={
+                "name": "Phone Carrier",
+                "usdot_number": uuid.uuid4().hex[:7],
+                "phone": "+15551234567",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        assert response.json()["phone"] == "+15551234567"
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_without_phone_returns_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """phone is optional; omitting it returns null (no DB constraint)."""
+        user = await _make_user(db, email="phone_creator_none@example.com")
+        await db.commit()
+        token = _token_for(user)
+
+        import uuid
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={"name": "No Phone Carrier", "usdot_number": uuid.uuid4().hex[:7]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        assert response.json()["phone"] is None
+
+    @pytest.mark.asyncio
+    async def test_patch_carrier_phone_persists_and_reads_back(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """PATCH /carriers/{id} with phone persists; GET reflects the new value."""
+        owner = await _make_user(db, email="phone_patch_owner@example.com")
+        carrier = await _make_carrier(db, name="Phone Patch Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+
+        token = _token_for(owner)
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"phone": "+15559876543"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["phone"] == "+15559876543"
+
+        get_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert get_resp.status_code == 200
+        assert get_resp.json()["phone"] == "+15559876543"
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_with_overlong_phone_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """phone longer than 32 chars is rejected with a schema-level 422."""
+        user = await _make_user(db, email="phone_creator_overlong@example.com")
+        await db.commit()
+        token = _token_for(user)
+
+        import uuid
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={
+                "name": "Overlong Phone Carrier",
+                "usdot_number": uuid.uuid4().hex[:7],
+                "phone": "1" * 33,
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 422
