@@ -1346,7 +1346,7 @@ async def export_candidate_application_pdf(
     res["client_name"] = app.driver.client.name
     if app.driver.client:
         res["client_address"] = build_client_full_address(app.driver.client)
-        res["client_phone"] = None
+        res["client_phone"] = app.driver.client.phone
         res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]

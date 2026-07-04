@@ -1787,7 +1787,7 @@ async def sign_application(
             res["client_name"] = client_name
             if driver.client:
                 res["client_address"] = build_client_full_address(driver.client)
-                res["client_phone"] = None
+                res["client_phone"] = driver.client.phone
                 res["client_email"] = None
             if app_obj.ssn_decrypted:
                 res["ssn"] = app_obj.ssn_decrypted
@@ -1853,7 +1853,7 @@ async def sign_application(
             res["client_name"] = client_name
             if driver.client:
                 res["client_address"] = build_client_full_address(driver.client)
-                res["client_phone"] = None
+                res["client_phone"] = driver.client.phone
                 res["client_email"] = None
             if app_obj.ssn_decrypted:
                 res["ssn"] = app_obj.ssn_decrypted
@@ -4119,7 +4119,7 @@ async def export_public_application_pdf(
     res["client_name"] = driver.client.name if driver.client else ""
     if driver.client:
         res["client_address"] = build_client_full_address(driver.client)
-        res["client_phone"] = None
+        res["client_phone"] = driver.client.phone
         res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
