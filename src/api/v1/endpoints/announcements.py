@@ -306,18 +306,15 @@ async def mark_as_viewed(
     current_user: CurrentUser,
     announcement_id: int,
 ) -> None:
-    """Mark a single announcement as viewed by the current user (idempotent)."""
-    announcement = await _get_announcement_or_404(db, announcement_id)
+    """Mark a single announcement as viewed by the current user (idempotent).
 
-    # Non-admins can only view published announcements
-    if not announcement.is_published and current_user.role not in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Announcement not found",
-        )
+    Tolerant of publish state: recording a view is harmless and never exposes
+    content, so we accept it even if the announcement was just unpublished
+    (e.g. an admin retracts it while a user still has the popup open and then
+    dismisses it). We only 404 when the announcement does not exist at all.
+    Draft *content* remains protected by the get/list endpoints.
+    """
+    await _get_announcement_or_404(db, announcement_id)
 
     # Check-then-insert to handle the unique constraint idempotently.
     # The try/except on IntegrityError guards against a TOCTOU race where two
