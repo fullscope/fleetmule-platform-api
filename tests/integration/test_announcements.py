@@ -10,7 +10,12 @@ Covers:
   DELETE /api/v1/announcements/{announcement_id}
   POST /api/v1/announcements/{announcement_id}/view
   POST /api/v1/announcements/view-all
+  POST /api/v1/announcements/image
+  GET  /api/v1/announcements/image/{filename}
 """
+
+import re
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fleetmule_core.models.announcement import Announcement
@@ -948,3 +953,304 @@ class TestAnnouncementsValidationErrors:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementImageUploadEndpoint
+# ---------------------------------------------------------------------------
+
+_UUID_IMAGE_FILENAME_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"\.(png|jpg|jpeg|gif|webp)$"
+)
+
+
+class TestAnnouncementImageUploadEndpoint:
+    """Tests for POST /api/v1/announcements/image"""
+
+    @pytest.mark.asyncio
+    async def test_upload_forbidden_for_regular_user(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """Regular user gets 403 — requires system.announcements.create."""
+        response = await client.post(
+            "/api/v1/announcements/image",
+            headers={"Authorization": f"Bearer {test_token}"},
+            files={"file": ("pic.png", b"fake-png-bytes", "image/png")},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_upload_requires_auth(self, client: AsyncClient):
+        """No token → 401."""
+        response = await client.post(
+            "/api/v1/announcements/image",
+            files={"file": ("pic.png", b"fake-png-bytes", "image/png")},
+        )
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_upload_succeeds_for_admin(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """Admin can upload — 201, mocked S3, url points at serve endpoint."""
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.post(
+                "/api/v1/announcements/image",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("pic.png", b"fake-png-bytes", "image/png")},
+            )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert _UUID_IMAGE_FILENAME_RE.match(data["filename"])
+        assert data["url"].endswith(f"/api/v1/announcements/image/{data['filename']}")
+
+        # Verify the S3 key used matches announcements/images/<uuid>.<ext>
+        upload_kwargs = mock_s3.upload_file.call_args.kwargs
+        s3_key_used = upload_kwargs["object_name"]
+        assert s3_key_used == f"announcements/images/{data['filename']}"
+        assert re.match(
+            r"^announcements/images/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+            r"[0-9a-f]{4}-[0-9a-f]{12}\.png$",
+            s3_key_used,
+        )
+
+    @pytest.mark.asyncio
+    async def test_upload_succeeds_for_super_admin(
+        self,
+        client: AsyncClient,
+        super_admin_token: str,
+    ):
+        """Super admin can also upload."""
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.post(
+                "/api/v1/announcements/image",
+                headers={"Authorization": f"Bearer {super_admin_token}"},
+                files={"file": ("pic.webp", b"fake-webp-bytes", "image/webp")},
+            )
+        assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_upload_rejects_non_image_content_type(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """Non-image content type → 400, and S3 is never called."""
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.post(
+                "/api/v1/announcements/image",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("evil.pdf", b"%PDF-fake", "application/pdf")},
+            )
+
+        assert response.status_code == 400
+        mock_s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_rejects_oversized_file(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """File larger than 10MB → 400, and S3 is never called."""
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        oversized_content = b"x" * (10 * 1024 * 1024 + 1)
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.post(
+                "/api/v1/announcements/image",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("big.png", oversized_content, "image/png")},
+            )
+
+        assert response.status_code == 400
+        mock_s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_returns_500_when_s3_upload_fails(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """S3 upload_file failure surfaces as 500, not a silent success."""
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = False
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.post(
+                "/api/v1/announcements/image",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("pic.gif", b"fake-gif-bytes", "image/gif")},
+            )
+
+        assert response.status_code == 500
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementImageServeEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementImageServeEndpoint:
+    """Tests for GET /api/v1/announcements/image/{filename}"""
+
+    @pytest.mark.asyncio
+    async def test_serve_valid_filename_redirects_with_cache_control(
+        self,
+        client: AsyncClient,
+    ):
+        """A valid UUID-shaped filename → 302 redirect to a presigned URL,
+        with Cache-Control set, and NO auth required."""
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://bucket.s3.amazonaws.com/announcements/images/"
+            "11111111-2222-3333-4444-555555555555.png?X-Amz-Signature=abc"
+        )
+
+        filename = "11111111-2222-3333-4444-555555555555.png"
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.get(
+                f"/api/v1/announcements/image/{filename}",
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 302
+        assert "Location" in response.headers
+        assert (
+            response.headers["Location"]
+            == mock_s3.get_presigned_download_url.return_value
+        )
+        assert response.headers["Cache-Control"] == "public, max-age=300"
+
+        mock_s3.object_exists.assert_called_once_with(
+            f"announcements/images/{filename}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_serve_does_not_require_auth(self, client: AsyncClient):
+        """Calling without an Authorization header must not be 401 — the
+        route has no CurrentUser dependency (invalid filename → 404, not
+        401, proving no auth dependency is enforced)."""
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://example.com/x.png"
+
+        filename = "11111111-2222-3333-4444-555555555555.png"
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.get(
+                f"/api/v1/announcements/image/{filename}",
+                follow_redirects=False,
+            )
+
+        assert response.status_code != 401
+        assert response.status_code == 302
+
+    @pytest.mark.asyncio
+    async def test_serve_invalid_filename_pattern_returns_404(
+        self, client: AsyncClient
+    ):
+        """A filename that doesn't match the UUID pattern → 404."""
+        response = await client.get(
+            "/api/v1/announcements/image/not-a-valid-uuid.png",
+            follow_redirects=False,
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_serve_path_traversal_attempt_returns_404(self, client: AsyncClient):
+        """A path-traversal-style filename never reaches S3 and 404s."""
+        response = await client.get(
+            "/api/v1/announcements/image/..%2F..%2Fetc%2Fpasswd",
+            follow_redirects=False,
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_serve_disallowed_extension_returns_404(self, client: AsyncClient):
+        """A UUID-shaped filename with an unsupported extension → 404."""
+        response = await client.get(
+            "/api/v1/announcements/image/11111111-2222-3333-4444-555555555555.exe",
+            follow_redirects=False,
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_serve_missing_s3_object_returns_404(self, client: AsyncClient):
+        """Valid filename shape but S3 object doesn't exist → 404."""
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = False
+
+        filename = "11111111-2222-3333-4444-555555555555.jpg"
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.get(
+                f"/api/v1/announcements/image/{filename}",
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 404
+        mock_s3.get_presigned_download_url.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_serve_presign_failure_returns_404(self, client: AsyncClient):
+        """Object exists but presign generation fails → 404, not 500."""
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = None
+
+        filename = "11111111-2222-3333-4444-555555555555.jpeg"
+
+        with patch(
+            "src.api.v1.endpoints.announcements.get_s3_service",
+            return_value=mock_s3,
+        ):
+            response = await client.get(
+                f"/api/v1/announcements/image/{filename}",
+                follow_redirects=False,
+            )
+
+        assert response.status_code == 404
