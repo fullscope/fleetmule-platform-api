@@ -4,11 +4,24 @@ Provides CRUD for platform announcements (admin-only for mutations) and
 per-user view-tracking so the frontend can display an unread badge.
 """
 
+import re
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi.responses import RedirectResponse
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.announcement import Announcement
 from fleetmule_core.models.announcement_view import AnnouncementView
 from fleetmule_core.models.user import SystemRoleEnum
@@ -22,14 +35,38 @@ from src.api.v1.pagination import FleetPage, paginate
 from src.deps.rbac import require_system_permission
 from src.schemas.announcement import (
     AnnouncementCreate,
+    AnnouncementImageUploadResponse,
     AnnouncementRead,
     AnnouncementUnreadCountResponse,
     AnnouncementUpdate,
 )
+from src.settings import get_settings
 
 log = structlog.get_logger()
 
 router = APIRouter()
+
+# ---------------------------------------------------------------------------
+# Announcement image upload/serve constants
+# ---------------------------------------------------------------------------
+
+# Content-Type → file extension. image/jpeg and image/jpg both map to "jpg"
+# for a single canonical extension in the generated S3 key/filename.
+_ANNOUNCEMENT_IMAGE_CONTENT_TYPES: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/gif": "gif",
+    "image/webp": "webp",
+}
+_MAX_ANNOUNCEMENT_IMAGE_SIZE = 10 * 1024 * 1024  # 10 MB
+_ANNOUNCEMENT_IMAGE_S3_PREFIX = "announcements/images"
+# Strict UUID4-shaped filename — prevents path traversal / access to
+# arbitrary S3 keys via the public serve endpoint below.
+_ANNOUNCEMENT_IMAGE_FILENAME_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"\.(png|jpg|jpeg|gif|webp)\Z"  # \Z (not $) — $ also matches before a trailing \n
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -298,6 +335,142 @@ async def delete_announcement(
         target_id=announcement_id,
         metadata={"title": title, "was_published": was_published},
     )
+
+
+@router.post(
+    "/image",
+    response_model=AnnouncementImageUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_system_permission("system.announcements.create"))],
+)
+async def upload_announcement_image(
+    request: Request,
+    current_user: CurrentUser,
+    file: UploadFile = File(...),
+) -> Any:
+    """Upload an image to embed in announcement markdown content.
+
+    Requires ``system.announcements.create``. The image is stored in the
+    private S3 bucket under ``announcements/images/{uuid}.{ext}``; the
+    ``url`` returned here does NOT point at S3 directly (the underlying
+    presigned GET URLs are short-lived) but at the stable, public ``GET
+    /api/v1/announcements/image/{filename}`` redirect endpoint below, which
+    regenerates a fresh presigned URL on every request. Embed the returned
+    ``url`` directly in announcement content — it will keep working
+    indefinitely.
+    """
+    content_type = (file.content_type or "").lower()
+    ext = _ANNOUNCEMENT_IMAGE_CONTENT_TYPES.get(content_type)
+    if ext is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Unsupported image type "
+                f"'{file.content_type}'. Allowed types: "
+                + ", ".join(sorted(set(_ANNOUNCEMENT_IMAGE_CONTENT_TYPES)))
+            ),
+        )
+
+    # Reject oversized uploads early via the declared Content-Length before
+    # reading the whole body into memory (defense-in-depth; the post-read
+    # check below remains authoritative).
+    declared_size = request.headers.get("content-length")
+    if declared_size and declared_size.isdigit():
+        if int(declared_size) > _MAX_ANNOUNCEMENT_IMAGE_SIZE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Image exceeds maximum allowed size of "
+                    f"{_MAX_ANNOUNCEMENT_IMAGE_SIZE // (1024 * 1024)}MB"
+                ),
+            )
+
+    file_content = await file.read()
+    if len(file_content) > _MAX_ANNOUNCEMENT_IMAGE_SIZE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Image exceeds maximum allowed size of "
+                f"{_MAX_ANNOUNCEMENT_IMAGE_SIZE // (1024 * 1024)}MB"
+            ),
+        )
+
+    filename = f"{uuid.uuid4()}.{ext}"
+    s3_key = f"{_ANNOUNCEMENT_IMAGE_S3_PREFIX}/{filename}"
+
+    s3_service = get_s3_service()
+    success = s3_service.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload image to storage",
+        )
+
+    # Prefer the configured public API base URL (used elsewhere for
+    # webhook registration) so the returned link is correct behind
+    # load balancers/tunnels even when Host-header forwarding is imperfect.
+    # Fall back to the request's own base_url — ProxyHeadersMiddleware is in
+    # the stack, so this reflects the public-facing scheme/host in
+    # production even though the app itself sits behind a proxy.
+    settings = get_settings()
+    public_base = (settings.API_BASE_URL or "").rstrip("/") or str(
+        request.base_url
+    ).rstrip("/")
+    url = f"{public_base}/api/v1/announcements/image/{filename}"
+
+    log.info(
+        "announcement_image_uploaded",
+        user_id=current_user.id,
+        s3_key=s3_key,
+    )
+
+    return {"url": url, "filename": filename}
+
+
+@router.get("/image/{filename}")
+async def serve_announcement_image(filename: str) -> RedirectResponse:
+    """Serve an announcement image by redirecting to a freshly-generated
+    presigned S3 URL.
+
+    NO AUTH by design: announcement images are non-sensitive platform-wide
+    content — announcements are shown to every authenticated user, and this
+    endpoint must be reachable from a plain ``<img src="...">`` tag, which
+    cannot attach an Authorization header. The bucket itself stays fully
+    private; only this server-side redirect ever mints a (short-lived)
+    presigned URL for a given key, and the ``filename`` is validated against
+    the UUID-based naming scheme from the upload endpoint above, so no
+    arbitrary S3 key can be requested through this route.
+    """
+    if not _ANNOUNCEMENT_IMAGE_FILENAME_RE.match(filename):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Image not found"
+        )
+
+    s3_key = f"{_ANNOUNCEMENT_IMAGE_S3_PREFIX}/{filename}"
+    s3_service = get_s3_service()
+
+    if not s3_service.object_exists(s3_key):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Image not found"
+        )
+
+    presigned_url = s3_service.get_presigned_download_url(
+        s3_key,
+        expiration=3600,
+        disposition="inline",
+    )
+    if not presigned_url:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Image not found"
+        )
+
+    response = RedirectResponse(url=presigned_url, status_code=status.HTTP_302_FOUND)
+    response.headers["Cache-Control"] = "public, max-age=300"
+    return response
 
 
 @router.post("/{announcement_id}/view", status_code=status.HTTP_204_NO_CONTENT)
