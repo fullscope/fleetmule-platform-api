@@ -31,3 +31,8 @@ class AnnouncementRead(SQLModel):
 
 class AnnouncementUnreadCountResponse(SQLModel):
     count: int
+
+
+class AnnouncementImageUploadResponse(SQLModel):
+    url: str
+    filename: str
