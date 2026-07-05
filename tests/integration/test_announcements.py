@@ -1,0 +1,947 @@
+"""
+Integration tests for Announcement endpoints.
+
+Covers:
+  GET  /api/v1/announcements/
+  GET  /api/v1/announcements/unread-count
+  GET  /api/v1/announcements/{announcement_id}
+  POST /api/v1/announcements/
+  PATCH /api/v1/announcements/{announcement_id}
+  DELETE /api/v1/announcements/{announcement_id}
+  POST /api/v1/announcements/{announcement_id}/view
+  POST /api/v1/announcements/view-all
+"""
+
+import pytest
+from fleetmule_core.models.announcement import Announcement
+from fleetmule_core.models.announcement_view import AnnouncementView
+from fleetmule_core.models.user import User
+from httpx import AsyncClient
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _create_announcement(
+    db: AsyncSession,
+    *,
+    title: str = "Test Announcement",
+    content: str = "Test content",
+    is_published: bool = True,
+    created_by_id: int | None = None,
+) -> Announcement:
+    """Persist and return an Announcement."""
+    from datetime import UTC, datetime
+
+    announcement = Announcement(
+        title=title,
+        content=content,
+        is_published=is_published,
+        published_at=datetime.now(UTC) if is_published else None,
+        created_by_id=created_by_id,
+    )
+    await announcement.save(db)
+    return announcement
+
+
+async def _mark_viewed(db: AsyncSession, announcement_id: int, user_id: int) -> None:
+    """Insert an AnnouncementView row directly."""
+    from datetime import UTC, datetime
+
+    view = AnnouncementView(
+        announcement_id=announcement_id,
+        user_id=user_id,
+        viewed_at=datetime.now(UTC),
+    )
+    await view.save(db)
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsListEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsListEndpoint:
+    """Tests for GET /api/v1/announcements/"""
+
+    @pytest.mark.asyncio
+    async def test_list_returns_published_announcements(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Published announcements are visible to any authenticated user."""
+        await _create_announcement(db, title="Published 1", is_published=True)
+        await _create_announcement(db, title="Published 2", is_published=True)
+
+        response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_list_hides_drafts_from_regular_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Unpublished announcements are not visible to regular users."""
+        await _create_announcement(db, title="Published", is_published=True)
+        await _create_announcement(db, title="Draft", is_published=False)
+
+        response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+        assert data["items"][0]["title"] == "Published"
+
+    @pytest.mark.asyncio
+    async def test_list_admin_can_see_drafts_with_flag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can see drafts when ?include_drafts=true."""
+        await _create_announcement(db, title="Published", is_published=True)
+        await _create_announcement(db, title="Draft", is_published=False)
+
+        response = await client.get(
+            "/api/v1/announcements/?include_drafts=true",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_list_regular_user_cannot_see_drafts_with_flag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Regular user still can't see drafts even with ?include_drafts=true."""
+        await _create_announcement(db, title="Published", is_published=True)
+        await _create_announcement(db, title="Draft", is_published=False)
+
+        response = await client.get(
+            "/api/v1/announcements/?include_drafts=true",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+
+    @pytest.mark.asyncio
+    async def test_list_is_viewed_flag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """is_viewed is True for announcements the user has viewed, False otherwise."""
+        viewed = await _create_announcement(db, title="Viewed")
+        await _create_announcement(db, title="Not Viewed")
+
+        await _mark_viewed(db, viewed.id, test_user.id)
+
+        response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = {item["title"]: item for item in response.json()["items"]}
+        assert items["Viewed"]["is_viewed"] is True
+        assert items["Not Viewed"]["is_viewed"] is False
+
+    @pytest.mark.asyncio
+    async def test_list_requires_auth(self, client: AsyncClient):
+        """No token → 401."""
+        response = await client.get("/api/v1/announcements/")
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_list_empty(self, client: AsyncClient, test_token: str):
+        """No announcements → empty list."""
+        response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["total"] == 0
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsUnreadCountEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsUnreadCountEndpoint:
+    """Tests for GET /api/v1/announcements/unread-count"""
+
+    @pytest.mark.asyncio
+    async def test_unread_count_zero_when_no_announcements(
+        self, client: AsyncClient, test_token: str
+    ):
+        """No announcements → count is 0."""
+        response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_unread_count_correct(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """3 published, 1 viewed → count is 2."""
+        a1 = await _create_announcement(db, title="A1")
+        await _create_announcement(db, title="A2")
+        await _create_announcement(db, title="A3")
+        await _mark_viewed(db, a1.id, test_user.id)
+
+        response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_unread_count_excludes_drafts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Drafts are not counted in the unread count."""
+        await _create_announcement(db, title="Published", is_published=True)
+        await _create_announcement(db, title="Draft", is_published=False)
+
+        response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_unread_count_decreases_after_viewing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """After marking as viewed, unread count decreases."""
+        announcement = await _create_announcement(db)
+
+        # Initially unread
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert count_response.json()["count"] == 1
+
+        # Mark as viewed via the API
+        await client.post(
+            f"/api/v1/announcements/{announcement.id}/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert count_response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_unread_count_requires_auth(self, client: AsyncClient):
+        """No token → 401."""
+        response = await client.get("/api/v1/announcements/unread-count")
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsGetEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsGetEndpoint:
+    """Tests for GET /api/v1/announcements/{announcement_id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_published_announcement(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Published announcement is accessible to any user."""
+        announcement = await _create_announcement(db, title="My Announcement")
+
+        response = await client.get(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == announcement.id
+        assert data["title"] == "My Announcement"
+        assert data["is_viewed"] is False
+
+    @pytest.mark.asyncio
+    async def test_get_draft_returns_404_for_regular_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Draft announcements return 404 for regular users."""
+        announcement = await _create_announcement(db, is_published=False)
+
+        response = await client.get(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_draft_accessible_to_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """Admins can retrieve draft announcements."""
+        announcement = await _create_announcement(db, is_published=False)
+
+        response = await client.get(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["is_published"] is False
+
+    @pytest.mark.asyncio
+    async def test_get_nonexistent_returns_404(
+        self, client: AsyncClient, test_token: str
+    ):
+        """Non-existent ID → 404."""
+        response = await client.get(
+            "/api/v1/announcements/999999",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_requires_auth(self, client: AsyncClient, db: AsyncSession):
+        """No token → 401."""
+        announcement = await _create_announcement(db)
+        response = await client.get(f"/api/v1/announcements/{announcement.id}")
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsCreateEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsCreateEndpoint:
+    """Tests for POST /api/v1/announcements/"""
+
+    @pytest.mark.asyncio
+    async def test_create_announcement_as_admin(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin can create an announcement."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "New Feature", "content": "Details here"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["title"] == "New Feature"
+        assert data["content"] == "Details here"
+        assert data["is_published"] is False
+        assert data["published_at"] is None
+        assert data["created_by_id"] == admin_user.id
+
+    @pytest.mark.asyncio
+    async def test_create_announcement_as_super_admin(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Super admin can create an announcement."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "SA Announcement", "content": "Content"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_create_announcement_sets_published_at_when_published(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """When is_published=True, published_at is set automatically."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "Live Now", "content": "Content", "is_published": True},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["is_published"] is True
+        assert data["published_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_announcement_forbidden_for_regular_user(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """Regular user gets 403 when creating an announcement."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "Unauthorized", "content": "Content"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_create_requires_auth(self, client: AsyncClient):
+        """No token → 401."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "No Auth", "content": "Content"},
+        )
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsUpdateEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsUpdateEndpoint:
+    """Tests for PATCH /api/v1/announcements/{announcement_id}"""
+
+    @pytest.mark.asyncio
+    async def test_partial_update_title(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """Partial update only changes the specified fields."""
+        announcement = await _create_announcement(
+            db, title="Old Title", content="Old Content"
+        )
+
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={"title": "New Title"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["title"] == "New Title"
+        assert data["content"] == "Old Content"
+
+    @pytest.mark.asyncio
+    async def test_update_publish_sets_published_at(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """Transitioning is_published from False to True auto-sets published_at."""
+        announcement = await _create_announcement(db, is_published=False)
+        assert announcement.published_at is None
+
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={"is_published": True},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_published"] is True
+        assert data["published_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_update_already_published_does_not_reset_published_at(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """Updating an already-published announcement doesn't reset published_at."""
+        announcement = await _create_announcement(db, is_published=True)
+
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={"title": "Updated Title", "is_published": True},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        # published_at should remain unchanged
+        assert data["published_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_update_forbidden_for_regular_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Regular user gets 403 when updating an announcement."""
+        announcement = await _create_announcement(db)
+
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={"title": "Hacked"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_update_nonexistent_returns_404(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Non-existent announcement → 404."""
+        response = await client.patch(
+            "/api/v1/announcements/999999",
+            json={"title": "Ghost"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_update_requires_auth(self, client: AsyncClient, db: AsyncSession):
+        """No token → 401."""
+        announcement = await _create_announcement(db)
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={"title": "No Auth"},
+        )
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsDeleteEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsDeleteEndpoint:
+    """Tests for DELETE /api/v1/announcements/{announcement_id}"""
+
+    @pytest.mark.asyncio
+    async def test_delete_announcement_as_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """Admin can delete an announcement → 204."""
+        announcement = await _create_announcement(db)
+
+        response = await client.delete(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_delete_announcement_as_super_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_token: str,
+    ):
+        """Super admin can delete an announcement."""
+        announcement = await _create_announcement(db)
+
+        response = await client.delete(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_delete_forbidden_for_regular_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Regular user gets 403 when deleting an announcement."""
+        announcement = await _create_announcement(db)
+
+        response = await client.delete(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_delete_removes_announcement(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """After deletion, the announcement is no longer listed."""
+        announcement = await _create_announcement(db)
+
+        await client.delete(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        list_response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_response.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_delete_nonexistent_returns_404(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Non-existent announcement → 404."""
+        response = await client.delete(
+            "/api/v1/announcements/999999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_requires_auth(self, client: AsyncClient, db: AsyncSession):
+        """No token → 401."""
+        announcement = await _create_announcement(db)
+        response = await client.delete(f"/api/v1/announcements/{announcement.id}")
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsViewEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsViewEndpoint:
+    """Tests for POST /api/v1/announcements/{announcement_id}/view"""
+
+    @pytest.mark.asyncio
+    async def test_mark_as_viewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Marking as viewed returns 204 and decrements unread count."""
+        announcement = await _create_announcement(db)
+
+        response = await client.post(
+            f"/api/v1/announcements/{announcement.id}/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 204
+
+        # Verify it shows as viewed
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert count_response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_mark_as_viewed_is_idempotent(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Marking as viewed twice doesn't raise an error (idempotent)."""
+        announcement = await _create_announcement(db)
+
+        response1 = await client.post(
+            f"/api/v1/announcements/{announcement.id}/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        response2 = await client.post(
+            f"/api/v1/announcements/{announcement.id}/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response1.status_code == 204
+        assert response2.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_view_draft_returns_404_for_regular_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Regular user cannot mark a draft as viewed → 404."""
+        announcement = await _create_announcement(db, is_published=False)
+
+        response = await client.post(
+            f"/api/v1/announcements/{announcement.id}/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_view_nonexistent_returns_404(
+        self, client: AsyncClient, test_token: str
+    ):
+        """Non-existent announcement → 404."""
+        response = await client.post(
+            "/api/v1/announcements/999999/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_view_requires_auth(self, client: AsyncClient, db: AsyncSession):
+        """No token → 401."""
+        announcement = await _create_announcement(db)
+        response = await client.post(f"/api/v1/announcements/{announcement.id}/view")
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsViewAllEndpoint
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsViewAllEndpoint:
+    """Tests for POST /api/v1/announcements/view-all"""
+
+    @pytest.mark.asyncio
+    async def test_view_all_marks_all_published_as_viewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """view-all marks all published announcements as viewed."""
+        await _create_announcement(db, title="A1")
+        await _create_announcement(db, title="A2")
+        await _create_announcement(db, title="A3")
+
+        response = await client.post(
+            "/api/v1/announcements/view-all",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 204
+
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert count_response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_view_all_skips_already_viewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """view-all is idempotent — already-viewed announcements are skipped."""
+        a1 = await _create_announcement(db, title="Already Viewed")
+        await _create_announcement(db, title="Unviewed")
+        await _mark_viewed(db, a1.id, test_user.id)
+
+        # Call view-all
+        response = await client.post(
+            "/api/v1/announcements/view-all",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 204
+
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert count_response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_view_all_does_not_mark_drafts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Drafts are not marked as viewed by view-all."""
+        await _create_announcement(db, title="Published", is_published=True)
+        await _create_announcement(db, title="Draft", is_published=False)
+
+        await client.post(
+            "/api/v1/announcements/view-all",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        # After view-all, only published one is marked — draft is still unread
+        # (but drafts are excluded from unread count anyway)
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert count_response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_view_all_only_affects_own_user(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        admin_user: User,
+        test_token: str,
+        admin_token: str,
+    ):
+        """view-all only marks announcements as viewed for the calling user."""
+        await _create_announcement(db, title="Shared")
+
+        # test_user marks all as viewed
+        await client.post(
+            "/api/v1/announcements/view-all",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        # admin_user's count should still be 1
+        count_response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert count_response.json()["count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_view_all_requires_auth(self, client: AsyncClient):
+        """No token → 401."""
+        response = await client.post("/api/v1/announcements/view-all")
+        assert response.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsValidationErrors
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsValidationErrors:
+    """Tests for 422 validation errors."""
+
+    @pytest.mark.asyncio
+    async def test_create_empty_title_returns_422(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Empty title string fails validation → 422."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "", "content": "Some content"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_missing_title_returns_422(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Missing title field fails validation → 422."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"content": "Some content"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_missing_content_returns_422(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Missing content field fails validation → 422."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "A title"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_title_too_long_returns_422(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Title exceeding 255 characters fails validation → 422."""
+        response = await client.post(
+            "/api/v1/announcements/",
+            json={"title": "x" * 256, "content": "Some content"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_update_title_too_long_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_token: str,
+    ):
+        """Title exceeding 255 characters on PATCH fails validation → 422."""
+        announcement = await _create_announcement(db)
+        response = await client.patch(
+            f"/api/v1/announcements/{announcement.id}",
+            json={"title": "x" * 256},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422

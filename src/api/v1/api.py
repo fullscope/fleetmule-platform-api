@@ -9,6 +9,7 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_delinquency,
     admin_usage,
+    announcements,
     auth,
     billing,
     bot_dms,
@@ -385,6 +386,13 @@ api_router.include_router(
     notifications.router,
     prefix="/notifications",
     tags=["notifications", "agent:tasks"],
+)
+
+# announcements: What's New feature — system-level, not carrier-scoped
+api_router.include_router(
+    announcements.router,
+    prefix="/announcements",
+    tags=["announcements", "mcp_exclude"],
 )
 
 # Notification preferences (user-scoped, personal settings)
