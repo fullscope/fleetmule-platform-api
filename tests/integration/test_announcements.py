@@ -723,20 +723,23 @@ class TestAnnouncementsViewEndpoint:
         assert response2.status_code == 204
 
     @pytest.mark.asyncio
-    async def test_view_draft_returns_404_for_regular_user(
+    async def test_view_draft_is_tolerated_for_regular_user(
         self,
         client: AsyncClient,
         db: AsyncSession,
         test_token: str,
     ):
-        """Regular user cannot mark a draft as viewed → 404."""
+        """Marking a draft/unpublished announcement as viewed is tolerated
+        (204), not 404 — recording a view is harmless and never exposes
+        content. This covers the case where an announcement is unpublished
+        while a user still has the popup open and then dismisses it."""
         announcement = await _create_announcement(db, is_published=False)
 
         response = await client.post(
             f"/api/v1/announcements/{announcement.id}/view",
             headers={"Authorization": f"Bearer {test_token}"},
         )
-        assert response.status_code == 404
+        assert response.status_code == 204
 
     @pytest.mark.asyncio
     async def test_view_nonexistent_returns_404(
