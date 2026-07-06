@@ -8,6 +8,7 @@ from src.api.v1.endpoints import (
     admin_carrier_limits,
     admin_carriers,
     admin_delinquency,
+    admin_mcp_usage,
     admin_usage,
     announcements,
     auth,
@@ -138,6 +139,15 @@ api_router.include_router(
     admin_analytics.router,
     prefix="/admin",
     tags=["admin"],
+)
+# Issue #308 — MCP usage tracking read API.  Absence of any ``agent:*`` tag
+# is what hides these routes from the MCP server under the ``allow_tag_prefixes``
+# allowlist; ``mcp_exclude`` documents that self-referential exposure of usage
+# stats via MCP would be a privacy issue.
+api_router.include_router(
+    admin_mcp_usage.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
 )
 
 # Core Entities
