@@ -42,23 +42,22 @@ from typing import Any, Literal
 
 import structlog
 
+from src.mcp._identity import (
+    MCP_REJECT_REASON_HEADER,
+    MCP_REJECT_REASON_ORIGIN,
+    get_origin,
+)
+
 logger = structlog.get_logger(__name__)
 
 
-def _get_origin(scope: dict[str, Any]) -> str | None:
-    """Extract the ``Origin`` header value from an ASGI HTTP scope.
-
-    Returns ``None`` when the header is absent.
-    """
-    headers: list[tuple[bytes, bytes]] = scope.get("headers", [])
-    for name, value in headers:
-        if name.lower() == b"origin":
-            return value.decode("latin-1")
-    return None
-
-
 async def _send_403(send: Any, detail: str) -> None:
-    """Emit a minimal ``403 Forbidden`` ASGI response."""
+    """Emit a minimal ``403 Forbidden`` ASGI response.
+
+    The ``X-MCP-Reject-Reason: origin`` header lets outer middlewares (e.g.
+    ``MCPUsageTrackingMiddleware``) distinguish an origin-rejection 403
+    from other 403 sources (audience binding, JTI replay, RBAC).
+    """
     body = json.dumps({"detail": detail}).encode()
     await send(
         {
@@ -67,6 +66,10 @@ async def _send_403(send: Any, detail: str) -> None:
             "headers": [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(body)).encode()),
+                # latin-1 per ASGI spec (RFC 7230 §3.2.4).  ``origin`` is
+                # ASCII-only so latin-1 == UTF-8, but future reject-reason
+                # values may not be — keep the encoding explicit.
+                (MCP_REJECT_REASON_HEADER, MCP_REJECT_REASON_ORIGIN.encode("latin-1")),
             ],
         }
     )
@@ -105,7 +108,7 @@ class MCPOriginMiddleware:
             await self._app(scope, receive, send)
             return
 
-        origin = _get_origin(scope)
+        origin = get_origin(scope)
         in_allowlist = origin in self._allowlist if origin is not None else False
 
         if self._mode == "log_only":
