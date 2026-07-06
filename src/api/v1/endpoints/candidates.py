@@ -55,6 +55,7 @@ from fleetmule_core.models.driver_application import (
     UnemploymentPeriod,
     Violation,
 )
+from fleetmule_core.models.pev import PevRequest
 from fleetmule_core.services import datatruck_sync_service, hiring_service
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -117,6 +118,10 @@ from src.schemas.driver_application import (
     DriverApplicationUpdate,
     DrivingExperienceCreate,
     EmploymentHistoryCreate,
+    EmploymentHistoryRead,
+    PspPevAddEmployerRequest,
+    PspPevAddEmployerResponse,
+    PspPevComparisonStatusRead,
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
@@ -960,6 +965,135 @@ async def get_candidate_application(
     res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
 
     return res
+
+
+async def _standalone_pev_employer_names(
+    db: AsyncSession, *, driver_id: int, client_id: int
+) -> list[str]:
+    """Employer names from PEV requests not linked to employment history."""
+    result = await db.exec(
+        select(PevRequest).where(
+            PevRequest.driver_id == driver_id,
+            PevRequest.client_id == client_id,
+            PevRequest.employment_history_id.is_(None),  # type: ignore[union-attr]
+        )
+    )
+    names: list[str] = []
+    for pev in result.all():
+        if pev.employer_name:
+            names.append(pev.employer_name)
+    return names
+
+
+@router.get(
+    "/{candidate_id}/psp-pev-comparison",
+    response_model=PspPevComparisonStatusRead,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_psp_pev_comparison",
+)
+async def get_psp_pev_comparison(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Compare PSP inspection carriers (last 3 years) to PEV employment history."""
+    from fleetmule_core.services.psp_employment_service import (
+        build_psp_pev_comparison_status,
+    )
+
+    app = await candidate.get_application(db)
+    await db.refresh(app, ["employment_history"])
+    standalone_names = await _standalone_pev_employer_names(
+        db,
+        driver_id=candidate.id,
+        client_id=client.id,  # type: ignore[arg-type]
+    )
+    return build_psp_pev_comparison_status(
+        candidate.psp_raw_response,
+        list(app.employment_history),
+        standalone_names,
+    )
+
+
+@router.post(
+    "/{candidate_id}/psp-pev-comparison/add-employer",
+    response_model=PspPevAddEmployerResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="add_psp_pev_employer",
+)
+async def add_psp_pev_employer(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: PspPevAddEmployerRequest,
+) -> Any:
+    """Add a missing PSP carrier to employment history and create a PEV request."""
+    from fleetmule_core.services.pev_service import pev_service
+    from fleetmule_core.services.psp_employment_service import (
+        PspEmployerRef,
+        add_psp_employer_to_application,
+        normalize_dot,
+    )
+
+    ref = PspEmployerRef(
+        dot=normalize_dot(body.dot),
+        carrier_name=body.carrier_name.strip(),
+    )
+    if not ref.dot:
+        raise HTTPException(status_code=422, detail="A valid DOT number is required")
+
+    entry, error = await add_psp_employer_to_application(db, driver=candidate, ref=ref)
+    if error:
+        raise HTTPException(status_code=409, detail=error)
+    assert entry is not None
+
+    try:
+        await pev_service.create_pev_request_for_entry(
+            db=db,
+            entry=entry,
+            driver_id=candidate.id,  # type: ignore[arg-type]
+            client_id=candidate.client_id,
+        )
+    except Exception:
+        logger.exception(
+            "psp_pev_add_pev_auto_create_failed",
+            entry_id=entry.id,
+            driver_id=candidate.id,
+        )
+
+    app = await candidate.get_application(db)
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+    await _persist_progress(candidate, app, db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="application_entry_added",
+        description=(
+            f"PSP employer {ref.carrier_name} (DOT {ref.dot}) added to "
+            f"employment by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "collection": "employment",
+            "entry_id": entry.id,
+            "source": "psp_pev_comparison",
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await db.commit()
+    await db.refresh(entry)
+
+    return PspPevAddEmployerResponse(
+        employment_entry=EmploymentHistoryRead.model_validate(
+            entry, from_attributes=True
+        ),
+    )
 
 
 def _ssn_last_four(raw: str | None) -> str | None:
