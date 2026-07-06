@@ -37,7 +37,7 @@ MAX_CHECKBOX_SIZE = 20.0
 PDF_COORD_DECIMALS = 2
 
 
-_PROMPT_VERSION = 12  # pypdfium2 rasterization (replaces PyMuPDF)
+_PROMPT_VERSION = 13  # signer_role, auto_fill, placeholder, description metadata
 
 
 def _round_pt(value: float) -> float:
@@ -141,25 +141,40 @@ class DetectedPixelBBox(BaseModel):
     y: float = Field(ge=0, description="Top-left Y in image pixels")
     width: float = Field(gt=0, description="Box width in image pixels")
     height: float = Field(gt=0, description="Box height in image pixels")
+    label: str | None = Field(
+        default=None,
+        description="Human-readable field label from the printed form",
+    )
+    placeholder: str | None = Field(
+        default=None,
+        description="Short hint shown inside the input when empty",
+    )
+    description: str | None = Field(
+        default=None,
+        description="Helper text shown below the field during signing",
+    )
+    auto_fill: str | None = Field(
+        default=None,
+        description="Auto-fill source key, e.g. driver.fullName or date.today",
+    )
+    signer_role: str | None = Field(
+        default=None,
+        description="Signer role id from signer_roles hints",
+    )
 
 
 class DetectedTextFieldPixel(DetectedPixelBBox):
     """Visually detected text/date/selection fill area."""
 
     max_lines: int = Field(default=1, ge=1, le=8)
-    signer_role: str | None = None
 
 
 class DetectedCheckboxFieldPixel(DetectedPixelBBox):
     """Visually detected checkbox or radio-option square."""
 
-    signer_role: str | None = None
-
 
 class DetectedSignatureFieldPixel(DetectedPixelBBox):
     """Visually detected signature capture area."""
-
-    signer_role: str | None = None
 
 
 class DetectedOverlayConfig(BaseModel):
@@ -204,14 +219,44 @@ You will receive one PNG image per PDF page. Each image is labeled with its 0-in
 3. **Signatures** (`signatures`): signature lines and sign-here areas
    - Box covers the full signature capture region
    - Printed-name lines go in `fields`, not `signatures`
+   - Use field id `{role}_signature` when a signer role is known (e.g. `driver_signature`)
 
-## Output requirements
+## Output requirements (every detected field)
 
 - **field_id**: descriptive snake_case; prefer IDs from field-definition hints when they visually match
 - **page**: 0-indexed page number matching the image label
 - **x, y**: top-left corner of the bounding box in **pixels**
-- **width, height**: box size in **pixels** (integers or one decimal)
-- **signer_role**: when obvious from nearby labels or hints
+- **width, height**: box size in **pixels**
+- **label**: human-readable name from the printed form label (e.g. "Driver Full Name", not "driver_name")
+- **placeholder**: short, actionable hint shown inside the empty input (e.g. "Enter full legal name as shown on CDL")
+- **description**: one sentence of helper text below the field (e.g. "Use the name on your commercial driver's license")
+- **signer_role**: role id from signer_roles hints — REQUIRED when the form has multiple signers
+- **auto_fill**: when the field should pre-populate, use exact keys below
+
+### signer_role rules (critical for multi-signer forms)
+
+- Read nearby printed labels: "Driver", "Lessee", "Company Rep", "Owner-Operator", etc.
+- Match each field to the signer who must fill it using `signer_roles` hints when provided
+- Signature fields MUST use the matching role's `signer_role`
+- Driver section fields → `driver`; company/lessor section → matching role id
+- Never assign every field to the same role when the form has distinct signer sections
+
+### auto_fill keys (use when the field clearly maps)
+
+- Sign/date fields: `date.today` for today's date, `agreement.signatureDate` for signature date
+- Driver: `driver.fullName`, `driver.firstName`, `driver.lastName`, `driver.email`, `driver.phone`, `driver.dateOfBirth`, `driver.licenseNumber`, `driver.licenseState`, `driver.fullAddress`, `driver.address`, `driver.city`, `driver.state`, `driver.zip`
+- Company: `company.name`, `company.usdot`, `company.mc_number`, `company.fullAddress`, `company.address`, `company.city`, `company.state`, `company.zip`
+- Vehicle: `vehicle.unitNumber`, `vehicle.vin`, `vehicle.make`, `vehicle.model`, `vehicle.year`
+- Agreement: `agreement.title`, `agreement.effectiveDate`
+- Omit `auto_fill` when unsure — do not guess
+
+### placeholder & description quality
+
+- Placeholders must guide what to enter, NOT sample fake data (avoid "John Smith" unless it's a format example)
+- Good placeholder: "MM/DD/YYYY" for dates, "Enter 17-digit VIN", "Select state"
+- Good description: explains format, source document, or who should answer
+- Date fields: placeholder "MM/DD/YYYY", description "Enter the date you are signing"
+- Signature fields: placeholder optional; description "Sign using your finger or mouse"
 
 ## Multi-page
 
@@ -219,9 +264,10 @@ You will receive one PNG image per PDF page. Each image is labeled with its 0-in
 - Assign the correct `page` index for each field
 - Never place all fields on page 0 when multiple pages have fields
 
-## Auto-fill hints (when provided)
+## Field-definition hints (when provided)
 
 - Match visible areas to known field IDs when labels align
+- Copy `signer`, `auto_fill`, `label` from hints when the visible field matches
 - For radio hints with `options=[...]`, emit `field_id::option` checkbox IDs per visible square"""
 
 
@@ -793,6 +839,11 @@ async def detect_overlay_fields(
         page_geometries=page_geometries,
     )
     overlay_config = enrich_overlay_from_field_defs(overlay_config, fields_definition)
+    field_definition_suggestions = build_field_definition_suggestions(
+        detected,
+        fields_definition,
+    )
+    meta["field_definition_suggestions"] = field_definition_suggestions
     meta["raw_ai_sample"] = raw_sample
 
     overlay_config["page_count"] = max(
@@ -828,26 +879,233 @@ def enrich_overlay_from_field_defs(
     overlay_config: dict,
     fields_definition: dict | None,
 ) -> dict:
-    """Merge signer_role from fields_definition when IDs match."""
+    """Merge signer_role from fields_definition and heuristics when missing."""
     if not fields_definition:
         return overlay_config
 
     meta_by_id = _build_field_meta_index(fields_definition)
-    if not meta_by_id:
-        return overlay_config
+    signer_roles = _extract_signer_role_ids(fields_definition)
 
     for section in ("fields", "checkboxes", "signatures"):
         for field_id, cfg in (overlay_config.get(section) or {}).items():
+            if cfg.get("signer_role"):
+                continue
             meta = meta_by_id.get(field_id)
             if not meta and section == "checkboxes" and "::" in field_id:
                 group_id = field_id.split("::", 1)[0]
                 meta = meta_by_id.get(group_id)
-            if not meta:
-                continue
-            if meta.get("signer_role") and not cfg.get("signer_role"):
+            if meta and meta.get("signer_role"):
                 cfg["signer_role"] = meta["signer_role"]
+                continue
+            inferred = _infer_signer_role(field_id, signer_roles)
+            if inferred:
+                cfg["signer_role"] = inferred
 
     return overlay_config
+
+
+_VALID_AUTO_FILL_KEYS = frozenset(
+    {
+        "company.name",
+        "company.usdot",
+        "company.mc_number",
+        "company.fullAddress",
+        "company.address",
+        "company.city",
+        "company.state",
+        "company.zip",
+        "driver.fullName",
+        "driver.firstName",
+        "driver.lastName",
+        "driver.email",
+        "driver.phone",
+        "driver.dateOfBirth",
+        "driver.licenseNumber",
+        "driver.licenseState",
+        "driver.fullAddress",
+        "driver.address",
+        "driver.city",
+        "driver.state",
+        "driver.zip",
+        "vehicle.unitNumber",
+        "vehicle.vin",
+        "vehicle.make",
+        "vehicle.model",
+        "vehicle.year",
+        "date.today",
+        "agreement.title",
+        "agreement.effectiveDate",
+        "agreement.signatureDate",
+    }
+)
+
+_AUTO_FILL_BY_FIELD_SUFFIX: list[tuple[str, str]] = [
+    ("_full_name", "driver.fullName"),
+    ("_first_name", "driver.firstName"),
+    ("_last_name", "driver.lastName"),
+    ("_email", "driver.email"),
+    ("_phone", "driver.phone"),
+    ("_dob", "driver.dateOfBirth"),
+    ("_date_of_birth", "driver.dateOfBirth"),
+    ("_license_number", "driver.licenseNumber"),
+    ("_license_state", "driver.licenseState"),
+    ("_address", "driver.address"),
+    ("_city", "driver.city"),
+    ("_state", "driver.state"),
+    ("_zip", "driver.zip"),
+    ("_usdot", "company.usdot"),
+    ("_mc_number", "company.mc_number"),
+    ("_company_name", "company.name"),
+    ("_vin", "vehicle.vin"),
+    ("_unit_number", "vehicle.unitNumber"),
+    ("_make", "vehicle.make"),
+    ("_model", "vehicle.model"),
+    ("_year", "vehicle.year"),
+    ("_signature_date", "agreement.signatureDate"),
+    ("_sign_date", "agreement.signatureDate"),
+    ("_date", "date.today"),
+    ("_today", "date.today"),
+]
+
+
+def _extract_signer_role_ids(fields_definition: dict | None) -> list[str]:
+    if not fields_definition:
+        return []
+    roles: list[str] = []
+    for role in fields_definition.get("signer_roles", []) or []:
+        if isinstance(role, dict) and role.get("role"):
+            roles.append(str(role["role"]))
+    return roles
+
+
+def _infer_signer_role(field_id: str, signer_roles: list[str]) -> str | None:
+    """Guess signer role from field id patterns like driver_name or driver_signature."""
+    if not signer_roles:
+        return None
+    base = field_id.split("::", 1)[0].lower()
+    if base.endswith("_signature"):
+        role = base[: -len("_signature")]
+        if role in signer_roles:
+            return role
+    for role in signer_roles:
+        role_lower = role.lower()
+        if base == role_lower or base.startswith(f"{role_lower}_"):
+            return role
+    return None
+
+
+def _infer_auto_fill(field_id: str) -> str | None:
+    """Guess auto_fill key from common field id naming patterns."""
+    base = field_id.split("::", 1)[0].lower()
+    if base.endswith("_signature"):
+        return None
+    for suffix, key in _AUTO_FILL_BY_FIELD_SUFFIX:
+        if base.endswith(suffix) or base == suffix.lstrip("_"):
+            if key in _VALID_AUTO_FILL_KEYS:
+                return key
+    if "date" in base and ("sign" in base or "signature" in base):
+        return "agreement.signatureDate"
+    if base in ("date", "today", "sign_date", "signature_date"):
+        return "date.today"
+    return None
+
+
+def _sanitize_auto_fill(value: str | None) -> str | None:
+    if not value:
+        return None
+    key = str(value).strip()
+    return key if key in _VALID_AUTO_FILL_KEYS else None
+
+
+def build_field_definition_suggestions(
+    detected: DetectedOverlayConfig,
+    fields_definition: dict | None = None,
+) -> dict[str, dict[str, str]]:
+    """Build per-field definition metadata from AI output and hints."""
+    meta_by_id = _build_field_meta_index(fields_definition) if fields_definition else {}
+    signer_roles = _extract_signer_role_ids(fields_definition)
+    suggestions: dict[str, dict[str, str]] = {}
+
+    def merge_entry(field_id: str, cfg: dict, *, is_signature: bool = False) -> None:
+        if "::" in field_id:
+            return
+        entry: dict[str, str] = {}
+        meta = meta_by_id.get(field_id)
+
+        label = cfg.get("label") or (meta or {}).get("label")
+        if label:
+            entry["label"] = str(label)
+
+        placeholder = cfg.get("placeholder")
+        if placeholder:
+            entry["placeholder"] = str(placeholder)
+        elif not is_signature:
+            base = field_id.split("::", 1)[0].lower()
+            if "date" in base or base.endswith("_dob"):
+                entry["placeholder"] = "MM/DD/YYYY"
+            elif "vin" in base:
+                entry["placeholder"] = "Enter 17-character VIN"
+            elif base.endswith("_state") or base == "state":
+                entry["placeholder"] = "Select state"
+
+        description = cfg.get("description")
+        if description:
+            entry["description"] = str(description)
+        elif is_signature:
+            entry["description"] = "Sign using your finger or mouse"
+        elif "date" in field_id.lower():
+            entry["description"] = "Enter the date in MM/DD/YYYY format"
+
+        signer = cfg.get("signer_role") or (meta or {}).get("signer_role")
+        if not signer:
+            signer = _infer_signer_role(field_id, signer_roles)
+        if signer:
+            entry["signer_role"] = str(signer)
+
+        auto_fill = _sanitize_auto_fill(
+            cfg.get("auto_fill") or (meta or {}).get("auto_fill")
+        )
+        if not auto_fill:
+            auto_fill = _infer_auto_fill(field_id)
+        if auto_fill:
+            entry["auto_fill"] = auto_fill
+
+        if entry:
+            suggestions[field_id] = entry
+
+    def merge_radio_group(group_id: str, cfg: dict) -> None:
+        meta = meta_by_id.get(group_id)
+        entry: dict[str, str] = {}
+        if cfg.get("label") or (meta or {}).get("label"):
+            entry["label"] = str(cfg.get("label") or meta["label"])
+        if cfg.get("description"):
+            entry["description"] = str(cfg["description"])
+        signer = cfg.get("signer_role") or (meta or {}).get("signer_role")
+        if not signer:
+            signer = _infer_signer_role(group_id, signer_roles)
+        if signer:
+            entry["signer_role"] = str(signer)
+        if entry:
+            suggestions[group_id] = entry
+
+    for field_id, raw_cfg in detected.fields.items():
+        merge_entry(field_id, _cfg_to_dict(raw_cfg))
+
+    seen_radio_groups: set[str] = set()
+    for field_id, raw_cfg in detected.checkboxes.items():
+        cfg = _cfg_to_dict(raw_cfg)
+        if "::" in field_id:
+            group_id = field_id.split("::", 1)[0]
+            if group_id not in seen_radio_groups:
+                seen_radio_groups.add(group_id)
+                merge_radio_group(group_id, cfg)
+            continue
+        merge_entry(field_id, cfg)
+
+    for field_id, raw_cfg in detected.signatures.items():
+        merge_entry(field_id, _cfg_to_dict(raw_cfg), is_signature=True)
+
+    return suggestions
 
 
 def _build_field_meta_index(fields_definition: dict) -> dict[str, dict]:
@@ -889,6 +1147,10 @@ def _extract_field_hints(fields_definition: dict) -> str:
             parts.append(f"signer={field['signer_role']}")
         if field.get("auto_fill"):
             parts.append(f"auto_fill={field['auto_fill']}")
+        if field.get("placeholder"):
+            parts.append(f'placeholder="{field["placeholder"]}"')
+        if field.get("description"):
+            parts.append(f'description="{field["description"]}"')
         if field.get("required"):
             parts.append("required")
         if field.get("options"):
@@ -917,6 +1179,13 @@ def _extract_field_hints(fields_definition: dict) -> str:
                 f"  - {role_id}_signature (signature): {role_label} signature "
                 f"[signer={role_id}]"
             )
+
+    signer_role_ids = _extract_signer_role_ids(fields_definition)
+    if signer_role_ids:
+        header = ["Signer roles (use these exact role ids for signer_role):"]
+        header.extend(f"  - {role_id}" for role_id in signer_role_ids)
+        header.append("")
+        lines = header + lines
 
     if not lines:
         try:

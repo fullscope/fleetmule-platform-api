@@ -16,10 +16,13 @@ from src.services.overlay_ai_service import (
     OVERLAY_AI_MODEL_SPEC,
     OVERLAY_AI_RENDER_DPI,
     DetectedOverlayConfig,
+    DetectedSignatureFieldPixel,
+    DetectedTextFieldPixel,
     OverlayAiPageLimitExceeded,
     PageRender,
     _get_agent,
     anthropic_vision_image_size,
+    build_field_definition_suggestions,
     detect_overlay_fields,
     enrich_overlay_from_field_defs,
     extract_pdf_page_dimensions,
@@ -460,6 +463,101 @@ class TestEnrichOverlayFromFieldDefs:
         }
         enriched = enrich_overlay_from_field_defs(overlay, fields_def)
         assert enriched["fields"]["driver_name"]["signer_role"] == "driver"
+
+    def test_infers_signer_role_from_field_id_when_no_definition(self) -> None:
+        overlay = {
+            "page_count": 1,
+            "fields": {
+                "driver_name": {"page": 0, "x": 100, "y": 200, "max_width": 200},
+            },
+            "checkboxes": {},
+            "signatures": {
+                "company_rep_signature": {
+                    "page": 0,
+                    "x": 100,
+                    "y": 100,
+                    "width": 200,
+                    "height": 40,
+                },
+            },
+        }
+        fields_def = {
+            "signer_roles": [
+                {"role": "driver", "label": "Driver"},
+                {"role": "company_rep", "label": "Company Rep"},
+            ],
+        }
+        enriched = enrich_overlay_from_field_defs(overlay, fields_def)
+        assert enriched["fields"]["driver_name"]["signer_role"] == "driver"
+        assert (
+            enriched["signatures"]["company_rep_signature"]["signer_role"]
+            == "company_rep"
+        )
+
+
+class TestBuildFieldDefinitionSuggestions:
+    def test_builds_label_placeholder_signer_and_auto_fill(self) -> None:
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "driver_name": DetectedTextFieldPixel(
+                    page=0,
+                    x=10,
+                    y=20,
+                    width=100,
+                    height=12,
+                    label="Driver Full Name",
+                    placeholder="Enter full legal name",
+                    description="Use the name on your CDL",
+                    signer_role="driver",
+                    auto_fill="driver.fullName",
+                ),
+            },
+            signatures={
+                "driver_signature": DetectedSignatureFieldPixel(
+                    page=0,
+                    x=10,
+                    y=200,
+                    width=150,
+                    height=40,
+                    signer_role="driver",
+                ),
+            },
+        )
+        suggestions = build_field_definition_suggestions(
+            detected,
+            {"signer_roles": [{"role": "driver", "label": "Driver"}]},
+        )
+        assert suggestions["driver_name"]["label"] == "Driver Full Name"
+        assert suggestions["driver_name"]["placeholder"] == "Enter full legal name"
+        assert suggestions["driver_name"]["description"] == "Use the name on your CDL"
+        assert suggestions["driver_name"]["signer_role"] == "driver"
+        assert suggestions["driver_name"]["auto_fill"] == "driver.fullName"
+        assert suggestions["driver_signature"]["signer_role"] == "driver"
+        assert (
+            suggestions["driver_signature"]["description"]
+            == "Sign using your finger or mouse"
+        )
+
+    def test_infers_auto_fill_from_field_id(self) -> None:
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "driver_email": DetectedTextFieldPixel(
+                    page=0,
+                    x=1,
+                    y=2,
+                    width=50,
+                    height=10,
+                ),
+            },
+        )
+        suggestions = build_field_definition_suggestions(
+            detected,
+            {"signer_roles": [{"role": "driver"}]},
+        )
+        assert suggestions["driver_email"]["auto_fill"] == "driver.email"
+        assert suggestions["driver_email"]["signer_role"] == "driver"
 
 
 class TestDetectOverlayFieldsIntegration:
