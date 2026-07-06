@@ -373,6 +373,25 @@ async def create_document(
                 client_id=client.id,
             )
 
+        # Auto-close any open AI task tracking this document (best-effort).
+        try:
+            from fleetmule_core.services.task_autoclose_service import (
+                maybe_autoclose_for_entity,
+            )
+
+            await maybe_autoclose_for_entity(
+                db,
+                client_id=client.id,
+                entity_type=_et_str,
+                entity_id=document_in.entity_id,
+                signal=f"document:{(document_in.document_type or '').strip()}",
+            )
+        except Exception:
+            logger.exception(
+                "document_create_task_autoclose_failed",
+                client_id=client.id,
+            )
+
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
 
@@ -505,6 +524,28 @@ async def upload_document(
             logger.exception(
                 "document_uploaded_notification_failed",
                 client_id=client.id,
+            )
+
+        # Auto-close any open AI task tracking this document (e.g. "upload CDL").
+        # Best-effort — a task-close must never fail the upload.
+        try:
+            from fleetmule_core.services.task_autoclose_service import (
+                maybe_autoclose_for_entity,
+            )
+
+            await maybe_autoclose_for_entity(
+                db,
+                client_id=client.id,
+                entity_type=et.value,
+                entity_id=entity_id,
+                signal=f"document:{document_type.strip()}",
+            )
+        except Exception:
+            logger.exception(
+                "document_upload_task_autoclose_failed",
+                client_id=client.id,
+                entity_type=et.value,
+                entity_id=entity_id,
             )
 
     # Auto-extract with AI when requested (best-effort, never fails the upload)
