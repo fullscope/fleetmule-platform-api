@@ -528,6 +528,7 @@ async def global_ai_detect_overlay_fields(
         pages_analyzed=overlay_config.get("page_count", 0),
         field_summary=detect_meta.get("field_summary"),
         page_dimensions=detect_meta.get("page_dimensions"),
+        field_metadata=detect_meta.get("field_metadata"),
     )
 
 
@@ -3913,6 +3914,7 @@ async def ai_detect_overlay_fields(
             pages_analyzed=overlay_config.get("page_count", 0),
             field_summary=detect_meta.get("field_summary"),
             page_dimensions=detect_meta.get("page_dimensions"),
+            field_metadata=detect_meta.get("field_metadata"),
         )
     except HTTPException:
         raise

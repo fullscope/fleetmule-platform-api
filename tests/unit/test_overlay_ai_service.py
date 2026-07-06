@@ -15,11 +15,15 @@ from src.services.overlay_ai_service import (
     MAX_AI_DETECT_PDF_BYTES,
     OVERLAY_AI_MODEL_SPEC,
     OVERLAY_AI_RENDER_DPI,
+    DetectedCheckboxFieldPixel,
     DetectedOverlayConfig,
+    DetectedSignatureFieldPixel,
+    DetectedTextFieldPixel,
     OverlayAiPageLimitExceeded,
     PageRender,
     _get_agent,
     anthropic_vision_image_size,
+    build_field_metadata_from_detected,
     detect_overlay_fields,
     enrich_overlay_from_field_defs,
     extract_pdf_page_dimensions,
@@ -460,6 +464,133 @@ class TestEnrichOverlayFromFieldDefs:
         }
         enriched = enrich_overlay_from_field_defs(overlay, fields_def)
         assert enriched["fields"]["driver_name"]["signer_role"] == "driver"
+
+
+class TestBuildFieldMetadataFromDetected:
+    def test_merges_ai_metadata_and_hints(self) -> None:
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "driver_name": DetectedTextFieldPixel(
+                    page=0,
+                    x=10,
+                    y=20,
+                    width=100,
+                    height=12,
+                    label="Driver Name",
+                    placeholder="John Smith",
+                    description="Enter the driver's legal full name",
+                    auto_fill="driver.fullName",
+                    signer_role="driver",
+                ),
+            },
+            signatures={
+                "driver_signature": DetectedSignatureFieldPixel(
+                    page=0,
+                    x=10,
+                    y=200,
+                    width=200,
+                    height=40,
+                ),
+            },
+        )
+        fields_def = {
+            "signer_roles": [{"role": "driver", "label": "Driver"}],
+        }
+        meta = build_field_metadata_from_detected(detected, fields_def)
+        assert meta["driver_name"]["auto_fill"] == "driver.fullName"
+        assert meta["driver_name"]["signer_role"] == "driver"
+        assert meta["driver_name"]["placeholder"] == "John Smith"
+        assert meta["driver_signature"]["signer_role"] == "driver"
+
+    def test_falls_back_to_hint_when_ai_omits_signer_role(self) -> None:
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "company_usdot": DetectedTextFieldPixel(
+                    page=0,
+                    x=10,
+                    y=20,
+                    width=100,
+                    height=12,
+                    auto_fill="company.usdot",
+                ),
+            },
+        )
+        fields_def = {
+            "sections": [
+                {
+                    "fields": [
+                        {
+                            "id": "company_usdot",
+                            "label": "USDOT Number",
+                            "signer_role": "company_rep",
+                            "auto_fill": "company.usdot",
+                        },
+                    ],
+                },
+            ],
+        }
+        meta = build_field_metadata_from_detected(detected, fields_def)
+        assert meta["company_usdot"]["signer_role"] == "company_rep"
+        assert meta["company_usdot"]["auto_fill"] == "company.usdot"
+
+    def test_infers_auto_fill_from_label_when_ai_omits_key(self) -> None:
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "applicant_name": DetectedTextFieldPixel(
+                    page=0,
+                    x=10,
+                    y=20,
+                    width=100,
+                    height=12,
+                    label="Applicant Name",
+                ),
+            },
+        )
+        meta = build_field_metadata_from_detected(detected, None)
+        assert meta["applicant_name"]["auto_fill"] == "driver.fullName"
+
+    def test_checkbox_metadata_omits_auto_fill(self) -> None:
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            checkboxes={
+                "agree_terms": DetectedCheckboxFieldPixel(
+                    page=0,
+                    x=10,
+                    y=20,
+                    width=12,
+                    height=12,
+                    label="I agree",
+                    auto_fill="driver.fullName",
+                ),
+                "consent::Yes": DetectedCheckboxFieldPixel(
+                    page=0,
+                    x=30,
+                    y=20,
+                    width=12,
+                    height=12,
+                    auto_fill="date.today",
+                ),
+            },
+        )
+        fields_def = {
+            "sections": [
+                {
+                    "fields": [
+                        {
+                            "id": "consent",
+                            "type": "radio",
+                            "auto_fill": "driver.email",
+                        },
+                    ],
+                },
+            ],
+        }
+        meta = build_field_metadata_from_detected(detected, fields_def)
+        assert "auto_fill" not in meta.get("agree_terms", {})
+        assert "auto_fill" not in meta.get("consent", {})
 
 
 class TestDetectOverlayFieldsIntegration:
