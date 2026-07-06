@@ -2,6 +2,7 @@ from functools import lru_cache
 from typing import Literal
 
 from dotenv import load_dotenv
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .chat import ChatSettings
@@ -27,6 +28,9 @@ class Settings(
     DEBUG: bool = True
     ENABLE_DOCS: bool = True
     LOG_LEVEL: LogLevelType = "DEBUG"
+
+    # Max PDF pages sent to Claude vision for overlay field detection (cost guard).
+    MAX_AI_DETECT_PAGES: int = Field(default=15, ge=1, le=500)
 
     model_config = SettingsConfigDict(
         env_file=".env",
