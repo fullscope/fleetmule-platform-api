@@ -740,3 +740,11 @@ class OverlayAIDetectResponse(SQLModel):
     overlay_config: dict
     detected_fields_count: int
     pages_analyzed: int
+    field_summary: dict[str, int] | None = None
+    page_dimensions: list[dict[str, float]] | None = None
+
+
+class OverlayAIConfigResponse(SQLModel):
+    """Runtime overlay AI limits (from APP_MAX_AI_DETECT_PAGES)."""
+
+    max_ai_detect_pages: int
