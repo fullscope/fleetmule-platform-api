@@ -46,7 +46,7 @@ already exists for the conversation. This also makes Celery retries safe.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import structlog
@@ -59,7 +59,7 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import User
-from fleetmule_core.services import driver_service, hiring_service
+from fleetmule_core.services import audit_service, driver_service, hiring_service
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -93,6 +93,21 @@ MAX_MESSAGES_FOR_PROMPT = 12
 
 # Statuses that count as "still open" for task dedup purposes.
 _OPEN_STATUSES = (TaskStatus.todo, TaskStatus.in_progress)
+
+# Telegram chat types that make a conversation a GROUP (many participants) rather
+# than a DIRECT one-to-one thread. Everything else (sms, email, voice_call, and a
+# private Telegram DM) is treated as direct. Mirrors the _GROUP_CHAT_TYPES set in
+# telegram/incoming.py, plus broadcast channels.
+_GROUP_TELEGRAM_CHAT_TYPES = {"group", "supergroup", "channel"}
+
+# Display name stamped on AI-created / AI-closed task audit rows so the task
+# history reads "Molly (AI Assistant) created/closed this task".
+_AI_ACTOR_NAME = "Molly (AI Assistant)"
+
+# When the model proposes an AI task with no derivable due date, fall back to
+# this many days out — AI tasks always carry a deadline (drives the Overdue
+# grouping and keeps them from lingering without a date).
+DEFAULT_AI_TASK_DUE_DAYS = 3
 
 # Cap on how many existing open AI tasks are listed in the prompt as the dedup
 # baseline. Bounds prompt size on conversations that accumulate many open tasks.
@@ -217,6 +232,8 @@ class ConversationAnalysisService:
                 list_candidates=partial(self._format_candidate_roster, carrier_id),
             )
 
+        conversation_kind = self._conversation_kind(conversation)
+
         try:
             output, usage = await analyse_conversation(
                 transcript=transcript,
@@ -227,6 +244,7 @@ class ConversationAnalysisService:
                 deps=deps,
                 today=datetime.now(UTC).date(),
                 tasks_enabled=tasks_enabled,
+                conversation_kind=conversation_kind,
             )
         except Exception:
             logger.exception(
@@ -264,6 +282,7 @@ class ConversationAnalysisService:
         message_by_id = {m.id: m for m in messages}
         created_count = 0
         assigned_to: int | None = None
+        skipped_group_unassignable = False
         proposed = output.task
         if proposed is not None:
             key = self._normalize_key(proposed.dedup_key)
@@ -275,18 +294,37 @@ class ConversationAnalysisService:
                 )
             else:
                 assigned_to = self._resolve_assignee(
-                    proposed.assignee_id, member_ids, conversation
+                    proposed.assignee_id, member_ids, conversation, conversation_kind
                 )
-                task = await self._persist_task(
-                    conversation=conversation,
-                    carrier_id=carrier_id,
-                    proposed=proposed,
-                    dedup_key=key,
-                    assignee_id=assigned_to,
-                    message_by_id=message_by_id,
-                )
-                if task is not None:
-                    created_count += 1
+                # Group channels: only create a task we can assign to a specific
+                # member. An ambiguous owner (no assignee resolved) means we drop
+                # the task rather than persist an unassigned/guessed one. Direct
+                # conversations always resolve an assignee (see _resolve_assignee).
+                if conversation_kind == "group" and assigned_to is None:
+                    skipped_group_unassignable = True
+                    logger.info(
+                        "conversation_analysis_skip_group_task_no_assignee",
+                        conversation_id=conversation_id,
+                        dedup_key=key,
+                    )
+                else:
+                    task = await self._persist_task(
+                        conversation=conversation,
+                        carrier_id=carrier_id,
+                        proposed=proposed,
+                        dedup_key=key,
+                        assignee_id=assigned_to,
+                        message_by_id=message_by_id,
+                    )
+                    if task is not None:
+                        created_count += 1
+
+        # --- Resolution half: auto-close open AI tasks the model marked done.
+        closed_count = await self._close_resolved_tasks(
+            conversation_id=conversation_id,
+            carrier_id=carrier_id,
+            resolved_keys=output.resolved_dedup_keys,
+        )
 
         # One call, one usage record (under the conversation-analysis category).
         await self._track_usage(
@@ -297,13 +335,14 @@ class ConversationAnalysisService:
             usage=usage,
         )
 
-        if activity is not None or created_count:
+        if activity is not None or created_count or closed_count:
             await self._dispatch_updated(
                 conversation=conversation,
                 carrier_id=carrier_id,
                 driver=driver,
                 activity=activity,
                 created_count=created_count,
+                closed_count=closed_count,
             )
 
         logger.info(
@@ -311,9 +350,12 @@ class ConversationAnalysisService:
             conversation_id=conversation_id,
             carrier_id=carrier_id,
             driver_id=driver.id if driver else None,
+            conversation_kind=conversation_kind,
             summary_added=activity is not None,
             proposed_tasks=1 if output.task is not None else 0,
             tasks_created=created_count,
+            tasks_closed=closed_count,
+            skipped_group_unassignable=skipped_group_unassignable,
             task_assignee_id=assigned_to,
             member_count=len(member_ids),
             # The model's own explanation of what it found / why nothing was
@@ -328,6 +370,21 @@ class ConversationAnalysisService:
         if not contact or contact.driver_id is None:
             return None
         return await Driver.find(self.db, contact.driver_id)
+
+    @staticmethod
+    def _conversation_kind(conversation: UcConversation) -> str:
+        """Classify a conversation as ``"direct"`` or ``"group"`` for assignment.
+
+        Group = a Telegram group/supergroup/broadcast channel (many participants,
+        ambiguous ownership). Everything else — SMS, email, voice call, and a
+        private Telegram DM — is a direct one-to-one thread. The only reliable
+        group marker on the conversation is ``telegram_chat_type`` (set by the
+        Telegram ingest for group threads).
+        """
+        chat_type = (conversation.telegram_chat_type or "").lower()
+        if chat_type in _GROUP_TELEGRAM_CHAT_TYPES:
+            return "group"
+        return "direct"
 
     async def _load_new_messages(
         self, conversation_id: int, since: datetime | None
@@ -459,6 +516,7 @@ class ConversationAnalysisService:
         proposed_id: int | None,
         member_ids: set[int],
         conversation: UcConversation,
+        conversation_kind: str,
     ) -> int | None:
         """Pick the task's assignee, authoritatively constrained to members.
 
@@ -466,7 +524,16 @@ class ConversationAnalysisService:
         it only when it really is one (guarding against a hallucinated id). When
         the model gives nothing usable, fall back to the conversation's own
         assignee if they are a member, then to the sole member when there is no
-        ambiguity. Returns None when no member can be chosen.
+        ambiguity.
+
+        Direct vs group policy (requirements 4–6):
+        - ``direct`` (phone call, email, SMS, private Telegram): ALWAYS resolve an
+          assignee — never return None. If no member matches, fall back to the
+          conversation's own assignee (even if not a recorded member), then to a
+          deterministic member pick. Only genuinely empty conversations (no
+          members and no conversation assignee) yield None.
+        - ``group`` (Telegram group/supergroup/channel): return None when the
+          owner is ambiguous; the caller then DROPS the task rather than guess.
         """
         if proposed_id is not None and proposed_id in member_ids:
             return proposed_id
@@ -480,6 +547,16 @@ class ConversationAnalysisService:
             return conversation.assignee_id
         if len(member_ids) == 1:
             return next(iter(member_ids))
+
+        # Direct conversations must always assign — reach past strict membership.
+        if conversation_kind == "direct":
+            if conversation.assignee_id is not None:
+                return conversation.assignee_id
+            if member_ids:
+                # Deterministic best-effort pick (lowest user id) so retries are
+                # stable; a 1:1 thread rarely has more than one member anyway.
+                return min(member_ids)
+
         return None
 
     async def _format_driver_roster(self, carrier_id: int) -> str:
@@ -558,6 +635,85 @@ class ConversationAnalysisService:
             )
             lines.append(f"- (key={t.ai_dedup_key or 'none'}) {t.title}{entity}")
         return keys, "\n".join(lines)
+
+    async def _close_resolved_tasks(
+        self,
+        *,
+        conversation_id: int,
+        carrier_id: int,
+        resolved_keys: Sequence[str],
+    ) -> int:
+        """Auto-close open AI tasks the model flagged as resolved (trigger b).
+
+        Matches each returned ``dedup_key`` against this conversation's open AI
+        tasks, marks the matches ``done`` (auto-closing their open subtasks,
+        Linear-style), and records an AI-actor ``task.ai_completed`` history entry
+        so the timeline reads "Molly (AI Assistant) closed this task". Returns how
+        many tasks were closed. Unknown keys are ignored.
+        """
+        wanted = {
+            self._normalize_key(k) for k in resolved_keys if self._normalize_key(k)
+        }
+        if not wanted:
+            return 0
+
+        result = await self.db.exec(
+            select(Task)
+            .where(Task.source_conversation_id == conversation_id)
+            .where(Task.created_source == TaskCreatedSource.ai_agent)
+            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
+        )
+        now = datetime.now(UTC)
+        closed = 0
+        for task in result.all():
+            if self._normalize_key(task.ai_dedup_key) not in wanted:
+                continue
+            task.status = TaskStatus.done
+            task.completed_at = now
+            task.completed_by = None
+            await task.save(self.db)
+
+            # Auto-close remaining open subtasks to match the endpoint's behaviour.
+            sub_result = await self.db.exec(
+                select(Subtask).where(
+                    Subtask.task_id == task.id,
+                    Subtask.is_completed == False,  # noqa: E712
+                )
+            )
+            for subtask in sub_result.all():
+                subtask.is_completed = True
+                subtask.completed_at = now
+                await subtask.save(self.db)
+
+            try:
+                await audit_service.record(
+                    self.db,
+                    actor=None,
+                    actor_name=_AI_ACTOR_NAME,
+                    action="task.ai_completed",
+                    target_type="task",
+                    target_id=task.id,
+                    client_id=carrier_id,
+                    metadata={
+                        "dedup_key": task.ai_dedup_key,
+                        "reason": "ai_detected_resolution",
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "conversation_analysis_task_close_audit_failed",
+                    task_id=task.id,
+                    exc_info=True,
+                )
+            closed += 1
+
+        if closed:
+            logger.info(
+                "conversation_analysis_tasks_autoclosed",
+                conversation_id=conversation_id,
+                closed=closed,
+            )
+        return closed
 
     def _build_transcript(
         self,
@@ -676,6 +832,11 @@ class ConversationAnalysisService:
         assignee_id: int | None,
         message_by_id: dict[int, UcMessage],
     ) -> Task | None:
+        # AI tasks always carry a deadline — fall back to a near-term default
+        # when the model could not derive one from the conversation.
+        due_date = proposed.due_date or (
+            datetime.now(UTC).date() + timedelta(days=DEFAULT_AI_TASK_DUE_DAYS)
+        )
         task = Task(
             client_id=carrier_id,
             title=proposed.title,
@@ -683,7 +844,7 @@ class ConversationAnalysisService:
             notes=proposed.notes,
             priority=proposed.priority,
             status=TaskStatus.todo,
-            due_date=proposed.due_date,
+            due_date=due_date,
             module="unifiedchat",
             linked_entity_type=proposed.linked_entity_type,
             linked_entity_id=proposed.linked_entity_id,
@@ -695,6 +856,31 @@ class ConversationAnalysisService:
             ai_dedup_key=dedup_key or None,
         )
         await task.save(self.db)
+
+        # Record provenance in the task history so it reads "Molly (AI Assistant)
+        # created this task". Best-effort — a history write must not fail the run.
+        try:
+            await audit_service.record(
+                self.db,
+                actor=None,
+                actor_name=_AI_ACTOR_NAME,
+                action="task.created",
+                target_type="task",
+                target_id=task.id,
+                client_id=carrier_id,
+                metadata={
+                    "source_conversation_id": conversation.id,
+                    "dedup_key": dedup_key or None,
+                    "assignee_id": assignee_id,
+                    "created_source": TaskCreatedSource.ai_agent.value,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "conversation_analysis_task_created_audit_failed",
+                task_id=task.id,
+                exc_info=True,
+            )
 
         for idx, sub in enumerate(proposed.subtasks):
             subtask = Subtask(
@@ -761,6 +947,7 @@ class ConversationAnalysisService:
         driver: Driver | None,
         activity: CandidateActivity | None,
         created_count: int,
+        closed_count: int = 0,
     ) -> None:
         payload: dict = {
             "carrier_id": carrier_id,
@@ -773,4 +960,6 @@ class ConversationAnalysisService:
             payload["summary_added"] = True
         if created_count:
             payload["tasks_created"] = created_count
+        if closed_count:
+            payload["tasks_closed"] = closed_count
         await self.dispatcher.dispatch(UcEventType.CONVERSATION_UPDATED, payload)

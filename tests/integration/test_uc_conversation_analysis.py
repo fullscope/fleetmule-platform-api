@@ -103,12 +103,14 @@ def _output(
     is_significant: bool = False,
     summary: str | None = None,
     topics: list[str] | None = None,
+    resolved_dedup_keys: list[str] | None = None,
 ) -> ConversationAnalysisOutput:
     return ConversationAnalysisOutput(
         is_significant=is_significant,
         summary=summary,
         topics=topics or [],
         task=task,
+        resolved_dedup_keys=resolved_dedup_keys or [],
         reasoning="test",
     )
 
@@ -779,9 +781,11 @@ class TestAssigneeSelection:
         ).one()
         assert task.assignee_ids == []
 
-    async def test_ambiguous_members_without_signal_leave_null(self, db: AsyncSession):
-        """Several members, no model pick and no conversation assignee → null
-        rather than an arbitrary guess."""
+    async def test_direct_ambiguous_members_still_assigned(self, db: AsyncSession):
+        """DIRECT conversation: several members, no model pick, no conversation
+        assignee → still assign best-effort (deterministic lowest id) rather than
+        leave unassigned. Direct threads must always have an owner (requirement 4).
+        """
         from src.services.unifiedchat_service.conversation_member_service import (
             add_member,
         )
@@ -804,7 +808,65 @@ class TestAssigneeSelection:
         task = (
             await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
         ).one()
-        assert task.assignee_ids == []
+        assert task.assignee_ids == [min(alice.id, bob.id)]
+
+    async def test_group_ambiguous_members_drops_task(self, db: AsyncSession):
+        """GROUP channel: ambiguous owner → NO task is created at all rather than
+        an unassigned or guessed one (requirements 5–6)."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        conv.telegram_chat_type = "supergroup"
+        await conv.save(db)
+        alice = await _make_user(db, email="alice-g@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob-g@co.com", first_name="Bob")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up", dedup_key="follow-up-group", assignee_id=None
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        tasks = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).all()
+        assert tasks == []
+
+    async def test_group_with_clear_assignee_creates_task(self, db: AsyncSession):
+        """GROUP channel: when the model picks a valid member, the task is created
+        and assigned to them."""
+        from src.services.unifiedchat_service.conversation_member_service import (
+            add_member,
+        )
+
+        conv, msg = await _make_conversation_with_message(db)
+        conv.telegram_chat_type = "group"
+        await conv.save(db)
+        alice = await _make_user(db, email="alice-g2@co.com", first_name="Alice")
+        bob = await _make_user(db, email="bob-g2@co.com", first_name="Bob")
+        await add_member(db, conv.id, alice.id)
+        await add_member(db, conv.id, bob.id)
+        service, _ = _make_service(db)
+
+        proposed = ProposedTask(
+            title="Follow up", dedup_key="follow-up-group2", assignee_id=bob.id
+        )
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.assignee_ids == [bob.id]
 
 
 # ---------------------------------------------------------------------------
@@ -1222,3 +1284,115 @@ class TestMediaGroupTriggersAnalysisOnce:
         payload = analysis_calls[0].kwargs["args"][0]
         assert payload["conversation_id"] == msgs[0].conversation_id
         assert payload["trigger_message_id"] == msgs[0].id
+
+
+class TestAutoCloseAndDeadline:
+    """AI-created history (Part C), resolution auto-close (Part D), and the
+    always-set deadline (Part F1)."""
+
+    async def test_ai_task_gets_default_deadline_when_none(self, db: AsyncSession):
+        from datetime import timedelta
+
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Do it", dedup_key="do-it", due_date=None)
+
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.due_date is not None
+        expected = datetime.now(UTC).date() + timedelta(days=3)
+        assert task.due_date == expected
+
+    async def test_ai_task_keeps_explicit_deadline(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        explicit = date(2030, 1, 15)
+        proposed = ProposedTask(
+            title="Do it by", dedup_key="do-it-by", due_date=explicit
+        )
+
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        assert task.due_date == explicit
+
+    async def test_ai_created_task_records_history(self, db: AsyncSession):
+        from fleetmule_core.models.audit_log import AuditLog
+
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+        proposed = ProposedTask(title="Track me", dedup_key="track-me")
+
+        with _patch_agent(_output(proposed)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        task = (
+            await db.exec(select(Task).where(Task.source_conversation_id == conv.id))
+        ).one()
+        logs = (
+            await db.exec(
+                select(AuditLog).where(
+                    AuditLog.target_type == "task",
+                    AuditLog.target_id == str(task.id),
+                    AuditLog.action == "task.created",
+                )
+            )
+        ).all()
+        assert len(logs) == 1
+        assert logs[0].actor_name == "Molly (AI Assistant)"
+        assert logs[0].actor_user_id is None
+
+    async def test_resolution_closes_open_ai_task(self, db: AsyncSession):
+        from fleetmule_core.models.audit_log import AuditLog
+
+        # Seed an existing open AI task for this conversation.
+        conv, msg = await _make_conversation_with_message(db)
+        existing = Task(
+            client_id=CARRIER_ID,
+            title="Collect CDL",
+            status=TaskStatus.todo,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key="collect-cdl",
+        )
+        await existing.save(db)
+
+        service, dispatcher = _make_service(db)
+        # New pass: no new task, but marks the existing one resolved.
+        with _patch_agent(_output(None, resolved_dedup_keys=["collect-cdl"])):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        await db.refresh(existing)
+        assert existing.status == TaskStatus.done
+        assert existing.completed_at is not None
+        assert existing.completed_by is None
+
+        logs = (
+            await db.exec(
+                select(AuditLog).where(
+                    AuditLog.target_type == "task",
+                    AuditLog.target_id == str(existing.id),
+                    AuditLog.action == "task.ai_completed",
+                )
+            )
+        ).all()
+        assert len(logs) == 1
+        assert logs[0].actor_name == "Molly (AI Assistant)"
+
+        _evt, payload = dispatcher.dispatch.await_args.args
+        assert payload["tasks_closed"] == 1

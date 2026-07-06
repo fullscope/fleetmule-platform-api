@@ -1,5 +1,7 @@
 """Integration tests for the Tasks CRUD endpoints."""
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -1653,3 +1655,148 @@ class TestTaskAttachmentVisibility:
         )
 
         assert response.status_code == 404
+
+
+class TestOverdueFilterAndBulkStatus:
+    """Derived Overdue grouping (list filter) + bulk status transitions."""
+
+    @pytest.mark.asyncio
+    async def test_list_tasks_overdue_filter(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """overdue=true returns only open tasks whose due_date has passed."""
+        carrier = await _make_carrier(db, "9990801")
+        await _add_membership(db, admin_user, carrier)
+        today = datetime.now(UTC).date()
+
+        overdue = await _make_task(
+            db,
+            carrier.id,
+            title="Overdue task",
+            status=TaskStatus.todo,
+            due_date=today - timedelta(days=2),
+        )
+        await _make_task(
+            db,
+            carrier.id,
+            title="Future task",
+            status=TaskStatus.todo,
+            due_date=today + timedelta(days=2),
+        )
+        await _make_task(
+            db,
+            carrier.id,
+            title="Done overdue",
+            status=TaskStatus.done,
+            due_date=today - timedelta(days=2),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            params={"overdue": "true"},
+        )
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert [t["title"] for t in items] == ["Overdue task"]
+        assert items[0]["id"] == overdue.id
+
+    @pytest.mark.asyncio
+    async def test_bulk_status_to_done(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Bulk-transition several tasks to done in one call."""
+        carrier = await _make_carrier(db, "9990802")
+        await _add_membership(db, admin_user, carrier)
+        t1 = await _make_task(db, carrier.id, title="A", status=TaskStatus.todo)
+        t2 = await _make_task(db, carrier.id, title="B", status=TaskStatus.in_progress)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/bulk-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"task_ids": [t1.id, t2.id], "status": "done"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert set(body["updated_ids"]) == {t1.id, t2.id}
+        assert body["skipped_ids"] == []
+
+        for tid in (t1.id, t2.id):
+            refreshed = await db.get(Task, tid)
+            await db.refresh(refreshed)
+            assert refreshed.status == TaskStatus.done
+            assert refreshed.completed_by == admin_user.id
+            assert refreshed.completed_at is not None
+
+    @pytest.mark.asyncio
+    async def test_bulk_status_to_todo_clears_completion(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Moving a done task back to todo clears completion metadata."""
+        carrier = await _make_carrier(db, "9990803")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Reopen me",
+            status=TaskStatus.done,
+            completed_by=admin_user.id,
+            completed_at=datetime.now(UTC),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/bulk-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"task_ids": [task.id], "status": "todo"},
+        )
+        assert response.status_code == 200
+        assert response.json()["updated_ids"] == [task.id]
+        refreshed = await db.get(Task, task.id)
+        await db.refresh(refreshed)
+        assert refreshed.status == TaskStatus.todo
+        assert refreshed.completed_by is None
+        assert refreshed.completed_at is None
+
+    @pytest.mark.asyncio
+    async def test_bulk_status_skips_invisible_task_for_non_admin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A non-admin cannot bulk-change a task they neither own nor are assigned."""
+        carrier = await _make_carrier(db, "9990804")
+        await _add_membership(db, admin_user, carrier)
+        recruiter, recruiter_token = await _make_non_admin_member(
+            db, carrier, admin_user, "recruiter-bulk@example.com"
+        )
+        # Task owned by admin, not visible to recruiter.
+        task = await _make_task(
+            db, carrier.id, title="Not yours", created_by=admin_user.id
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/bulk-status",
+            headers={"Authorization": f"Bearer {recruiter_token}"},
+            json={"task_ids": [task.id], "status": "done"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["updated_ids"] == []
+        assert body["skipped_ids"] == [task.id]
+        refreshed = await db.get(Task, task.id)
+        await db.refresh(refreshed)
+        assert refreshed.status != TaskStatus.done
