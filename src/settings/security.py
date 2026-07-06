@@ -214,6 +214,16 @@ class SecuritySettings(BaseSettings):
     MCP_ALLOW_TAG_PREFIXES: set[str] = Field(default_factory=lambda: {"agent:"})
     MCP_TAGFILTER_STRICT: bool = False
 
+    # ── MCP usage tracking (issue #308) ──────────────────────────────────────
+    # Same ``off | log_only | enforce`` rollout pattern as the other MCP
+    # observation flags (aud, origin, session-binding, rate-limit).  Flip to
+    # ``enforce`` after the fleetmule-core migration adding the
+    # ``mcp_tool_usage`` table has landed in the target environment.  Value
+    # semantics live in ``src/mcp/usage_persistence.py``.
+    #
+    # Env var: APP_MCP_USAGE_TRACKING=enforce
+    MCP_USAGE_TRACKING: Literal["off", "log_only", "enforce"] = "log_only"
+
     @model_validator(mode="after")
     def _validate_secrets(self) -> "SecuritySettings":
         """Refuse to boot in prod/staging with weak or missing secrets.

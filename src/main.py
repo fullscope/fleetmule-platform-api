@@ -524,7 +524,7 @@ _mcp_server = FastMCP.from_fastapi(
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 from src.mcp.tag_filter import TagFilter  # noqa: E402
 
-_mcp_server.add_middleware(ToolCallLoggingMiddleware())
+_mcp_server.add_middleware(ToolCallLoggingMiddleware(mode=settings.MCP_USAGE_TRACKING))
 # A1: switched from deny-based mcp_exclude to an agent:-prefix allowlist.
 # An endpoint is exposed to the MCP server if and only if it carries at least
 # one tag with the "agent:" prefix (e.g. agent:hiring, agent:fleet).
@@ -541,11 +541,15 @@ _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lif
 # ---------------------------------------------------------------------------
 # MCP middleware stack — correct ordering (outermost → innermost):
 #
-#   rate_limit → origin → aud → bot_auth → session_binding → mcp_app
+#   usage_tracking → rate_limit → origin → aud → bot_auth
+#                 → session_binding → mcp_app
 #
 # Rationale:
-#   rate_limit  — outermost: blocks pre-auth flooding by IP/sub before any
-#                 expensive work is done.
+#   usage_tracking — outermost so it observes every non-2xx (including 429
+#                    from rate_limit) and skips 2xx / tool-call rows that
+#                    the in-band ToolCallLoggingMiddleware already wrote.
+#   rate_limit  — blocks pre-auth flooding by IP/sub before any expensive
+#                 work is done.
 #   origin      — browsers cannot manipulate headers; reject bad Origin early.
 #   aud         — inspects the *real* incoming Authorization header before
 #                 bot_auth has had a chance to replace it with a synthetic JWT,
@@ -618,7 +622,20 @@ _mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
     limit_string=settings.MCP_RATE_LIMIT,
     redis_url=settings.REDIS_URL,
 )
-app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
+
+# Issue #308 — MCP usage tracking (outermost, so it observes 429s from
+# rate_limit and every other non-2xx below).  Fire-and-forget writes into
+# mcp_tool_usage; the in-band ToolCallLoggingMiddleware handles success and
+# tool_error paths and marks the scope so this middleware skips them.
+from src.mcp.usage_tracking_middleware import (  # noqa: E402
+    MCPUsageTrackingMiddleware,
+)
+
+_mcp_http_app_with_usage_tracking = MCPUsageTrackingMiddleware(
+    _mcp_http_app_with_rate_limit,
+    mode=settings.MCP_USAGE_TRACKING,
+)
+app.mount(settings.MCP_PATH, _mcp_http_app_with_usage_tracking)
 
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that

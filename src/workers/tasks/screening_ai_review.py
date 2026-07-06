@@ -250,6 +250,30 @@ async def _run_screening_ai_review_async(
             ai_summary = review_result.summary
             ai_decision = review_result.decision
 
+            # Auto-close any open AI task tracking this screening (e.g. "verify
+            # MVR") once it passes. A flagged result still needs a human, so leave
+            # those tasks open. Best-effort — never fail the review.
+            if ai_decision == "pass":
+                try:
+                    from fleetmule_core.services.task_autoclose_service import (
+                        maybe_autoclose_for_entity,
+                    )
+
+                    await maybe_autoclose_for_entity(
+                        db,
+                        client_id=driver.client_id,
+                        entity_type="driver",
+                        entity_id=driver_id,
+                        signal=f"screening:{screening_type}",
+                    )
+                except Exception:
+                    logger.warning(
+                        "screening_task_autoclose_failed",
+                        driver_id=driver_id,
+                        screening_type=screening_type,
+                        exc_info=True,
+                    )
+
             await record_usage(
                 db=db,
                 carrier_id=driver.client_id,

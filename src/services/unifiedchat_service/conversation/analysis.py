@@ -151,9 +151,11 @@ class ProposedTask(BaseModel):
     due_date: date | None = Field(
         default=None,
         description=(
-            "ISO 'YYYY-MM-DD'. Derive from explicit or relative dates in the "
-            "conversation ('by Friday', 'tomorrow') using today's date. Omit "
-            "if no date is implied."
+            "ISO 'YYYY-MM-DD'. ALWAYS set a due date. Derive it from explicit or "
+            "relative dates in the conversation ('by Friday', 'tomorrow') using "
+            "today's date; when the conversation implies no specific date, pick a "
+            "sensible near-term default (about 3 business days out). Never leave "
+            "this null."
         ),
     )
     priority: TaskPriority = Field(default=TaskPriority.normal)
@@ -249,6 +251,19 @@ class ConversationAnalysisOutput(ConversationSummaryOutput):
             "this one task and break the individual items into its subtasks."
         ),
     )
+    resolved_dedup_keys: list[str] = Field(
+        default_factory=list,
+        description=(
+            "The dedup_key of each ALREADY-OPEN task (from the 'Tasks already "
+            "auto-created' list above, each shown as 'key=...') that the NEW "
+            "messages show is now COMPLETE — e.g. the requested document arrived, "
+            "the pending question was answered, the scheduled step happened. "
+            "Return the exact key(s) so the task can be auto-closed. Only include "
+            "a key when the work is genuinely done; leave empty if unsure. This is "
+            "independent of 'task' above — you may close one existing task while "
+            "creating a different new one, or close without creating."
+        ),
+    )
     reasoning: str | None = Field(
         default=None,
         description="Brief note on what was found or why nothing was created.",
@@ -298,13 +313,23 @@ _SYSTEM_PROMPT = (
     "checking or verifying an external system or record (FMCSA Clearinghouse, "
     "MVR / driving record, background-check status, license verification) — "
     "even when phrased as an internal note to oneself — answering a pending "
-    "question, fixing a problem, or escalations. BIAS TOWARD CREATING a task: "
-    "if the content names a concrete next step or deliverable, create it. "
-    "Return task=null ONLY when the content is genuinely non-actionable: "
-    "greetings, small talk, bare acknowledgements ('hi', 'thanks', 'ok', "
-    "'got it', 'bye'), read receipts, or messages unrelated to carrier "
-    "operations. The summary and the task are independent: a conversation can "
-    "be significant for the summary while producing no task, or vice versa.\n\n"
+    "question, fixing a problem, or escalations. PRECISION OVER RECALL: only "
+    "create a task when there is a CONCRETE, SPECIFIC next action someone must "
+    "take — a named deliverable, a scheduled step, a verification, or an explicit "
+    "commitment. Do NOT manufacture a task from a topic merely being mentioned, "
+    "from vague or speculative 'keep in touch' chatter, or when there is no clear "
+    "owner-actionable next step. A weak or ambiguous signal is NOT worth a task — "
+    "when in doubt, return task=null. Also return task=null for genuinely "
+    "non-actionable content: greetings, small talk, bare acknowledgements ('hi', "
+    "'thanks', 'ok', 'got it', 'bye'), read receipts, or messages unrelated to "
+    "carrier operations. The summary and the task are independent: a conversation "
+    "can be significant for the summary while producing no task, or vice versa.\n\n"
+    "SINGLE OUTPUT — NO FOLLOW-UP TURN (critical): this structured output is your "
+    "ONE and ONLY response. There is no subsequent turn, no chat continuation, and "
+    "no way to 'add the task later' or 'adjust in a follow-up'. If the content "
+    "warrants a task, you MUST populate the 'task' field NOW, in THIS output. "
+    "Never leave task=null while intending to create it afterwards — that task "
+    "would simply never exist. Decide and emit it here.\n\n"
     "ONE TASK ONLY (critical): produce AT MOST ONE task per run — set the "
     "single 'task' field, never a list. When the content describes SEVERAL "
     "actionable items (e.g. 'send your CDL, medical card, and SSN card'), do "
@@ -323,6 +348,15 @@ _SYSTEM_PROMPT = (
     "same concrete deliverable as an existing task — never because a broader "
     "task might loosely include it. Give each task a stable normalized "
     "'dedup_key' slug for its specific intent.\n\n"
+    "RESOLUTION (auto-close): you are also given the list of tasks already open "
+    "for this conversation, each with its 'key='. When the NEW messages show that "
+    "one of those open tasks is now DONE — the requested document arrived, the "
+    "pending question was answered, the scheduled step happened, the commitment "
+    "was fulfilled — put that task's exact dedup_key into 'resolved_dedup_keys' so "
+    "it is auto-closed. Only close on clear evidence of completion (not merely "
+    "more discussion of the topic). This is independent of creating a task: you "
+    "may close an existing task and create a different new one in the same run, or "
+    "close one while creating nothing.\n\n"
     "ENTITY LINKING: the prompt gives you the owning carrier and the contact "
     "this conversation is linked to (the default person). For the carrier's "
     "wider roster, you have TWO tools: 'list_carrier_drivers' returns the "
@@ -352,7 +386,17 @@ _SYSTEM_PROMPT = (
     "member is listed, assign them. Set assignee_id=null ONLY when there are no "
     "members, or when you genuinely cannot tell who should own it — NEVER "
     "invent a user_id, and only ever use an id that appears in the members "
-    "list.\n\n"
+    "list.\n"
+    "CONVERSATION KIND (critical for assignment): the prompt states whether this "
+    "is a DIRECT one-to-one conversation (phone call, email, SMS, or a private "
+    "Telegram chat) or a GROUP channel (Telegram group/supergroup/channel).\n"
+    "- DIRECT: the task MUST be assigned to a member — pick the best one and never "
+    "leave it unassigned.\n"
+    "- GROUP: only create a task you can confidently assign to ONE specific "
+    "member. If the right owner is genuinely ambiguous (several plausible members "
+    "and no clear signal), do NOT create the task at all — return task=null "
+    "instead of creating an unassigned or guessed-owner task. (Auto-closing an "
+    "already-open task via resolved_dedup_keys is still fine in a group.)\n\n"
     "ATTACHMENTS: when a message asks to upload/send/attach a file (e.g. "
     "'upload this CDL front and back to Andrew'), look at the "
     "[ATTACHMENTS msg=<id> files=...] marker on that message in the "
@@ -502,8 +546,20 @@ def _format_prompt(
     entity_context: str,
     members_summary: str,
     today: date,
+    conversation_kind: str = "direct",
 ) -> str:
     parts = [f"Today's date is {today.isoformat()}."]
+    if conversation_kind == "group":
+        parts.append(
+            "Conversation kind: GROUP channel (multiple people). Only create a "
+            "task you can confidently assign to ONE specific member; if the owner "
+            "is ambiguous, create no task (see the ASSIGNEE rules)."
+        )
+    else:
+        parts.append(
+            "Conversation kind: DIRECT one-to-one conversation. Any task you "
+            "create MUST be assigned to a member — never leave it unassigned."
+        )
     if prior_summary:
         parts.append(
             "Previous summary (the current understanding of this driver's "
@@ -546,12 +602,14 @@ def _format_prompt(
         f"{transcript}"
     )
     parts.append(
-        "Produce the structured output: the current-status summary (with its "
-        "significance decision) AND at most ONE concrete, non-duplicate "
-        "actionable task (fold multiple actionable items into its subtasks). If "
-        "the task is about someone other than the contact above, call the roster "
-        "tools (both at once) BEFORE producing output — you get only one "
-        "tool-calling step."
+        "Produce the structured output NOW — this is your only response, there is "
+        "no later turn to add anything. Emit the current-status summary (with its "
+        "significance decision) AND, if the content warrants it, the ONE concrete, "
+        "non-duplicate actionable task in the 'task' field (fold multiple "
+        "actionable items into its subtasks). Do not describe a task you intend to "
+        "create later — if it belongs, put it in 'task' right now. If the task is "
+        "about someone other than the contact above, call the roster tools (both "
+        "at once) BEFORE producing output — you get only one tool-calling step."
     )
     return "\n\n".join(parts)
 
@@ -635,6 +693,7 @@ async def analyse_conversation(
     deps: AnalysisDeps | None,
     today: date,
     tasks_enabled: bool = True,
+    conversation_kind: str = "direct",
 ) -> tuple[ConversationAnalysisOutput, dict]:
     """Run the analysis agent and return ``(output, usage)``.
 
@@ -675,6 +734,7 @@ async def analyse_conversation(
         entity_context,
         members_summary,
         today,
+        conversation_kind,
     )
     result = await _run_agent_with_retry(agent, prompt, deps=deps)
     output = _guard_empty_summary(result.output)

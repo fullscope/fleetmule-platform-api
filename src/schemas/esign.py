@@ -742,6 +742,7 @@ class OverlayAIDetectResponse(SQLModel):
     pages_analyzed: int
     field_summary: dict[str, int] | None = None
     page_dimensions: list[dict[str, float]] | None = None
+    field_metadata: dict[str, dict[str, str]] | None = None
 
 
 class OverlayAIConfigResponse(SQLModel):
