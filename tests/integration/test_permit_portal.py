@@ -13,7 +13,12 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
 from fleetmule_core.models.credential import ClientCredential
 from fleetmule_core.models.driver import Vehicle
-from fleetmule_core.models.permit import PermitType
+from fleetmule_core.models.permit import (
+    PermitFetchStatus,
+    PermitInventoryFetch,
+    PermitPortalVehicle,
+    PermitType,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
@@ -548,6 +553,240 @@ class TestUpdatePermitConfigEndpoint:
             json={"auto_sync": True},
         )
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_update_config_credential_change_resets_verified(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Linking a different credential resets credential_verified to False."""
+        carrier = await _create_carrier(db, admin_user, "9500005")
+        cred_a = ClientCredential(
+            client_id=carrier.id,
+            portal_name="kentucky_permit_portal",
+            username="user_a",
+            password="pass_a",
+        )
+        await cred_a.save(db)
+        cred_b = ClientCredential(
+            client_id=carrier.id,
+            portal_name="kentucky_permit_portal",
+            username="user_b",
+            password="pass_b",
+        )
+        await cred_b.save(db)
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            credential_id=cred_a.id,
+            credential_verified=True,
+            is_active=True,
+            config_data={},
+        )
+        await config.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/permits/config/{config.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"credential_id": cred_b.id},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["credential_id"] == cred_b.id
+        assert data["credential_verified"] is False
+
+    @pytest.mark.asyncio
+    async def test_update_config_non_credential_change_keeps_verified(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Updating unrelated fields must NOT reset credential_verified."""
+        carrier = await _create_carrier(db, admin_user, "9500006")
+        cred = ClientCredential(
+            client_id=carrier.id,
+            portal_name="kentucky_permit_portal",
+            username="user_keep",
+            password="pass_keep",
+        )
+        await cred.save(db)
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            credential_id=cred.id,
+            credential_verified=True,
+            is_active=True,
+            config_data={},
+        )
+        await config.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/permits/config/{config.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"auto_sync": True},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["credential_verified"] is True
+        assert data["auto_sync"] is True
+
+
+# ===========================================================================
+# PATCH /credentials/{id} — editing a linked credential's login secrets resets
+# credential_verified on every permit config that uses it
+# ===========================================================================
+
+
+class TestCredentialSecretChangeResetsVerification:
+    """PATCH /api/v1/carriers/{client_id}/credentials/{credential_id}"""
+
+    async def _setup(
+        self, db: AsyncSession, admin_user: User, usdot: str
+    ) -> tuple[Client, ClientCredential, CarrierPermitConfig]:
+        carrier = await _create_carrier(db, admin_user, usdot)
+        cred = ClientCredential(
+            client_id=carrier.id,
+            portal_name="kentucky_permit_portal",
+            username="user_sec",
+            password="old_pass",
+            notes="original note",
+        )
+        await cred.save(db)
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            credential_id=cred.id,
+            credential_verified=True,
+            is_active=True,
+            config_data={},
+        )
+        await config.save(db)
+        return carrier, cred, config
+
+    async def _config_verified(
+        self, client: AsyncClient, carrier: Client, config_id: int, token: str
+    ) -> bool:
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/config",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        cfg = next(c for c in resp.json() if c["id"] == config_id)
+        return cfg["credential_verified"]
+
+    @pytest.mark.asyncio
+    async def test_password_change_resets_linked_config(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Changing the password unverifies every config using the credential."""
+        carrier, cred, config = await self._setup(db, admin_user, "9500007")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{cred.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"password": "new_pass"},
+        )
+        assert response.status_code == 200
+        assert (
+            await self._config_verified(client, carrier, config.id, admin_token)
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_secondary_identifier_change_resets_linked_config(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """secondary_identifier is a login secret (NY OSCAR Tax ID) → resets."""
+        carrier, cred, config = await self._setup(db, admin_user, "9500011")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{cred.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"secondary_identifier": "12-3456789"},
+        )
+        assert response.status_code == 200
+        assert response.json()["secondary_identifier"] == "12-3456789"
+        assert (
+            await self._config_verified(client, carrier, config.id, admin_token)
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_username_change_resets_linked_config(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Changing the username also unverifies the linked config."""
+        carrier, cred, config = await self._setup(db, admin_user, "9500012")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{cred.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"username": "brand_new_user"},
+        )
+        assert response.status_code == 200
+        assert (
+            await self._config_verified(client, carrier, config.id, admin_token)
+            is False
+        )
+
+    @pytest.mark.asyncio
+    async def test_same_value_password_write_keeps_verified(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Re-writing the SAME password value is not a change → stays verified."""
+        carrier, cred, config = await self._setup(db, admin_user, "9500013")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{cred.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"password": "old_pass"},  # identical to the fixture value
+        )
+        assert response.status_code == 200
+        assert (
+            await self._config_verified(client, carrier, config.id, admin_token) is True
+        )
+
+    @pytest.mark.asyncio
+    async def test_non_secret_change_keeps_verified(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Editing a non-secret field (notes) must NOT reset verification."""
+        carrier, cred, config = await self._setup(db, admin_user, "9500008")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{cred.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "just a different note"},
+        )
+        assert response.status_code == 200
+        assert (
+            await self._config_verified(client, carrier, config.id, admin_token) is True
+        )
 
 
 # ===========================================================================
@@ -1811,3 +2050,618 @@ class TestGetPermitTaskStatusEndpoint:
             f"/api/v1/carriers/{carrier.id}/permits/portal/task/some-task-uuid",
         )
         assert response.status_code == 401
+
+
+# ===========================================================================
+# Inventory fetch (full portal pull + saved snapshot)
+# POST/GET /portal/inventory/fetch[...]  and  GET /portal/inventory/vehicles
+# ===========================================================================
+
+
+async def _create_active_kentucky_config(
+    db: AsyncSession, carrier: Client
+) -> tuple[ClientCredential, CarrierPermitConfig]:
+    """Active Kentucky permit config + linked credential (fetch pre-reqs)."""
+    credential = ClientCredential(
+        client_id=carrier.id,
+        portal_name="kentucky_permit_portal",
+        username="ky_user",
+        password="ky_pass",
+    )
+    await credential.save(db)
+    config = CarrierPermitConfig(
+        client_id=carrier.id,
+        permit_type=PermitType.kentucky,
+        credential_id=credential.id,
+        is_active=True,
+        config_data={},
+    )
+    await config.save(db)
+    return credential, config
+
+
+def _patch_send_task(monkeypatch, dispatched: list, task_id: str = "fetch-task-1"):
+    """Stub celery send_task, recording dispatch args and returning a fake id."""
+
+    def fake_send_task(name, args=None, **kwargs):
+        dispatched.append({"name": name, "args": args, "kwargs": kwargs})
+
+        class FakeTask:
+            id = task_id
+
+        return FakeTask()
+
+    import src.workers.celery_app as celery_mod
+
+    monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+
+class TestStartInventoryFetchEndpoint:
+    """POST /api/v1/carriers/{client_id}/permits/portal/inventory/fetch"""
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_creates_job_and_dispatches(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """202 with a pending job row, task dispatched with the job id + carrier."""
+        carrier = await _create_carrier(db, admin_user, "9930001")
+        await _create_active_kentucky_config(db, carrier)
+
+        dispatched: list = []
+        _patch_send_task(monkeypatch, dispatched, task_id="fetch-task-abc")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notify_on_complete": True},
+        )
+        assert response.status_code == 202
+        data = response.json()
+        assert data["status"] == "pending"
+        assert data["permit_type"] == "kentucky"
+        assert data["notify_on_complete"] is True
+        assert data["requested_by"] == admin_user.id
+        assert data["celery_task_id"] == "fetch-task-abc"
+        fetch_id = data["id"]
+
+        # Task dispatched with [fetch_id, carrier_id, permit_type, user_id].
+        assert len(dispatched) == 1
+        assert "fetch_full_inventory" in dispatched[0]["name"]
+        assert dispatched[0]["args"][0] == fetch_id
+        assert dispatched[0]["args"][1] == carrier.id
+        assert dispatched[0]["args"][2] == "kentucky"
+        assert dispatched[0]["args"][3] == admin_user.id
+
+        # Job persisted with the correlated task id.
+        row = await db.get(PermitInventoryFetch, fetch_id)
+        assert row is not None
+        assert row.status == PermitFetchStatus.pending
+        assert row.celery_task_id == "fetch-task-abc"
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_defaults_notify_off(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """An empty body defaults notify_on_complete to False."""
+        carrier = await _create_carrier(db, admin_user, "9930002")
+        await _create_active_kentucky_config(db, carrier)
+        _patch_send_task(monkeypatch, [])
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 202
+        assert response.json()["notify_on_complete"] is False
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_uninvestigated_portal_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """IRP has no LIST_VEHICLES capability → 404 (not yet investigated)."""
+        carrier = await _create_carrier(db, admin_user, "9930003")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=irp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 404
+        assert "not yet investigated" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_no_config_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Kentucky with no active config → 422."""
+        carrier = await _create_carrier(db, admin_user, "9930004")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 422
+        assert "No active permit config" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_duplicate_in_progress_returns_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A second fetch while one is in progress for the portal → 409."""
+        carrier = await _create_carrier(db, admin_user, "9930005")
+        await _create_active_kentucky_config(db, carrier)
+        # Pre-existing in-progress run for the same portal.
+        existing = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+        )
+        await existing.save(db)
+        _patch_send_task(monkeypatch, [])
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 409
+        assert "already in progress" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_allows_new_run_after_terminal_state(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A prior completed run does not block a fresh fetch (no 409)."""
+        carrier = await _create_carrier(db, admin_user, "9930006")
+        await _create_active_kentucky_config(db, carrier)
+        done = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+        )
+        await done.save(db)
+        _patch_send_task(monkeypatch, [])
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 202
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_requires_manage_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer has only permits.view → 403 on start fetch."""
+        carrier = await _create_carrier(db, admin_user, "9930007")
+        await _create_active_kentucky_config(db, carrier)
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_fetch@example.com"
+        )
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+            json={},
+        )
+        assert response.status_code == 403
+
+
+class TestGetLatestInventoryFetchEndpoint:
+    """GET /api/v1/carriers/{client_id}/permits/portal/inventory/fetch/latest"""
+
+    @pytest.mark.asyncio
+    async def test_latest_returns_null_when_none(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """No fetch ever run → null body."""
+        carrier = await _create_carrier(db, admin_user, "9931001")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/latest"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json() is None
+
+    @pytest.mark.asyncio
+    async def test_latest_returns_most_recent_run(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Returns the newest run for the portal (highest id)."""
+        carrier = await _create_carrier(db, admin_user, "9931002")
+        older = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+        )
+        await older.save(db)
+        newer = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+        )
+        await newer.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/latest"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == newer.id
+        assert data["status"] == "in_progress"
+
+    @pytest.mark.asyncio
+    async def test_latest_is_scoped_per_permit_type(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A run for another portal is not returned for kentucky."""
+        carrier = await _create_carrier(db, admin_user, "9931003")
+        oregon_run = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.oregon,
+            status=PermitFetchStatus.completed,
+        )
+        await oregon_run.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/latest"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json() is None
+
+    @pytest.mark.asyncio
+    async def test_latest_viewer_can_access(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer has permits.view → 200 (not 403)."""
+        carrier = await _create_carrier(db, admin_user, "9931004")
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_latest@example.com"
+        )
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/latest"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert response.status_code == 200
+
+
+class TestGetInventoryFetchEndpoint:
+    """GET /api/v1/carriers/{client_id}/permits/portal/inventory/fetch/{fetch_id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_fetch_returns_job(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9932001")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+            total_count=10,
+            processed_count=4,
+            matched_count=3,
+            document_count=2,
+        )
+        await fetch.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == fetch.id
+        assert data["total_count"] == 10
+        assert data["processed_count"] == 4
+        assert data["matched_count"] == 3
+        assert data["document_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_get_fetch_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9932002")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/999999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_fetch_wrong_carrier_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A fetch belonging to another carrier is not visible → 404."""
+        carrier_a = await _create_carrier(db, admin_user, "9932003")
+        carrier_b = await _create_carrier(db, admin_user, "9932004")
+        fetch = PermitInventoryFetch(
+            client_id=carrier_b.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+        )
+        await fetch.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier_a.id}/permits/portal/inventory/fetch/{fetch.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+
+class TestCancelInventoryFetchEndpoint:
+    """POST /portal/inventory/fetch/{fetch_id}/cancel"""
+
+    @pytest.mark.asyncio
+    async def test_cancel_sets_cancel_requested_flag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Cancelling an in-progress fetch flips cancel_requested to True."""
+        carrier = await _create_carrier(db, admin_user, "9933001")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+            celery_task_id="task-to-revoke",
+        )
+        await fetch.save(db)
+
+        # Stub the best-effort celery revoke so no broker is contacted.
+        revoked: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app.control,
+            "revoke",
+            lambda task_id, **kw: revoked.append(task_id),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["cancel_requested"] is True
+        await db.refresh(fetch)
+        assert fetch.cancel_requested is True
+        assert revoked == ["task-to-revoke"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_terminal_run_is_noop(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Cancelling an already-completed run leaves cancel_requested False."""
+        carrier = await _create_carrier(db, admin_user, "9933002")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+        )
+        await fetch.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["cancel_requested"] is False
+
+    @pytest.mark.asyncio
+    async def test_cancel_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9933003")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/999999"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_cancel_requires_manage_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer has only permits.view → 403 on cancel."""
+        carrier = await _create_carrier(db, admin_user, "9933004")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+        )
+        await fetch.save(db)
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_cancel@example.com"
+        )
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert response.status_code == 403
+
+
+class TestGetInventorySnapshotEndpoint:
+    """GET /api/v1/carriers/{client_id}/permits/portal/inventory/vehicles"""
+
+    @pytest.mark.asyncio
+    async def test_snapshot_empty_returns_no_fetch_and_no_vehicles(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9934001")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["fetch"] is None
+        assert data["vehicles"] == []
+
+    @pytest.mark.asyncio
+    async def test_snapshot_returns_latest_and_vehicles_unmatched_first(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Snapshot returns the latest run + its units, unmatched sorted first."""
+        carrier = await _create_carrier(db, admin_user, "9934002")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+            total_count=2,
+            matched_count=1,
+        )
+        await fetch.save(db)
+        matched = PermitPortalVehicle(
+            fetch_id=fetch.id,
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            vin="1HGCM82633A123456",
+            unit_number="T-1",
+            is_matched=True,
+            matched_vehicle_id=1234,
+        )
+        await matched.save(db)
+        unmatched = PermitPortalVehicle(
+            fetch_id=fetch.id,
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            vin="2FMDK3GC4BB222222",
+            unit_number="T-2",
+            is_matched=False,
+        )
+        await unmatched.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["fetch"]["id"] == fetch.id
+        assert len(data["vehicles"]) == 2
+        # Unmatched (is_matched=False) sorts first.
+        assert data["vehicles"][0]["is_matched"] is False
+        assert data["vehicles"][0]["vin"] == "2FMDK3GC4BB222222"
+        assert data["vehicles"][1]["is_matched"] is True
+        assert data["vehicles"][1]["matched_vehicle_id"] == 1234
+
+    @pytest.mark.asyncio
+    async def test_snapshot_viewer_can_access(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9934003")
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_snapshot@example.com"
+        )
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert response.status_code == 200

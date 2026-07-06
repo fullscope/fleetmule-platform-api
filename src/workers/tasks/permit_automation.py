@@ -271,6 +271,14 @@ async def _run_automation(permit_id: int) -> dict:
             await create_permit_failure_task(db, permit, permit.error_message)
             return {"success": False, "error": permit.error_message}
 
+        # NY OSCAR signs in with USDOT# + NYS Tax ID + password. The Tax ID lives
+        # on the credential's secondary_identifier column (older rows kept it in
+        # notes) and must be handed to the automation via carrier_info.
+        if permit.permit_type == "new_york":
+            carrier_info["nys_tax_id"] = (
+                credential.secondary_identifier or credential.notes or ""
+            )
+
         # Load payment card (primary or backup)
         card_stmt = (
             select(ClientPaymentCard)
@@ -729,6 +737,9 @@ async def _get_document_browser(
         cred_password = credential.password
         cred_totp_secret = credential.totp_secret
         cred_notes = credential.notes or ""
+        # NY OSCAR's NYS Tax ID lives on the dedicated secondary_identifier
+        # column; fall back to the legacy notes convention for older rows.
+        cred_nys_tax_id = credential.secondary_identifier or cred_notes
         config_data = config.config_data or {}
 
         carrier_state = getattr(carrier, "state", "") or ""
@@ -1380,7 +1391,7 @@ async def _get_document_browser(
 
         if permit_type == "new_york":
             # NY OSCAR login: USDOT (cred_username), NYS Tax ID
-            # (cred_notes), and Password (cred_password).
+            # (cred_nys_tax_id), and Password (cred_password).
             automation = automation_class(
                 portal_url="",
                 username=cred_username,
@@ -1388,7 +1399,7 @@ async def _get_document_browser(
                 carrier_info={
                     "usdot": cred_username,
                     "usdot_number": cred_username,
-                    "nys_tax_id": cred_notes,
+                    "nys_tax_id": cred_nys_tax_id,
                 },
                 # NY OSCAR runs headed for now.
                 headless=False,
@@ -1492,7 +1503,7 @@ async def _get_document_browser(
                 carrier_info={
                     "usdot": cred_username,
                     "usdot_number": cred_username,
-                    "nys_tax_id": cred_notes,
+                    "nys_tax_id": cred_nys_tax_id,
                 },
                 payment_card=payment_card,
                 # NY OSCAR runs headed for now.
