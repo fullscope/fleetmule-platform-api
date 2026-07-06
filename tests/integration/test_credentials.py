@@ -836,3 +836,98 @@ class TestCredentialStatusEnum:
         )
         assert response.status_code == 201
         assert response.json()["status"] == status_value
+
+
+# ===========================================================================
+# secondary_identifier — dedicated NY OSCAR Tax ID column
+# ===========================================================================
+
+
+class TestCredentialSecondaryIdentifier:
+    """secondary_identifier flows through create / read / update."""
+
+    @pytest.mark.asyncio
+    async def test_create_credential_with_secondary_identifier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """secondary_identifier is accepted on create and echoed back."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700010")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/credentials/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "portal_name": "NY OSCAR",
+                "username": "1234567",
+                "password": "hutpass",
+                "secondary_identifier": "12-3456789",
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["secondary_identifier"] == "12-3456789"
+
+    @pytest.mark.asyncio
+    async def test_create_credential_secondary_identifier_optional(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Omitting secondary_identifier defaults it to null (non-NY portals)."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700011")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/credentials/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "portal_name": "Kentucky KYU",
+                "username": "kyuser",
+                "password": "kypass",
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["secondary_identifier"] is None
+
+    @pytest.mark.asyncio
+    async def test_get_credential_returns_secondary_identifier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The detail read includes secondary_identifier."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700012")
+        credential = await _create_credential(db, carrier.id, admin_user.id)
+        credential.secondary_identifier = "98-7654321"
+        await credential.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["secondary_identifier"] == "98-7654321"
+
+    @pytest.mark.asyncio
+    async def test_update_credential_secondary_identifier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH can set/replace secondary_identifier."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700013")
+        credential = await _create_credential(db, carrier.id, admin_user.id)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"secondary_identifier": "55-5555555"},
+        )
+        assert response.status_code == 200
+        assert response.json()["secondary_identifier"] == "55-5555555"

@@ -22,7 +22,12 @@ from fleetmule_core.integrations.permits.registry import (
     has_capability,
 )
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-from fleetmule_core.models.permit import PermitType
+from fleetmule_core.models.permit import (
+    PermitFetchStatus,
+    PermitInventoryFetch,
+    PermitPortalVehicle,
+    PermitType,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
@@ -39,10 +44,14 @@ from src.schemas.permit import (
     CarrierPermitConfigRead,
     CarrierPermitConfigUpdate,
     GetPermitDocumentRequest,
+    PermitInventoryFetchRead,
+    PermitInventorySnapshotRead,
+    PermitPortalVehicleRead,
     PermitTaskStatusResponse,
     PortalInfoRead,
     PortalVehicleRead,
     RemoveVehicleFromPortalRequest,
+    StartInventoryFetchRequest,
     SyncResultRead,
 )
 
@@ -210,8 +219,17 @@ async def update_permit_config(
                 detail="Credential not found or does not belong to this carrier.",
             )
 
+    # Changing the linked credential invalidates any prior verification — the
+    # new (or removed) credential has not been proven against the portal yet.
+    credential_reset = (
+        "credential_id" in update_data
+        and update_data["credential_id"] != config.credential_id
+    )
+
     for field, value in update_data.items():
         setattr(config, field, value)
+    if credential_reset:
+        config.credential_verified = False
     await config.save(db)
     logger.info(
         "carrier_permit_config_updated",
@@ -219,6 +237,7 @@ async def update_permit_config(
         client_id=client.id,
         user_id=current_user.id,
         fields_updated=list(update_data.keys()),
+        credential_verified_reset=credential_reset,
     )
     return config
 
@@ -364,6 +383,230 @@ async def get_portal_inventory(
         )
         for v in raw_vehicles
     ]
+
+
+# ── Inventory fetch (full portal pull + saved snapshot) ────────────────────────
+
+
+@router.post(
+    "/portal/inventory/fetch",
+    response_model=PermitInventoryFetchRead,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="start_inventory_fetch",
+)
+async def start_inventory_fetch(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: StartInventoryFetchRequest,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Start a full portal inventory fetch (all units + permit documents).
+
+    Creates a ``PermitInventoryFetch`` job row and dispatches the Celery worker,
+    returning HTTP 202 with the job so the UI can immediately show progress and
+    survive a page reload.  404 if the portal cannot list vehicles; 409 if a
+    fetch is already running for this portal.
+    """
+    if not has_capability(permit_type, PortalCapability.LIST_VEHICLES):
+        info = get_portal(permit_type)
+        detail = f"{info.name} does not support inventory fetch"
+        if not info.investigated:
+            detail += " (portal not yet investigated)"
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    # Validate config + credential up front (fast 422 vs. a failing worker job).
+    await _load_config_and_credential(db, client.id, permit_type)
+
+    # Reject a duplicate concurrent run for the same portal.
+    existing = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+            PermitInventoryFetch.status.in_(
+                [PermitFetchStatus.pending, PermitFetchStatus.in_progress]
+            ),
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+    )
+    if existing.scalars().first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An inventory fetch is already in progress for this portal.",
+        )
+
+    fetch = PermitInventoryFetch(
+        client_id=client.id,
+        permit_type=permit_type,
+        status=PermitFetchStatus.pending,
+        notify_on_complete=request_body.notify_on_complete,
+        requested_by=current_user.id,
+    )
+    await fetch.save(db)
+
+    from src.workers.celery_app import app as celery_app
+
+    task = celery_app.send_task(
+        "src.workers.tasks.permit_sync.fetch_full_inventory",
+        args=[fetch.id, client.id, permit_type.value, current_user.id],
+        queue="permits",
+    )
+    task_id = task.id if task is not None else None
+    if task_id:
+        fetch.celery_task_id = task_id
+        await fetch.save(db)
+
+    logger.info(
+        "permit_inventory_fetch_started",
+        client_id=client.id,
+        permit_type=permit_type,
+        fetch_id=fetch.id,
+        task_id=task_id,
+        notify=request_body.notify_on_complete,
+    )
+    return fetch
+
+
+@router.get(
+    "/portal/inventory/fetch/latest",
+    response_model=PermitInventoryFetchRead | None,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_latest_inventory_fetch",
+)
+async def get_latest_inventory_fetch(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Return the most recent fetch run for this portal (for page-load status)."""
+    result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
+    )
+    return result.scalars().first()
+
+
+@router.get(
+    "/portal/inventory/fetch/{fetch_id}",
+    response_model=PermitInventoryFetchRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_inventory_fetch",
+)
+async def get_inventory_fetch(
+    fetch_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Poll a specific fetch run's status/progress."""
+    fetch = await db.get(PermitInventoryFetch, fetch_id)
+    if not fetch or fetch.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Fetch not found"
+        )
+    return fetch
+
+
+@router.post(
+    "/portal/inventory/fetch/{fetch_id}/cancel",
+    response_model=PermitInventoryFetchRead,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="cancel_inventory_fetch",
+)
+async def cancel_inventory_fetch(
+    fetch_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Request cancellation of an in-progress fetch.
+
+    Sets the cooperative ``cancel_requested`` flag the worker polls between
+    units (the ``--pool=solo`` browser worker can't be hard-revoked mid-unit).
+    """
+    fetch = await db.get(PermitInventoryFetch, fetch_id)
+    if not fetch or fetch.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Fetch not found"
+        )
+    if fetch.status in (PermitFetchStatus.pending, PermitFetchStatus.in_progress):
+        fetch.cancel_requested = True
+        await fetch.save(db)
+        # Best-effort revoke so a still-queued task never starts.
+        try:
+            from src.workers.celery_app import app as celery_app
+
+            if fetch.celery_task_id:
+                celery_app.control.revoke(fetch.celery_task_id, terminate=False)
+        except Exception as exc:
+            logger.warning(
+                "permit_inventory_fetch_revoke_failed",
+                fetch_id=fetch_id,
+                error=str(exc)[:200],
+            )
+    return fetch
+
+
+@router.get(
+    "/portal/inventory/vehicles",
+    response_model=PermitInventorySnapshotRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_inventory_snapshot",
+)
+async def get_inventory_snapshot(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Return the saved portal inventory snapshot + latest run status.
+
+    ``vehicles`` are the units from the most recent fetch (matched *and*
+    unmatched), unmatched first so missing units are easy to spot.
+    """
+    latest_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
+    )
+    latest = latest_result.scalars().first()
+
+    v_result = await db.execute(
+        select(PermitPortalVehicle)
+        .where(
+            PermitPortalVehicle.client_id == client.id,
+            PermitPortalVehicle.permit_type == permit_type,
+        )
+        .order_by(
+            PermitPortalVehicle.is_matched,
+            PermitPortalVehicle.unit_number,
+        )
+    )
+    vehicles = v_result.scalars().all()
+
+    return PermitInventorySnapshotRead(
+        fetch=(
+            PermitInventoryFetchRead.model_validate(latest, from_attributes=True)
+            if latest is not None
+            else None
+        ),
+        vehicles=[
+            PermitPortalVehicleRead.model_validate(v, from_attributes=True)
+            for v in vehicles
+        ],
+    )
 
 
 @router.post(
@@ -871,6 +1114,9 @@ async def verify_portal_credentials(
                 carrier_id=client.id,
                 portal_name=permit_type.value,
             )
+            if not config.credential_verified:
+                config.credential_verified = True
+                await config.save(db)
             logger.info(
                 "permit_credential_verify_success",
                 client_id=client.id,

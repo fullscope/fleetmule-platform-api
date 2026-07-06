@@ -2,7 +2,11 @@ import re
 from datetime import datetime
 from typing import Any
 
-from fleetmule_core.models.permit import PermitStatus, PermitType
+from fleetmule_core.models.permit import (
+    PermitFetchStatus,
+    PermitStatus,
+    PermitType,
+)
 from pydantic import ConfigDict, EmailStr, field_validator
 from sqlmodel import SQLModel
 
@@ -257,6 +261,10 @@ class CarrierPermitConfigRead(SQLModel):
     credential_id: int | None = None
     config_data: dict
     is_active: bool
+    # True once the linked credential has been verified against the portal;
+    # reset to False whenever the linked credential changes. Managed
+    # server-side (verify worker / update endpoint) — not user-settable.
+    credential_verified: bool = False
     auto_sync: bool
     sync_interval_minutes: int
     last_sync_at: datetime | None = None
@@ -283,3 +291,61 @@ class CarrierPermitConfigUpdate(SQLModel):
     is_active: bool | None = None
     auto_sync: bool | None = None
     sync_interval_minutes: int | None = None
+
+
+# ── Inventory-fetch schemas (full portal pull + saved snapshot) ────────────────
+
+
+class StartInventoryFetchRequest(SQLModel):
+    """Body for POST /portal/inventory/fetch — the confirm-modal options."""
+
+    # Raise an in-app alert for the requester when the run finishes
+    # (the "Show alert once it is completed" checkbox).
+    notify_on_complete: bool = False
+
+
+class PermitInventoryFetchRead(SQLModel):
+    """A "fetch inventory" run — status, progress, and outcome."""
+
+    id: int
+    client_id: int
+    permit_type: PermitType
+    status: PermitFetchStatus
+    celery_task_id: str | None = None
+    notify_on_complete: bool = False
+    requested_by: int | None = None
+    cancel_requested: bool = False
+    total_count: int = 0
+    processed_count: int = 0
+    matched_count: int = 0
+    document_count: int = 0
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class PermitPortalVehicleRead(SQLModel):
+    """One unit from the last fetch snapshot, with fleet-match info."""
+
+    id: int
+    fetch_id: int
+    permit_type: PermitType
+    vin: str | None = None
+    unit_number: str | None = None
+    plate_number: str | None = None
+    registered_state: str | None = None
+    model_year: str | None = None
+    make: str | None = None
+    portal_guid: str | None = None
+    document_id: int | None = None
+    matched_vehicle_id: int | None = None
+    is_matched: bool = False
+
+
+class PermitInventorySnapshotRead(SQLModel):
+    """The persisted inventory for a portal: the latest run + its units."""
+
+    fetch: PermitInventoryFetchRead | None = None
+    vehicles: list[PermitPortalVehicleRead] = []
