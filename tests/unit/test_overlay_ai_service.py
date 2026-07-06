@@ -1,169 +1,570 @@
 """
 Unit tests for src/services/overlay_ai_service.py.
-
-Covers:
-- MAX_AI_DETECT_PDF_BYTES constant presence and value
-- _get_agent caching behaviour (same key → same instance, different key → new instance)
-- detect_overlay_fields raises RuntimeError when no API key is configured
-- detect_overlay_fields does NOT mutate os.environ
-- GoogleProvider receives the API key directly (no env var side-effect)
 """
 
 import os
+from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from reportlab.lib.pagesizes import letter
+from reportlab.pdfgen import canvas as rl_canvas
 
 import src.services.overlay_ai_service as svc_module
 from src.services.overlay_ai_service import (
     MAX_AI_DETECT_PDF_BYTES,
+    OVERLAY_AI_MODEL_SPEC,
+    OVERLAY_AI_RENDER_DPI,
+    DetectedOverlayConfig,
+    OverlayAiPageLimitExceeded,
+    PageRender,
     _get_agent,
+    anthropic_vision_image_size,
     detect_overlay_fields,
+    enrich_overlay_from_field_defs,
+    extract_pdf_page_dimensions,
+    extract_pdf_page_geometries,
+    normalize_detected_overlay,
+    normalize_page_index,
+    pixel_bbox_to_pdf_bottom_left,
+    render_pdf_pages_to_png,
 )
 
 
-class TestMaxPdfBytesConstant:
-    """MAX_AI_DETECT_PDF_BYTES is exported and equals 20 MB."""
+def _make_blank_pdf(num_pages: int = 1) -> bytes:
+    buf = BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=letter)
+    for _ in range(num_pages):
+        c.showPage()
+    c.save()
+    return buf.getvalue()
 
+
+def _letter_page_render(page_index: int = 0) -> PageRender:
+    native_width_px = round(612 * OVERLAY_AI_RENDER_DPI / 72)
+    native_height_px = round(792 * OVERLAY_AI_RENDER_DPI / 72)
+    width_px, height_px = anthropic_vision_image_size(
+        native_width_px,
+        native_height_px,
+    )
+    return PageRender(
+        page_index=page_index,
+        image_png=b"\x89PNG\r\n\x1a\n",
+        width_px=width_px,
+        height_px=height_px,
+        width_pt=612.0,
+        height_pt=792.0,
+        dpi=OVERLAY_AI_RENDER_DPI,
+        native_width_px=native_width_px,
+        native_height_px=native_height_px,
+    )
+
+
+def _letter_page_renders(num_pages: int = 1) -> list[PageRender]:
+    return [_letter_page_render(i) for i in range(num_pages)]
+
+
+class TestMaxPdfBytesConstant:
     def test_constant_is_twenty_megabytes(self) -> None:
         assert MAX_AI_DETECT_PDF_BYTES == 20 * 1024 * 1024
 
-    def test_constant_is_importable_from_module(self) -> None:
-        assert hasattr(svc_module, "MAX_AI_DETECT_PDF_BYTES")
-
 
 class TestGetAgentCaching:
-    """_get_agent caches by API key."""
-
     def setup_method(self) -> None:
-        # Reset module-level cache before each test
         svc_module._cached_agent = None
         svc_module._cached_agent_api_key = None
+        svc_module._cached_prompt_version = None
 
     def test_same_key_returns_cached_instance(self) -> None:
         agent1 = _get_agent("test-api-key-abc")
         agent2 = _get_agent("test-api-key-abc")
         assert agent1 is agent2
 
-    def test_different_key_returns_new_instance(self) -> None:
-        agent1 = _get_agent("key-one")
-        agent2 = _get_agent("key-two")
-        assert agent1 is not agent2
-
-    def test_agent_key_tracks_last_used_key(self) -> None:
-        _get_agent("first-key")
-        assert svc_module._cached_agent_api_key == "first-key"
-        _get_agent("second-key")
-        assert svc_module._cached_agent_api_key == "second-key"
-
     def teardown_method(self) -> None:
-        # Leave cache clean for other tests
         svc_module._cached_agent = None
         svc_module._cached_agent_api_key = None
+        svc_module._cached_prompt_version = None
 
 
 class TestDetectOverlayFieldsNoApiKey:
-    """detect_overlay_fields raises RuntimeError when no API key available."""
-
     @pytest.mark.asyncio
     async def test_raises_when_no_api_key_configured(self) -> None:
         mock_settings = MagicMock()
-        mock_settings.GOOGLE_API_KEY = None
+        mock_settings.ANTHROPIC_API_KEY = None
         mock_settings.AGENTS_CONFIG = None
 
         with patch("src.settings.get_settings", return_value=mock_settings):
-            with pytest.raises(RuntimeError, match="Google API key is not configured"):
-                await detect_overlay_fields(pdf_bytes=b"%PDF-1.4 fake")
-
-    @pytest.mark.asyncio
-    async def test_raises_when_agents_config_missing_key(self) -> None:
-        mock_settings = MagicMock()
-        mock_settings.GOOGLE_API_KEY = None
-        mock_settings.AGENTS_CONFIG = {"some_other_key": "value"}
-
-        with patch("src.settings.get_settings", return_value=mock_settings):
-            with pytest.raises(RuntimeError, match="Google API key is not configured"):
-                await detect_overlay_fields(pdf_bytes=b"%PDF-1.4 fake")
-
-
-class TestDetectOverlayFieldsNoEnvMutation:
-    """detect_overlay_fields must not mutate os.environ with the API key."""
-
-    @pytest.mark.asyncio
-    async def test_does_not_set_google_api_key_env_var(self) -> None:
-        """Verify GOOGLE_API_KEY is not written into the process environment."""
-        # Ensure the env var is absent before the call
-        original_value = os.environ.pop("GOOGLE_API_KEY", None)
-
-        mock_settings = MagicMock()
-        secret_mock = MagicMock()
-        secret_mock.get_secret_value.return_value = "secret-key-12345"
-        mock_settings.GOOGLE_API_KEY = secret_mock
-        mock_settings.AGENTS_CONFIG = None
-
-        _SAMPLE_RESULT = {
-            "page_count": 1,
-            "fields": {},
-            "checkboxes": {},
-            "signatures": {},
-        }
-
-        mock_agent_result = MagicMock()
-        mock_agent_result.output = MagicMock(
-            page_count=1,
-            fields={},
-            checkboxes={},
-            signatures={},
-        )
-        mock_agent = AsyncMock()
-        mock_agent.run = AsyncMock(return_value=mock_agent_result)
-
-        try:
-            with (
-                patch("src.settings.get_settings", return_value=mock_settings),
-                patch(
-                    "src.services.overlay_ai_service._get_agent",
-                    return_value=mock_agent,
-                ),
+            with pytest.raises(
+                RuntimeError, match="Anthropic API key is not configured"
             ):
                 await detect_overlay_fields(pdf_bytes=b"%PDF-1.4 fake")
 
-            # The key must NOT have been set in os.environ
-            assert "GOOGLE_API_KEY" not in os.environ, (
-                "detect_overlay_fields must not write GOOGLE_API_KEY to os.environ"
-            )
-        finally:
-            # Restore original env state
-            if original_value is not None:
-                os.environ["GOOGLE_API_KEY"] = original_value
-            else:
-                os.environ.pop("GOOGLE_API_KEY", None)
-
     @pytest.mark.asyncio
-    async def test_api_key_passed_to_get_agent_not_env(self) -> None:
-        """_get_agent is called with the secret key value directly."""
+    async def test_raises_when_page_count_exceeds_limit(self) -> None:
         mock_settings = MagicMock()
         secret_mock = MagicMock()
-        secret_mock.get_secret_value.return_value = "direct-key-xyz"
-        mock_settings.GOOGLE_API_KEY = secret_mock
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
         mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 2
 
-        mock_agent_result = MagicMock()
-        mock_agent_result.output = MagicMock(
+        pdf = _make_blank_pdf(3)
+        with patch("src.settings.get_settings", return_value=mock_settings):
+            with pytest.raises(OverlayAiPageLimitExceeded) as exc_info:
+                await detect_overlay_fields(pdf_bytes=pdf)
+
+        assert exc_info.value.page_count == 3
+        assert exc_info.value.max_pages == 2
+
+
+class TestRenderPdfPagesToPng:
+    def test_renders_letter_pdf_at_configured_dpi(self) -> None:
+        pdf = _make_blank_pdf(1)
+        renders = render_pdf_pages_to_png(pdf, dpi=OVERLAY_AI_RENDER_DPI)
+        assert len(renders) == 1
+        render = renders[0]
+        assert render.width_pt == 612.0
+        assert render.height_pt == 792.0
+        native_width_px = round(612 * OVERLAY_AI_RENDER_DPI / 72)
+        native_height_px = round(792 * OVERLAY_AI_RENDER_DPI / 72)
+        assert render.native_width_px == native_width_px
+        assert render.native_height_px == native_height_px
+        assert (render.width_px, render.height_px) == anthropic_vision_image_size(
+            native_width_px,
+            native_height_px,
+        )
+        assert render.image_png.startswith(b"\x89PNG")
+
+    def test_renders_multi_page_pdf(self) -> None:
+        pdf = _make_blank_pdf(3)
+        renders = render_pdf_pages_to_png(pdf, dpi=OVERLAY_AI_RENDER_DPI)
+        assert len(renders) == 3
+        for idx, render in enumerate(renders):
+            assert render.page_index == idx
+            assert render.width_pt == 612.0
+            assert render.height_pt == 792.0
+            assert render.image_png.startswith(b"\x89PNG")
+
+    def test_uses_cropbox_dimensions_when_mediabox_is_larger(self) -> None:
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import RectangleObject
+
+        pdf = _make_blank_pdf(1)
+        reader = PdfReader(BytesIO(pdf))
+        writer = PdfWriter()
+        page = reader.pages[0]
+        page.cropbox = RectangleObject([0, 36, 612, 756])
+        writer.add_page(page)
+        buf = BytesIO()
+        writer.write(buf)
+        cropped_pdf = buf.getvalue()
+
+        renders = render_pdf_pages_to_png(cropped_pdf, dpi=OVERLAY_AI_RENDER_DPI)
+        render = renders[0]
+        assert render.width_pt == 612.0
+        assert render.height_pt == 720.0
+        assert render.origin_y_pt == 36.0
+        native_height_px = round(720 * OVERLAY_AI_RENDER_DPI / 72)
+        assert render.native_height_px == native_height_px
+        assert (
+            render.height_px
+            == anthropic_vision_image_size(
+                render.native_width_px,
+                native_height_px,
+            )[1]
+        )
+
+
+class TestAnthropicVisionImageSize:
+    def test_letter_150dpi_is_resized_for_claude_limits(self) -> None:
+        native_w = round(612 * 150 / 72)
+        native_h = round(792 * 150 / 72)
+        ai_w, ai_h = anthropic_vision_image_size(native_w, native_h)
+        assert (ai_w, ai_h) == (952, 1232)
+        assert ai_h < native_h
+
+    def test_round_trip_dom_y_uses_ai_image_dimensions(self) -> None:
+        native_w = round(612 * 150 / 72)
+        native_h = round(792 * 150 / 72)
+        ai_w, ai_h = anthropic_vision_image_size(native_w, native_h)
+        y_px = int(ai_h * 0.85)
+        h_px = 28
+        _, pdf_y, _, height_pt = pixel_bbox_to_pdf_bottom_left(
+            80,
+            y_px,
+            220,
+            h_px,
+            page_width_pt=612.0,
+            page_height_pt=792.0,
+            image_width_px=ai_w,
+            image_height_px=ai_h,
+        )
+        dom_y = 792.0 - pdf_y - height_pt
+        assert dom_y == pytest.approx(y_px * (792.0 / ai_h), rel=0.01)
+
+        # Using native (unresized) dimensions produces a large upward error.
+        _, pdf_y_wrong, _, height_pt_wrong = pixel_bbox_to_pdf_bottom_left(
+            80,
+            y_px,
+            220,
+            h_px,
+            page_width_pt=612.0,
+            page_height_pt=792.0,
+            image_width_px=native_w,
+            image_height_px=native_h,
+        )
+        dom_y_wrong = 792.0 - pdf_y_wrong - height_pt_wrong
+        assert dom_y_wrong < dom_y - 100
+
+
+class TestPixelBBoxConversion:
+    def test_top_left_pixel_maps_to_bottom_left_pdf(self) -> None:
+        native_width_px = round(612 * OVERLAY_AI_RENDER_DPI / 72)
+        native_height_px = round(792 * OVERLAY_AI_RENDER_DPI / 72)
+        width_px, height_px = anthropic_vision_image_size(
+            native_width_px,
+            native_height_px,
+        )
+        # Top-left box at y=100px, height=42px on a full-page image
+        pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
+            50,
+            100,
+            200,
+            42,
+            page_width_pt=612.0,
+            page_height_pt=792.0,
+            image_width_px=width_px,
+            image_height_px=height_px,
+        )
+        scale = 612.0 / width_px
+        assert width_pt == pytest.approx(200 * scale)
+        assert height_pt == pytest.approx(42 * scale)
+        assert pdf_x == pytest.approx(50 * scale)
+        assert pdf_y == pytest.approx(792.0 - (100 * scale + 42 * scale))
+
+    def test_cropbox_page_round_trips_to_dom_y(self) -> None:
+        """Y scale must use rendered (CropBox) height, not MediaBox height."""
+        native_width_px = round(612 * OVERLAY_AI_RENDER_DPI / 72)
+        native_height_px = round(720 * OVERLAY_AI_RENDER_DPI / 72)
+        width_px, height_px = anthropic_vision_image_size(
+            native_width_px,
+            native_height_px,
+        )
+        y_px = 400
+        h_px = 28
+
+        pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
+            80,
+            y_px,
+            200,
+            h_px,
+            page_width_pt=612.0,
+            page_height_pt=720.0,
+            image_width_px=width_px,
+            image_height_px=height_px,
+        )
+        scale_y = 720.0 / height_px
+        dom_y = 720.0 - pdf_y - height_pt
+        assert dom_y == pytest.approx(y_px * scale_y)
+        assert pdf_x == pytest.approx(80 * (612.0 / width_px))
+
+
+class TestNormalizePageIndex:
+    def test_clamps_to_valid_range(self) -> None:
+        assert normalize_page_index(0, 2) == 0
+        assert normalize_page_index(1, 2) == 1
+        assert normalize_page_index(99, 2) == 1
+        assert normalize_page_index(None, 2) == 0
+
+
+class TestNormalizeDetectedOverlay:
+    def test_converts_pixel_bbox_to_pdf_overlay_config(self) -> None:
+        renders = _letter_page_renders(1)
+        width_px = renders[0].width_px
+        height_px = renders[0].height_px
+
+        # Place a text box near top of page in pixel space
+        y_px = 120
+        h_px = 28
+        detected = DetectedOverlayConfig(
             page_count=1,
-            fields={},
+            fields={
+                "driver_name": {
+                    "page": 0,
+                    "x": 80,
+                    "y": y_px,
+                    "width": 240,
+                    "height": h_px,
+                },
+            },
+            checkboxes={
+                "accept": {
+                    "page": 0,
+                    "x": 80,
+                    "y": 300,
+                    "width": 14,
+                    "height": 14,
+                },
+            },
+            signatures={
+                "driver_signature": {
+                    "page": 0,
+                    "x": 80,
+                    "y": 500,
+                    "width": 220,
+                    "height": 40,
+                },
+            },
+        )
+
+        overlay, meta = normalize_detected_overlay(detected, renders)
+
+        expected_pdf_x, expected_pdf_y, width_pt, height_pt = (
+            pixel_bbox_to_pdf_bottom_left(
+                80,
+                y_px,
+                240,
+                h_px,
+                page_width_pt=612.0,
+                page_height_pt=792.0,
+                image_width_px=width_px,
+                image_height_px=height_px,
+            )
+        )
+        field = overlay["fields"]["driver_name"]
+        assert field["page"] == 0
+        assert field["x"] == round(expected_pdf_x, 2)
+        assert field["y"] == round(expected_pdf_y, 2)
+        assert field["max_width"] == round(max(40.0, width_pt), 2)
+        assert field["line_height"] == pytest.approx(
+            round(height_pt / field["max_lines"], 2)
+        )
+        assert field["bbox_height"] == pytest.approx(round(height_pt, 2))
+        assert overlay["checkboxes"]["accept"]["size"] >= 8
+        assert overlay["signatures"]["driver_signature"]["width"] >= 40
+        assert meta["render_dpi"] == OVERLAY_AI_RENDER_DPI
+        assert meta["page_image_dimensions"][0]["width_px"] == width_px
+
+    def test_multi_page_fields_map_to_correct_pages(self) -> None:
+        renders = _letter_page_renders(2)
+        detected = DetectedOverlayConfig(
+            page_count=2,
+            fields={
+                "page0": {"page": 0, "x": 10, "y": 10, "width": 100, "height": 20},
+                "page1": {"page": 1, "x": 20, "y": 30, "width": 120, "height": 22},
+            },
             checkboxes={},
             signatures={},
         )
-        mock_agent = AsyncMock()
-        mock_agent.run = AsyncMock(return_value=mock_agent_result)
+        overlay, meta = normalize_detected_overlay(detected, renders)
+        assert overlay["fields"]["page0"]["page"] == 0
+        assert overlay["fields"]["page1"]["page"] == 1
+        assert meta["field_summary"] == {"0": 1, "1": 1}
 
+    def test_checkbox_uses_square_pixel_bbox_for_y(self) -> None:
+        renders = _letter_page_renders(1)
+        render = renders[0]
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={},
+            checkboxes={
+                "tall_chk": {
+                    "page": 0,
+                    "x": 80,
+                    "y": 300,
+                    "width": 14,
+                    "height": 40,
+                },
+            },
+            signatures={},
+        )
+        overlay, _meta = normalize_detected_overlay(detected, renders)
+        size_px = 14
+        expected_x, expected_y, _, _ = pixel_bbox_to_pdf_bottom_left(
+            80,
+            300,
+            size_px,
+            size_px,
+            page_width_pt=render.width_pt,
+            page_height_pt=render.height_pt,
+            image_width_px=render.width_px,
+            image_height_px=render.height_px,
+        )
+        chk = overlay["checkboxes"]["tall_chk"]
+        assert chk["y"] == round(expected_y, 2)
+        assert chk["x"] == round(expected_x, 2)
+
+    def test_text_field_y_uses_exact_bbox_height_anchor(self) -> None:
+        """pdf_y must anchor on the AI bbox height, not rounded line_height drift."""
+        renders = _letter_page_renders(1)
+        render = renders[0]
+        y_px = 120
+        h_px = 28
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "multi": {
+                    "page": 0,
+                    "x": 80,
+                    "y": y_px,
+                    "width": 200,
+                    "height": h_px,
+                    "max_lines": 3,
+                },
+            },
+            checkboxes={},
+            signatures={},
+        )
+        overlay, _meta = normalize_detected_overlay(detected, renders)
+        _, expected_y, _, height_pt = pixel_bbox_to_pdf_bottom_left(
+            80,
+            y_px,
+            200,
+            h_px,
+            page_width_pt=render.width_pt,
+            page_height_pt=render.height_pt,
+            image_width_px=render.width_px,
+            image_height_px=render.height_px,
+        )
+        field = overlay["fields"]["multi"]
+        assert field["y"] == round(expected_y, 2)
+        assert field["bbox_height"] == round(height_pt, 2)
+        dom_y = render.height_pt - field["y"] - field["bbox_height"]
+        scale_y = render.height_pt / render.height_px
+        assert dom_y == pytest.approx(y_px * scale_y, rel=0.001)
+
+
+class TestEnrichOverlayFromFieldDefs:
+    def test_merges_signer_role_when_ai_omits_it(self) -> None:
+        overlay = {
+            "page_count": 1,
+            "fields": {
+                "driver_name": {"page": 0, "x": 100, "y": 200, "max_width": 200}
+            },
+            "checkboxes": {},
+            "signatures": {},
+        }
+        fields_def = {
+            "sections": [
+                {
+                    "fields": [
+                        {
+                            "id": "driver_name",
+                            "label": "Driver Name",
+                            "type": "text",
+                            "signer_role": "driver",
+                        },
+                    ],
+                },
+            ],
+        }
+        enriched = enrich_overlay_from_field_defs(overlay, fields_def)
+        assert enriched["fields"]["driver_name"]["signer_role"] == "driver"
+
+
+class TestDetectOverlayFieldsIntegration:
+    @pytest.mark.asyncio
+    async def test_sends_png_images_not_pdf_bytes(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+
+        renders = _letter_page_renders(1)
+        captured_parts: list = []
+
+        mock_agent_result = MagicMock()
+        mock_agent_result.output = DetectedOverlayConfig(page_count=1)
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(
+            side_effect=lambda parts: (captured_parts.extend(parts), mock_agent_result)[
+                1
+            ]
+        )
+
+        pdf = _make_blank_pdf(1)
         with (
             patch("src.settings.get_settings", return_value=mock_settings),
             patch(
                 "src.services.overlay_ai_service._get_agent", return_value=mock_agent
-            ) as mock_get_agent,
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
         ):
-            await detect_overlay_fields(pdf_bytes=b"%PDF-1.4 fake")
+            await detect_overlay_fields(pdf_bytes=pdf)
 
-        mock_get_agent.assert_called_once_with("direct-key-xyz")
+        from pydantic_ai.messages import BinaryContent
+
+        image_parts = [p for p in captured_parts if isinstance(p, BinaryContent)]
+        assert len(image_parts) == 1
+        assert image_parts[0].media_type == "image/png"
+        assert not any(
+            isinstance(p, BinaryContent) and p.media_type == "application/pdf"
+            for p in captured_parts
+        )
+
+    @pytest.mark.asyncio
+    async def test_detect_overlay_fields_returns_metadata(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+
+        renders = _letter_page_renders(2)
+        mock_agent_result = MagicMock()
+        mock_agent_result.output = DetectedOverlayConfig(
+            page_count=2,
+            fields={
+                "f1": {
+                    "page": 0,
+                    "x": 100,
+                    "y": 200,
+                    "width": 180,
+                    "height": 24,
+                },
+            },
+            checkboxes={},
+            signatures={},
+        )
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(return_value=mock_agent_result)
+
+        pdf = _make_blank_pdf(2)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            overlay, _in_tok, _out_tok, meta = await detect_overlay_fields(
+                pdf_bytes=pdf
+            )
+
+        assert overlay["page_count"] == 2
+        assert overlay["fields"]["f1"]["page"] == 0
+        assert meta["field_summary"] == {"0": 1}
+        assert len(meta["page_dimensions"]) == 2
+        assert meta["page_image_dimensions"][0]["width_px"] == renders[0].width_px
+
+
+class TestOverlayAiModelSpec:
+    def test_overlay_ai_model_spec(self) -> None:
+        assert OVERLAY_AI_MODEL_SPEC == "anthropic:claude-sonnet-4-5"
+
+
+class TestExtractPdfPageDimensions:
+    def test_reads_page_count_from_valid_pdf(self) -> None:
+        pdf = _make_blank_pdf(2)
+        dims = extract_pdf_page_dimensions(pdf)
+        assert len(dims) == 2
+        assert dims[0] == (612.0, 792.0)

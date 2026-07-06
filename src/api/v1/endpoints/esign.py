@@ -89,6 +89,7 @@ from src.schemas.esign import (
     MyAgreementStatsRead,
     MyPackageAgreementRead,
     MyPackageRead,
+    OverlayAIConfigResponse,
     OverlayAIDetectRequest,
     OverlayAIDetectResponse,
 )
@@ -423,6 +424,20 @@ async def list_global_templates(
     ]
 
 
+@global_router.get(
+    "/overlay-ai-config",
+    response_model=OverlayAIConfigResponse,
+    operation_id="global_get_esign_overlay_ai_config",
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    tags=["agent:esign"],
+)
+async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
+    """Return overlay AI limits for the template editor (global/admin route)."""
+    from src.services.overlay_ai_service import get_overlay_ai_config
+
+    return OverlayAIConfigResponse(**get_overlay_ai_config())
+
+
 @global_router.post(
     "/ai-detect-overlay",
     response_model=OverlayAIDetectResponse,
@@ -445,6 +460,7 @@ async def global_ai_detect_overlay_fields(
 
     from src.services.overlay_ai_service import (
         MAX_AI_DETECT_PDF_BYTES,
+        OverlayAiPageLimitExceeded,
         detect_overlay_fields,
     )
 
@@ -477,10 +493,22 @@ async def global_ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config, _input_tokens, _output_tokens = await detect_overlay_fields(
+        (
+            overlay_config,
+            _input_tokens,
+            _output_tokens,
+            detect_meta,
+        ) = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
+    except OverlayAiPageLimitExceeded as exc:
+        logger.warning(
+            "ai_overlay_page_limit_exceeded",
+            page_count=exc.page_count,
+            max_pages=exc.max_pages,
+        )
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("ai_overlay_detection_failed", error=str(exc))
         raise HTTPException(
@@ -498,6 +526,8 @@ async def global_ai_detect_overlay_fields(
         overlay_config=overlay_config,
         detected_fields_count=fields_count,
         pages_analyzed=overlay_config.get("page_count", 0),
+        field_summary=detect_meta.get("field_summary"),
+        page_dimensions=detect_meta.get("page_dimensions"),
     )
 
 
@@ -935,6 +965,20 @@ async def list_importable_templates(
         )
         for t in templates
     ]
+
+
+@router.get(
+    "/templates/overlay-ai-config",
+    response_model=OverlayAIConfigResponse,
+    operation_id="get_esign_overlay_ai_config",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+    tags=["agent:esign"],
+)
+async def get_overlay_ai_config_endpoint() -> OverlayAIConfigResponse:
+    """Return overlay AI limits for the template editor."""
+    from src.services.overlay_ai_service import get_overlay_ai_config
+
+    return OverlayAIConfigResponse(**get_overlay_ai_config())
 
 
 @router.get(
@@ -3717,7 +3761,7 @@ async def ai_detect_overlay_fields(
 ) -> Any:
     """Use AI to detect form fields in a PDF and generate an overlay config.
 
-    Downloads the PDF from S3 using the provided s3_key, sends it to Gemini
+    Downloads the PDF from S3 using the provided s3_key, sends it to Claude
     via pydantic-ai, and returns a structured overlay_config with detected
     text fields, checkboxes, and signature areas in PDF coordinate space.
 
@@ -3731,6 +3775,8 @@ async def ai_detect_overlay_fields(
 
         from src.services.overlay_ai_service import (
             MAX_AI_DETECT_PDF_BYTES,
+            OVERLAY_AI_MODEL_SPEC,
+            OverlayAiPageLimitExceeded,
             detect_overlay_fields,
         )
 
@@ -3762,7 +3808,12 @@ async def ai_detect_overlay_fields(
             raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
         # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
-        _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
+        # Template PDFs are uploaded via /attachments/upload → esign/attachments/{id}/...
+        _TENANT_PREFIXES = (
+            f"clients/{client.id}/",
+            f"esign/{client.id}/",
+            f"esign/attachments/{client.id}/",
+        )
         if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
             raise HTTPException(
                 status_code=403,
@@ -3805,10 +3856,23 @@ async def ai_detect_overlay_fields(
             )
 
         try:
-            overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
+            (
+                overlay_config,
+                input_tokens,
+                output_tokens,
+                detect_meta,
+            ) = await detect_overlay_fields(
                 pdf_bytes=pdf_bytes,
                 fields_definition=request.fields_definition,
             )
+        except OverlayAiPageLimitExceeded as exc:
+            logger.warning(
+                "ai_overlay_page_limit_exceeded",
+                page_count=exc.page_count,
+                max_pages=exc.max_pages,
+                carrier_id=client.id,
+            )
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except Exception as exc:
             logger.error("ai_overlay_detection_failed", error=str(exc))
             raise HTTPException(
@@ -3827,7 +3891,7 @@ async def ai_detect_overlay_fields(
                     source=SOURCE_DOC_EXTRACTION,
                     input_tokens=input_tokens,
                     output_tokens=output_tokens,
-                    model_spec="gemini-2.5-flash",
+                    model_spec=OVERLAY_AI_MODEL_SPEC,
                 )
                 await db.commit()
             except Exception:
@@ -3847,6 +3911,8 @@ async def ai_detect_overlay_fields(
             overlay_config=overlay_config,
             detected_fields_count=fields_count,
             pages_analyzed=overlay_config.get("page_count", 0),
+            field_summary=detect_meta.get("field_summary"),
+            page_dimensions=detect_meta.get("page_dimensions"),
         )
     except HTTPException:
         raise

@@ -660,6 +660,26 @@ class PspEmploymentStatusRead(BaseModel):
     )
 
 
+class PspPevMismatchRead(BaseModel):
+    missing_from_pev: list[PspEmployerRefRead] = Field(default_factory=list)
+
+
+class PspPevComparisonStatusRead(BaseModel):
+    available: bool = False
+    matches: bool | None = None
+    mismatches: PspPevMismatchRead = Field(default_factory=PspPevMismatchRead)
+
+
+class PspPevAddEmployerRequest(BaseModel):
+    dot: str = Field(min_length=1, max_length=20)
+    carrier_name: str = Field(min_length=1, max_length=255)
+
+
+class PspPevAddEmployerResponse(BaseModel):
+    employment_entry: EmploymentHistoryRead
+    message: str = "Employer added to application and PEV"
+
+
 class AddressHistoryRead(AddressHistoryCreate):
     id: int
 

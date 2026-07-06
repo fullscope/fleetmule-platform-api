@@ -556,7 +556,7 @@ class TestDetectOverlayFieldsWithFieldHints:
         mock_settings = MagicMock()
         secret_mock = MagicMock()
         secret_mock.get_secret_value.return_value = "fake-api-key"
-        mock_settings.GOOGLE_API_KEY = secret_mock
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
         mock_settings.AGENTS_CONFIG = None
 
         captured_call_args: list = []
@@ -564,7 +564,15 @@ class TestDetectOverlayFieldsWithFieldHints:
         mock_result = MagicMock()
         mock_result.output = MagicMock(
             page_count=1,
-            fields={"driver_name": {"page": 0, "x": 100, "y": 700}},
+            fields={
+                "driver_name": {
+                    "page": 0,
+                    "x": 100,
+                    "y": 200,
+                    "width": 180,
+                    "height": 24,
+                }
+            },
             checkboxes={},
             signatures={},
         )
@@ -573,11 +581,27 @@ class TestDetectOverlayFieldsWithFieldHints:
             side_effect=lambda parts: (captured_call_args.append(parts), mock_result)[1]
         )
 
+        from src.services.overlay_ai_service import OVERLAY_AI_RENDER_DPI, PageRender
+
+        mock_render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG",
+            width_px=1275,
+            height_px=1650,
+            width_pt=612.0,
+            height_pt=792.0,
+            dpi=OVERLAY_AI_RENDER_DPI,
+        )
+
         with (
             patch("src.settings.get_settings", return_value=mock_settings),
             patch(
                 "src.services.overlay_ai_service._get_agent",
                 return_value=mock_agent,
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=[mock_render],
             ),
         ):
             from src.services.overlay_ai_service import detect_overlay_fields
@@ -587,8 +611,8 @@ class TestDetectOverlayFieldsWithFieldHints:
                 fields_definition=fields_definition,
             )
 
-        # detect_overlay_fields returns (overlay_dict, input_tokens, output_tokens)
-        overlay_dict, _input_tokens, _output_tokens = result
+        # detect_overlay_fields returns (overlay_dict, input_tokens, output_tokens, meta)
+        overlay_dict, _input_tokens, _output_tokens, _meta = result
         assert overlay_dict["page_count"] == 1
         assert len(captured_call_args) == 1
         # The second element in user_parts should be the prompt text string
@@ -597,7 +621,7 @@ class TestDetectOverlayFieldsWithFieldHints:
         assert isinstance(prompt_text, str)
         # Field hints must have been appended
         assert "driver_name" in prompt_text
-        assert "Expected field IDs" in prompt_text
+        assert "pixel bounding boxes" in prompt_text.lower()
 
 
 # ===========================================================================
