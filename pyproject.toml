@@ -79,11 +79,7 @@ override-dependencies = ["fleetmule-core"]
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.6.16" }
-# CI-unblock pin: fleetmule-core v0.19.2 tag does not exist yet.  Flip this
-# line to `tag = "v0.19.2"` and regenerate uv.lock after the fm-core PR
-# (fleetmule/fleetmule-core#139) merges + the tag is cut, before merging
-# this PR.  See PR body for the merge-order plan.
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", branch = "feat/mcp-usage-tracking" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.19.1" }
 
 [tool.ruff]
 line-length = 88
