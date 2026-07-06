@@ -9,6 +9,8 @@ from fleetmule_core.schemas.task import (  # noqa: F401
     TaskAttachmentPresignRequest,
     TaskAttachmentRead,
     TaskAttachmentRecordRequest,
+    TaskBulkStatusRequest,
+    TaskBulkStatusResponse,
     TaskCreate,
     TaskDetailRead,
     TaskRead,

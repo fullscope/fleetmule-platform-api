@@ -11,6 +11,7 @@ from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import audit_service, notification_service
+from fleetmule_core.services.task_autoclose_service import overdue_open_predicate
 from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
@@ -35,6 +36,8 @@ from src.schemas.task import (
     TaskAttachmentPresignRequest,
     TaskAttachmentRead,
     TaskAttachmentRecordRequest,
+    TaskBulkStatusRequest,
+    TaskBulkStatusResponse,
     TaskCreate,
     TaskDetailRead,
     TaskRead,
@@ -98,8 +101,14 @@ async def list_tasks(
     module: str | None = None,
     linked_entity_type: str | None = None,
     linked_entity_id: int | None = None,
+    overdue: bool | None = None,
 ) -> Any:
-    """List tasks for this client with optional filters."""
+    """List tasks for this client with optional filters.
+
+    ``overdue=true`` returns only the derived "Overdue" group — open tasks
+    (todo/in_progress) whose ``due_date`` has passed. There is no ``expired``
+    status; overdue is computed from the due date on read.
+    """
     dialect_name = db.get_bind().dialect.name
     stmt = select(Task).where(Task.client_id == client.id)
 
@@ -129,6 +138,9 @@ async def list_tasks(
         stmt = stmt.where(Task.linked_entity_type == linked_entity_type)
     if linked_entity_id is not None:
         stmt = stmt.where(Task.linked_entity_id == linked_entity_id)
+    if overdue:
+        # Derived "Overdue" group: open tasks whose due_date has passed.
+        stmt = stmt.where(overdue_open_predicate(datetime.now(UTC).date()))
 
     stmt = apply_sorting(
         stmt,
@@ -201,6 +213,7 @@ async def create_task(
         action="task.created",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={
             "title": task.title,
             "priority": task.priority.value,
@@ -356,6 +369,7 @@ async def update_task(
             action="task.updated",
             target_type="task",
             target_id=task.id,
+            client_id=task.client_id,
             metadata={"changes": changes},
         )
 
@@ -440,6 +454,7 @@ async def delete_task(
         action="task.deleted",
         target_type="task",
         target_id=task_id,
+        client_id=task.client_id,
         metadata={"title": title},
     )
     # Use db.delete + single commit to keep audit + delete atomic
@@ -484,6 +499,7 @@ async def complete_task(
         action="task.completed",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
     )
 
     # --- Notification: Task Completed ---
@@ -508,6 +524,103 @@ async def complete_task(
 
     await _inject_subtask_counts(db, task)
     return task
+
+
+@router.post(
+    "/bulk-status",
+    response_model=TaskBulkStatusResponse,
+    dependencies=[Depends(require_carrier_permission("tasks.edit"))],
+    operation_id="bulk_update_task_status",
+)
+async def bulk_update_task_status(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: TaskBulkStatusRequest,
+) -> Any:
+    """Move several tasks to a single status in one call.
+
+    Primary use: recover the derived "Overdue" group (open tasks whose due date
+    passed) back to ``todo`` or close them as ``done`` from the board's bulk
+    action bar. Tasks the caller cannot see (not creator/assignee, and not a task
+    admin) or that don't exist are skipped rather than failing the batch.
+    """
+    is_task_admin = await has_carrier_permission(
+        db, current_user, client.id, "tasks.delete"
+    )
+
+    task_ids = list(dict.fromkeys(body.task_ids))
+
+    stmt = select(Task).where(Task.id.in_(task_ids), Task.client_id == client.id)
+    result = await db.exec(stmt)
+    tasks_by_id = {t.id: t for t in result.all()}
+
+    updated_ids: list[int] = []
+    skipped_ids: list[int] = []
+    now = datetime.now(UTC)
+
+    for task_id in task_ids:
+        task = tasks_by_id.get(task_id)
+        if task is None:
+            skipped_ids.append(task_id)
+            continue
+        # Visibility: non-admins may only act on tasks they created or are assigned to.
+        if (
+            not is_task_admin
+            and task.created_by != current_user.id
+            and current_user.id not in (task.assignee_ids or [])
+        ):
+            skipped_ids.append(task_id)
+            continue
+        if task.status == body.status:
+            # No-op transition — count as updated so the client refreshes cleanly.
+            updated_ids.append(task_id)
+            continue
+
+        old_status = task.status
+        task.status = body.status
+
+        # Sync completion metadata (mirrors update_task / complete_task).
+        if body.status == TaskStatus.done:
+            task.completed_at = now
+            task.completed_by = current_user.id
+            # Auto-close remaining subtasks (Linear-style).
+            sub_stmt = select(Subtask).where(
+                Subtask.task_id == task.id,
+                Subtask.is_completed == False,  # noqa: E712
+            )
+            sub_result = await db.exec(sub_stmt)
+            for subtask in sub_result.all():
+                subtask.is_completed = True
+                subtask.completed_at = now
+                subtask.completed_by = current_user.id
+                db.add(subtask)
+        else:
+            task.completed_at = None
+            task.completed_by = None
+
+        db.add(task)
+        await audit_service.record(
+            db,
+            actor=current_user,
+            action="task.updated",
+            target_type="task",
+            target_id=task.id,
+            client_id=task.client_id,
+            metadata={
+                "changes": {
+                    "status": {
+                        "before": old_status.value,
+                        "after": body.status.value,
+                    }
+                },
+                "bulk": True,
+            },
+        )
+        updated_ids.append(task_id)
+
+    await db.commit()
+    return TaskBulkStatusResponse(updated_ids=updated_ids, skipped_ids=skipped_ids)
 
 
 # ---------------------------------------------------------------------------
@@ -588,6 +701,7 @@ async def upload_task_attachment(
         action="task.attachment_added",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={
             "filename": safe_name,
             "mime_type": content_type,
@@ -715,6 +829,7 @@ async def record_task_attachment(
         action="task.attachment_added",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={
             "filename": safe_name,
             "mime_type": body.mime_type,
@@ -783,6 +898,7 @@ async def delete_task_attachment(
         action="task.attachment_removed",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={"filename": filename},
     )
     # Use db.delete + single commit to keep audit + delete atomic
@@ -819,6 +935,7 @@ async def _check_auto_close_parent(
             action="task.auto_completed",
             target_type="task",
             target_id=task.id,
+            client_id=task.client_id,
             metadata={"reason": "all_subtasks_completed"},
         )
 
@@ -891,6 +1008,7 @@ async def create_subtask(
             action="task.reopened",
             target_type="task",
             target_id=task.id,
+            client_id=task.client_id,
             metadata={"reason": "subtask_added"},
         )
 
@@ -900,6 +1018,7 @@ async def create_subtask(
         action="subtask.created",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
     )
     await db.commit()
@@ -947,6 +1066,7 @@ async def update_subtask(
         action="subtask.updated",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={
             "subtask_id": subtask.id,
             "changes": update_data,
@@ -971,6 +1091,7 @@ async def update_subtask(
             action="task.reopened",
             target_type="task",
             target_id=task.id,
+            client_id=task.client_id,
             metadata={"reason": "subtask_unchecked"},
         )
         await db.refresh(subtask)
@@ -1014,6 +1135,7 @@ async def toggle_subtask(
         action=action,
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
     )
 
@@ -1038,6 +1160,7 @@ async def toggle_subtask(
             action="task.reopened",
             target_type="task",
             target_id=task.id,
+            client_id=task.client_id,
             metadata={"reason": "subtask_unchecked"},
         )
         await db.refresh(subtask)
@@ -1067,6 +1190,7 @@ async def delete_subtask(
         action="subtask.deleted",
         target_type="task",
         target_id=task.id,
+        client_id=task.client_id,
         metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
     )
     await db.delete(subtask)

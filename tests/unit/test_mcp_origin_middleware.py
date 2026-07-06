@@ -15,7 +15,8 @@ from typing import Any
 
 import pytest
 
-from src.mcp.origin_middleware import MCPOriginMiddleware, _get_origin
+from src.mcp._identity import get_origin as _get_origin
+from src.mcp.origin_middleware import MCPOriginMiddleware
 
 # ---------------------------------------------------------------------------
 # ASGI test infrastructure

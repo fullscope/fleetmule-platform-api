@@ -9,6 +9,7 @@ class ClientCredentialCreate(SQLModel):
     portal_name: str
     portal_url: str | None = None
     username: str
+    secondary_identifier: str | None = None
     password: str
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
@@ -27,6 +28,7 @@ class ClientCredentialUpdate(SQLModel):
     portal_name: str | None = None
     portal_url: str | None = None
     username: str | None = None
+    secondary_identifier: str | None = None
     password: str | None = None
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
@@ -47,6 +49,7 @@ class ClientCredentialRead(SQLModel):
     portal_name: str
     portal_url: str | None = None
     username: str
+    secondary_identifier: str | None = None
     notes: str | None = None
     status: CredentialStatus = CredentialStatus.missing
     is_system: bool = False

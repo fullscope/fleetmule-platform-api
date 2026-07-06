@@ -13,6 +13,11 @@ from pydantic_ai.messages import BinaryContent
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.providers.anthropic import AnthropicProvider
 
+from src.services.esign_auto_fill_catalog import (
+    format_auto_fill_prompt_section,
+    resolve_auto_fill,
+)
+
 logger = structlog.get_logger(__name__)
 
 MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
@@ -37,7 +42,9 @@ MAX_CHECKBOX_SIZE = 20.0
 PDF_COORD_DECIMALS = 2
 
 
-_PROMPT_VERSION = 12  # pypdfium2 rasterization (replaces PyMuPDF)
+_PROMPT_VERSION = 15  # checkboxes must not have auto_fill
+
+FIELD_META_KEYS = ("label", "placeholder", "description", "auto_fill", "signer_role")
 
 
 def _round_pt(value: float) -> float:
@@ -141,25 +148,40 @@ class DetectedPixelBBox(BaseModel):
     y: float = Field(ge=0, description="Top-left Y in image pixels")
     width: float = Field(gt=0, description="Box width in image pixels")
     height: float = Field(gt=0, description="Box height in image pixels")
+    label: str | None = Field(
+        default=None,
+        description="Human-readable field label from printed form text",
+    )
+    placeholder: str | None = Field(
+        default=None,
+        description="Short format example shown inside the field while empty",
+    )
+    description: str | None = Field(
+        default=None,
+        description="Help text explaining what to enter",
+    )
+    auto_fill: str | None = Field(
+        default=None,
+        description="Auto-fill key such as driver.fullName or date.today",
+    )
+    signer_role: str | None = Field(
+        default=None,
+        description="Signer role id that should complete this field",
+    )
 
 
 class DetectedTextFieldPixel(DetectedPixelBBox):
     """Visually detected text/date/selection fill area."""
 
     max_lines: int = Field(default=1, ge=1, le=8)
-    signer_role: str | None = None
 
 
 class DetectedCheckboxFieldPixel(DetectedPixelBBox):
     """Visually detected checkbox or radio-option square."""
 
-    signer_role: str | None = None
-
 
 class DetectedSignatureFieldPixel(DetectedPixelBBox):
     """Visually detected signature capture area."""
-
-    signer_role: str | None = None
 
 
 class DetectedOverlayConfig(BaseModel):
@@ -178,7 +200,7 @@ def _cfg_to_dict(cfg: BaseModel | dict) -> dict:
     return dict(cfg)
 
 
-OVERLAY_DETECTION_SYSTEM_PROMPT = """You are an expert at visually analyzing form page images and detecting fillable areas with pixel-accurate bounding boxes.
+_OVERLAY_DETECTION_SYSTEM_PROMPT_TEMPLATE = """You are an expert at visually analyzing form page images and detecting fillable areas with pixel-accurate bounding boxes.
 
 You will receive one PNG image per PDF page. Each image is labeled with its 0-indexed page number and pixel dimensions.
 
@@ -200,18 +222,41 @@ You will receive one PNG image per PDF page. Each image is labeled with its 0-in
 2. **Checkboxes** (`checkboxes`): small printed squares
    - Box must tightly cover the printed square
    - Radio groups: one entry per option square, ID format `group_id::OptionLabel`
+   - **Never set `auto_fill`** on checkboxes or radio options (always omit)
 
 3. **Signatures** (`signatures`): signature lines and sign-here areas
    - Box covers the full signature capture region
    - Printed-name lines go in `fields`, not `signatures`
 
-## Output requirements
+## Output requirements (every detected field)
 
 - **field_id**: descriptive snake_case; prefer IDs from field-definition hints when they visually match
 - **page**: 0-indexed page number matching the image label
 - **x, y**: top-left corner of the bounding box in **pixels**
 - **width, height**: box size in **pixels** (integers or one decimal)
-- **signer_role**: when obvious from nearby labels or hints
+- **label**: concise label from the printed text next to the field (e.g. "Driver License Number", not the field_id)
+- **placeholder**: short format example the signer sees inside an empty box — e.g. "(555) 123-4567", "MM/DD/YYYY", "CA"
+- **description**: one sentence of help text explaining what to enter and any format rules
+- **signer_role**: which signer completes this field (see Signer assignment below)
+- **auto_fill**: for **text fields only** (`fields` section) — when the value should come from FleetMule data, use exactly one key from the list below; **never** on checkboxes, radio options, or signatures
+
+## Signer assignment (mandatory when signer_roles hints are provided)
+
+- Every fillable field MUST include **signer_role** set to one of the hinted role ids
+- Infer from section headers ("Driver Information" → driver), column labels ("Employee signature" → employee), or proximity
+- Signature fields: use id `{{role}}_signature` and set signer_role to that role
+- Employer/carrier/company fields (USDOT, MC number, company name, carrier rep) → company or employer role when present
+- Driver/applicant/employee personal fields → driver or employee role when present
+- When only one signer role is hinted, use it for all fields unless the form clearly has a separate party
+- Do not leave signer_role blank when hints list available roles
+
+{auto_fill_section}
+
+## Placeholder vs description
+
+- **placeholder**: brief example format only (what disappears when typing starts)
+- **description**: fuller instruction (what the field is for, required format, where to find the info)
+- Never use generic text like "Enter text" or "Type here"
 
 ## Multi-page
 
@@ -219,10 +264,15 @@ You will receive one PNG image per PDF page. Each image is labeled with its 0-in
 - Assign the correct `page` index for each field
 - Never place all fields on page 0 when multiple pages have fields
 
-## Auto-fill hints (when provided)
+## Field-definition hints (when provided)
 
 - Match visible areas to known field IDs when labels align
+- Preserve hinted signer_role and auto_fill when the visible field matches
 - For radio hints with `options=[...]`, emit `field_id::option` checkbox IDs per visible square"""
+
+OVERLAY_DETECTION_SYSTEM_PROMPT = _OVERLAY_DETECTION_SYSTEM_PROMPT_TEMPLATE.format(
+    auto_fill_section=format_auto_fill_prompt_section(),
+)
 
 
 _cached_agent: Agent[None, DetectedOverlayConfig] | None = None
@@ -759,7 +809,9 @@ async def detect_overlay_fields(
         "Detect every visually identifiable fillable field, checkbox square, and "
         "signature area on the page images above."
         + _format_page_image_hints(page_renders)
-        + "\n\nOutput pixel bounding boxes only. Omit any field you cannot see."
+        + "\n\nFor each field output pixel bounding boxes AND metadata: label, "
+        "placeholder, description, signer_role, and auto_fill (text fields only). "
+        "Omit any field you cannot see."
     )
 
     if fields_definition:
@@ -794,6 +846,10 @@ async def detect_overlay_fields(
     )
     overlay_config = enrich_overlay_from_field_defs(overlay_config, fields_definition)
     meta["raw_ai_sample"] = raw_sample
+    meta["field_metadata"] = build_field_metadata_from_detected(
+        detected,
+        fields_definition,
+    )
 
     overlay_config["page_count"] = max(
         pdf_page_count,
@@ -822,6 +878,89 @@ async def detect_overlay_fields(
     )
 
     return overlay_config, input_tokens, output_tokens, meta
+
+
+def _known_signer_roles(fields_definition: dict | None) -> set[str]:
+    if not fields_definition:
+        return set()
+    roles: set[str] = set()
+    for role in fields_definition.get("signer_roles", []) or []:
+        if isinstance(role, dict) and role.get("role"):
+            roles.add(str(role["role"]))
+    return roles
+
+
+def _infer_signer_role_from_field_id(
+    field_id: str,
+    known_roles: set[str],
+) -> str | None:
+    if field_id.endswith("_signature"):
+        role = field_id[: -len("_signature")]
+        if role in known_roles:
+            return role
+    return None
+
+
+def build_field_metadata_from_detected(
+    detected: DetectedOverlayConfig,
+    fields_definition: dict | None,
+) -> dict[str, dict[str, str]]:
+    """Build per-field form metadata from AI output merged with definition hints."""
+    hint_index = _build_field_meta_index(fields_definition or {})
+    known_roles = _known_signer_roles(fields_definition)
+    result: dict[str, dict[str, str]] = {}
+
+    def resolve_hint(field_id: str) -> dict | None:
+        hint = hint_index.get(field_id)
+        if hint:
+            return hint
+        if "::" in field_id:
+            return hint_index.get(field_id.split("::", 1)[0])
+        return None
+
+    def merge_entry(
+        field_id: str,
+        raw_cfg: BaseModel | dict,
+        *,
+        is_checkbox: bool = False,
+    ) -> None:
+        cfg = _cfg_to_dict(raw_cfg)
+        hint = resolve_hint(field_id)
+        entry: dict[str, str] = {}
+        for key in FIELD_META_KEYS:
+            if key == "auto_fill":
+                if is_checkbox:
+                    continue
+                val = resolve_auto_fill(
+                    ai_key=cfg.get("auto_fill"),
+                    hint_key=hint.get("auto_fill") if hint else None,
+                    label=cfg.get("label"),
+                    hint_label=hint.get("label") if hint else None,
+                    field_id=field_id,
+                )
+            else:
+                val = cfg.get(key) or (hint.get(key) if hint else None)
+                if key == "signer_role" and not val:
+                    val = _infer_signer_role_from_field_id(field_id, known_roles)
+            if val:
+                entry[key] = str(val)
+        if not entry and not is_checkbox:
+            return
+        storage_id = field_id.split("::", 1)[0] if "::" in field_id else field_id
+        existing = result.get(storage_id, {})
+        existing.update(entry)
+        if is_checkbox:
+            existing.pop("auto_fill", None)
+        result[storage_id] = existing
+
+    for field_id, raw_cfg in detected.fields.items():
+        merge_entry(field_id, raw_cfg)
+    for field_id, raw_cfg in detected.checkboxes.items():
+        merge_entry(field_id, raw_cfg, is_checkbox=True)
+    for field_id, raw_cfg in detected.signatures.items():
+        merge_entry(field_id, raw_cfg)
+
+    return result
 
 
 def enrich_overlay_from_field_defs(
@@ -889,6 +1028,10 @@ def _extract_field_hints(fields_definition: dict) -> str:
             parts.append(f"signer={field['signer_role']}")
         if field.get("auto_fill"):
             parts.append(f"auto_fill={field['auto_fill']}")
+        if field.get("placeholder"):
+            parts.append(f'placeholder="{field["placeholder"]}"')
+        if field.get("description"):
+            parts.append(f'help="{field["description"]}"')
         if field.get("required"):
             parts.append("required")
         if field.get("options"):
