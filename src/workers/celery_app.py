@@ -50,10 +50,6 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
     },
-    "poll-clearinghouse-consents": {
-        "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
-        "schedule": 900.0,  # every 15 minutes
-    },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
         "schedule": crontab(hour=6, minute=0),  # Run daily at 6 AM UTC
@@ -97,6 +93,16 @@ app.conf.beat_schedule = {
         "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
     },
 }
+
+# The Clearinghouse consent poll drives a Login.gov browser login every run.
+# It is gated OFF by default (see CLEARINGHOUSE_CONSENT_POLL_ENABLED): repeated
+# failed logins from the datacenter IP (reCAPTCHA-blocked) put the Login.gov
+# account into a multi-week lockout. Only schedule it when explicitly enabled.
+if settings.CLEARINGHOUSE_CONSENT_POLL_ENABLED:
+    app.conf.beat_schedule["poll-clearinghouse-consents"] = {
+        "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
+        "schedule": 900.0,  # every 15 minutes
+    }
 
 app.conf.include = [
     "src.workers.tasks.scheduler",

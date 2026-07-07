@@ -258,6 +258,13 @@ class ThirdPartySettings(BaseSettings):
     fmcsa_clearinghouse: FmcsaClearinghouseConfig = Field(
         default_factory=FmcsaClearinghouseConfig
     )
+    # Master switch for the scheduled Clearinghouse consent poll. Disabled by
+    # default: Login.gov fronts sign-in with reCAPTCHA that blocks the datacenter
+    # IP, and repeated failed logins put the account into a multi-week lockout —
+    # so the poll must stay OFF until a durable session/proxy solution is in
+    # place and the account is unlocked. Enable via
+    # APP_CLEARINGHOUSE_CONSENT_POLL_ENABLED=true once it is safe to resume.
+    CLEARINGHOUSE_CONSENT_POLL_ENABLED: bool = False
     SOCRATA_APP_TOKEN: SecretStr = SecretStr(
         ""
     )  # Optional - higher rate limits with token
