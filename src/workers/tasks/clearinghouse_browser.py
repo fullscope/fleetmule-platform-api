@@ -43,8 +43,30 @@ def run_clearinghouse_check(
     in-place by the async handler. Returns None only on the Celery retry
     path where self.retry() raises internally — callers never observe None.
     """
+    from fleetmule_core.integrations.clearinghouse import (
+        ClearinghouseSecurityCheckError,
+    )
+
     try:
         return run_async(_run_check(driver_id, query_type, user_id, employer_usdot))
+    except ClearinghouseSecurityCheckError as exc:
+        # Login.gov no longer recognises the device — NON-retryable. Retrying
+        # would only burn attempts against the same block (and could re-submit a
+        # real FMCSA query). Flag distinctly for the operator and mark the
+        # driver as error so it isn't left stuck on "dispatched".
+        logger.error(
+            "clearinghouse_security_check_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            error=str(exc),
+            non_retryable=True,
+        )
+        run_async(_mark_driver_error(driver_id, query_type, str(exc)))
+        return {
+            "success": False,
+            "error": str(exc),
+            "security_check_failed": True,
+        }
     except Exception as exc:
         logger.error(
             "clearinghouse_browser_check_failed",
@@ -355,8 +377,29 @@ def cancel_clearinghouse_query(
     cancel endpoint before this runs. This task only unwinds the query at FMCSA
     so it no longer counts against the employer or awaits driver consent.
     """
+    from fleetmule_core.integrations.clearinghouse import (
+        ClearinghouseSecurityCheckError,
+    )
+
     try:
         return run_async(_cancel_query(driver_id, query_type, query_id, user_id))
+    except ClearinghouseSecurityCheckError as exc:
+        # Device trust lost — NON-retryable. The portal cancel is best-effort;
+        # retrying would just fail the same way until the bootstrap is re-run.
+        logger.error(
+            "clearinghouse_security_check_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            query_id=query_id,
+            error=str(exc),
+            non_retryable=True,
+        )
+        return {
+            "success": False,
+            "error": str(exc),
+            "query_id": query_id,
+            "security_check_failed": True,
+        }
     except Exception as exc:
         logger.error(
             "clearinghouse_query_cancel_failed",

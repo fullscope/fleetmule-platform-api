@@ -578,3 +578,148 @@ class TestRunCheckPdfUpload:
         # Task succeeds despite PDF upload failure
         assert result["success"] is True
         mock_upload_pdf.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Login.gov security-check (device-recognition) — NON-retryable handling
+# ---------------------------------------------------------------------------
+
+
+class TestRunClearinghouseCheckSecurityCheck:
+    """run_clearinghouse_check must treat a security-check failure as terminal.
+
+    When Login.gov no longer recognises the browser/device it raises
+    ClearinghouseSecurityCheckError. The task must NOT self.retry(), must stamp
+    the driver as error, and must return a distinct security_check_failed dict.
+    """
+
+    def test_security_check_does_not_retry_and_marks_error(self):
+        from fleetmule_core.integrations.clearinghouse import (
+            ClearinghouseSecurityCheckError,
+        )
+
+        exc = ClearinghouseSecurityCheckError()
+        calls: list[int] = []
+
+        def _run_async_side_effect(coro):
+            # Close the coroutine to avoid "never awaited" warnings.
+            coro.close()
+            calls.append(1)
+            if len(calls) == 1:
+                # First call is _run_check → raises the security-check error.
+                raise exc
+            # Second call is _mark_driver_error → succeeds.
+            return None
+
+        with patch(
+            "src.workers.tasks.clearinghouse_browser.run_async",
+            side_effect=_run_async_side_effect,
+        ):
+            from src.workers.tasks.clearinghouse_browser import (
+                run_clearinghouse_check,
+            )
+
+            mock_self = MagicMock()
+            raw_fn = run_clearinghouse_check.__class__.__wrapped__  # type: ignore[attr-defined]
+            result = raw_fn(
+                mock_self,
+                driver_id=1,
+                query_type="full",
+                user_id=None,
+                employer_usdot=None,
+            )
+
+        assert result["success"] is False
+        assert result["security_check_failed"] is True
+        # Must NOT retry (device trust is a shared, operator-fixed condition).
+        mock_self.retry.assert_not_called()
+        # _run_check raised, _mark_driver_error ran → two run_async calls.
+        assert len(calls) == 2
+
+
+class TestCancelClearinghouseQuerySecurityCheck:
+    """cancel_clearinghouse_query must not retry on a security-check failure."""
+
+    def test_security_check_does_not_retry(self):
+        from fleetmule_core.integrations.clearinghouse import (
+            ClearinghouseSecurityCheckError,
+        )
+
+        exc = ClearinghouseSecurityCheckError()
+
+        def _raise(coro):
+            coro.close()
+            raise exc
+
+        with patch(
+            "src.workers.tasks.clearinghouse_browser.run_async",
+            side_effect=_raise,
+        ):
+            from src.workers.tasks.clearinghouse_browser import (
+                cancel_clearinghouse_query,
+            )
+
+            mock_self = MagicMock()
+            raw_fn = cancel_clearinghouse_query.__class__.__wrapped__  # type: ignore[attr-defined]
+            result = raw_fn(
+                mock_self,
+                driver_id=1,
+                query_type="full",
+                query_id="q-1",
+                user_id=None,
+            )
+
+        assert result["success"] is False
+        assert result["security_check_failed"] is True
+        assert result["query_id"] == "q-1"
+        mock_self.retry.assert_not_called()
+
+
+class TestConsentPollSecurityCheck:
+    """_poll_clearinghouse_consents must skip (not raise, not mark error) when a
+    security-check failure occurs during the shared login."""
+
+    async def test_skips_cycle_without_marking_drivers_error(self):
+        from fleetmule_core.integrations.clearinghouse import (
+            ClearinghouseSecurityCheckError,
+        )
+
+        exc = ClearinghouseSecurityCheckError()
+
+        mock_driver = MagicMock()
+        mock_driver.id = 1
+        mock_driver.clearinghouse_query_id = "q-1"
+        mock_driver.save = AsyncMock()
+
+        mock_exec_result = MagicMock()
+        mock_exec_result.all.return_value = [mock_driver]
+        mock_db = MagicMock()
+        mock_db.exec = AsyncMock(return_value=mock_exec_result)
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.check_pending_queries = AsyncMock(side_effect=exc)
+
+        with (
+            patch(
+                "src.workers.tasks.clearinghouse_consent_poll.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+        ):
+            from src.workers.tasks.clearinghouse_consent_poll import (
+                _poll_clearinghouse_consents,
+            )
+
+            # Must return normally (no re-raise → no Celery autoretry).
+            await _poll_clearinghouse_consents()
+
+        mock_service.check_pending_queries.assert_awaited_once()
+        # Pending drivers' consent state must be left untouched.
+        mock_driver.save.assert_not_called()
