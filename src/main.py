@@ -179,6 +179,30 @@ async def _configure_unifiedchat(app: FastAPI) -> None:
     app.state.unifiedchat_dispatcher = _uc_dispatcher
 
 
+def _configure_medstop_session_cache(app: FastAPI) -> None:
+    """Wire a shared async Redis client for MedStop bearer session caching."""
+    from fleetmule_core.integrations.medstop.auth import (
+        configure_shared_medstop_session_cache,
+    )
+    from fleetmule_core.integrations.medstop.session_cache import MedStopSessionCache
+
+    redis_url = settings.REDIS_URL
+    if not redis_url:
+        logger.info("medstop_session_cache_disabled", reason="REDIS_URL unset")
+        return
+
+    if hasattr(app.state, "unifiedchat_redis"):
+        redis = app.state.unifiedchat_redis
+    else:
+        from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
+
+        redis = AsyncRedis.from_url(redis_url)
+        app.state.medstop_redis = redis
+
+    configure_shared_medstop_session_cache(MedStopSessionCache(redis))
+    logger.info("medstop_session_cache_configured")
+
+
 settings = get_settings()
 
 setup_observability()
@@ -273,6 +297,7 @@ async def lifespan(app: FastAPI):
         get_sms_service()
 
         await _configure_unifiedchat(app)
+        _configure_medstop_session_cache(app)
 
         global _ready  # noqa: PLW0603
         _ready = True
@@ -282,9 +307,17 @@ async def lifespan(app: FastAPI):
 
         logger.info("application_shutdown")
 
+        from fleetmule_core.integrations.medstop.auth import (  # noqa: PLC0415
+            aclose_medstop_http_client,
+        )
+
+        await aclose_medstop_http_client()
+
         # Close UnifiedChat Redis connection
         if hasattr(app.state, "unifiedchat_redis"):
             await app.state.unifiedchat_redis.aclose()
+        elif hasattr(app.state, "medstop_redis"):
+            await app.state.medstop_redis.aclose()
 
         from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
             reset_web_orchestrator,

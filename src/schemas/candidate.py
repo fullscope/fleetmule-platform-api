@@ -28,6 +28,235 @@ from sqlmodel import Field, SQLModel
 from src.schemas.driver import DriverRead
 
 
+class MedStopLoginTestResponse(SQLModel):
+    """Result of probing MedStop employer-portal login for a carrier."""
+
+    success: bool
+    message: str
+    category: str | None = None
+    credential_source: str | None = None
+    expires_at: str | None = None
+    mid: str | None = None
+
+
+class MedStopApplicantMatchItem(SQLModel):
+    """A MedStop applicant search hit returned for UI display."""
+
+    id: str
+    employee: str
+    license: str | None = None
+    city: str | None = None
+    state: str | None = None
+    status: str | None = None
+
+
+class MedStopFindApplicantResponse(SQLModel):
+    """Result of Phase-2 MedStop applicant search + resolve."""
+
+    status: Literal[
+        "found",
+        "not_found",
+        "ambiguous",
+        "login_failed",
+        "missing_credentials",
+        "validation_error",
+        "error",
+    ]
+    message: str
+    category: str | None = None
+    credential_source: str | None = None
+    applicant_id: str | None = None
+    employee: str | None = None
+    license: str | None = None
+    matches: list[MedStopApplicantMatchItem] = []
+
+
+class MedStopRegistrationFieldGap(SQLModel):
+    key: str
+    label: str
+    missing_on: Literal["driver", "application", "both"]
+
+
+class MedStopRegistrationPrefillResponse(SQLModel):
+    """FleetMule → MedStop registration form defaults (Phase 3)."""
+
+    lname: str = ""
+    fname: str = ""
+    mname: str = ""
+    birthdate: str | None = None
+    gender: Literal["MALE", "FEMALE"] = "MALE"
+    ssn: str = ""
+    address: str = ""
+    address1: str = ""
+    zip: str = ""
+    city: str = ""
+    state: str = ""
+    country: str = "US"
+    phone1: str = ""
+    email: str = ""
+    emergencycontact: str = ""
+    license: str = ""
+    licensestate: str = ""
+    licenseclass: str = ""
+    licenseexpiration: str | None = None
+    medexpiration: str | None = None
+    missing_required: list[str] = []
+    field_gaps: list[MedStopRegistrationFieldGap] = []
+
+
+class MedStopZipLookupRequest(SQLModel):
+    zip: str = Field(min_length=1, max_length=20)
+    country: str = Field(default="US", max_length=2)
+
+
+class MedStopZipLookupResponse(SQLModel):
+    success: bool
+    message: str
+    category: str | None = None
+    zip: str | None = None
+    city: str | None = None
+    state: str | None = None
+    country: str | None = None
+    latitude: str | None = None
+    longitude: str | None = None
+
+
+class MedStopRegisterApplicantRequest(SQLModel):
+    """UI-confirmed payload for MedStop New Applicant wizard."""
+
+    lname: str
+    fname: str
+    birthdate: str  # YYYY-MM-DD
+    gender: Literal["MALE", "FEMALE"] = "MALE"
+    address: str
+    zip: str
+    city: str
+    state: str
+    phone1: str
+    license: str
+    licensestate: str
+    licenseclass: str
+    licenseexpiration: str  # YYYY-MM-DD
+    mname: str = ""
+    ssn: str = ""
+    address1: str = ""
+    country: str = "US"
+    email: str = ""
+    emergencycontact: str = ""
+    medexpiration: str | None = None
+    zip_validated: bool = False
+    save_to_fleetmule: bool = False
+
+
+class MedStopRegisterApplicantResponse(SQLModel):
+    success: bool
+    message: str
+    category: str | None = None
+    credential_source: str | None = None
+    applicant_id: str | None = None
+    employee_id: str | None = None
+    employee: str | None = None
+
+
+class MedStopSchedulePrefillRequest(SQLModel):
+    applicant_id: str
+    employee: str | None = None
+
+
+class MedStopSchedulePrefillResponse(SQLModel):
+    applicant_id: str
+    employee_display: str = ""
+    phone: str = ""
+    email: str = ""
+    default_zip: str = ""
+    sendsms: Literal["Y", "N"] = "Y"
+    sendemail: Literal["Y", "N"] = "Y"
+    missing_required: list[str] = []
+    field_gaps: list[MedStopRegistrationFieldGap] = []
+
+
+class MedStopLocationSearchRequest(SQLModel):
+    applicant_id: str
+    zip: str = Field(min_length=1, max_length=20)
+    request_date: str | None = None  # YYYY-MM-DD optional
+
+
+class MedStopLocationItem(SQLModel):
+    id: str
+    name: str
+    text: str = ""
+    address: str = ""
+    city: str = ""
+    state: str = ""
+    zip: str = ""
+    pref: str = ""
+    rating: str = ""
+    requests: int = 0
+
+
+class MedStopLocationSearchResponse(SQLModel):
+    success: bool
+    message: str
+    category: str | None = None
+    formatted_address: str | None = None
+    lat: float | None = None
+    lng: float | None = None
+    locations: list[MedStopLocationItem] = []
+
+
+class MedStopLocationHoursRow(SQLModel):
+    daynum: int = 0
+    day: str = ""
+    hours: str = ""
+
+
+class MedStopLocationDetailResponse(SQLModel):
+    success: bool
+    message: str
+    category: str | None = None
+    id: str | None = None
+    name: str | None = None
+    address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip: str | None = None
+    phone: str | None = None
+    hours_html: str | None = None
+    hours: list[MedStopLocationHoursRow] = []
+    company: str | None = None
+
+
+class MedStopCreateTestRequestBody(SQLModel):
+    applicant_id: str
+    location_id: str
+    request_date: str  # YYYY-MM-DD
+    request_time: str  # e.g. 10:47 AM or 10:47
+    search_zip: str
+    loc: str = ""
+    employee_display: str = ""
+    sendsms: Literal["Y", "N"] = "Y"
+    tosms: str = ""
+    sendemail: Literal["Y", "N"] = "Y"
+    toemail: str = ""
+    save_to_fleetmule: bool = False
+
+
+class MedStopCreateTestRequestResponse(SQLModel):
+    success: bool
+    message: str
+    category: str | None = None
+    credential_source: str | None = None
+    request_id: str | None = None
+    reference_id: str | None = None
+    location_name: str | None = None
+    location_id: str | None = None
+    request_date: str | None = None
+    request_time: str | None = None
+    drugpanel: str | None = None
+    tamount: str | None = None
+    payment_mode: str | None = None
+
+
 class WithdrawRequest(SQLModel):
     """Request body for withdraw-application and withdraw-consents endpoints."""
 
