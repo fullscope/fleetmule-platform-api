@@ -33,9 +33,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, assert_never
 from uuid import UUID, uuid4
 
 import structlog
@@ -53,11 +53,14 @@ from sqlmodel import select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.utils.spreadsheet import (
-    MAX_SPREADSHEET_BYTES,
-    decode_data_url,
-    extract_spreadsheet,
-    is_spreadsheet_mime,
+from src.utils.extractors import (
+    ExtractBudget,
+    Extracted,
+    ExtractOutcome,
+    Rejected,
+    Summarized,
+    extract_for_chat,
+    is_extractable,
 )
 
 if TYPE_CHECKING:
@@ -99,6 +102,11 @@ _STREAM_QUEUE_MAX = 100
 # with an ellipsis so we don't ship kilobytes over SSE for a status hint.
 _NARRATION_MAX_CHARS = 400
 
+# Hard upper bound on decoded attachment size in bytes. Protects the request
+# path from memory blow-ups on huge uploads independently of any per-format
+# extractor cap.
+_EXTRACT_HARD_BYTES_CAP = 10 * 1024 * 1024
+
 
 class _StreamMetrics(TypedDict):
     """Timing counters shared between the producer and consumer.
@@ -135,23 +143,97 @@ def _encode_ui_message_chunk(payload: dict[str, Any]) -> str:
     )
 
 
-def _decode_and_extract_spreadsheet(url: str, media_type: str, filename: str) -> str:
-    """Decode a base64 data-URL and extract spreadsheet text.
+def _outcome_to_text(fname: str, outcome: ExtractOutcome) -> str:
+    """Format an ``ExtractOutcome`` as a text block for the SubmitMessage."""
+    if isinstance(outcome, Extracted):
+        return f'[File: "{fname}"]\n{outcome.text}'
+    if isinstance(outcome, Summarized):
+        return (
+            f'[File: "{fname}" — summarized from '
+            f"{outcome.original_chars} to {outcome.summary_chars} chars]\n"
+            f"{outcome.summary}"
+        )
+    if isinstance(outcome, Rejected):
+        return f'[File: "{fname}" — {outcome.reason}]'
+    assert_never(outcome)
 
-    Bundles decode + parse into a single thread-pool hop; callers must invoke
-    via ``asyncio.to_thread`` because openpyxl's workbook parse is
-    CPU-blocking and would otherwise stall every concurrent request on the
-    same worker.
+
+def _outcome_to_metadata(outcome: ExtractOutcome) -> dict[str, Any]:
+    """Serialize an outcome to the JSON blob persisted on ``attachments[i]``."""
+    if isinstance(outcome, Extracted):
+        return {
+            "outcome": "extracted",
+            "extractor": outcome.extractor,
+            "original_chars": outcome.original_chars,
+        }
+    if isinstance(outcome, Summarized):
+        return {
+            "outcome": "summarized",
+            "extractor": outcome.extractor,
+            "original_chars": outcome.original_chars,
+            "summary_chars": outcome.summary_chars,
+            "model": outcome.model,
+        }
+    if isinstance(outcome, Rejected):
+        return {
+            "outcome": "rejected",
+            "extractor": outcome.extractor,
+            "reason": outcome.reason,
+        }
+    assert_never(outcome)
+
+
+async def _attach_extraction_metadata(
+    db: AsyncSession,
+    user_message_id: UUID,
+    per_file_metadata: list[dict[str, Any] | None],
+) -> None:
+    """Merge per-file extraction outcomes into the persisted user message.
+
+    Index correspondence with ``attachments`` is by construction: both are
+    built from the same request-side ``files`` list. No-op when nothing was
+    extracted or the message has no attachments.
     """
-    raw_bytes = decode_data_url(url)
-    return extract_spreadsheet(raw_bytes, media_type, filename)
+    if not any(m is not None for m in per_file_metadata):
+        return
+
+    msg = await ChatMessage.find(db, user_message_id)
+    if msg is None or not msg.attachments:
+        return
+
+    if len(msg.attachments) != len(per_file_metadata):
+        # Invariant broken — count mismatch would silently drop extraction
+        # data. Log and skip rather than corrupt the message.
+        logger.warning(
+            "chat_extraction_metadata_length_mismatch",
+            user_message_id=str(user_message_id),
+            attachments_len=len(msg.attachments),
+            metadata_len=len(per_file_metadata),
+        )
+        return
+
+    updated: list[dict[str, Any]] = []
+    for att, extraction in zip(msg.attachments, per_file_metadata, strict=True):
+        merged = dict(att)
+        if extraction is not None:
+            merged["extraction"] = extraction
+        updated.append(merged)
+
+    msg.attachments = updated
+    await msg.save(db)
 
 
 async def _build_submit_message(
     run: PreparedRun,
     file_parts: list[FilePartInput] | None,
-) -> SubmitMessage:
-    """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files."""
+    *,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+) -> tuple[SubmitMessage, list[dict[str, Any] | None]]:
+    """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files.
+
+    Returns the message and a parallel list of per-file extraction metadata
+    dicts (``None`` when the file was passed through as a ``FileUIPart``).
+    """
     # pydantic_ai.ui is a heavy import chain — defer to call time so the
     # module load cost stays out of the FastAPI startup path.
     from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
@@ -161,44 +243,38 @@ async def _build_submit_message(
         UIMessage,
     )
 
+    settings = _settings_module.get_settings()
+    budget = ExtractBudget(
+        char_budget=settings.CHAT_EXTRACT_BUDGET_CHARS,
+        summary_target_chars=settings.CHAT_SUMMARY_TARGET_CHARS,
+        hard_bytes_cap=_EXTRACT_HARD_BYTES_CAP,
+    )
+
     parts: list[Any] = []
     if run.iter_message:
         parts.append(TextUIPart(text=run.iter_message))
+
+    per_file_metadata: list[dict[str, Any] | None] = []
     if file_parts:
-        # Upper bound for base64-encoded size (base64 is ~4/3 of the original,
-        # plus a small margin for the data-URL header).
-        max_encoded = MAX_SPREADSHEET_BYTES * 4 // 3 + 256
-        for fp in file_parts:
-            if is_spreadsheet_mime(fp.mediaType):
-                fname = fp.filename or "file"
-                try:
-                    if len(fp.url) > max_encoded:
-                        text = (
-                            f'[Spreadsheet: "{fname}" — too large. Maximum '
-                            f"supported size is "
-                            f"{MAX_SPREADSHEET_BYTES // (1024 * 1024)} MB.]"
-                        )
-                    else:
-                        text = await asyncio.to_thread(
-                            _decode_and_extract_spreadsheet,
-                            fp.url,
-                            fp.mediaType,
-                            fname,
-                        )
-                        text = f'[Spreadsheet: "{fname}"]\n{text}'
-                except Exception:
-                    logger.warning(
-                        "spreadsheet_extraction_failed",
-                        filename=fp.filename,
-                        media_type=fp.mediaType,
-                        exc_info=True,
-                    )
-                    text = (
-                        f'[Spreadsheet: "{fname}" — could not be read. '
-                        f"Please check the file format and try again.]"
-                    )
-                parts.append(TextUIPart(text=text))
-            else:
+        # Run extractions concurrently so multiple large files don't
+        # serialize behind one another on the request path.
+        async def _run_one(fp: FilePartInput) -> ExtractOutcome | None:
+            if not is_extractable(fp.mediaType):
+                return None
+            return await extract_for_chat(
+                url=fp.url,
+                mime=fp.mediaType,
+                filename=fp.filename or "file",
+                budget=budget,
+                question_hint=run.user_message or None,
+                on_progress=on_progress,
+            )
+
+        outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
+
+        for fp, outcome in zip(file_parts, outcomes, strict=True):
+            fname = fp.filename or "file"
+            if outcome is None:
                 parts.append(
                     FileUIPart(
                         media_type=fp.mediaType,
@@ -206,12 +282,18 @@ async def _build_submit_message(
                         filename=fp.filename,
                     )
                 )
+                per_file_metadata.append(None)
+                continue
+
+            parts.append(TextUIPart(text=_outcome_to_text(fname, outcome)))
+            per_file_metadata.append(_outcome_to_metadata(outcome))
+
     # Fallback: if somehow both are empty, send empty text to avoid an
     # empty parts list (the request validator should already prevent this).
     if not parts:
         parts.append(TextUIPart(text=""))
 
-    return SubmitMessage(
+    submit = SubmitMessage(
         id=str(uuid4()),
         messages=[
             UIMessage(
@@ -221,6 +303,7 @@ async def _build_submit_message(
             )
         ],
     )
+    return submit, per_file_metadata
 
 
 # ── Feature-gate dependency ───────────────────────────────────────────────────
@@ -297,7 +380,7 @@ class MessageRead(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     created_at: datetime
-    attachments: list[dict[str, str]] | None = None
+    attachments: list[dict[str, Any]] | None = None
 
 
 class FilePartInput(BaseModel):
@@ -976,7 +1059,34 @@ def _build_streaming_response(
             # EventSourceParserStream.
             await queue.put(_INSTANT_ACK_FRAME)
 
-            submit_msg = await _build_submit_message(run, file_parts)
+            submit_msg, extraction_metadata = await _build_submit_message(
+                run, file_parts, on_progress=_emit_narration
+            )
+            # Persist extraction outcomes onto the user message's attachments
+            # column. Best-effort — a failure here must not sink the stream.
+            # On commit failure the async session is left in a faulted state,
+            # so rollback before continuing or the assistant-message persist
+            # in ``_on_complete`` would fail with the same error.
+            try:
+                await _attach_extraction_metadata(
+                    db, run.user_message_id, extraction_metadata
+                )
+            except Exception:
+                logger.warning(
+                    "chat_extraction_metadata_persist_failed",
+                    conversation_id=str(conversation_id),
+                    user_message_id=str(run.user_message_id),
+                    exc_info=True,
+                )
+                try:
+                    await db.rollback()
+                except Exception:
+                    logger.debug(
+                        "chat_extraction_metadata_rollback_error",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+
             adapter = VercelAIAdapter(
                 agent=run.orchestrator,
                 run_input=submit_msg,
