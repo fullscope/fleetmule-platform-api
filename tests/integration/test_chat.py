@@ -100,11 +100,13 @@ def _make_fake_prepared_run(conversation_id: uuid.UUID) -> PreparedRun:
     """Return a fake ``PreparedRun`` that bypasses agent/model construction."""
     return PreparedRun(
         iter_message="Hello",
+        user_message="Hello",
         pydantic_history=[],
         platform_deps=MagicMock(),
         orchestrator=MagicMock(),
         run_model=MagicMock(),
         conversation_id=conversation_id,
+        user_message_id=uuid.uuid4(),
     )
 
 

@@ -4,7 +4,7 @@ Covers:
 - events/listeners/__init__.py  (register_listeners)
 - events/listeners/uc_realtime_listener.py  (on_realtime_event)
 - utils/logging.py  (get_debug_logger — non-data-URL branch)
-- utils/spreadsheet.py  (decode_data_url raw base64 branch)
+- utils/extractors  (decode_data_url raw base64 branch)
 - services/unifiedchat_service/providers/__init__.py  (singleton factories)
 """
 
@@ -19,8 +19,8 @@ from src.events.dispatcher import UcEventContext, UcEventDispatcher
 from src.events.listeners import register_listeners
 from src.events.listeners.uc_realtime_listener import on_realtime_event
 from src.events.types import UcEventType
+from src.utils.extractors import decode_data_url
 from src.utils.logging import get_debug_logger
-from src.utils.spreadsheet import decode_data_url
 
 # ---------------------------------------------------------------------------
 # register_listeners

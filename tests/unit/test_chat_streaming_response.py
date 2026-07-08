@@ -4,9 +4,12 @@ Covers:
 
 * Instant-ack (SSE-comment frame emitted before the model call)
 * Idle keepalive frames (SSE comments emitted when the producer stalls)
-* Sync-IO offload for spreadsheet extraction
 * Client-disconnect cancellation path
 * Narration wiring via v5 ``data-narration`` UIMessageStream chunks
+
+Extractor pipeline coverage — the CSV/XLSX extractors, budget gating,
+narration events during preprocessing, and event-loop offload — lives in
+``tests/unit/extractors/`` since that's the module under test.
 
 These tests mock at the ``VercelAIAdapter`` boundary so no real LLM / MCP
 calls happen. They exercise the actual ``_build_streaming_response`` function
@@ -17,13 +20,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import io
 import json
 import uuid
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import openpyxl
 import pytest
 from fleetmule_core.services.chat.chat_service import PreparedRun
 
@@ -32,19 +34,22 @@ from src.routes.chat import (
     _HEARTBEAT_FRAME,
     _INSTANT_ACK_FRAME,
     FilePartInput,
+    _attach_extraction_metadata,
     _build_streaming_response,
-    _decode_and_extract_spreadsheet,
+    _build_submit_message,
 )
 
 
 def _fake_prepared_run() -> PreparedRun:
     return PreparedRun(
         iter_message="Hello",
+        user_message="Hello",
         pydantic_history=[],
         platform_deps=MagicMock(),
         orchestrator=MagicMock(),
         run_model=MagicMock(),
         conversation_id=uuid.uuid4(),
+        user_message_id=uuid.uuid4(),
     )
 
 
@@ -81,90 +86,6 @@ async def _drain(response, limit: int = 200) -> list[bytes]:
         if len(out) >= limit:
             break
     return out
-
-
-# ---------------------------------------------------------------------------
-# Sync-IO offload
-# ---------------------------------------------------------------------------
-
-
-class TestDecodeAndExtractSpreadsheet:
-    """The helper wraps ``decode_data_url`` + ``extract_spreadsheet`` so both
-    live in the same thread-pool hop (see chat.py::_decode_and_extract_spreadsheet)."""
-
-    def test_extracts_csv_from_data_url(self) -> None:
-        csv_bytes = b"name,age\nAlice,30\nBob,25\n"
-        data_url = "data:text/csv;base64," + base64.b64encode(csv_bytes).decode()
-        result = _decode_and_extract_spreadsheet(data_url, "text/csv", "people.csv")
-        assert "Alice" in result
-        assert "Bob" in result
-
-    def test_extracts_xlsx_from_data_url(self) -> None:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Data"
-        ws.append(["Header"])
-        ws.append(["Value"])
-        buf = io.BytesIO()
-        wb.save(buf)
-        data_url = (
-            "data:application/vnd.openxmlformats-officedocument."
-            "spreadsheetml.sheet;base64," + base64.b64encode(buf.getvalue()).decode()
-        )
-        result = _decode_and_extract_spreadsheet(
-            data_url,
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "book.xlsx",
-        )
-        assert 'Sheet: "Data"' in result
-        assert "Value" in result
-
-
-class TestSpreadsheetOffload:
-    """The spreadsheet extraction path must run off-loop via ``asyncio.to_thread``
-    so a large upload on one conversation doesn't stall concurrent chats on
-    the same worker."""
-
-    async def test_extract_call_offloaded_to_thread(self) -> None:
-        """Assert ``_decode_and_extract_spreadsheet`` is invoked via
-        ``asyncio.to_thread`` (i.e. from a worker thread, not the loop)."""
-        recorded: dict[str, Any] = {}
-
-        original = asyncio.to_thread
-
-        async def _tracking_to_thread(func, /, *args, **kwargs):
-            recorded["called"] = True
-            recorded["func"] = func
-            recorded["args"] = args
-            return await original(func, *args, **kwargs)
-
-        # Small valid CSV data-URL so the extraction actually runs.
-        csv_bytes = b"a,b\n1,2\n"
-        data_url = "data:text/csv;base64," + base64.b64encode(csv_bytes).decode()
-        file_part = FilePartInput(
-            mediaType="text/csv", filename="tiny.csv", url=data_url
-        )
-
-        db = MagicMock()
-        service = MagicMock()
-        service.persist_result = AsyncMock()
-        service.persist_error_tombstone = AsyncMock()
-
-        adapter_cls = _install_vercel_adapter_mock(
-            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
-        )
-
-        with (
-            patch("asyncio.to_thread", new=_tracking_to_thread),
-            patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls),
-        ):
-            response = _build_streaming_response(
-                db, service, _fake_prepared_run(), file_parts=[file_part]
-            )
-            await _drain(response)
-
-        assert recorded.get("called") is True
-        assert recorded["func"] is _decode_and_extract_spreadsheet
 
 
 # ---------------------------------------------------------------------------
@@ -680,3 +601,264 @@ class TestCancellation:
             if t.get_name().startswith("chat-producer-") and not t.done()
         ]
         assert pending == []
+
+
+# ---------------------------------------------------------------------------
+# Extraction pipeline wiring (chat.py side)
+# ---------------------------------------------------------------------------
+
+
+class TestOutcomeFormatters:
+    """``_outcome_to_text`` and ``_outcome_to_metadata`` are pure formatters
+    covering each ``ExtractOutcome`` variant. Tested directly (rather than
+    only through ``_build_submit_message``) so changes to the persisted-blob
+    shape or the text-block prefix are caught in isolation.
+    """
+
+    def test_extracted_text_wraps_extracted_content(self) -> None:
+        from src.routes.chat import _outcome_to_text
+        from src.utils.extractors import Extracted
+
+        outcome = Extracted(text="col1,col2\n1,2", extractor="csv", original_chars=13)
+        text = _outcome_to_text("data.csv", outcome)
+        assert text.startswith('[File: "data.csv"]')
+        assert "col1,col2\n1,2" in text
+
+    def test_summarized_text_reports_compression_ratio(self) -> None:
+        from src.routes.chat import _outcome_to_text
+        from src.utils.extractors import Summarized
+
+        outcome = Summarized(
+            summary="short",
+            extractor="xlsx",
+            original_chars=82_000,
+            summary_chars=5,
+            model="anthropic:claude-sonnet-4-5",
+        )
+        text = _outcome_to_text("big.xlsx", outcome)
+        assert "summarized from 82000 to 5 chars" in text
+        assert text.endswith("\nshort")
+
+    def test_rejected_text_surfaces_reason(self) -> None:
+        from src.routes.chat import _outcome_to_text
+        from src.utils.extractors import Rejected
+
+        outcome = Rejected(reason="too large. Maximum supported size is 10 MB.")
+        text = _outcome_to_text("huge.csv", outcome)
+        assert (
+            text == '[File: "huge.csv" — too large. Maximum supported size is 10 MB.]'
+        )
+
+    def test_metadata_shape_extracted(self) -> None:
+        from src.routes.chat import _outcome_to_metadata
+        from src.utils.extractors import Extracted
+
+        md = _outcome_to_metadata(
+            Extracted(text="x", extractor="csv", original_chars=1)
+        )
+        assert md == {"outcome": "extracted", "extractor": "csv", "original_chars": 1}
+
+    def test_metadata_shape_summarized(self) -> None:
+        from src.routes.chat import _outcome_to_metadata
+        from src.utils.extractors import Summarized
+
+        md = _outcome_to_metadata(
+            Summarized(
+                summary="s",
+                extractor="xlsx",
+                original_chars=100,
+                summary_chars=1,
+                model="m",
+            )
+        )
+        assert md == {
+            "outcome": "summarized",
+            "extractor": "xlsx",
+            "original_chars": 100,
+            "summary_chars": 1,
+            "model": "m",
+        }
+
+    def test_metadata_shape_rejected_with_null_extractor(self) -> None:
+        """Legacy .xls and unknown-MIME rejections carry ``extractor=None``."""
+        from src.routes.chat import _outcome_to_metadata
+        from src.utils.extractors import Rejected
+
+        md = _outcome_to_metadata(Rejected(reason="unknown mime", extractor=None))
+        assert md == {
+            "outcome": "rejected",
+            "extractor": None,
+            "reason": "unknown mime",
+        }
+
+
+class TestBuildSubmitMessage:
+    """``_build_submit_message`` runs each file through the extractor pipeline
+    and returns per-file metadata that the streaming helper later merges onto
+    the persisted user message's ``attachments`` column.
+    """
+
+    async def test_extraction_metadata_returned_per_file(self) -> None:
+        """Extractable files produce metadata; passthrough files return None."""
+        csv_url = "data:text/csv;base64," + base64.b64encode(b"a,b\n1,2\n").decode()
+        image_url = "data:image/png;base64," + base64.b64encode(b"\x89PNG").decode()
+
+        run = _fake_prepared_run()
+        _submit, metadata = await _build_submit_message(
+            run,
+            [
+                FilePartInput(mediaType="text/csv", filename="t.csv", url=csv_url),
+                FilePartInput(mediaType="image/png", filename="pic.png", url=image_url),
+            ],
+        )
+
+        # CSV → extraction metadata; PNG → passthrough (None).
+        assert metadata[0] is not None
+        assert metadata[0]["outcome"] == "extracted"
+        assert metadata[0]["extractor"] == "csv"
+        assert metadata[1] is None
+
+    async def test_progress_callback_forwarded_to_pipeline(self) -> None:
+        """The narration callback must be threaded through into extraction so
+        ``Summarizing …`` frames land on the SSE stream during preprocessing."""
+        # Build a CSV large enough to exceed the tiny 100-char budget below.
+        payload = ("col1,col2\n" + "cell_x,cell_y\n" * 200).encode()
+        url = "data:text/csv;base64," + base64.b64encode(payload).decode()
+
+        events: list[str] = []
+
+        async def _on_progress(msg: str) -> None:
+            events.append(msg)
+
+        fake_summary = SimpleNamespace(summary="S", model="m", duration_ms=1)
+
+        # Force the pipeline into the summarizer path with an aggressive budget.
+        run = _fake_prepared_run()
+        with (
+            patch(
+                "fleetmule_agents.tools.docs.summarize_document",
+                new=AsyncMock(return_value=fake_summary),
+            ),
+            patch(
+                "src.settings.get_settings",
+                return_value=MagicMock(
+                    CHAT_EXTRACT_BUDGET_CHARS=100,
+                    CHAT_SUMMARY_TARGET_CHARS=4000,
+                ),
+            ),
+        ):
+            _submit, _md = await _build_submit_message(
+                run,
+                [FilePartInput(mediaType="text/csv", filename="big.csv", url=url)],
+                on_progress=_on_progress,
+            )
+
+        assert any("Summarizing" in e and "big.csv" in e for e in events), events
+
+
+class TestAttachExtractionMetadata:
+    """``_attach_extraction_metadata`` merges per-file outcomes onto the
+    persisted user message's JSON ``attachments`` column."""
+
+    async def test_merges_extraction_into_matching_attachment(self) -> None:
+        msg_id = uuid.uuid4()
+        stored_msg = MagicMock()
+        stored_msg.attachments = [
+            {"filename": "big.csv", "mediaType": "text/csv"},
+            {"filename": "pic.png", "mediaType": "image/png"},
+        ]
+        stored_msg.save = AsyncMock()
+
+        with patch(
+            "src.routes.chat.ChatMessage.find",
+            new=AsyncMock(return_value=stored_msg),
+        ):
+            await _attach_extraction_metadata(
+                db=MagicMock(),
+                user_message_id=msg_id,
+                per_file_metadata=[
+                    {"outcome": "extracted", "extractor": "csv", "original_chars": 20},
+                    None,
+                ],
+            )
+
+        # First attachment gets the extraction blob; second stays unchanged.
+        assert stored_msg.attachments[0]["extraction"]["outcome"] == "extracted"
+        assert stored_msg.attachments[0]["filename"] == "big.csv"
+        assert "extraction" not in stored_msg.attachments[1]
+        stored_msg.save.assert_awaited_once()
+
+    async def test_noop_when_all_metadata_is_none(self) -> None:
+        """If every file was passthrough, no DB write happens."""
+        find_mock = AsyncMock()
+        with patch("src.routes.chat.ChatMessage.find", new=find_mock):
+            await _attach_extraction_metadata(
+                db=MagicMock(),
+                user_message_id=uuid.uuid4(),
+                per_file_metadata=[None, None],
+            )
+        find_mock.assert_not_awaited()
+
+    async def test_length_mismatch_is_logged_and_skipped(self) -> None:
+        """Length mismatch between attachments and metadata must not corrupt
+        the message — the helper logs and returns without saving."""
+        stored_msg = MagicMock()
+        stored_msg.attachments = [
+            {"filename": "a.csv", "mediaType": "text/csv"},
+            {"filename": "b.csv", "mediaType": "text/csv"},
+        ]
+        stored_msg.save = AsyncMock()
+
+        with patch(
+            "src.routes.chat.ChatMessage.find",
+            new=AsyncMock(return_value=stored_msg),
+        ):
+            await _attach_extraction_metadata(
+                db=MagicMock(),
+                user_message_id=uuid.uuid4(),
+                per_file_metadata=[
+                    {"outcome": "extracted", "extractor": "csv"},
+                ],
+            )
+
+        stored_msg.save.assert_not_awaited()
+
+
+class TestAttachExtractionMetadataRollbackOnFailure:
+    """A ``_attach_extraction_metadata`` failure must not leave the async
+    session in a faulted state — the producer must roll back so the
+    subsequent assistant-message persist inside ``_on_complete`` can commit.
+    """
+
+    async def test_rollback_called_when_attach_raises(self) -> None:
+        db = MagicMock()
+        db.rollback = AsyncMock()
+
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        # Small valid CSV data-URL so extraction runs and produces metadata.
+        csv_url = "data:text/csv;base64," + base64.b64encode(b"a,b\n1,2\n").decode()
+        file_part = FilePartInput(
+            mediaType="text/csv", filename="tiny.csv", url=csv_url
+        )
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+
+        with (
+            patch.object(
+                chat_route,
+                "_attach_extraction_metadata",
+                new=AsyncMock(side_effect=RuntimeError("db down")),
+            ),
+            patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls),
+        ):
+            response = _build_streaming_response(
+                db, service, _fake_prepared_run(), file_parts=[file_part]
+            )
+            await _drain(response)
+
+        db.rollback.assert_awaited_once()
