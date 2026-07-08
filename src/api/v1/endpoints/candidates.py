@@ -67,6 +67,7 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DriverDep,
+    SettingsDep,
     get_uc_dispatcher,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
@@ -88,6 +89,22 @@ from src.schemas.candidate import (
     HiringFlagRead,
     InsuranceNotificationResponseRequest,
     MarkStepCompleteRequest,
+    MedStopCreateTestRequestBody,
+    MedStopCreateTestRequestResponse,
+    MedStopFindApplicantResponse,
+    MedStopLocationDetailResponse,
+    MedStopLocationHoursRow,
+    MedStopLocationItem,
+    MedStopLocationSearchRequest,
+    MedStopLocationSearchResponse,
+    MedStopLoginTestResponse,
+    MedStopRegisterApplicantRequest,
+    MedStopRegisterApplicantResponse,
+    MedStopRegistrationPrefillResponse,
+    MedStopSchedulePrefillRequest,
+    MedStopSchedulePrefillResponse,
+    MedStopZipLookupRequest,
+    MedStopZipLookupResponse,
     OrientationResultRequest,
     OrientationScheduleRequest,
     RejectApplicationRequest,
@@ -2381,6 +2398,652 @@ async def record_insurance_response(
 # ──────────────────────────────────────────────
 # Drug Test Scheduling & Results
 # ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/login",
+    response_model=MedStopLoginTestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="test_medstop_login",
+)
+async def test_medstop_login(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+) -> MedStopLoginTestResponse:
+    """Probe MedStop login using carrier credentials (or env defaults).
+
+    Temporary Phase-1 wiring for the Drug Test step — confirms credentials
+    and portal reachability before later schedule/search steps.
+    """
+    from fleetmule_core.integrations.medstop.client import MedStopLoginError
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    logger = structlog.get_logger()
+    try:
+        from fleetmule_core.integrations.medstop.auth import authenticate_carrier
+
+        session_cache = medstop_session_cache_from_settings(settings)
+        auth = await authenticate_carrier(
+            db,
+            client.id,
+            session_cache=session_cache,
+            force_refresh=True,
+        )
+        message = (
+            f"MedStop login succeeded "
+            f"(source={auth.credential_source}, mid={auth.session.mid or 'n/a'})."
+        )
+        logger.info(
+            "medstop_login_probe_success",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            actor_id=current_user.id,
+            credential_source=auth.credential_source,
+            mid=auth.session.mid,
+        )
+        return MedStopLoginTestResponse(
+            success=True,
+            message=message,
+            category=None,
+            credential_source=auth.credential_source,
+            expires_at=auth.session.expires_at,
+            mid=auth.session.mid,
+        )
+    except MedStopCredentialsError as exc:
+        logger.warning(
+            "medstop_login_probe_missing_credentials",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            detail=exc.summary.detail,
+        )
+        return MedStopLoginTestResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+        )
+    except MedStopLoginError as exc:
+        logger.warning(
+            "medstop_login_probe_failed",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            category=exc.summary.category,
+            detail=exc.summary.detail,
+            evidence=exc.summary.evidence,
+        )
+        return MedStopLoginTestResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(
+            "medstop_login_probe_unexpected_error",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            error=str(exc),
+        )
+        return MedStopLoginTestResponse(
+            success=False,
+            message=f"Unexpected MedStop login error: {exc}",
+            category="unknown",
+        )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/find-applicant",
+    response_model=MedStopFindApplicantResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="find_medstop_applicant",
+)
+async def find_medstop_applicant(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+) -> MedStopFindApplicantResponse:
+    """Login to MedStop, search by last name, and resolve the applicant match.
+
+    Phase 2 of drug-test scheduling. Authenticated MedStop calls use
+    ``Authorization: Bearer <access_token>`` from the login response.
+    """
+    from fleetmule_core.services.medstop_service import find_applicant_for_candidate
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+    from src.schemas.candidate import MedStopApplicantMatchItem
+
+    logger = structlog.get_logger()
+    session_cache = medstop_session_cache_from_settings(settings)
+
+    result = await find_applicant_for_candidate(
+        db,
+        client.id,
+        candidate,
+        session_cache=session_cache,
+        force_refresh=False,
+    )
+
+    logger.info(
+        "medstop_find_applicant_endpoint",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        status=result.status,
+        category=result.category,
+        applicant_id=result.applicant_id,
+        match_count=len(result.matches),
+    )
+    if result.status in ("login_failed", "missing_credentials", "error", "ambiguous"):
+        logger.warning(
+            "medstop_find_applicant_needs_attention",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            status=result.status,
+            message=result.message,
+            category=result.category,
+        )
+
+    return MedStopFindApplicantResponse(
+        status=result.status,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        applicant_id=result.applicant_id,
+        employee=result.employee,
+        license=result.license,
+        matches=[
+            MedStopApplicantMatchItem(
+                id=m.id,
+                employee=m.employee,
+                license=m.license or None,
+                city=m.city or None,
+                state=m.state or None,
+                status=m.status or None,
+            )
+            for m in result.matches
+        ],
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/registration-prefill",
+    response_model=MedStopRegistrationPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_registration_prefill",
+)
+async def get_medstop_registration_prefill(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> MedStopRegistrationPrefillResponse:
+    """Return FleetMule defaults for the MedStop New Applicant registration form."""
+    from fleetmule_core.services.medstop_service import build_registration_prefill
+
+    prefill = await build_registration_prefill(db, candidate)
+    return MedStopRegistrationPrefillResponse(
+        lname=prefill.lname,
+        fname=prefill.fname,
+        mname=prefill.mname,
+        birthdate=prefill.birthdate,
+        gender=prefill.gender if prefill.gender in ("MALE", "FEMALE") else "MALE",
+        ssn=prefill.ssn,
+        address=prefill.address,
+        address1=prefill.address1,
+        zip=prefill.zip,
+        city=prefill.city,
+        state=prefill.state,
+        country=prefill.country,
+        phone1=prefill.phone1,
+        email=prefill.email,
+        emergencycontact=prefill.emergencycontact,
+        license=prefill.license,
+        licensestate=prefill.licensestate,
+        licenseclass=prefill.licenseclass,
+        licenseexpiration=prefill.licenseexpiration,
+        medexpiration=prefill.medexpiration,
+        missing_required=prefill.missing_required,
+        field_gaps=[
+            {
+                "key": g.key,
+                "label": g.label,
+                "missing_on": g.missing_on,
+            }
+            for g in prefill.field_gaps
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/validate-zip",
+    response_model=MedStopZipLookupResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="validate_medstop_zip",
+)
+async def validate_medstop_zip(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopZipLookupRequest,
+) -> MedStopZipLookupResponse:
+    """Look up city/state for a ZIP via MedStop ``GET /location/zip/{zip}/{country}``."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import lookup_zip_for_carrier
+
+    from src.api.medstop.helpers import (
+        medstop_error_response,
+        medstop_session_cache_from_settings,
+    )
+
+    logger = structlog.get_logger()
+    try:
+        result = await lookup_zip_for_carrier(
+            db,
+            client.id,
+            body.zip,
+            country=body.country or "US",
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except (MedStopCredentialsError, MedStopLoginError, MedStopApiError) as exc:
+        if isinstance(exc, MedStopApiError):
+            logger.warning(
+                "medstop_zip_lookup_failed",
+                client_id=client.id,
+                candidate_id=candidate.id,
+                actor_id=current_user.id,
+                category=exc.summary.category,
+                detail=exc.summary.detail,
+            )
+        return medstop_error_response(exc, MedStopZipLookupResponse)
+
+    logger.info(
+        "medstop_zip_lookup_success",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        zip=result.zip,
+        city=result.city,
+        state=result.state,
+    )
+    return MedStopZipLookupResponse(
+        success=True,
+        message=f"ZIP validated: {result.city}, {result.state}",
+        zip=result.zip,
+        city=result.city,
+        state=result.state,
+        country=result.country,
+        latitude=result.latitude or None,
+        longitude=result.longitude or None,
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/register-applicant",
+    response_model=MedStopRegisterApplicantResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="register_medstop_applicant",
+)
+async def register_medstop_applicant(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopRegisterApplicantRequest,
+) -> MedStopRegisterApplicantResponse:
+    """Register a new MedStop applicant via the New Applicant wizard (Phase 3)."""
+    from fleetmule_core.integrations.medstop.registration import (
+        ApplicantRegistrationInput,
+        validate_registration_input,
+    )
+    from fleetmule_core.services.medstop_service import register_applicant_for_candidate
+
+    from src.api.medstop.helpers import (
+        medstop_session_cache_from_settings,
+        parse_iso_date,
+        parse_optional_iso_date,
+    )
+
+    logger = structlog.get_logger()
+
+    birthdate = parse_iso_date(body.birthdate, "birthdate")
+    licenseexpiration = parse_iso_date(body.licenseexpiration, "licenseexpiration")
+
+    form = ApplicantRegistrationInput(
+        lname=body.lname,
+        fname=body.fname,
+        mname=body.mname or "",
+        birthdate=birthdate,
+        gender=body.gender,
+        ssn=body.ssn or "",
+        address=body.address,
+        address1=body.address1 or "",
+        zip=body.zip,
+        city=body.city,
+        state=body.state,
+        country=body.country or "US",
+        phone1=body.phone1,
+        email=body.email or "",
+        emergencycontact=body.emergencycontact or "",
+        license=body.license,
+        licensestate=body.licensestate,
+        licenseclass=body.licenseclass,
+        licenseexpiration=licenseexpiration,
+        medexpiration=parse_optional_iso_date(body.medexpiration, "medexpiration"),
+        zip_validated=body.zip_validated,
+    )
+
+    validation = validate_registration_input(form)
+    if validation is not None:
+        raise HTTPException(status_code=400, detail=validation.detail)
+
+    result = await register_applicant_for_candidate(
+        db,
+        client.id,
+        candidate,
+        form,
+        session_cache=medstop_session_cache_from_settings(settings),
+        save_to_fleetmule=body.save_to_fleetmule,
+        actor_id=current_user.id,
+    )
+
+    logger.info(
+        "medstop_register_applicant_endpoint",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        success=result.success,
+        category=result.category,
+        applicant_id=result.applicant_id,
+    )
+    return MedStopRegisterApplicantResponse(
+        success=result.success,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        applicant_id=result.applicant_id,
+        employee_id=result.employee_id,
+        employee=result.employee,
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/schedule-prefill",
+    response_model=MedStopSchedulePrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_schedule_prefill",
+)
+async def get_medstop_schedule_prefill(
+    db: AsyncSessionDep,
+    candidate: DriverDep,
+    body: MedStopSchedulePrefillRequest,
+) -> MedStopSchedulePrefillResponse:
+    """Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."""
+    from fleetmule_core.services.medstop_service import build_schedule_prefill
+
+    prefill = await build_schedule_prefill(
+        db,
+        candidate,
+        applicant_id=body.applicant_id,
+        employee_display=body.employee or "",
+    )
+    return MedStopSchedulePrefillResponse(
+        applicant_id=prefill.applicant_id,
+        employee_display=prefill.employee_display,
+        phone=prefill.phone,
+        email=prefill.email,
+        default_zip=prefill.default_zip,
+        sendsms="Y" if prefill.sendsms == "Y" else "N",
+        sendemail="Y" if prefill.sendemail == "Y" else "N",
+        missing_required=prefill.missing_required,
+        field_gaps=[
+            {
+                "key": g.key,
+                "label": g.label,
+                "missing_on": g.missing_on,
+            }
+            for g in prefill.registration_gaps
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/search-locations",
+    response_model=MedStopLocationSearchResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="search_medstop_locations",
+)
+async def search_medstop_locations(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopLocationSearchRequest,
+) -> MedStopLocationSearchResponse:
+    """Geocode ZIP and return nearby MedStop/FormFox testing locations."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import search_locations_for_candidate
+
+    from src.api.medstop.helpers import (
+        medstop_error_response,
+        medstop_session_cache_from_settings,
+        parse_optional_iso_date,
+    )
+
+    logger = structlog.get_logger()
+    request_date = parse_optional_iso_date(body.request_date, "request_date")
+
+    try:
+        geo, locations = await search_locations_for_candidate(
+            db,
+            client.id,
+            applicant_id=body.applicant_id,
+            zip_code=body.zip,
+            request_date=request_date,
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except (MedStopCredentialsError, MedStopLoginError, MedStopApiError) as exc:
+        if isinstance(exc, MedStopApiError):
+            logger.warning(
+                "medstop_location_search_failed",
+                client_id=client.id,
+                candidate_id=candidate.id,
+                actor_id=current_user.id,
+                category=exc.summary.category,
+                detail=exc.summary.detail,
+            )
+        return medstop_error_response(exc, MedStopLocationSearchResponse)
+
+    return MedStopLocationSearchResponse(
+        success=True,
+        message=f"Found {len(locations)} location(s) near {geo.formatted_address}",
+        formatted_address=geo.formatted_address,
+        lat=geo.lat,
+        lng=geo.lng,
+        locations=[
+            MedStopLocationItem(
+                id=loc.id,
+                name=loc.name,
+                text=loc.text,
+                address=loc.address,
+                city=loc.city,
+                state=loc.state,
+                zip=loc.zip,
+                pref=loc.pref,
+                rating=loc.rating,
+                requests=loc.requests,
+            )
+            for loc in locations
+        ],
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/locations/{location_id}",
+    response_model=MedStopLocationDetailResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_location_detail",
+)
+async def get_medstop_location_detail(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    location_id: str,
+) -> MedStopLocationDetailResponse:
+    """Location detail + work hours for date/time selection."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import get_location_detail_for_carrier
+
+    from src.api.medstop.helpers import (
+        medstop_error_response,
+        medstop_session_cache_from_settings,
+    )
+
+    try:
+        detail = await get_location_detail_for_carrier(
+            db,
+            client.id,
+            location_id,
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except (MedStopCredentialsError, MedStopLoginError, MedStopApiError) as exc:
+        return medstop_error_response(exc, MedStopLocationDetailResponse)
+
+    return MedStopLocationDetailResponse(
+        success=True,
+        message=detail.name or "Location loaded",
+        id=detail.id,
+        name=detail.name,
+        address=detail.address,
+        city=detail.city,
+        state=detail.state,
+        zip=detail.zip,
+        phone=detail.phone,
+        hours_html=detail.hours_html,
+        hours=[
+            MedStopLocationHoursRow(daynum=h.daynum, day=h.day, hours=h.hours)
+            for h in detail.hours
+        ],
+        company=detail.company,
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/create-test-request",
+    response_model=MedStopCreateTestRequestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_medstop_test_request",
+)
+async def create_medstop_test_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopCreateTestRequestBody,
+) -> MedStopCreateTestRequestResponse:
+    """Create a MedStop DOT drug-test request (Phase 4).
+
+    Payment mirrors permits: use MedStop prepaid credit when ``creditok=Y``,
+    otherwise charge the carrier's ``ClientPaymentCard`` vault card.
+    """
+    from fleetmule_core.integrations.medstop.driver_sync import (
+        sync_schedule_contacts_to_driver,
+    )
+    from fleetmule_core.integrations.medstop.test_request import (
+        TestRequestScheduleInput,
+    )
+    from fleetmule_core.services.medstop_service import (
+        create_test_request_for_candidate,
+    )
+
+    from src.api.medstop.helpers import (
+        medstop_session_cache_from_settings,
+        parse_iso_date,
+    )
+
+    logger = structlog.get_logger()
+
+    schedule = TestRequestScheduleInput(
+        applicant_id=body.applicant_id,
+        location_id=body.location_id,
+        request_date=parse_iso_date(body.request_date, "request_date"),
+        request_time=body.request_time,
+        search_zip=body.search_zip,
+        loc=body.loc or "",
+        employee_display=body.employee_display or "",
+        sendsms=body.sendsms,
+        tosms=body.tosms or "",
+        sendemail=body.sendemail,
+        toemail=body.toemail or "",
+    )
+
+    if body.save_to_fleetmule:
+        await sync_schedule_contacts_to_driver(
+            db,
+            candidate,
+            phone=body.tosms or None,
+            email=body.toemail or None,
+            zip_code=body.search_zip or None,
+            actor_id=current_user.id,
+        )
+
+    actor_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    result = await create_test_request_for_candidate(
+        db,
+        client.id,
+        candidate,
+        schedule,
+        session_cache=medstop_session_cache_from_settings(settings),
+        actor_name=actor_name or None,
+        actor_id=str(current_user.id) if current_user.id is not None else None,
+    )
+
+    logger.info(
+        "medstop_create_test_request_endpoint",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        success=result.success,
+        category=result.category,
+        request_id=result.request_id,
+        payment_mode=result.payment_mode,
+    )
+    return MedStopCreateTestRequestResponse(
+        success=result.success,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        request_id=result.request_id,
+        reference_id=result.reference_id,
+        location_name=result.location_name,
+        location_id=result.location_id,
+        request_date=result.request_date,
+        request_time=result.request_time,
+        drugpanel=result.drugpanel,
+        tamount=result.tamount,
+        payment_mode=result.payment_mode,
+    )
 
 
 @router.post(
