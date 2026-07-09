@@ -228,11 +228,19 @@ async def _build_submit_message(
     file_parts: list[FilePartInput] | None,
     *,
     on_progress: Callable[[str], Awaitable[None]] | None = None,
+    db: AsyncSession | None = None,
+    client_id: int | None = None,
+    user_id: int | None = None,
 ) -> tuple[SubmitMessage, list[dict[str, Any] | None]]:
     """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files.
 
     Returns the message and a parallel list of per-file extraction metadata
     dicts (``None`` when the file was passed through as a ``FileUIPart``).
+
+    ``db`` / ``client_id`` / ``user_id`` are forwarded to ``extract_for_chat``
+    so the big-file summarizer's LLM tokens land in ``usage_records`` under
+    the carrier's Molly credit budget. Global (client_id=None) conversations
+    skip the billing side-effect.
     """
     # pydantic_ai.ui is a heavy import chain — defer to call time so the
     # module load cost stays out of the FastAPI startup path.
@@ -268,6 +276,9 @@ async def _build_submit_message(
                 budget=budget,
                 question_hint=run.user_message or None,
                 on_progress=on_progress,
+                db=db,
+                carrier_id=client_id,
+                user_id=user_id,
             )
 
         outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
@@ -890,7 +901,9 @@ async def stream_global_conversation(
         else None,
     )
 
-    return _build_streaming_response(db, service, run, file_parts=body.files)
+    return _build_streaming_response(
+        db, service, run, file_parts=body.files, user_id=current_user.id
+    )
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -1060,7 +1073,12 @@ def _build_streaming_response(
             await queue.put(_INSTANT_ACK_FRAME)
 
             submit_msg, extraction_metadata = await _build_submit_message(
-                run, file_parts, on_progress=_emit_narration
+                run,
+                file_parts,
+                on_progress=_emit_narration,
+                db=db,
+                client_id=client_id,
+                user_id=user_id,
             )
             # Persist extraction outcomes onto the user message's attachments
             # column. Best-effort — a failure here must not sink the stream.

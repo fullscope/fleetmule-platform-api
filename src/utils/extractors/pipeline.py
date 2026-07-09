@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
 import structlog
 
@@ -22,6 +23,10 @@ from src.utils.extractors.base import (
     Summarized,
 )
 from src.utils.extractors.registry import LEGACY_XLS_MIME, get_extractor
+
+if TYPE_CHECKING:
+    from fleetmule_agents.tools.docs import SummaryResult
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 logger = structlog.get_logger(__name__)
 
@@ -80,6 +85,9 @@ async def extract_for_chat(
     budget: ExtractBudget,
     question_hint: str | None = None,
     on_progress: ProgressCallback | None = None,
+    db: AsyncSession | None = None,
+    carrier_id: int | None = None,
+    user_id: int | None = None,
 ) -> ExtractOutcome:
     """Turn one attached file into an ``ExtractOutcome``.
 
@@ -93,6 +101,12 @@ async def extract_for_chat(
             sections. Truncated internally.
         on_progress: Optional async callback that receives short status
             strings like ``"Reading big.xlsx…"``.
+        db: Async session used to write the summarizer's token usage to
+            ``usage_records``. When any of ``db`` / ``carrier_id`` /
+            ``user_id`` is missing, the usage-tracking side-effect is
+            skipped — the extraction outcome is unaffected.
+        carrier_id: Owning carrier id for the usage-records row.
+        user_id: Acting user id for the usage-records row.
 
     Returns:
         One of ``Extracted`` | ``Summarized`` | ``Rejected``.
@@ -190,6 +204,14 @@ async def extract_for_chat(
             extractor=result.extractor,
         )
 
+    await _record_summarizer_usage(
+        db=db,
+        carrier_id=carrier_id,
+        user_id=user_id,
+        filename=filename,
+        summary_result=summary_result,
+    )
+
     return Summarized(
         summary=summary_result.summary,
         extractor=result.extractor,
@@ -197,3 +219,55 @@ async def extract_for_chat(
         summary_chars=len(summary_result.summary),
         model=summary_result.model,
     )
+
+
+async def _record_summarizer_usage(
+    *,
+    db: AsyncSession | None,
+    carrier_id: int | None,
+    user_id: int | None,
+    filename: str,
+    summary_result: SummaryResult,
+) -> None:
+    """Book the summarizer's tokens into ``usage_records`` under Molly credits.
+
+    Categorising under ``molly_agent`` / ``web_chat`` mirrors the main chat
+    turn's own billing, so both halves of a request draw from the same
+    monthly carrier budget and the ``check_credit_limit`` gate stays honest.
+    No-op when there's no carrier to bill or the run reported zero tokens;
+    write failures are logged and swallowed so a ledger blip cannot sink a
+    successful summary.
+    """
+    if db is None or carrier_id is None:
+        return
+    if not summary_result.input_tokens and not summary_result.output_tokens:
+        return
+
+    from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+        CATEGORY_MOLLY_AGENT,
+        SOURCE_WEB_CHAT,
+    )
+    from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+        record_usage,
+    )
+
+    try:
+        await record_usage(
+            db=db,
+            carrier_id=carrier_id,
+            user_id=user_id,
+            category=CATEGORY_MOLLY_AGENT,
+            source=SOURCE_WEB_CHAT,
+            input_tokens=summary_result.input_tokens,
+            output_tokens=summary_result.output_tokens,
+            model_spec=summary_result.model,
+            metadata={"summarizer": True, "filename": filename},
+        )
+    except Exception:
+        logger.warning(
+            "extractor_summarize_usage_record_failed",
+            filename=filename,
+            input_tokens=summary_result.input_tokens,
+            output_tokens=summary_result.output_tokens,
+            exc_info=True,
+        )
