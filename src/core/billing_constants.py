@@ -93,6 +93,7 @@ def mvr_price_cents(license_state: str | None) -> int:
     state_cents = MVR_STATE_PRICE_CENTS.get(code, MVR_DEFAULT_STATE_PRICE_CENTS)
     return state_cents + TAZWORKS_MVR_FEE_CENTS
 
+
 # Minimum allowed top-up.
 MIN_TOPUP_CENTS = 5000  # $50.00
 
