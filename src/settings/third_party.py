@@ -192,25 +192,6 @@ class FmcsaPspConfig(BaseModel):
 
 
 # ------------------------------------------------------------------
-# MedStop (DOT drug test scheduling) config
-# ------------------------------------------------------------------
-class MedStopConfig(BaseModel):
-    """Default MedStop employer portal credentials.
-
-    Per-carrier credentials in the credential vault take precedence.
-
-    Env vars (APP_ prefix + __ nested delimiter):
-        APP_MEDSTOP__EMAIL          — MedStop login email / username
-        APP_MEDSTOP__PASSWORD       — MedStop login password
-        APP_MEDSTOP__API_BASE_URL   — API host (default: https://api4.med-stop.com)
-    """
-
-    email: str = ""
-    password: SecretStr = SecretStr("")
-    api_base_url: str = "https://api4.med-stop.com"
-
-
-# ------------------------------------------------------------------
 # SMS provider config (nested models)
 # ------------------------------------------------------------------
 class AgentPhoneSmsConfig(BaseModel):
@@ -299,9 +280,6 @@ class ThirdPartySettings(BaseSettings):
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"
     fmcsa_psp: FmcsaPspConfig = Field(default_factory=FmcsaPspConfig)
-
-    # MedStop DOT drug test scheduling (HTTP API)
-    medstop: MedStopConfig = Field(default_factory=MedStopConfig)
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = ""

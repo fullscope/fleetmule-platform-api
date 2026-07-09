@@ -2413,7 +2413,7 @@ async def test_medstop_login(
     candidate: DriverDep,
     settings: SettingsDep,
 ) -> MedStopLoginTestResponse:
-    """Probe MedStop login using carrier credentials (or env defaults).
+    """Probe MedStop login using carrier credentials.
 
     Temporary Phase-1 wiring for the Drug Test step — confirms credentials
     and portal reachability before later schedule/search steps.
