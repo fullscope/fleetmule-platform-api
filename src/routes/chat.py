@@ -1003,6 +1003,10 @@ def _build_streaming_response(
     # subsequent frame produces the same truncated snippet.
     last_narration_snippet = ""
 
+    # Merged onto the assistant message's ``attachments`` column at
+    # end-of-stream so a page reload re-renders the cards from the DB.
+    emitted_file_cards: list[dict[str, str]] = []
+
     async def _emit_narration(text: str) -> None:
         """Push a Vercel AI v5 ``data-narration`` UIMessageStream chunk.
 
@@ -1035,13 +1039,58 @@ def _build_streaming_response(
             )
         )
 
-    # Install the narration callback on PlatformDeps so fleetmule_agents'
-    # delegation layer streams sub-agent text deltas to the UI. Mutating the
-    # existing field is safe: prepare_run() constructs PlatformDeps with
-    # progress_callback=None, and each request gets its own instance. Only
-    # overwrite when unset — respect any callback a future caller may install.
+    async def _emit_file_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-file-card`` chunk with a downloadable file.
+
+        Payload must be a dict with non-empty string ``filename``, ``mime``
+        and ``signed_url``; anything else is logged and dropped so a
+        misbehaving tool can't sink the whole stream.
+
+        ``transient=True`` tells the SDK not to buffer the payload onto the
+        assistant ``UIMessage.data`` list — clients render mid-stream cards
+        from their own accumulator and reload the persisted copy from the
+        DB when the stream ends.
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_file_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        filename = payload.get("filename")
+        mime = payload.get("mime")
+        signed_url = payload.get("signed_url")
+        if not all(isinstance(v, str) and v for v in (filename, mime, signed_url)):
+            logger.warning(
+                "chat_file_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_fields",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+        card = {"filename": filename, "mime": mime, "signed_url": signed_url}
+        emitted_file_cards.append(card)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-file-card",
+                    "data": card,
+                    "transient": True,
+                }
+            )
+        )
+
+    # Wire the streaming callbacks onto PlatformDeps so fleetmule_agents can
+    # stream sub-agent narration and hand file cards back to the UI. Mutating
+    # in place is safe: prepare_run() constructs PlatformDeps with both
+    # callbacks unset and each request gets its own instance. Only overwrite
+    # when unset — respect any callback a future caller may install.
     if run.platform_deps.progress_callback is None:
         run.platform_deps.progress_callback = _emit_narration
+    if run.platform_deps.attachment_callback is None:
+        run.platform_deps.attachment_callback = _emit_file_card
 
     async def _producer() -> None:
         """Drive the ``VercelAIAdapter`` run and push SSE frames into the queue.
@@ -1093,9 +1142,9 @@ def _build_streaming_response(
             )
 
             async def _on_complete(result: Any) -> None:
-                """Persist the assistant message once streaming completes."""
+                """Persist the assistant message + any emitted file cards."""
                 try:
-                    await service.persist_result(
+                    assistant_msg = await service.persist_result(
                         db=db,
                         conversation_id=conversation_id,
                         result=result,
@@ -1105,6 +1154,28 @@ def _build_streaming_response(
                 except Exception:
                     logger.warning(
                         "chat_persist_result_failed",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+                    return
+
+                if not emitted_file_cards:
+                    return
+                # Stored shape matches the frontend ``ChatAttachment`` schema
+                # so the DB refetch replaces the in-flight cards seamlessly.
+                try:
+                    assistant_msg.attachments = [
+                        {
+                            "filename": c["filename"],
+                            "mediaType": c["mime"],
+                            "url": c["signed_url"],
+                        }
+                        for c in emitted_file_cards
+                    ]
+                    await assistant_msg.save(db)
+                except Exception:
+                    logger.warning(
+                        "chat_persist_attachments_failed",
                         conversation_id=str(conversation_id),
                         exc_info=True,
                     )
