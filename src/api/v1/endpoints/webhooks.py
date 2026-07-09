@@ -293,6 +293,29 @@ async def _process_tazworks_order_completed(
             driver.mvr_completed_at = datetime.now(UTC)
         await driver.save(db)
 
+        # Credit back the MVR charge when the order failed. The debit was taken
+        # at placement time (status "pending"), so an error/cancelled terminal
+        # status means the owner paid for nothing — refund it. Idempotent, so a
+        # webhook re-delivery (or a concurrent manual poll) never double-refunds.
+        if normalized_status in ("error", "cancelled"):
+            from fleetmule_core.models.billing import LedgerEntryType
+            from fleetmule_core.services.billing import balance_service
+
+            try:
+                await balance_service.refund_screening(
+                    db,
+                    entry_type=LedgerEntryType.mvr,
+                    reference=order_guid,
+                    description=f"MVR {normalized_status} — automatic refund",
+                )
+            except Exception:
+                logger.warning(
+                    "mvr_refund_failed",
+                    driver_id=driver.id,
+                    order_guid=order_guid,
+                    exc_info=True,
+                )
+
         if normalized_status == "clear":
             # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
             # Guard against re-delivery: skip if a document is already attached.

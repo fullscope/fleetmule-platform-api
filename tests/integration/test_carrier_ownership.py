@@ -379,6 +379,70 @@ class TestTransferOwnership:
         assert "carrier_owner" in members_by_id[new_owner.id]["roles"]
 
 
+class TestTransferBalanceFollowsCarrier:
+    """RBV2.9 — the outgoing owner's prepaid balance follows the carrier."""
+
+    async def test_transfer_moves_prepaid_balance_to_new_owner(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        new_owner = await _make_user(db, email="balance_follows_new@example.com")
+        carrier = await _make_carrier(db, name="Balance Follows Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await _give_membership(db, new_owner, carrier)
+        await assign_carrier_role(db, new_owner, carrier.id, "viewer", actor=test_user)
+        # Outgoing owner has $50.00 prepaid.
+        await balance_service.credit(db, test_user.id, 5000, description="top-up")
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/transfer-ownership",
+            json={"new_owner_user_id": new_owner.id},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 200
+
+        # New owner sees the $50.00; the balance followed the carrier.
+        new_balance = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {_token_for(new_owner)}"},
+        )
+        assert new_balance.status_code == 200
+        assert new_balance.json()["balance_cents"] == 5000
+
+        # Outgoing owner's account is drained to zero.
+        old_account = await balance_service.get_account(db, test_user.id)
+        assert old_account is not None
+        assert old_account.balance_cents == 0
+
+    async def test_shared_balance_across_carriers_returns_409(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        new_owner = await _make_user(db, email="shared_balance_new@example.com")
+        carrier = await _make_carrier(db, name="Shared Balance Carrier A")
+        # Same owner also owns a second carrier — the balance is shared, so the
+        # per-carrier amount to move is ambiguous and the transfer is blocked.
+        carrier_b = await _make_carrier(db, name="Shared Balance Carrier B")
+        await give_carrier_access(db, test_user, carrier)
+        await give_carrier_access(db, test_user, carrier_b)
+        await _give_membership(db, new_owner, carrier)
+        await assign_carrier_role(db, new_owner, carrier.id, "viewer", actor=test_user)
+        await balance_service.credit(db, test_user.id, 5000, description="top-up")
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/transfer-ownership",
+            json={"new_owner_user_id": new_owner.id},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 409
+
+        # Nothing moved: the owner still owns the carrier and keeps the balance.
+        await db.refresh(carrier)
+        assert carrier.owner_id == test_user.id
+        old_account = await balance_service.get_account(db, test_user.id)
+        assert old_account.balance_cents == 5000
+
+
 class TestOwnerRoleAssignmentRejected:
     """Direct assignment of the ``carrier_owner`` role is transfer-only."""
 

@@ -176,12 +176,21 @@ async def _debit_screening(
 
     from src.core.billing_constants import (  # noqa: PLC0415
         CH_PRICE_CENTS,
-        MVR_PRICE_CENTS,
         PSP_PRICE_CENTS,
+        mvr_price_cents,
     )
 
+    # MVR is priced per state (state MVRcheck price + flat TazWorks fee), so its
+    # amount is computed from the driver's license state at order time. PSP/CH
+    # are flat platform constants.
+    mvr_state = (candidate.license_state or "").strip().upper()[:2]
+    mvr_label = f"MVR screening ({mvr_state})" if mvr_state else "MVR screening"
     _PRICING = {
-        "mvr": (MVR_PRICE_CENTS, LedgerEntryType.mvr, "MVR screening"),
+        "mvr": (
+            mvr_price_cents(candidate.license_state),
+            LedgerEntryType.mvr,
+            mvr_label,
+        ),
         "psp": (PSP_PRICE_CENTS, LedgerEntryType.psp, "PSP screening"),
         "ch": (
             CH_PRICE_CENTS,
@@ -2201,6 +2210,31 @@ async def refresh_mvr_status(
     if is_complete:
         candidate.mvr_completed_at = datetime.now(UTC)
     await candidate.save(db)
+
+    # Credit back the MVR charge when the order failed. The debit was taken at
+    # placement time ("pending"), so an error/cancelled terminal status means the
+    # owner paid for nothing — refund it. Idempotent, so re-polling a terminal
+    # error (this endpoint keeps polling until a PDF is attached) and the
+    # concurrent TazWorks webhook never double-refund.
+    if normalized in ("error", "cancelled"):
+        from fleetmule_core.models.billing import LedgerEntryType  # noqa: PLC0415
+        from fleetmule_core.services.billing import balance_service  # noqa: PLC0415
+
+        try:
+            await balance_service.refund_screening(
+                db,
+                entry_type=LedgerEntryType.mvr,
+                reference=candidate.mvr_order_id,
+                description=f"MVR {normalized} — automatic refund",
+                created_by=current_user.id,
+            )
+        except Exception:
+            logger.warning(
+                "mvr_refund_failed",
+                driver_id=candidate.id,
+                order_guid=candidate.mvr_order_id,
+                exc_info=True,
+            )
 
     # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
     # Guard against re-delivery: skip if a document is already attached.

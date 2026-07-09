@@ -221,6 +221,9 @@ async def _run_check(
             )
             await activity.save(db)
 
+            if qt == ClearinghouseQueryType.limited:
+                await _refund_limited_ch_if_charged(db, driver)
+
             return {"success": False, "error": error_msg}
 
         _result_to_status = {
@@ -531,4 +534,34 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
             driver_id=driver_id,
             query_type=query_type,
             error=error_msg,
+        )
+        if qt == ClearinghouseQueryType.limited:
+            await _refund_limited_ch_if_charged(db, driver)
+
+
+async def _refund_limited_ch_if_charged(db, driver) -> None:
+    """Idempotently credit back a charged limited Clearinghouse query that failed.
+
+    Only limited queries are billed, and the debit's ledger reference is the
+    driver's stored celery task id.  ``refund_screening`` no-ops when the query
+    was never charged (full queries, price 0, no owner) or was already refunded,
+    so this is safe to call from every terminal-error path and on re-runs.
+    """
+    reference = driver.clearinghouse_celery_task_id
+    if not reference:
+        return
+
+    from fleetmule_core.models.billing import LedgerEntryType
+    from fleetmule_core.services.billing import balance_service
+
+    try:
+        await balance_service.refund_screening(
+            db,
+            entry_type=LedgerEntryType.clearinghouse,
+            reference=reference,
+            description="Clearinghouse limited query failed — automatic refund",
+        )
+    except Exception:
+        logger.warning(
+            "clearinghouse_refund_failed", driver_id=driver.id, exc_info=True
         )
