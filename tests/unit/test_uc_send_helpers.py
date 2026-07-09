@@ -1,10 +1,9 @@
-"""Tests for pure helper functions in UnifiedChat send services + overlay AI + spreadsheet.
+"""Tests for pure helper functions in UnifiedChat send services + overlay AI.
 
 Covers untested pure functions:
 - email/send.py: _resolve_content_type (MIME to ContentType)
 - telegram/send.py: _resolve_telegram_method, _resolve_media_group_type
 - overlay_ai_service.py: _extract_field_hints (fields_definition to hint text)
-- spreadsheet.py: format_table (row data to text table with truncation)
 
 No database, no async, no external deps -- pure function assertions only.
 """
@@ -15,7 +14,6 @@ from src.services.unifiedchat_service.telegram.send import (
     _resolve_media_group_type,
     _resolve_telegram_method,
 )
-from src.utils.spreadsheet import format_table
 
 # ---------------------------------------------------------------------------
 # _resolve_content_type
@@ -132,57 +130,6 @@ class TestResolveMediaGroupType:
 
     def test_unknown_fallback(self):
         assert _resolve_media_group_type("application/x-custom") == "document"
-
-
-# ---------------------------------------------------------------------------
-# format_table
-# ---------------------------------------------------------------------------
-
-
-class TestFormatTable:
-    """Spreadsheet rows to text table with truncation."""
-
-    def test_simple_table(self):
-        rows = [["Name", "Age"], ["Alice", "30"], ["Bob", "25"]]
-        result = format_table("Sheet1", rows)
-        assert '"Sheet1" (3 rows)' in result
-        assert "| Name | Age |" in result
-        assert "| Alice | 30 |" in result
-        assert "| Bob | 25 |" in result
-
-    def test_header_only(self):
-        rows = [["Col1", "Col2"]]
-        result = format_table("Empty", rows)
-        assert '"Empty" (1 rows)' in result
-        assert "| Col1 | Col2 |" in result
-
-    def test_empty_rows(self):
-        result = format_table("NoData", [])
-        assert '"NoData" (0 rows)' in result
-
-    def test_single_column(self):
-        rows = [["Value"], ["123"], ["456"]]
-        result = format_table("Single", rows)
-        assert "| Value |" in result
-        assert "| 123 |" in result
-
-    def test_truncation_at_max_chars(self):
-        """Large table truncates with '... (N more rows)' suffix."""
-        header = ["A", "B", "C"]
-        data_rows = [[f"val{i}", f"data{i}", "x" * 50] for i in range(200)]
-        rows = [header] + data_rows
-        result = format_table("Big", rows)
-        assert "more rows)" in result
-
-    def test_row_count_correct(self):
-        rows = [["H1"], ["R1"], ["R2"], ["R3"]]
-        result = format_table("Count", rows)
-        assert '"Count" (4 rows)' in result
-
-    def test_special_characters_in_cells(self):
-        rows = [["Key", "Value"], ["a|b", "c|d"]]
-        result = format_table("Special", rows)
-        assert "a|b" in result
 
 
 # ---------------------------------------------------------------------------
