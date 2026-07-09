@@ -41,16 +41,29 @@ from src.routes.chat import (
 
 
 def _fake_prepared_run() -> PreparedRun:
-    return PreparedRun(
-        iter_message="Hello",
-        user_message="Hello",
-        pydantic_history=[],
-        platform_deps=MagicMock(),
-        orchestrator=MagicMock(),
-        run_model=MagicMock(),
-        conversation_id=uuid.uuid4(),
-        user_message_id=uuid.uuid4(),
-    )
+    """Build a minimal ``PreparedRun`` for tests.
+
+    ``user_message`` / ``user_message_id`` were added to ``PreparedRun`` after
+    the currently-pinned fleetmule-core tag. Pass only kwargs the installed
+    dataclass declares, then attach the rest via ``object.__setattr__`` so
+    route-layer attribute reads still resolve until the pin bump lands.
+    """
+    all_fields: dict[str, Any] = {
+        "iter_message": "Hello",
+        "user_message": "Hello",
+        "pydantic_history": [],
+        "platform_deps": MagicMock(),
+        "orchestrator": MagicMock(),
+        "run_model": MagicMock(),
+        "conversation_id": uuid.uuid4(),
+        "user_message_id": uuid.uuid4(),
+    }
+    declared = set(PreparedRun.__dataclass_fields__)
+    run = PreparedRun(**{k: v for k, v in all_fields.items() if k in declared})
+    for k, v in all_fields.items():
+        if k not in declared:
+            object.__setattr__(run, k, v)
+    return run
 
 
 def _install_vercel_adapter_mock(chunks: list[str] | None = None) -> MagicMock:
@@ -210,6 +223,7 @@ class TestNarrationCallbackWiring:
         # would silently accept any set).
         class _Deps:
             progress_callback = None
+            attachment_callback = None
 
         run.platform_deps = _Deps()
 
@@ -241,6 +255,7 @@ class TestNarrationCallbackWiring:
 
         class _Deps:
             progress_callback = None
+            attachment_callback = None
 
         deps = _Deps()
         deps.progress_callback = _pre_installed  # instance attr, not class attr
@@ -269,6 +284,7 @@ class TestNarrationCallbackWiring:
 
         class _Deps:
             progress_callback = None
+            attachment_callback = None
 
         run = _fake_prepared_run()
         run.platform_deps = _Deps()
@@ -315,6 +331,7 @@ class TestNarrationCallbackWiring:
 
         class _Deps:
             progress_callback = None
+            attachment_callback = None
 
         run = _fake_prepared_run()
         run.platform_deps = _Deps()
@@ -356,6 +373,7 @@ class TestNarrationCallbackWiring:
 
         class _Deps:
             progress_callback = None
+            attachment_callback = None
 
         run = _fake_prepared_run()
         run.platform_deps = _Deps()
@@ -397,6 +415,7 @@ class TestNarrationCallbackWiring:
 
         class _Deps:
             progress_callback = None
+            attachment_callback = None
 
         run = _fake_prepared_run()
         run.platform_deps = _Deps()
@@ -862,3 +881,305 @@ class TestAttachExtractionMetadataRollbackOnFailure:
             await _drain(response)
 
         db.rollback.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# File-card wiring (attachment_callback → data-file-card chunks + DB persist)
+# ---------------------------------------------------------------------------
+
+
+class TestFileCardCallbackWiring:
+    """When ``run.platform_deps.attachment_callback`` is unset, the streaming
+    helper installs its own callback that emits Vercel AI v5 UIMessageStream
+    ``data-file-card`` chunks and merges the emitted cards onto the persisted
+    assistant message's ``attachments`` column."""
+
+    async def test_callback_installed_when_none(self) -> None:
+        """Fresh PreparedRun has ``attachment_callback=None`` — the route
+        wires the file-card emitter into it."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert callable(run.platform_deps.attachment_callback), (
+            "expected file-card callback wired on PlatformDeps"
+        )
+
+    async def test_existing_attachment_callback_is_preserved(self) -> None:
+        """A caller that pre-installs its own ``attachment_callback`` on
+        PlatformDeps keeps it — the streaming helper never overwrites a
+        non-None callback."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        async def _pre_installed(_payload: dict[str, Any]) -> None:
+            pass
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        deps = _Deps()
+        deps.attachment_callback = _pre_installed  # instance attr
+        run = _fake_prepared_run()
+        run.platform_deps = deps
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert run.platform_deps.attachment_callback is _pre_installed, (
+            "expected pre-installed callback to remain, not to be overwritten"
+        )
+
+    async def test_callback_emits_data_file_card_chunk(self) -> None:
+        """The callback pushes a v5 ``data-file-card`` UIMessageStream chunk
+        with the payload propagated verbatim and ``transient=True`` so the
+        SDK-side message cache does not double-buffer."""
+        db = MagicMock()
+        service = MagicMock()
+
+        persisted = MagicMock()
+        persisted.save = AsyncMock()
+        service.persist_result = AsyncMock(return_value=persisted)
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        async def _record_chunks(*_a, **_kw):
+            await asyncio.sleep(0)
+            await run.platform_deps.attachment_callback(
+                {
+                    "filename": "report.csv",
+                    "mime": "text/csv",
+                    "signed_url": "https://s3.example/signed?token=abc",
+                }
+            )
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(return_value=MagicMock())
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        payloads = _parse_sse_data_lines(frames)
+        card = next(p for p in payloads if p.get("type") == "data-file-card")
+        assert card == {
+            "type": "data-file-card",
+            "data": {
+                "filename": "report.csv",
+                "mime": "text/csv",
+                "signed_url": "https://s3.example/signed?token=abc",
+            },
+            "transient": True,
+        }
+
+    async def test_invalid_payload_is_dropped_not_raised(self) -> None:
+        """A misbehaving tool that omits or nulls a required key must not
+        sink the whole stream. The emitter logs and skips; downstream frames
+        continue to flow."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        async def _record_chunks(*_a, **_kw):
+            await asyncio.sleep(0)
+            # Missing signed_url — must be dropped without raising.
+            await run.platform_deps.attachment_callback(
+                {"filename": "x.pdf", "mime": "application/pdf"}
+            )
+            # Empty filename — also invalid.
+            await run.platform_deps.attachment_callback(
+                {"filename": "", "mime": "application/pdf", "signed_url": "u"}
+            )
+            # Non-string signed_url — also invalid.
+            await run.platform_deps.attachment_callback(
+                {"filename": "x.pdf", "mime": "application/pdf", "signed_url": 42}
+            )
+            # Non-dict payload — must not AttributeError.
+            await run.platform_deps.attachment_callback(
+                ["filename", "x.pdf"],  # type: ignore[arg-type]
+            )
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(return_value=MagicMock())
+        event_stream.encode_stream = _record_chunks
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            frames = await _drain(response)
+
+        payloads = _parse_sse_data_lines(frames)
+        assert not any(p.get("type") == "data-file-card" for p in payloads), (
+            "invalid file-card payloads must be dropped, not emitted"
+        )
+        # Real model frame still made it through, proving the stream survived.
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+    async def test_emitted_cards_persisted_to_assistant_message(self) -> None:
+        """After ``on_complete``, the emitted cards land on
+        ``ChatMessage.attachments`` in the frontend ``ChatAttachment`` shape
+        (``mediaType``/``url``) so a page reload re-renders from the DB."""
+        db = MagicMock()
+        service = MagicMock()
+
+        persisted = MagicMock()
+        persisted.attachments = None
+        persisted.save = AsyncMock()
+        service.persist_result = AsyncMock(return_value=persisted)
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        # ``VercelAIAdapter`` wires the ``on_complete`` callback via
+        # ``event_stream.transform_stream(native_stream, on_complete=...)``;
+        # capture and invoke it here so ``_on_complete`` fires during the test.
+        on_complete_holder: dict[str, Any] = {}
+
+        def _capture_transform(_native_stream, on_complete=None):
+            on_complete_holder["cb"] = on_complete
+            return _native_stream
+
+        async def _record_chunks(*_a, **_kw):
+            await asyncio.sleep(0)
+            await run.platform_deps.attachment_callback(
+                {
+                    "filename": "report.csv",
+                    "mime": "text/csv",
+                    "signed_url": "https://s3.example/report.csv?sig=1",
+                }
+            )
+            await run.platform_deps.attachment_callback(
+                {
+                    "filename": "audit.pdf",
+                    "mime": "application/pdf",
+                    "signed_url": "https://s3.example/audit.pdf?sig=2",
+                }
+            )
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+            # Invoke on_complete after the stream drains so persist_result +
+            # attachment merge run inside the producer task.
+            await on_complete_holder["cb"](MagicMock())
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(side_effect=_capture_transform)
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        service.persist_result.assert_awaited_once()
+        assert persisted.attachments == [
+            {
+                "filename": "report.csv",
+                "mediaType": "text/csv",
+                "url": "https://s3.example/report.csv?sig=1",
+            },
+            {
+                "filename": "audit.pdf",
+                "mediaType": "application/pdf",
+                "url": "https://s3.example/audit.pdf?sig=2",
+            },
+        ]
+        persisted.save.assert_awaited_once_with(db)
+
+    async def test_no_cards_emitted_skips_attachments_persist(self) -> None:
+        """When Molly never calls ``send_file_to_user``, the ``on_complete``
+        path must not touch ``assistant_msg.attachments`` — leaving the row
+        exactly as ``persist_result`` inserted it."""
+        db = MagicMock()
+        service = MagicMock()
+
+        persisted = MagicMock()
+        persisted.save = AsyncMock()
+        service.persist_result = AsyncMock(return_value=persisted)
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        on_complete_holder: dict[str, Any] = {}
+
+        def _capture_transform(_native_stream, on_complete=None):
+            on_complete_holder["cb"] = on_complete
+            return _native_stream
+
+        async def _record_chunks(*_a, **_kw):
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+            await on_complete_holder["cb"](MagicMock())
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(side_effect=_capture_transform)
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        persisted.save.assert_not_awaited()
