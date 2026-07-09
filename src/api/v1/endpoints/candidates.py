@@ -176,12 +176,21 @@ async def _debit_screening(
 
     from src.core.billing_constants import (  # noqa: PLC0415
         CH_PRICE_CENTS,
-        MVR_PRICE_CENTS,
         PSP_PRICE_CENTS,
+        mvr_price_cents,
     )
 
+    # MVR is priced per state (state MVRcheck price + flat TazWorks fee), so its
+    # amount is computed from the driver's license state at order time. PSP/CH
+    # are flat platform constants.
+    mvr_state = (candidate.license_state or "").strip().upper()[:2]
+    mvr_label = f"MVR screening ({mvr_state})" if mvr_state else "MVR screening"
     _PRICING = {
-        "mvr": (MVR_PRICE_CENTS, LedgerEntryType.mvr, "MVR screening"),
+        "mvr": (
+            mvr_price_cents(candidate.license_state),
+            LedgerEntryType.mvr,
+            mvr_label,
+        ),
         "psp": (PSP_PRICE_CENTS, LedgerEntryType.psp, "PSP screening"),
         "ch": (
             CH_PRICE_CENTS,
