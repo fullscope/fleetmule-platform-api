@@ -63,6 +63,9 @@ from fleetmule_core.services.employment_validation import (
 from fleetmule_core.services.psp_employment_service import (
     compare_employers,
     extract_psp_employers,
+    psp_employment_has_submit_blockers,
+    psp_employment_incomplete_entries_payload,
+    psp_employment_submit_blocker_message,
     sync_psp_employment_to_application,
 )
 from pydantic import BaseModel
@@ -508,6 +511,8 @@ def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
 
 def _build_psp_employment_status(driver: Driver, app) -> dict:
     """Build PSP employment comparison block for apply UI (Branch 2)."""
+    entries = list(app.employment_history)
+    incomplete_psp_entries = psp_employment_incomplete_entries_payload(entries)
     psp_refs = extract_psp_employers(driver.psp_raw_response)
     if not psp_refs:
         return {
@@ -517,9 +522,10 @@ def _build_psp_employment_status(driver: Driver, app) -> dict:
                 "missing_from_application": [],
                 "extra_on_application": [],
             },
+            "incomplete_psp_entries": incomplete_psp_entries,
         }
 
-    comparison = compare_employers(psp_refs, list(app.employment_history))
+    comparison = compare_employers(psp_refs, entries)
     return {
         "available": True,
         "matches": comparison.matches,
@@ -537,25 +543,28 @@ def _build_psp_employment_status(driver: Driver, app) -> dict:
                 for e in comparison.extra_on_application
             ],
         },
+        "incomplete_psp_entries": incomplete_psp_entries,
     }
 
 
 def _validate_psp_employment_for_submit(driver: Driver, app) -> None:
-    """Block submit when PSP employers do not match application employment (Branch 2)."""
+    """Block submit when PSP employers are missing or PSP rows lack dates."""
+    entries = list(app.employment_history)
     psp_refs = extract_psp_employers(driver.psp_raw_response)
-    if not psp_refs:
-        return
-
-    comparison = compare_employers(psp_refs, list(app.employment_history))
-    if comparison.matches:
+    missing_psp, incomplete_dates = psp_employment_has_submit_blockers(
+        psp_refs=psp_refs,
+        entries=entries,
+    )
+    if not missing_psp and not incomplete_dates:
         return
 
     status = _build_psp_employment_status(driver, app)
     raise HTTPException(
         status_code=422,
         detail={
-            "message": (
-                "Your employment history must match the employers on your PSP record."
+            "message": psp_employment_submit_blocker_message(
+                missing_psp=missing_psp,
+                incomplete_dates=incomplete_dates,
             ),
             "psp_employment": status,
         },

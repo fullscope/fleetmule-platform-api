@@ -110,7 +110,7 @@ class TestPspEmploymentSubmitGate:
         await db.refresh(driver)
         assert driver.application_status == ApplicationStatus.in_progress
 
-    async def test_sign_blocked_when_extra_application_employer(
+    async def test_sign_allowed_when_extra_application_employer(
         self, client: AsyncClient, db: AsyncSession
     ):
         driver = await _make_driver_with_app(
@@ -137,12 +137,12 @@ class TestPspEmploymentSubmitGate:
                 json=_SIGN_BODY,
             )
 
-        assert resp.status_code == 422
-        detail = resp.json()["detail"]
-        assert len(detail["psp_employment"]["mismatches"]["extra_on_application"]) == 1
+        assert resp.status_code == 200
+        detail = resp.json()
+        assert "psp_employment" not in detail
 
         await db.refresh(driver)
-        assert driver.application_status == ApplicationStatus.in_progress
+        assert driver.application_status == ApplicationStatus.submitted
 
     async def test_sign_allowed_when_employers_match_psp(
         self, client: AsyncClient, db: AsyncSession
@@ -190,3 +190,82 @@ class TestPspEmploymentSubmitGate:
         result = await db.exec(select(Driver).where(Driver.id == driver.id))
         refreshed = result.one()
         assert refreshed.application_status == ApplicationStatus.in_progress
+
+    async def test_sign_blocked_when_psp_entry_missing_dates(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        from fleetmule_core.models.driver_application import EmploymentHistory
+
+        driver = await _make_driver_with_app(
+            db, usdot="B2500006", psp_raw=_RAW_WITH_INSPECTIONS
+        )
+        token = driver.application_token
+        app = await driver.get_application(db)
+
+        for dot, name in (
+            ("91569", "VARIETY WHOLESALERS INC"),
+            ("3241045", "TRANS-XTEND LOGISTICS LLC"),
+        ):
+            entry = EmploymentHistory(
+                driver_application_id=app.id,
+                employer_name=name,
+                employer_dot=dot,
+                employer_city="Raleigh",
+                employer_state="NC",
+                source="psp",
+                start_date=None,
+                end_date=None,
+            )
+            await entry.save(db)
+
+        with _complete_app_patch():
+            resp = await client.post(
+                f"/api/v1/public/apply/{token}/sign",
+                json=_SIGN_BODY,
+            )
+
+        assert resp.status_code == 422
+        detail = resp.json()["detail"]
+        assert len(detail["psp_employment"]["incomplete_psp_entries"]) == 2
+
+        await db.refresh(driver)
+        assert driver.application_status == ApplicationStatus.in_progress
+
+    async def test_sign_allowed_when_psp_entries_have_dates(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        from datetime import date
+
+        from fleetmule_core.models.driver_application import EmploymentHistory
+
+        driver = await _make_driver_with_app(
+            db, usdot="B2500007", psp_raw=_RAW_WITH_INSPECTIONS
+        )
+        token = driver.application_token
+        app = await driver.get_application(db)
+
+        for dot, name in (
+            ("91569", "VARIETY WHOLESALERS INC"),
+            ("3241045", "TRANS-XTEND LOGISTICS LLC"),
+        ):
+            entry = EmploymentHistory(
+                driver_application_id=app.id,
+                employer_name=name,
+                employer_dot=dot,
+                employer_city="Raleigh",
+                employer_state="NC",
+                source="psp",
+                start_date=date(2022, 1, 1),
+                end_date=date(2023, 1, 1),
+            )
+            await entry.save(db)
+
+        with _complete_app_patch():
+            resp = await client.post(
+                f"/api/v1/public/apply/{token}/sign",
+                json=_SIGN_BODY,
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.application_status == ApplicationStatus.submitted
