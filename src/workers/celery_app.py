@@ -101,7 +101,7 @@ app.conf.beat_schedule = {
 if settings.CLEARINGHOUSE_CONSENT_POLL_ENABLED:
     app.conf.beat_schedule["poll-clearinghouse-consents"] = {
         "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
-        "schedule": 900.0,  # every 15 minutes
+        "schedule": 480.0,  # every 8 minutes
     }
 
 app.conf.include = [
