@@ -20,6 +20,7 @@ from src.schemas.credential import (
     ClientCredentialRead,
     ClientCredentialUpdate,
     CredentialTotpRead,
+    MedStopCredentialsStatusResponse,
 )
 
 router = APIRouter()
@@ -42,6 +43,25 @@ def _sanitize_base32_secret(secret: str | None) -> str | None:
     if not cleaned or any(ch not in _BASE32_ALPHABET for ch in cleaned):
         return None
     return cleaned
+
+
+@router.get(
+    "/medstop-status",
+    response_model=MedStopCredentialsStatusResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_credentials_status",
+)
+async def get_medstop_credentials_status(
+    db: AsyncSessionDep,
+    client: ClientDep,
+) -> MedStopCredentialsStatusResponse:
+    """Return whether this carrier has MedStop login credentials in the vault."""
+    from fleetmule_core.integrations.medstop.credentials import (
+        medstop_credentials_configured,
+    )
+
+    configured = await medstop_credentials_configured(db, client.id)
+    return MedStopCredentialsStatusResponse(configured=configured)
 
 
 @router.get(
