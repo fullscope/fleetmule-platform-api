@@ -390,10 +390,24 @@ jobs:
               --task-definition $BROWSER_WORKER_TASK_DEF \
               --query taskDefinition > browser-worker-task-def.json
 
+            # Browser-worker-only additional secrets (e.g. IPRoyal Clearinghouse
+            # proxy vars). Kept in a separate, small SSM parameter because
+            # container-config is already near the 8192-char Advanced-tier
+            # ceiling and cannot absorb more entries — see
+            # infrastructure/terraform/environments/production/main.tf
+            # (`browser_worker_extra_secrets` local). Merged in ONLY here —
+            # api and celery task definitions above are unaffected.
+            aws ssm get-parameter \
+              --name "/fleetmule-platform-api/${DEPLOY_ENV}/browser-worker-extra-config" \
+              --with-decryption \
+              --query 'Parameter.Value' \
+              --output text > browser-worker-extra-config.json
+
             jq --arg IMAGE "$BROWSER_WORKER_IMAGE" \
                --slurpfile CONFIG container-config.json \
+               --slurpfile EXTRA browser-worker-extra-config.json \
               '.containerDefinitions[0].image = $IMAGE |
-               .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+               .containerDefinitions[0].secrets = ($CONFIG[0].secrets + $EXTRA[0].secrets) |
                .containerDefinitions[0].environment = $CONFIG[0].environment |
                del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
               browser-worker-task-def.json > new-browser-worker-task-def.json
