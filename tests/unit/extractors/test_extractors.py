@@ -289,6 +289,183 @@ class TestExtractForChatPipeline:
         assert isinstance(outcome, Rejected)
 
 
+# ── Summarizer usage billing ────────────────────────────────────────────────
+
+
+class TestSummarizerUsageBilling:
+    """The summarizer's LLM tokens must land in ``usage_records`` under
+    ``molly_agent`` / ``web_chat`` so they count against the carrier's
+    monthly Molly credit cap. Global (carrier-less) conversations skip.
+    """
+
+    @pytest.mark.asyncio
+    async def test_records_usage_when_carrier_and_tokens_present(self) -> None:
+        payload = ("col1,col2\n" + "value,other\n" * 200).encode()
+        url = _b64_data_url(payload, "text/csv")
+
+        fake_summary = SimpleNamespace(
+            summary="COMPRESSED",
+            model="fake-model",
+            duration_ms=10,
+            input_tokens=1234,
+            output_tokens=567,
+        )
+        fake_db = object()
+        record_calls: list[dict[str, Any]] = []
+
+        async def _fake_record(**kwargs: Any) -> None:
+            record_calls.append(kwargs)
+
+        with (
+            patch(
+                "fleetmule_agents.tools.docs.summarize_document",
+                new=AsyncMock(return_value=fake_summary),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new=_fake_record,
+            ),
+        ):
+            outcome = await extract_for_chat(
+                url=url,
+                mime="text/csv",
+                filename="big.csv",
+                budget=_budget(char_budget=100),
+                db=fake_db,  # type: ignore[arg-type]
+                carrier_id=42,
+                user_id=7,
+            )
+
+        assert isinstance(outcome, Summarized)
+        assert len(record_calls) == 1
+        args = record_calls[0]
+        assert args["carrier_id"] == 42
+        assert args["user_id"] == 7
+        assert args["category"] == "molly_agent"
+        assert args["source"] == "web_chat"
+        assert args["input_tokens"] == 1234
+        assert args["output_tokens"] == 567
+        assert args["model_spec"] == "fake-model"
+        assert args["metadata"] == {"summarizer": True, "filename": "big.csv"}
+
+    @pytest.mark.asyncio
+    async def test_skips_billing_when_no_carrier(self) -> None:
+        """Global conversations (client_id=None) have no carrier to bill."""
+        payload = ("col1,col2\n" + "value,other\n" * 200).encode()
+        url = _b64_data_url(payload, "text/csv")
+
+        fake_summary = SimpleNamespace(
+            summary="COMPRESSED",
+            model="fake-model",
+            duration_ms=10,
+            input_tokens=1234,
+            output_tokens=567,
+        )
+        record_mock = AsyncMock()
+
+        with (
+            patch(
+                "fleetmule_agents.tools.docs.summarize_document",
+                new=AsyncMock(return_value=fake_summary),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new=record_mock,
+            ),
+        ):
+            outcome = await extract_for_chat(
+                url=url,
+                mime="text/csv",
+                filename="big.csv",
+                budget=_budget(char_budget=100),
+                db=object(),  # type: ignore[arg-type]
+                carrier_id=None,
+                user_id=7,
+            )
+
+        assert isinstance(outcome, Summarized)
+        record_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_skips_billing_when_tokens_zero(self) -> None:
+        """A summarizer that couldn't extract tokens shouldn't write a
+        zero-credit row — the write costs a DB round-trip for no signal."""
+        payload = ("col1,col2\n" + "value,other\n" * 200).encode()
+        url = _b64_data_url(payload, "text/csv")
+
+        fake_summary = SimpleNamespace(
+            summary="COMPRESSED",
+            model="fake-model",
+            duration_ms=10,
+            input_tokens=0,
+            output_tokens=0,
+        )
+        record_mock = AsyncMock()
+
+        with (
+            patch(
+                "fleetmule_agents.tools.docs.summarize_document",
+                new=AsyncMock(return_value=fake_summary),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new=record_mock,
+            ),
+        ):
+            outcome = await extract_for_chat(
+                url=url,
+                mime="text/csv",
+                filename="big.csv",
+                budget=_budget(char_budget=100),
+                db=object(),  # type: ignore[arg-type]
+                carrier_id=42,
+                user_id=7,
+            )
+
+        assert isinstance(outcome, Summarized)
+        record_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_billing_failure_does_not_sink_summary(self) -> None:
+        """If ``record_usage`` raises, the user still gets their summary."""
+        payload = ("col1,col2\n" + "value,other\n" * 200).encode()
+        url = _b64_data_url(payload, "text/csv")
+
+        fake_summary = SimpleNamespace(
+            summary="COMPRESSED",
+            model="fake-model",
+            duration_ms=10,
+            input_tokens=100,
+            output_tokens=50,
+        )
+
+        async def _boom(**kwargs: Any) -> None:
+            raise RuntimeError("db down")
+
+        with (
+            patch(
+                "fleetmule_agents.tools.docs.summarize_document",
+                new=AsyncMock(return_value=fake_summary),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new=_boom,
+            ),
+        ):
+            outcome = await extract_for_chat(
+                url=url,
+                mime="text/csv",
+                filename="big.csv",
+                budget=_budget(char_budget=100),
+                db=object(),  # type: ignore[arg-type]
+                carrier_id=42,
+                user_id=7,
+            )
+
+        assert isinstance(outcome, Summarized)
+        assert outcome.summary == "COMPRESSED"
+
+
 # ── Narration progress callback ──────────────────────────────────────────────
 
 
