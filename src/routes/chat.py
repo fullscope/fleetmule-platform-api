@@ -107,6 +107,14 @@ _NARRATION_MAX_CHARS = 400
 # extractor cap.
 _EXTRACT_HARD_BYTES_CAP = 10 * 1024 * 1024
 
+# Max files processed in parallel per request. ``StreamRequest.files``
+# caps input at 10, so worst-case fan-out without this bound would be:
+# 10 asyncio threadpool workers held by xlsx/csv parsers, 10 concurrent
+# summarizer LLM calls (provider rate limits + cost spike), and — most
+# importantly — 10 concurrent writes on the request's AsyncSession, which
+# SQLAlchemy explicitly disallows.
+_EXTRACT_CONCURRENCY = 3
+
 
 class _StreamMetrics(TypedDict):
     """Timing counters shared between the producer and consumer.
@@ -264,22 +272,25 @@ async def _build_submit_message(
 
     per_file_metadata: list[dict[str, Any] | None] = []
     if file_parts:
-        # Run extractions concurrently so multiple large files don't
-        # serialize behind one another on the request path.
+        extract_sem = asyncio.Semaphore(_EXTRACT_CONCURRENCY)
+
         async def _run_one(fp: FilePartInput) -> ExtractOutcome | None:
+            # Skip semaphore for pass-through files (images, PDFs) — they
+            # return immediately without holding a slot.
             if not is_extractable(fp.mediaType):
                 return None
-            return await extract_for_chat(
-                url=fp.url,
-                mime=fp.mediaType,
-                filename=fp.filename or "file",
-                budget=budget,
-                question_hint=run.user_message or None,
-                on_progress=on_progress,
-                db=db,
-                carrier_id=client_id,
-                user_id=user_id,
-            )
+            async with extract_sem:
+                return await extract_for_chat(
+                    url=fp.url,
+                    mime=fp.mediaType,
+                    filename=fp.filename or "file",
+                    budget=budget,
+                    question_hint=run.user_message or None,
+                    on_progress=on_progress,
+                    db=db,
+                    carrier_id=client_id,
+                    user_id=user_id,
+                )
 
         outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
 
