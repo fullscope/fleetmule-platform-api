@@ -20,6 +20,7 @@ from fastapi import (
     Query,
     status,
 )
+from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
@@ -1039,11 +1040,14 @@ async def transfer_carrier_ownership(
 
     The new owner must already be a member of the carrier (any carrier role).
     On success, every other ``carrier_owner`` on the carrier is demoted to
-    ``carrier_admin`` and loses billing access; the transfer is future-only —
-    no retroactive settlement occurs.
+    ``carrier_admin`` and loses billing access. The outgoing owner's prepaid
+    balance follows the carrier to the new owner (full signed amount, funds or
+    debt), so billing continuity is preserved.
 
     Returns 400 if the target user is not a carrier member, 403 if the actor
-    is not the sitting owner (or admin/super_admin).
+    is not the sitting owner (or admin/super_admin), and 409 if the outgoing
+    owner's balance is shared across other carriers they own (settle it to zero
+    first — there is no per-carrier amount to move).
     """
     is_system_admin = current_user.role in (
         SystemRoleEnum.super_admin,
@@ -1062,6 +1066,14 @@ async def transfer_carrier_ownership(
             data.new_owner_user_id,
             actor=current_user,
         )
+    except Conflict as exc:
+        # Outgoing owner's prepaid balance is shared across other carriers, so
+        # there is no unambiguous amount to move — the caller must settle it
+        # first. A resource-state conflict, not bad input, so map to 409.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except ValueError as exc:
         # new_owner_user_id is not an existing carrier member.
         raise HTTPException(
