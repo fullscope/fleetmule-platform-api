@@ -37,6 +37,15 @@ class ChatSettings(BaseSettings):
     CHAT_MAX_HISTORY_MESSAGES: int = 20
     CHAT_MAX_HISTORY_TOKENS: int = 16000
 
+    # ── File-attachment extraction budgets ────────────────────────────────
+    # Extracted-text size at which the pipeline hands off to the summarizer
+    # instead of passing the full text through to the model. ~10K tokens by
+    # default — small/medium files keep full fidelity, only truly large
+    # ones get compressed.
+    CHAT_EXTRACT_BUDGET_CHARS: int = Field(default=40000, ge=1000, le=1_000_000)
+    # Soft ceiling the summarizer aims for on the compressed output.
+    CHAT_SUMMARY_TARGET_CHARS: int = Field(default=4000, ge=500, le=50_000)
+
     # ── Retry policy for Molly web chat ────────────────────────────────
     # The fallback chain itself is sourced from AgentsConfig.orchestrator_models
     # (APP_AGENTS_CONFIG). Each leg is attempted up to CHAT_PER_MODEL_RETRIES

@@ -33,9 +33,9 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, TypedDict
+from typing import TYPE_CHECKING, Any, TypedDict, assert_never
 from uuid import UUID, uuid4
 
 import structlog
@@ -53,11 +53,14 @@ from sqlmodel import select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.utils.spreadsheet import (
-    MAX_SPREADSHEET_BYTES,
-    decode_data_url,
-    extract_spreadsheet,
-    is_spreadsheet_mime,
+from src.utils.extractors import (
+    ExtractBudget,
+    Extracted,
+    ExtractOutcome,
+    Rejected,
+    Summarized,
+    extract_for_chat,
+    is_extractable,
 )
 
 if TYPE_CHECKING:
@@ -99,6 +102,19 @@ _STREAM_QUEUE_MAX = 100
 # with an ellipsis so we don't ship kilobytes over SSE for a status hint.
 _NARRATION_MAX_CHARS = 400
 
+# Hard upper bound on decoded attachment size in bytes. Protects the request
+# path from memory blow-ups on huge uploads independently of any per-format
+# extractor cap.
+_EXTRACT_HARD_BYTES_CAP = 10 * 1024 * 1024
+
+# Max files processed in parallel per request. ``StreamRequest.files``
+# caps input at 10, so worst-case fan-out without this bound would be:
+# 10 asyncio threadpool workers held by xlsx/csv parsers, 10 concurrent
+# summarizer LLM calls (provider rate limits + cost spike), and — most
+# importantly — 10 concurrent writes on the request's AsyncSession, which
+# SQLAlchemy explicitly disallows.
+_EXTRACT_CONCURRENCY = 3
+
 
 class _StreamMetrics(TypedDict):
     """Timing counters shared between the producer and consumer.
@@ -135,23 +151,105 @@ def _encode_ui_message_chunk(payload: dict[str, Any]) -> str:
     )
 
 
-def _decode_and_extract_spreadsheet(url: str, media_type: str, filename: str) -> str:
-    """Decode a base64 data-URL and extract spreadsheet text.
+def _outcome_to_text(fname: str, outcome: ExtractOutcome) -> str:
+    """Format an ``ExtractOutcome`` as a text block for the SubmitMessage."""
+    if isinstance(outcome, Extracted):
+        return f'[File: "{fname}"]\n{outcome.text}'
+    if isinstance(outcome, Summarized):
+        return (
+            f'[File: "{fname}" — summarized from '
+            f"{outcome.original_chars} to {outcome.summary_chars} chars]\n"
+            f"{outcome.summary}"
+        )
+    if isinstance(outcome, Rejected):
+        return f'[File: "{fname}" — {outcome.reason}]'
+    assert_never(outcome)
 
-    Bundles decode + parse into a single thread-pool hop; callers must invoke
-    via ``asyncio.to_thread`` because openpyxl's workbook parse is
-    CPU-blocking and would otherwise stall every concurrent request on the
-    same worker.
+
+def _outcome_to_metadata(outcome: ExtractOutcome) -> dict[str, Any]:
+    """Serialize an outcome to the JSON blob persisted on ``attachments[i]``."""
+    if isinstance(outcome, Extracted):
+        return {
+            "outcome": "extracted",
+            "extractor": outcome.extractor,
+            "original_chars": outcome.original_chars,
+        }
+    if isinstance(outcome, Summarized):
+        return {
+            "outcome": "summarized",
+            "extractor": outcome.extractor,
+            "original_chars": outcome.original_chars,
+            "summary_chars": outcome.summary_chars,
+            "model": outcome.model,
+        }
+    if isinstance(outcome, Rejected):
+        return {
+            "outcome": "rejected",
+            "extractor": outcome.extractor,
+            "reason": outcome.reason,
+        }
+    assert_never(outcome)
+
+
+async def _attach_extraction_metadata(
+    db: AsyncSession,
+    user_message_id: UUID,
+    per_file_metadata: list[dict[str, Any] | None],
+) -> None:
+    """Merge per-file extraction outcomes into the persisted user message.
+
+    Index correspondence with ``attachments`` is by construction: both are
+    built from the same request-side ``files`` list. No-op when nothing was
+    extracted or the message has no attachments.
     """
-    raw_bytes = decode_data_url(url)
-    return extract_spreadsheet(raw_bytes, media_type, filename)
+    if not any(m is not None for m in per_file_metadata):
+        return
+
+    msg = await ChatMessage.find(db, user_message_id)
+    if msg is None or not msg.attachments:
+        return
+
+    if len(msg.attachments) != len(per_file_metadata):
+        # Invariant broken — count mismatch would silently drop extraction
+        # data. Log and skip rather than corrupt the message.
+        logger.warning(
+            "chat_extraction_metadata_length_mismatch",
+            user_message_id=str(user_message_id),
+            attachments_len=len(msg.attachments),
+            metadata_len=len(per_file_metadata),
+        )
+        return
+
+    updated: list[dict[str, Any]] = []
+    for att, extraction in zip(msg.attachments, per_file_metadata, strict=True):
+        merged = dict(att)
+        if extraction is not None:
+            merged["extraction"] = extraction
+        updated.append(merged)
+
+    msg.attachments = updated
+    await msg.save(db)
 
 
 async def _build_submit_message(
     run: PreparedRun,
     file_parts: list[FilePartInput] | None,
-) -> SubmitMessage:
-    """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files."""
+    *,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    db: AsyncSession | None = None,
+    client_id: int | None = None,
+    user_id: int | None = None,
+) -> tuple[SubmitMessage, list[dict[str, Any] | None]]:
+    """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files.
+
+    Returns the message and a parallel list of per-file extraction metadata
+    dicts (``None`` when the file was passed through as a ``FileUIPart``).
+
+    ``db`` / ``client_id`` / ``user_id`` are forwarded to ``extract_for_chat``
+    so the big-file summarizer's LLM tokens land in ``usage_records`` under
+    the carrier's Molly credit budget. Global (client_id=None) conversations
+    skip the billing side-effect.
+    """
     # pydantic_ai.ui is a heavy import chain — defer to call time so the
     # module load cost stays out of the FastAPI startup path.
     from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
@@ -161,44 +259,44 @@ async def _build_submit_message(
         UIMessage,
     )
 
+    settings = _settings_module.get_settings()
+    budget = ExtractBudget(
+        char_budget=settings.CHAT_EXTRACT_BUDGET_CHARS,
+        summary_target_chars=settings.CHAT_SUMMARY_TARGET_CHARS,
+        hard_bytes_cap=_EXTRACT_HARD_BYTES_CAP,
+    )
+
     parts: list[Any] = []
     if run.iter_message:
         parts.append(TextUIPart(text=run.iter_message))
+
+    per_file_metadata: list[dict[str, Any] | None] = []
     if file_parts:
-        # Upper bound for base64-encoded size (base64 is ~4/3 of the original,
-        # plus a small margin for the data-URL header).
-        max_encoded = MAX_SPREADSHEET_BYTES * 4 // 3 + 256
-        for fp in file_parts:
-            if is_spreadsheet_mime(fp.mediaType):
-                fname = fp.filename or "file"
-                try:
-                    if len(fp.url) > max_encoded:
-                        text = (
-                            f'[Spreadsheet: "{fname}" — too large. Maximum '
-                            f"supported size is "
-                            f"{MAX_SPREADSHEET_BYTES // (1024 * 1024)} MB.]"
-                        )
-                    else:
-                        text = await asyncio.to_thread(
-                            _decode_and_extract_spreadsheet,
-                            fp.url,
-                            fp.mediaType,
-                            fname,
-                        )
-                        text = f'[Spreadsheet: "{fname}"]\n{text}'
-                except Exception:
-                    logger.warning(
-                        "spreadsheet_extraction_failed",
-                        filename=fp.filename,
-                        media_type=fp.mediaType,
-                        exc_info=True,
-                    )
-                    text = (
-                        f'[Spreadsheet: "{fname}" — could not be read. '
-                        f"Please check the file format and try again.]"
-                    )
-                parts.append(TextUIPart(text=text))
-            else:
+        extract_sem = asyncio.Semaphore(_EXTRACT_CONCURRENCY)
+
+        async def _run_one(fp: FilePartInput) -> ExtractOutcome | None:
+            # Skip semaphore for pass-through files (images, PDFs) — they
+            # return immediately without holding a slot.
+            if not is_extractable(fp.mediaType):
+                return None
+            async with extract_sem:
+                return await extract_for_chat(
+                    url=fp.url,
+                    mime=fp.mediaType,
+                    filename=fp.filename or "file",
+                    budget=budget,
+                    question_hint=run.user_message or None,
+                    on_progress=on_progress,
+                    db=db,
+                    carrier_id=client_id,
+                    user_id=user_id,
+                )
+
+        outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
+
+        for fp, outcome in zip(file_parts, outcomes, strict=True):
+            fname = fp.filename or "file"
+            if outcome is None:
                 parts.append(
                     FileUIPart(
                         media_type=fp.mediaType,
@@ -206,12 +304,18 @@ async def _build_submit_message(
                         filename=fp.filename,
                     )
                 )
+                per_file_metadata.append(None)
+                continue
+
+            parts.append(TextUIPart(text=_outcome_to_text(fname, outcome)))
+            per_file_metadata.append(_outcome_to_metadata(outcome))
+
     # Fallback: if somehow both are empty, send empty text to avoid an
     # empty parts list (the request validator should already prevent this).
     if not parts:
         parts.append(TextUIPart(text=""))
 
-    return SubmitMessage(
+    submit = SubmitMessage(
         id=str(uuid4()),
         messages=[
             UIMessage(
@@ -221,6 +325,7 @@ async def _build_submit_message(
             )
         ],
     )
+    return submit, per_file_metadata
 
 
 # ── Feature-gate dependency ───────────────────────────────────────────────────
@@ -297,7 +402,7 @@ class MessageRead(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     created_at: datetime
-    attachments: list[dict[str, str]] | None = None
+    attachments: list[dict[str, Any]] | None = None
 
 
 class FilePartInput(BaseModel):
@@ -807,7 +912,9 @@ async def stream_global_conversation(
         else None,
     )
 
-    return _build_streaming_response(db, service, run, file_parts=body.files)
+    return _build_streaming_response(
+        db, service, run, file_parts=body.files, user_id=current_user.id
+    )
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -920,6 +1027,10 @@ def _build_streaming_response(
     # subsequent frame produces the same truncated snippet.
     last_narration_snippet = ""
 
+    # Merged onto the assistant message's ``attachments`` column at
+    # end-of-stream so a page reload re-renders the cards from the DB.
+    emitted_file_cards: list[dict[str, str]] = []
+
     async def _emit_narration(text: str) -> None:
         """Push a Vercel AI v5 ``data-narration`` UIMessageStream chunk.
 
@@ -952,13 +1063,58 @@ def _build_streaming_response(
             )
         )
 
-    # Install the narration callback on PlatformDeps so fleetmule_agents'
-    # delegation layer streams sub-agent text deltas to the UI. Mutating the
-    # existing field is safe: prepare_run() constructs PlatformDeps with
-    # progress_callback=None, and each request gets its own instance. Only
-    # overwrite when unset — respect any callback a future caller may install.
+    async def _emit_file_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-file-card`` chunk with a downloadable file.
+
+        Payload must be a dict with non-empty string ``filename``, ``mime``
+        and ``signed_url``; anything else is logged and dropped so a
+        misbehaving tool can't sink the whole stream.
+
+        ``transient=True`` tells the SDK not to buffer the payload onto the
+        assistant ``UIMessage.data`` list — clients render mid-stream cards
+        from their own accumulator and reload the persisted copy from the
+        DB when the stream ends.
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_file_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        filename = payload.get("filename")
+        mime = payload.get("mime")
+        signed_url = payload.get("signed_url")
+        if not all(isinstance(v, str) and v for v in (filename, mime, signed_url)):
+            logger.warning(
+                "chat_file_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_fields",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+        card = {"filename": filename, "mime": mime, "signed_url": signed_url}
+        emitted_file_cards.append(card)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-file-card",
+                    "data": card,
+                    "transient": True,
+                }
+            )
+        )
+
+    # Wire the streaming callbacks onto PlatformDeps so fleetmule_agents can
+    # stream sub-agent narration and hand file cards back to the UI. Mutating
+    # in place is safe: prepare_run() constructs PlatformDeps with both
+    # callbacks unset and each request gets its own instance. Only overwrite
+    # when unset — respect any callback a future caller may install.
     if run.platform_deps.progress_callback is None:
         run.platform_deps.progress_callback = _emit_narration
+    if run.platform_deps.attachment_callback is None:
+        run.platform_deps.attachment_callback = _emit_file_card
 
     async def _producer() -> None:
         """Drive the ``VercelAIAdapter`` run and push SSE frames into the queue.
@@ -976,16 +1132,48 @@ def _build_streaming_response(
             # EventSourceParserStream.
             await queue.put(_INSTANT_ACK_FRAME)
 
-            submit_msg = await _build_submit_message(run, file_parts)
+            submit_msg, extraction_metadata = await _build_submit_message(
+                run,
+                file_parts,
+                on_progress=_emit_narration,
+                db=db,
+                client_id=client_id,
+                user_id=user_id,
+            )
+            # Persist extraction outcomes onto the user message's attachments
+            # column. Best-effort — a failure here must not sink the stream.
+            # On commit failure the async session is left in a faulted state,
+            # so rollback before continuing or the assistant-message persist
+            # in ``_on_complete`` would fail with the same error.
+            try:
+                await _attach_extraction_metadata(
+                    db, run.user_message_id, extraction_metadata
+                )
+            except Exception:
+                logger.warning(
+                    "chat_extraction_metadata_persist_failed",
+                    conversation_id=str(conversation_id),
+                    user_message_id=str(run.user_message_id),
+                    exc_info=True,
+                )
+                try:
+                    await db.rollback()
+                except Exception:
+                    logger.debug(
+                        "chat_extraction_metadata_rollback_error",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+
             adapter = VercelAIAdapter(
                 agent=run.orchestrator,
                 run_input=submit_msg,
             )
 
             async def _on_complete(result: Any) -> None:
-                """Persist the assistant message once streaming completes."""
+                """Persist the assistant message + any emitted file cards."""
                 try:
-                    await service.persist_result(
+                    assistant_msg = await service.persist_result(
                         db=db,
                         conversation_id=conversation_id,
                         result=result,
@@ -995,6 +1183,28 @@ def _build_streaming_response(
                 except Exception:
                     logger.warning(
                         "chat_persist_result_failed",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+                    return
+
+                if not emitted_file_cards:
+                    return
+                # Stored shape matches the frontend ``ChatAttachment`` schema
+                # so the DB refetch replaces the in-flight cards seamlessly.
+                try:
+                    assistant_msg.attachments = [
+                        {
+                            "filename": c["filename"],
+                            "mediaType": c["mime"],
+                            "url": c["signed_url"],
+                        }
+                        for c in emitted_file_cards
+                    ]
+                    await assistant_msg.save(db)
+                except Exception:
+                    logger.warning(
+                        "chat_persist_attachments_failed",
                         conversation_id=str(conversation_id),
                         exc_info=True,
                     )

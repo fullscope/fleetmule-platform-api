@@ -98,6 +98,7 @@ def _configure_agents() -> None:
             ("openai_api_key", "OPENAI_API_KEY"),
             ("anthropic_api_key", "ANTHROPIC_API_KEY"),
             ("deepseek_api_key", "DEEPSEEK_API_KEY"),
+            ("telegram_bot_token", "TELEGRAM_BOT_TOKEN"),
         ):
             if json_key not in config_dict:
                 secret_val = getattr(s, attr, None)
@@ -110,8 +111,14 @@ def _configure_agents() -> None:
         config_dict.setdefault("frontend_base_url", s.FRONTEND_BASE_URL)
         config_dict.setdefault("redis_url", s.REDIS_URL or None)
 
-        # Coerce empty-string API keys to None.
-        for k in ("openai_api_key", "anthropic_api_key", "deepseek_api_key"):
+        # Coerce empty-string optional secrets to None so pydantic sees an
+        # absent secret rather than a truthy empty string at read time.
+        for k in (
+            "openai_api_key",
+            "anthropic_api_key",
+            "deepseek_api_key",
+            "telegram_bot_token",
+        ):
             if not config_dict.get(k):
                 config_dict[k] = None
 
