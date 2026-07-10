@@ -82,3 +82,9 @@ class CredentialTotpRead(SQLModel):
     code: str
     period: int
     seconds_remaining: int
+
+
+class MedStopCredentialsStatusResponse(SQLModel):
+    """Whether the carrier has usable MedStop vault credentials."""
+
+    configured: bool
