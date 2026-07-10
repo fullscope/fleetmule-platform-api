@@ -1043,7 +1043,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
 
             # Add a file record for each document
             driver_s3_key = (
-                f"seed/drivers/{driver.id}/{doc_type.lower().replace(' ', '_')}.pdf"
+                f"clients/{driver.client_id}/driver/{driver.id}/"
+                f"{doc_type.lower().replace(' ', '_')}.pdf"
             )
             doc_file = EntityDocumentFile(
                 document_id=doc.id,
@@ -1090,7 +1091,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
             await db.flush()
 
             vehicle_s3_key = (
-                f"seed/vehicles/{vehicle.id}/{doc_type.lower().replace(' ', '_')}.pdf"
+                f"clients/{vehicle.client_id}/vehicle/{vehicle.id}/"
+                f"{doc_type.lower().replace(' ', '_')}.pdf"
             )
             doc_file = EntityDocumentFile(
                 document_id=doc.id,
@@ -1284,7 +1286,10 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 count_events += 1
 
                 # Add artifact (final PDF)
-                artifact_s3_key = f"seed/esign/{agreement.id}/signed_agreement.pdf"
+                artifact_s3_key = (
+                    f"clients/{agreement.client_id}/esign/"
+                    f"{agreement.id}/signed_agreement.pdf"
+                )
                 artifact = EsignArtifact(
                     agreement_id=agreement.id,
                     type=EsignArtifactType.final_pdf,
