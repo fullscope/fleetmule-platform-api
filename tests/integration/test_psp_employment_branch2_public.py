@@ -112,7 +112,7 @@ class TestPspEmploymentPublicStatus:
         assert psp["mismatches"]["missing_from_application"] == []
         assert psp["mismatches"]["extra_on_application"] == []
 
-    async def test_extra_application_employer_reports_mismatch(
+    async def test_extra_application_employer_allowed_when_psp_covered(
         self, client: AsyncClient, db: AsyncSession
     ):
         driver = await _make_driver_with_app(
@@ -142,9 +142,37 @@ class TestPspEmploymentPublicStatus:
         resp = await client.get(f"/api/v1/public/apply/{token}/application")
         psp = resp.json()["psp_employment"]
         assert psp["available"] is True
-        assert psp["matches"] is False
+        assert psp["matches"] is True
+        assert psp["mismatches"]["missing_from_application"] == []
         assert len(psp["mismatches"]["extra_on_application"]) == 1
         assert psp["mismatches"]["extra_on_application"][0]["employer_dot"] == "9999999"
+
+    async def test_incomplete_psp_entries_reported_in_status(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        from fleetmule_core.models.driver_application import EmploymentHistory
+
+        driver = await _make_driver_with_app(
+            db, usdot="B2400006", psp_raw=_RAW_WITH_INSPECTIONS
+        )
+        token = driver.application_token
+        app = await driver.get_application(db)
+
+        entry = EmploymentHistory(
+            driver_application_id=app.id,
+            employer_name="VARIETY WHOLESALERS INC",
+            employer_dot="91569",
+            employer_city="Raleigh",
+            employer_state="NC",
+            source="psp",
+        )
+        await entry.save(db)
+
+        resp = await client.get(f"/api/v1/public/apply/{token}/application")
+        psp = resp.json()["psp_employment"]
+        assert len(psp["incomplete_psp_entries"]) == 1
+        assert psp["incomplete_psp_entries"][0]["missing_start_date"] is True
+        assert psp["incomplete_psp_entries"][0]["missing_end_date"] is True
 
 
 class TestPspEmploymentFromPspEndpoint:
