@@ -1037,3 +1037,120 @@ class TestRunCheckSanitizesLeakyErrors:
         activity = mock_activity_instances[0]
         assert "59 NORTH LOGISTICS" not in activity.description
         assert "59 NORTH LOGISTICS" not in activity.metadata_["error"]
+
+
+class TestRunCheckEmployerNamePassthrough:
+    """_run_check must resolve the employer's name by USDOT and forward it to
+    service.run_check so the browser can fall back to name matching when the
+    portal renders the dropdown option without a "(USDOT# ...)" suffix."""
+
+    async def test_employer_name_resolved_and_forwarded(self):
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = MagicMock()
+        mock_driver.license_number = "CDL123"
+        mock_driver.license_state = "CA"
+        mock_driver.date_of_birth = MagicMock(month=1, day=15, year=1985)
+        mock_driver.first_name = "John"
+        mock_driver.last_name = "Doe"
+        mock_driver.id = 1
+        mock_driver.save = AsyncMock()
+
+        mock_result = MagicMock()
+        mock_result.success = False
+        mock_result.cancelled = True  # short-circuit after run_check
+        mock_result.message = "cancelled"
+
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.run_check = AsyncMock(return_value=mock_result)
+
+        mock_employer = MagicMock()
+        mock_employer.name = "  ARTEL LOGISTICS INC  "
+        exec_result = MagicMock()
+        exec_result.first.return_value = mock_employer
+
+        mock_db = MagicMock()
+        mock_db.exec = AsyncMock(return_value=exec_result)
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+        ):
+            await _run_check(
+                driver_id=1,
+                query_type="full",
+                user_id="42",
+                employer_usdot="3404421",
+            )
+
+        kwargs = mock_service.run_check.call_args.kwargs
+        assert kwargs["employer_usdot"] == "3404421"
+        assert kwargs["employer_name"] == "ARTEL LOGISTICS INC"
+
+    async def test_no_usdot_skips_lookup_and_passes_none(self):
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        mock_driver = MagicMock()
+        mock_driver.license_number = "CDL123"
+        mock_driver.license_state = "CA"
+        mock_driver.date_of_birth = MagicMock(month=1, day=15, year=1985)
+        mock_driver.first_name = "John"
+        mock_driver.last_name = "Doe"
+        mock_driver.id = 1
+        mock_driver.save = AsyncMock()
+
+        mock_result = MagicMock()
+        mock_result.success = False
+        mock_result.cancelled = True
+        mock_result.message = "cancelled"
+
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.run_check = AsyncMock(return_value=mock_result)
+
+        mock_db = MagicMock()
+        mock_db.exec = AsyncMock()
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+        ):
+            await _run_check(driver_id=1, query_type="full", user_id="42")
+
+        mock_db.exec.assert_not_awaited()
+        assert mock_service.run_check.call_args.kwargs["employer_name"] is None
