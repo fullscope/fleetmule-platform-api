@@ -2,6 +2,8 @@
 Integration tests for document unlinked + link endpoints.
 """
 
+from unittest.mock import patch
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -1553,3 +1555,110 @@ class TestRequiredDocumentTypesEndpoint:
         # Should return the default required document types
         assert "driver" in data
         assert isinstance(data["driver"], list)
+
+
+# ---------------------------------------------------------------------------
+# Compliance rescan dispatch on document lifecycle events
+# (SUP-94 / SUP-55 / SUP-117 regression tests)
+# ---------------------------------------------------------------------------
+#
+# Nothing previously re-ran the compliance alert scan after a document was
+# created, updated, or deleted — so a document satisfying a required-doc
+# check (or a deleted document that should now be "missing") left stale
+# alerts active until some unrelated trigger (a CDL/compliance driver-field
+# edit) or a manual "Generate Alerts" click ran a rescan. These tests assert
+# that document create/upload/update/delete now dispatch an opportunistic
+# background rescan for the owning carrier.
+
+
+class TestDocumentComplianceRescanDispatch:
+    """Document create/upload/update/delete dispatch a compliance rescan."""
+
+    @pytest.mark.asyncio
+    async def test_create_document_dispatches_compliance_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Jane",
+            last_name="Doe",
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        with patch(
+            "src.workers.tasks.driver_post_save.run_compliance_scan"
+        ) as mock_scan:
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={
+                    "entity_type": "driver",
+                    "entity_id": driver.id,
+                    "document_type": "Medical Card",
+                },
+            )
+
+        assert resp.status_code == 201
+        mock_scan.delay.assert_called_once_with(c.id)
+
+    @pytest.mark.asyncio
+    async def test_update_document_dispatches_compliance_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100002"
+        )
+        doc = await _make_unlinked_doc(db, c.id)
+
+        with patch(
+            "src.workers.tasks.driver_post_save.run_compliance_scan"
+        ) as mock_scan:
+            resp = await client.patch(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"notes": "reviewed"},
+            )
+
+        assert resp.status_code == 200
+        mock_scan.delay.assert_called_once_with(c.id)
+
+    @pytest.mark.asyncio
+    async def test_delete_document_dispatches_compliance_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Regression test for SUP-94: deleting a document must re-run the
+        compliance scan so stale alerts tied to it get re-evaluated instead
+        of remaining active indefinitely."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100003"
+        )
+        doc = await _make_unlinked_doc(db, c.id)
+
+        with patch(
+            "src.workers.tasks.driver_post_save.run_compliance_scan"
+        ) as mock_scan:
+            resp = await client.delete(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 204
+        mock_scan.delay.assert_called_once_with(c.id)
