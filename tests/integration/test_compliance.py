@@ -1702,6 +1702,69 @@ class TestUnlinkDriverFromInspection:
         assert data["link_method"] is None
         assert data["linked_at"] is None
 
+    @pytest.mark.asyncio
+    async def test_unlink_driver_dispatches_score_recompute_for_previous_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unlinking must recompute the *previously* linked driver's score.
+
+        Regression test for SUP-119: a driver's persisted composite/roadside
+        score must not keep reflecting an inspection's violations after that
+        inspection is unlinked from them, otherwise the score panel shows a
+        stale "missing inspection" driven risk factor even though the driver
+        page correctly reports zero linked inspections.
+        """
+        carrier = await _make_client_with_dot(db, usdot="7500002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        driver = await _make_driver(db, carrier.id)
+        insp = await _make_inspection(
+            db,
+            carrier.id,
+            report_number="RPT-UNLINK-002",
+            driver_id=driver.id,
+        )
+        insp.link_method = "manual"
+        await insp.save(db)
+
+        with patch(
+            "src.workers.tasks.driver_scoring_sync.recompute_driver_score"
+        ) as mock_recompute:
+            response = await client.delete(
+                f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        mock_recompute.delay.assert_called_once_with(driver.id)
+
+    @pytest.mark.asyncio
+    async def test_unlink_driver_no_prior_driver_skips_recompute(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unlinking an inspection with no driver attached dispatches nothing."""
+        carrier = await _make_client_with_dot(db, usdot="7500003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-UNLINK-003")
+
+        with patch(
+            "src.workers.tasks.driver_scoring_sync.recompute_driver_score"
+        ) as mock_recompute:
+            response = await client.delete(
+                f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}/link-driver",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        mock_recompute.delay.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # POST /inspections/{id}/link-vehicle

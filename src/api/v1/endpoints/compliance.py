@@ -682,12 +682,30 @@ async def unlink_driver_from_inspection(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
+    previously_linked_driver_id = inspection.driver_id
+
     inspection.driver_id = None
     if inspection.vehicle_id is None:
         inspection.link_method = None
         inspection.linked_by_user_id = None
         inspection.linked_at = None
     await inspection.save(db)
+
+    # Opportunistic composite score recompute so the previously-linked driver's
+    # roadside/overall score no longer reflects violations from an inspection
+    # that is no longer attributed to them (SUP-119).
+    if previously_linked_driver_id is not None:
+        try:
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            recompute_driver_score.delay(previously_linked_driver_id)
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed_after_inspection_unlink",
+                driver_id=previously_linked_driver_id,
+                inspection_id=inspection_id,
+                exc_info=True,
+            )
 
     return _enrich_inspection(inspection)
 
