@@ -1952,6 +1952,10 @@ async def get_clearinghouse_check_status(
     """Poll the status of a dispatched Clearinghouse browser check task."""
     from celery.result import AsyncResult
 
+    from src.workers.tasks.clearinghouse_browser import (
+        _sanitize_clearinghouse_error,
+    )
+
     result = AsyncResult(task_id)
     if result.state == "PENDING":
         return {"task_id": task_id, "status": "pending"}
@@ -1960,7 +1964,15 @@ async def get_clearinghouse_check_status(
     if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
     if result.state == "FAILURE":
-        return {"task_id": task_id, "status": "failed", "error": str(result.result)}
+        # Celery FAILURE state stores the raised exception as result.result —
+        # this can be a raw Playwright/automation error (selectors, call
+        # logs, URLs) that must never reach the API response. Sanitize it
+        # the same way as the persisted CandidateActivity/driver fields.
+        return {
+            "task_id": task_id,
+            "status": "failed",
+            "error": _sanitize_clearinghouse_error(str(result.result)),
+        }
     if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
     return {"task_id": task_id, "status": result.state.lower()}

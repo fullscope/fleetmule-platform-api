@@ -1347,7 +1347,10 @@ class TestClearinghouseCheckEndpoints:
         admin_user: User,
         admin_token: str,
     ):
-        """FAILURE Celery task state maps to status='failed' with error detail."""
+        """FAILURE Celery task state maps to status='failed' with a sanitized
+        error detail — the raw exception text (which can contain Playwright
+        internals, selectors, or portal URLs) must never reach the API
+        response verbatim."""
         from unittest.mock import MagicMock
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200003")
@@ -1357,7 +1360,10 @@ class TestClearinghouseCheckEndpoints:
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "FAILURE"
-            mock_result.result = Exception("Playwright crashed")
+            mock_result.result = Exception(
+                "Locator.select_option: Timeout 30000ms exceeded.\n"
+                'Call log:\n  - waiting for locator("#EmployerId")'
+            )
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
@@ -1370,7 +1376,14 @@ class TestClearinghouseCheckEndpoints:
         assert data["task_id"] == task_id
         assert data["status"] == "failed"
         assert data["error"] is not None
-        assert "Playwright crashed" in data["error"]
+        assert "Locator" not in data["error"]
+        assert "Call log" not in data["error"]
+        assert "#EmployerId" not in data["error"]
+        assert data["error"] == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_status_success(

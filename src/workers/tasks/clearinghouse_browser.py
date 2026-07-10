@@ -18,6 +18,84 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Error sanitization
+#
+# Raw errors surfaced by the Playwright-driven Clearinghouse integration can
+# contain implementation details (CSS selectors, timeouts, call logs, portal
+# URLs) as well as sensitive portal data (other carriers' employer names,
+# the portal account's remaining query balance). None of that is safe to
+# persist to user-visible records (``CandidateActivity``,
+# ``driver.clearinghouse_error_message``) or return via the API. The raw
+# text is still logged via structlog for operators — only the persisted /
+# API-facing copy is sanitized.
+# ---------------------------------------------------------------------------
+
+_GENERIC_TECHNICAL_ERROR = (
+    "The automated check could not complete due to a technical issue with "
+    "the Clearinghouse portal. Please retry or run the query manually."
+)
+
+_LOGIN_FAILURE_ERROR = "Automated login to the Clearinghouse portal failed."
+
+_NO_QUERY_TOKENS_ERROR = (
+    "The Clearinghouse account has no remaining query tokens. Purchase "
+    "more queries in the FMCSA portal."
+)
+
+# Legitimate business outcomes that are already safe to surface verbatim.
+_WHITELISTED_ERROR_SUBSTRINGS = (
+    "does not match any entries in the clearinghouse",
+    "query cancelled on the portal",
+)
+
+_EMPLOYER_NOT_FOUND_RE = re.compile(
+    r"employer with usdot#\s*(?P<usdot>\S+)\s+not found in dropdown",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_clearinghouse_error(raw: str | None) -> str:
+    """Map a raw Clearinghouse automation error to a safe, user-facing message.
+
+    Legitimate business outcomes (driver-not-matched, user-cancelled) are
+    whitelisted and passed through unchanged. Everything else is mapped to a
+    generic, safe message — unrecognized errors default to the generic
+    technical-issue message (fail closed; raw automation text is never
+    passed through).
+    """
+    if not raw:
+        return _GENERIC_TECHNICAL_ERROR
+
+    text = raw.strip()
+    lowered = text.lower()
+
+    for allowed in _WHITELISTED_ERROR_SUBSTRINGS:
+        if allowed in lowered:
+            return text
+
+    match = _EMPLOYER_NOT_FOUND_RE.search(text)
+    if match:
+        return (
+            f"The carrier's employer account (USDOT# {match.group('usdot')}) "
+            "was not found in the Clearinghouse portal for this login."
+        )
+
+    if "query token" in lowered or "query balance" in lowered:
+        return _NO_QUERY_TOKENS_ERROR
+
+    if "license state" in lowered:
+        return _GENERIC_TECHNICAL_ERROR
+
+    if "2fa" in lowered or "login" in lowered:
+        return _LOGIN_FAILURE_ERROR
+
+    # Anything else (Playwright/browser-automation internals — selectors,
+    # timeouts, call logs, URLs — or otherwise unrecognized) fails closed to
+    # the generic technical-issue message.
+    return _GENERIC_TECHNICAL_ERROR
+
+
 @app.task(
     name="src.workers.tasks.clearinghouse_browser.run_clearinghouse_check",
     bind=True,
@@ -186,12 +264,15 @@ async def _run_check(
 
         if not result.success:
             error_msg = result.error or "Clearinghouse check failed."
+            # RAW error text — logged for operators only, never persisted or
+            # returned to the user (see _sanitize_clearinghouse_error below).
             logger.error(
                 "clearinghouse_driver_data_mismatch",
                 driver_id=driver_id,
                 error=error_msg,
                 non_retryable=True,
             )
+            safe_error_msg = _sanitize_clearinghouse_error(error_msg)
             driver.clearinghouse_queried_at = now
             if qt == ClearinghouseQueryType.limited:
                 driver.clearinghouse_limited_submission_status = (
@@ -203,19 +284,19 @@ async def _run_check(
                     ClearinghouseSubmissionStatus.error
                 )
                 driver.clearinghouse_status = ClearinghouseStatus.error
-            driver.clearinghouse_error_message = error_msg[:500] if error_msg else None
+            driver.clearinghouse_error_message = safe_error_msg[:500]
             await driver.save(db)
 
             activity = CandidateActivity(
                 driver_id=driver.id,
                 type="clearinghouse_query_failed",
                 description=(
-                    f"FMCSA Clearinghouse {query_type} check failed: {error_msg}"
+                    f"FMCSA Clearinghouse {query_type} check failed: {safe_error_msg}"
                 ),
                 metadata_={
                     "query_type": query_type,
                     "method": "clearinghouse_check",
-                    "error": error_msg,
+                    "error": safe_error_msg,
                 },
                 actor_id=user_id,
             )
@@ -224,7 +305,7 @@ async def _run_check(
             if qt == ClearinghouseQueryType.limited:
                 await _refund_limited_ch_if_charged(db, driver)
 
-            return {"success": False, "error": error_msg}
+            return {"success": False, "error": safe_error_msg}
 
         _result_to_status = {
             ClearinghouseResult.not_prohibited.value: ClearinghouseStatus.not_prohibited,
@@ -488,7 +569,11 @@ async def _cancel_query(
                     "method": "clearinghouse_cancel_query",
                     "success": result.success,
                     "already_gone": result.already_gone,
-                    "error": result.error,
+                    "error": (
+                        _sanitize_clearinghouse_error(result.error)
+                        if result.error
+                        else None
+                    ),
                 },
                 actor_id=user_id,
             )
@@ -527,8 +612,12 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
         else:
             driver.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
             driver.clearinghouse_status = ClearinghouseStatus.error
-        driver.clearinghouse_error_message = error_msg[:500] if error_msg else None
+        driver.clearinghouse_error_message = (
+            _sanitize_clearinghouse_error(error_msg)[:500] if error_msg else None
+        )
         await driver.save(db)
+        # RAW error text — logged for operators only, never persisted or
+        # returned to the user (see _sanitize_clearinghouse_error above).
         logger.warning(
             "clearinghouse_check_marked_error",
             driver_id=driver_id,

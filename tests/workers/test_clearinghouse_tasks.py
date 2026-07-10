@@ -263,7 +263,14 @@ class TestRunCheckNonRetryableFailure:
         mock_driver.save = AsyncMock()
         return mock_driver
 
-    def _make_mocks(self, error_text="Driver info mismatch"):
+    def _make_mocks(
+        self,
+        error_text=(
+            "Driver information does not match any entries in the "
+            "Clearinghouse database. Please verify the driver's name, date "
+            "of birth, and CDL number/state, then try again."
+        ),
+    ):
         """Build all mocks needed to exercise the result.success=False path."""
         mock_result = MagicMock()
         mock_result.success = False
@@ -321,7 +328,15 @@ class TestRunCheckNonRetryableFailure:
         ):
             result = await _run_check(driver_id=1, query_type="full", user_id="42")
 
-        assert result == {"success": False, "error": "Driver info mismatch"}
+        # Whitelisted business-outcome message — passed through unchanged.
+        assert result == {
+            "success": False,
+            "error": (
+                "Driver information does not match any entries in the "
+                "Clearinghouse database. Please verify the driver's name, "
+                "date of birth, and CDL number/state, then try again."
+            ),
+        }
 
     async def test_success_false_stamps_driver_error_status(self):
         """result.success=False must stamp the driver with error status fields."""
@@ -358,7 +373,11 @@ class TestRunCheckNonRetryableFailure:
         assert mock_driver.clearinghouse_status is not None
         assert mock_driver.clearinghouse_submission_status is not None
         assert mock_driver.clearinghouse_queried_at is not None
-        assert mock_driver.clearinghouse_error_message == "Driver info mismatch"
+        assert mock_driver.clearinghouse_error_message == (
+            "Driver information does not match any entries in the "
+            "Clearinghouse database. Please verify the driver's name, "
+            "date of birth, and CDL number/state, then try again."
+        )
         mock_driver.save.assert_called()
 
     def test_success_false_does_not_call_self_retry(self):
@@ -723,3 +742,298 @@ class TestConsentPollSecurityCheck:
         mock_service.check_pending_queries.assert_awaited_once()
         # Pending drivers' consent state must be left untouched.
         mock_driver.save.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# _sanitize_clearinghouse_error — raw automation errors must never leak into
+# user-visible fields (CandidateActivity, driver.clearinghouse_error_message,
+# the task-status API response).
+# ---------------------------------------------------------------------------
+
+
+class TestSanitizeClearinghouseError:
+    def _sanitize(self, raw):
+        from src.workers.tasks.clearinghouse_browser import (
+            _sanitize_clearinghouse_error,
+        )
+
+        return _sanitize_clearinghouse_error(raw)
+
+    def test_playwright_locator_timeout_is_genericized(self):
+        raw = (
+            "Locator.wait_for: Timeout 30000ms exceeded.\n"
+            'Call log:\n  - waiting for locator("#EmployerId") to be visible'
+        )
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+        assert "Locator" not in result
+        assert "Call log" not in result
+        assert "#EmployerId" not in result
+
+    def test_playwright_select_option_timeout_is_genericized(self):
+        raw = "Locator.select_option: Timeout 30000ms exceeded."
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+
+    def test_employer_dropdown_selector_leak_is_genericized(self):
+        raw = (
+            "Employer dropdown (#EmployerId) not found on page. "
+            "Current URL: https://clearinghouse.fmcsa.dot.gov/somewhere"
+        )
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+        assert "https://" not in result
+        assert "#EmployerId" not in result
+
+    def test_employer_not_found_in_dropdown_hides_other_employers(self):
+        raw = (
+            "Employer with USDOT# 3404421 not found in dropdown. "
+            "Available employers: ['59 NORTH LOGISTICS LLC (USDOT# 3953108); "
+            "Query Balance: 11 remaining']"
+        )
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The carrier's employer account (USDOT# 3404421) was not found "
+            "in the Clearinghouse portal for this login."
+        )
+        assert "59 NORTH LOGISTICS" in raw  # sanity: fixture actually leaky
+        assert "59 NORTH LOGISTICS" not in result
+        assert "Query Balance" not in result
+
+    def test_zero_query_tokens_hides_employer_name_and_url(self):
+        raw = (
+            'Employer "LOADMODE LLC" (USDOT# 3628396) has 0 Clearinghouse '
+            "query tokens remaining. Please purchase additional query "
+            "plans at https://clearinghouse.fmcsa.dot.gov before retrying."
+        )
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The Clearinghouse account has no remaining query tokens. "
+            "Purchase more queries in the FMCSA portal."
+        )
+        assert "LOADMODE" not in result
+        assert "https://" not in result
+
+    def test_unable_to_select_license_state_is_genericized(self):
+        raw = (
+            "Unable to select Clearinghouse license state for input "
+            "'MICHI'. Available options: [{'value': 'US-MI', "
+            "'label': 'Michigan'}]"
+        )
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+        assert "MICHI" not in result
+
+    def test_login_2fa_failure_hides_url(self):
+        raw = "No 2FA screen appeared and login did not progress (url=https://secure.login.gov/abc)"
+        result = self._sanitize(raw)
+
+        assert result == "Automated login to the Clearinghouse portal failed."
+        assert "https://" not in result
+        assert "url=" not in result
+
+    def test_unknown_error_defaults_to_generic_fail_closed(self):
+        raw = "Something totally unexpected happened in the automation script xyz"
+        result = self._sanitize(raw)
+
+        assert result == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+
+    def test_empty_or_none_error_defaults_to_generic(self):
+        assert self._sanitize(None) == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+        assert self._sanitize("") == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+
+    def test_whitelist_driver_mismatch_passes_through_unchanged(self):
+        raw = (
+            "Driver information does not match any entries in the "
+            "Clearinghouse database. Please verify the driver's name, date "
+            "of birth, and CDL number/state, then try again."
+        )
+        assert self._sanitize(raw) == raw
+
+    def test_whitelist_cancelled_passes_through_unchanged(self):
+        raw = "FMCSA Clearinghouse full query cancelled on the portal"
+        assert self._sanitize(raw) == raw
+
+
+# ---------------------------------------------------------------------------
+# _run_check — failure path sanitizes CandidateActivity + driver fields
+# ---------------------------------------------------------------------------
+
+
+class TestRunCheckSanitizesLeakyErrors:
+    """Playwright/portal internals must never reach CandidateActivity or
+    driver.clearinghouse_error_message — only the sanitized message may."""
+
+    def _make_driver_mock(self):
+        mock_driver = MagicMock()
+        mock_driver.license_number = "CDL123"
+        mock_driver.license_state = "CA"
+        mock_driver.date_of_birth = MagicMock(month=1, day=15, year=1985)
+        mock_driver.first_name = "John"
+        mock_driver.last_name = "Doe"
+        mock_driver.id = 1
+        mock_driver.save = AsyncMock()
+        return mock_driver
+
+    def _make_mocks(self, error_text):
+        mock_result = MagicMock()
+        mock_result.success = False
+        mock_result.cancelled = False
+        mock_result.error = error_text
+        mock_result.submission_status = None
+        mock_result.result = None
+        mock_result.screenshot_bytes = None
+        mock_result.pdf_bytes = None
+
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.run_check = AsyncMock(return_value=mock_result)
+
+        mock_db = MagicMock()
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        mock_activity_instances = []
+
+        def _record_activity(**kwargs):
+            activity = MagicMock()
+            activity.save = AsyncMock()
+            activity.description = kwargs.get("description")
+            activity.metadata_ = kwargs.get("metadata_")
+            mock_activity_instances.append(activity)
+            return activity
+
+        return mock_service, mock_db_ctx, mock_activity_instances, _record_activity
+
+    async def test_raw_playwright_error_never_reaches_activity_or_driver(self):
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        raw_error = (
+            "Locator.select_option: Timeout 30000ms exceeded.\nCall log:\n"
+            '  - waiting for locator("#EmployerId")'
+        )
+        mock_driver = self._make_driver_mock()
+        (
+            mock_service,
+            mock_db_ctx,
+            mock_activity_instances,
+            record_activity,
+        ) = self._make_mocks(raw_error)
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                side_effect=record_activity,
+            ),
+        ):
+            result = await _run_check(driver_id=1, query_type="full", user_id="42")
+
+        assert "Locator" not in result["error"]
+        assert "Call log" not in result["error"]
+        assert "#EmployerId" not in mock_driver.clearinghouse_error_message
+        assert "Locator" not in mock_driver.clearinghouse_error_message
+
+        assert len(mock_activity_instances) == 1
+        activity = mock_activity_instances[0]
+        assert "Locator" not in activity.description
+        assert "#EmployerId" not in activity.description
+        assert "Locator" not in activity.metadata_["error"]
+
+    async def test_raw_employer_leak_never_reaches_activity_or_driver(self):
+        from src.workers.tasks.clearinghouse_browser import _run_check
+
+        raw_error = (
+            "Employer with USDOT# 3404421 not found in dropdown. "
+            "Available employers: ['59 NORTH LOGISTICS LLC "
+            "(USDOT# 3953108); Query Balance: 11 remaining']"
+        )
+        mock_driver = self._make_driver_mock()
+        (
+            mock_service,
+            mock_db_ctx,
+            mock_activity_instances,
+            record_activity,
+        ) = self._make_mocks(raw_error)
+
+        with (
+            patch(
+                "fleetmule_core.models.driver.Driver.find",
+                new=AsyncMock(return_value=mock_driver),
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.DriverInfo",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "src.workers.async_bridge.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                side_effect=record_activity,
+            ),
+        ):
+            result = await _run_check(driver_id=1, query_type="full", user_id="42")
+
+        assert "59 NORTH LOGISTICS" not in result["error"]
+        assert "59 NORTH LOGISTICS" not in mock_driver.clearinghouse_error_message
+        assert "3404421" in mock_driver.clearinghouse_error_message
+
+        activity = mock_activity_instances[0]
+        assert "59 NORTH LOGISTICS" not in activity.description
+        assert "59 NORTH LOGISTICS" not in activity.metadata_["error"]
