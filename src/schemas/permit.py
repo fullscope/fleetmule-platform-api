@@ -7,8 +7,10 @@ from fleetmule_core.models.permit import (
     PermitStatus,
     PermitType,
 )
-from pydantic import ConfigDict, EmailStr, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlmodel import SQLModel
+
+_PHONE_RE = re.compile(r"^[\d\s\+\-\(\)\.]{7,32}$")
 
 
 def _coerce_int_none(v: int | None, default: int = 0) -> int:
@@ -112,24 +114,32 @@ class VehicleIrpDataUpdate(SQLModel):
     usdot_number: str | None = None
 
 
-_PHONE_RE = re.compile(r"^[\d\s\+\-\(\)\.]{7,32}$")
+# ── Owner permit-card pool + per-carrier assignment ────────────────────────────
+# Cards are owner-scoped (fleetmule_core.models.user_payment_card.UserPaymentCard),
+# stored raw+encrypted for the state permit portals. The owner assigns which card
+# each carrier uses (CarrierPermitCard). This is separate from Stripe top-ups.
 
 
-class ClientPaymentCardCreate(SQLModel):
-    card_label: str
-    card_last_four: str
-    card_holder_name: str
-    card_number: str
-    card_expiry: str
-    card_cvv: str
-    billing_zip: str | None = None
+class PermitCardCreate(BaseModel):
+    card_label: str = Field(..., min_length=1, max_length=255)
+    card_holder_name: str = Field(..., min_length=1, max_length=255)
+    card_number: str = Field(..., min_length=12, max_length=19)
+    card_expiry: str = Field(..., min_length=4, max_length=7)
+    card_cvv: str = Field(..., min_length=3, max_length=4)
+    billing_zip: str | None = Field(default=None, max_length=10)
     billing_email: EmailStr | None = None
-    billing_phone: str | None = None
-    is_default_backup: bool = False
+    billing_phone: str | None = Field(default=None, max_length=32)
+
+    @field_validator("card_number", mode="before")
+    @classmethod
+    def _strip_card_number(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.replace(" ", "").replace("-", "")
+        return v
 
     @field_validator("billing_phone", mode="before")
     @classmethod
-    def validate_billing_phone(cls, v: str | None) -> str | None:
+    def _validate_billing_phone(cls, v: str | None) -> str | None:
         if v is None:
             return v
         v = str(v).strip()
@@ -143,20 +153,19 @@ class ClientPaymentCardCreate(SQLModel):
         return v
 
 
-class ClientPaymentCardUpdate(SQLModel):
+class PermitCardUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    card_label: str | None = None
-    card_holder_name: str | None = None
-    billing_zip: str | None = None
+    card_label: str | None = Field(default=None, max_length=255)
+    card_holder_name: str | None = Field(default=None, max_length=255)
+    billing_zip: str | None = Field(default=None, max_length=10)
     billing_email: EmailStr | None = None
-    billing_phone: str | None = None
-    is_default_backup: bool | None = None
+    billing_phone: str | None = Field(default=None, max_length=32)
     is_active: bool | None = None
 
     @field_validator("billing_phone", mode="before")
     @classmethod
-    def validate_billing_phone(cls, v: str | None) -> str | None:
+    def _validate_billing_phone(cls, v: str | None) -> str | None:
         if v is None:
             return v
         v = str(v).strip()
@@ -170,19 +179,44 @@ class ClientPaymentCardUpdate(SQLModel):
         return v
 
 
-class ClientPaymentCardRead(SQLModel):
+class PermitCardRead(BaseModel):
+    """A permit card in the owner's pool (never exposes raw PAN/CVV)."""
+
     id: int
-    client_id: int
     card_label: str
-    card_last_four: str
     card_holder_name: str
+    card_last_four: str
     billing_zip: str | None = None
     billing_email: str | None = None
     billing_phone: str | None = None
-    is_default_backup: bool
-    is_active: bool
+    is_active: bool = True
     created_at: datetime | None = None
-    updated_at: datetime | None = None
+
+
+class PermitCardAssignmentRead(BaseModel):
+    """Which permit card a carrier the owner owns uses (None = fall back)."""
+
+    carrier_id: int
+    carrier_name: str
+    card_id: int | None = None
+
+
+class PermitCardAssignmentUpdate(BaseModel):
+    card_id: int | None = None
+
+
+class AssignedPermitCardRead(BaseModel):
+    """The card a specific carrier will use for permit purchases (masked).
+
+    ``is_fallback`` is True when the carrier has no explicit assignment and is
+    using the owner's default (first) permit card. All fields are null when the
+    owner has no permit cards at all.
+    """
+
+    card_id: int | None = None
+    card_label: str | None = None
+    card_last_four: str | None = None
+    is_fallback: bool = False
 
 
 # ── Portal interaction schemas ─────────────────────────────────────────────────
