@@ -19,6 +19,22 @@ from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
 
+
+async def _load_carrier_permit_cards(db, carrier_id: int) -> list:
+    """The permit card a carrier uses, as a single-element list (or empty).
+
+    Resolves the carrier's assigned card (``CarrierPermitCard``), falling back to
+    the owner's first active permit card when unassigned. The returned
+    ``UserPaymentCard`` exposes the same ``*_decrypted`` / ``card_holder_name`` /
+    ``billing_*`` attributes as before, so downstream dict-building is unchanged.
+    One card per carrier — the old backup-card retry (``len(cards) > 1``) no-ops.
+    """
+    from fleetmule_core.services.billing import card_service
+
+    card = await card_service.assigned_permit_card_for_carrier(db, carrier_id)
+    return [card] if card else []
+
+
 # ---------------------------------------------------------------------------
 # User-facing message sanitization
 #
@@ -217,7 +233,6 @@ async def _run_automation(permit_id: int) -> dict:
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.driver import Vehicle
-    from fleetmule_core.models.payment_card import ClientPaymentCard
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
     from sqlmodel import select
 
@@ -279,17 +294,8 @@ async def _run_automation(permit_id: int) -> dict:
                 credential.secondary_identifier or credential.notes or ""
             )
 
-        # Load payment card (primary or backup)
-        card_stmt = (
-            select(ClientPaymentCard)
-            .where(
-                ClientPaymentCard.client_id == permit.client_id,
-                ClientPaymentCard.is_active == True,  # noqa: E712
-            )
-            .order_by(ClientPaymentCard.is_default_backup.asc())
-        )
-        card_result = await db.execute(card_stmt)
-        cards = list(card_result.scalars().all())
+        # Load the owner's unified-wallet permit cards (primary then backup).
+        cards = await _load_carrier_permit_cards(db, permit.client_id)
 
         payment_card = None
         if cards:
@@ -752,18 +758,7 @@ async def _get_document_browser(
         # require the session; capture before it closes.
         _payment_cards_raw: list[dict] = []
         if permit_type in ("new_york", "new_mexico", "california_ctc"):
-            from fleetmule_core.models.payment_card import ClientPaymentCard
-
-            card_stmt = (
-                select(ClientPaymentCard)
-                .where(
-                    ClientPaymentCard.client_id == carrier_id,
-                    ClientPaymentCard.is_active == True,  # noqa: E712
-                )
-                .order_by(ClientPaymentCard.is_default_backup.asc())
-            )
-            card_result = await db.execute(card_stmt)
-            cards = list(card_result.scalars().all())
+            cards = await _load_carrier_permit_cards(db, carrier_id)
             for c in cards:
                 _payment_cards_raw.append(
                     {
@@ -2047,7 +2042,6 @@ async def _pay_ctc_past_due_fee(
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.driver import Vehicle
-    from fleetmule_core.models.payment_card import ClientPaymentCard
     from sqlmodel import select
 
     # ------------------------------------------------------------------
@@ -2102,15 +2096,7 @@ async def _pay_ctc_past_due_fee(
 
         # Default card first (is_default_backup ascending → primary before
         # backup), matching the get-document auto-enroll card selection.
-        card_stmt = (
-            select(ClientPaymentCard)
-            .where(
-                ClientPaymentCard.client_id == carrier_id,
-                ClientPaymentCard.is_active == True,  # noqa: E712
-            )
-            .order_by(ClientPaymentCard.is_default_backup.asc())
-        )
-        cards = list((await db.execute(card_stmt)).scalars().all())
+        cards = await _load_carrier_permit_cards(db, carrier_id)
         if not cards:
             return {
                 "success": False,
