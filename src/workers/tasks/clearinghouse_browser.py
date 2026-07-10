@@ -219,6 +219,22 @@ async def _run_check(
             state=(driver.license_state or "").strip(),
         )
 
+        # Resolve the employer's display name for the dropdown name-fallback:
+        # the FMCSA portal renders some employer options WITHOUT a
+        # "(USDOT# ...)" suffix, so the USDOT anchor alone cannot match them.
+        employer_name: str | None = None
+        if employer_usdot:
+            from fleetmule_core.models.carrier import Carrier
+            from sqlmodel import select
+
+            employer = (
+                await db.exec(
+                    select(Carrier).where(Carrier.usdot_number == employer_usdot)
+                )
+            ).first()
+            if employer and employer.name:
+                employer_name = employer.name.strip() or None
+
         async def _should_cancel() -> bool:
             """Cooperative cancel signal.
 
@@ -246,6 +262,7 @@ async def _run_check(
             driver_info,
             query_type=qt,
             employer_usdot=employer_usdot,
+            employer_name=employer_name,
             should_cancel=_should_cancel,
         )
 
