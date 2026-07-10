@@ -37,9 +37,7 @@ async def _make_owned_carrier(db: AsyncSession, user, usdot: str) -> Client:
 
 class TestPermitCardCrud:
     async def test_non_owner_forbidden(self, client: AsyncClient, test_token: str):
-        res = await client.get(
-            BASE, headers={"Authorization": f"Bearer {test_token}"}
-        )
+        res = await client.get(BASE, headers={"Authorization": f"Bearer {test_token}"})
         assert res.status_code == 403
 
     async def test_create_and_list(
@@ -147,9 +145,7 @@ class TestPermitCardAssignment:
 class TestAssignedCardSelection:
     """Core service used by the permit worker to pick a carrier's card."""
 
-    async def test_assigned_card_then_fallback(
-        self, db: AsyncSession, test_user
-    ):
+    async def test_assigned_card_then_fallback(self, db: AsyncSession, test_user):
         carrier = await _make_owned_carrier(db, test_user, "9991020")
         primary = await card_service.create_card(
             db,
