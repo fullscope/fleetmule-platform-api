@@ -652,11 +652,22 @@ class PspEmploymentMismatchRead(BaseModel):
     extra_on_application: list[EmploymentHistoryRead] = Field(default_factory=list)
 
 
+class PspIncompleteEmploymentEntryRead(BaseModel):
+    id: int
+    employer_name: str | None = None
+    employer_dot: str | None = None
+    missing_start_date: bool = False
+    missing_end_date: bool = False
+
+
 class PspEmploymentStatusRead(BaseModel):
     available: bool = False
     matches: bool | None = None
     mismatches: PspEmploymentMismatchRead = Field(
         default_factory=PspEmploymentMismatchRead
+    )
+    incomplete_psp_entries: list[PspIncompleteEmploymentEntryRead] = Field(
+        default_factory=list
     )
 
 
