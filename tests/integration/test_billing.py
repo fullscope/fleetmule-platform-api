@@ -768,4 +768,3 @@ class TestAutoTopupCardValidation:
         assert body["enabled"] is True
         assert body["is_active"] is True
         assert body["payment_method_id"] == "pm_ok"
-
