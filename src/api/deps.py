@@ -17,7 +17,6 @@ from fleetmule_core.models.document_template import DocumentTemplate
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
 from fleetmule_core.models.insurance_contact import InsuranceContact
-from fleetmule_core.models.payment_card import ClientPaymentCard
 from fleetmule_core.models.permit import VehiclePermit
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task
@@ -821,28 +820,6 @@ async def get_permit(
 
 
 PermitDep = Annotated[VehiclePermit, Depends(get_permit)]
-
-
-# ──────────────────────────────────────────────
-# Payment Card dependency
-# ──────────────────────────────────────────────
-
-
-async def get_payment_card(
-    card_id: int,
-    db: AsyncSessionDep,
-    client: ClientDep,
-) -> ClientPaymentCard:
-    """Dependency for ensuring payment card exists and belongs to client."""
-    card = await ClientPaymentCard.find(db, card_id)
-    if not card or card.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Payment card not found"
-        )
-    return card
-
-
-PaymentCardDep = Annotated[ClientPaymentCard, Depends(get_payment_card)]
 
 
 # ──────────────────────────────────────────────

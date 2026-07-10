@@ -36,7 +36,7 @@ from src.api.v1.endpoints import (
     notification_preferences,
     notifications,
     onboarding,
-    payment_cards,
+    permit_cards,
     permit_portal,
     permits,
     pev,
@@ -108,6 +108,13 @@ api_router.include_router(
     billing.router,
     prefix="/users/me/billing",
     tags=["billing", "mcp_exclude"],
+)
+# Owner permit-card pool + per-carrier assignment (raw cards for permit portals).
+# Global, keyed to the owner-user. Hidden from the MCP surface (payment surface).
+api_router.include_router(
+    permit_cards.router,
+    prefix="/users/me/permit-cards",
+    tags=["permit-cards", "mcp_exclude"],
 )
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(
@@ -280,12 +287,6 @@ api_router.include_router(
     permit_portal.router,
     prefix="/carriers/{client_id}/permits",
     tags=["permits", "agent:fleet"],
-)
-# payment-cards: permits portal payment card management
-api_router.include_router(
-    payment_cards.router,
-    prefix="/carriers/{client_id}/payment-cards",
-    tags=["payment-cards", "agent:settings"],
 )
 # Telematics integrations (Samsara)
 api_router.include_router(

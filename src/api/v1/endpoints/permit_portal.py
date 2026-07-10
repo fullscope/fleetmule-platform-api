@@ -40,6 +40,7 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.document import EntityDocumentRead
 from src.schemas.permit import (
     AddVehicleToPortalRequest,
+    AssignedPermitCardRead,
     CarrierPermitConfigCreate,
     CarrierPermitConfigRead,
     CarrierPermitConfigUpdate,
@@ -141,6 +142,37 @@ async def list_permit_configs(
     stmt = select(CarrierPermitConfig).where(CarrierPermitConfig.client_id == client.id)
     result = await db.execute(stmt)
     return list(result.scalars().all())
+
+
+@router.get(
+    "/assigned-card",
+    response_model=AssignedPermitCardRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_assigned_permit_card",
+)
+async def get_assigned_permit_card(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> AssignedPermitCardRead:
+    """The permit card this carrier will be charged with (masked summary).
+
+    Resolves the carrier's explicit assignment, falling back to the owner's
+    first permit card. The owner manages these under Settings → Permit Cards.
+    """
+    from fleetmule_core.services.billing import card_service  # noqa: PLC0415
+
+    card = await card_service.assigned_permit_card_for_carrier(db, client.id)
+    if card is None:
+        return AssignedPermitCardRead()
+    assignment = await card_service.get_assignment(db, client.id)
+    is_explicit = bool(assignment and assignment.card_id == card.id)
+    return AssignedPermitCardRead(
+        card_id=card.id,
+        card_label=card.card_label,
+        card_last_four=card.card_last_four,
+        is_fallback=not is_explicit,
+    )
 
 
 @router.post(
