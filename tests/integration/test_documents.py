@@ -1662,3 +1662,87 @@ class TestDocumentComplianceRescanDispatch:
 
         assert resp.status_code == 204
         mock_scan.delay.assert_called_once_with(c.id)
+
+    @pytest.mark.asyncio
+    async def test_upload_document_dispatches_compliance_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST /documents/upload (multipart) must also trigger the rescan."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100004"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Upload",
+            last_name="Rescan",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.workers.tasks.driver_post_save.run_compliance_scan"
+            ) as mock_scan,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("test.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "Medical Card",
+                },
+            )
+
+        assert resp.status_code == 201
+        mock_scan.delay.assert_called_once_with(c.id)
+
+    @pytest.mark.asyncio
+    async def test_link_document_dispatches_compliance_rescan(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH /{document_id}/link must trigger the rescan (SUP-55): linking
+        an unlinked document to a driver/vehicle/candidate/carrier can resolve
+        that entity's "missing document" alert."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6100005"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Link",
+            last_name="Rescan",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = await _make_unlinked_doc(db, c.id, with_file=True)
+
+        with patch(
+            "src.workers.tasks.driver_post_save.run_compliance_scan"
+        ) as mock_scan:
+            resp = await client.patch(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/link",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"entity_type": "driver", "entity_id": driver.id},
+            )
+
+        assert resp.status_code == 200
+        mock_scan.delay.assert_called_once_with(c.id)

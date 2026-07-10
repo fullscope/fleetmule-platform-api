@@ -1251,6 +1251,11 @@ async def link_document(
     document.status = DocumentStatus.pending_review
     await document.save(db)
 
+    # Opportunistic compliance rescan: reassigning an unlinked document to a
+    # driver/vehicle/candidate/carrier can resolve a "missing document" alert
+    # for that entity (SUP-55).
+    _dispatch_compliance_rescan(document.client_id)
+
     # Reload with files relationship
     result = await db.exec(
         select(EntityDocument)
