@@ -68,6 +68,33 @@ def _entity_type_str(entity_type: Any) -> str:
     return entity_type.value if hasattr(entity_type, "value") else str(entity_type)
 
 
+def _dispatch_compliance_rescan(client_id: int) -> None:
+    """Opportunistically dispatch a background compliance alert rescan.
+
+    Document create/upload/update/delete all change whether a required
+    document is present/expiring, but nothing was previously re-running
+    ``generate_client_alerts`` after these events. That left stale "missing
+    document" / expiry alerts active indefinitely for documents that were
+    since uploaded or deleted — the alert set only got refreshed by an
+    unrelated trigger (a CDL/compliance-field driver edit) or a manual
+    "Generate Alerts" click (SUP-94 / SUP-55 / SUP-117).
+
+    Wrapped in try/except so a Redis outage never turns a successful
+    document operation into a 500 — the next scan (manual or triggered by
+    some other event) will catch up.
+    """
+    try:
+        from src.workers.tasks.driver_post_save import run_compliance_scan
+
+        run_compliance_scan.delay(client_id)
+    except Exception:
+        logger.warning(
+            "compliance_rescan_dispatch_failed",
+            client_id=client_id,
+            exc_info=True,
+        )
+
+
 def _reject_global_type_for_entity_upload(entity_type: Any, document_type: str) -> None:
     """Block uploading a global-prefixed document type directly on a
     driver/candidate/vehicle entity (ENG-310).
@@ -395,6 +422,11 @@ async def create_document(
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
 
+    # Opportunistic compliance rescan so a newly-recorded document that
+    # satisfies a required-document check resolves any stale "missing"/expiry
+    # alert promptly instead of waiting for an unrelated trigger (SUP-55).
+    _dispatch_compliance_rescan(client.id)
+
     # Reload with files relationship to avoid MissingGreenlet on serialization
     result = await db.exec(
         select(EntityDocument)
@@ -560,6 +592,11 @@ async def upload_document(
             structlog.get_logger(__name__).warning(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
+
+    # Opportunistic compliance rescan so a newly-uploaded document that
+    # satisfies a required-document check resolves any stale "missing"/expiry
+    # alert promptly instead of waiting for an unrelated trigger (SUP-55).
+    _dispatch_compliance_rescan(client.id)
 
     # Reload with files relationship
     result = await db.exec(
@@ -951,6 +988,10 @@ async def update_document(
         setattr(document, field, value)
     await document.save(db)
 
+    # Opportunistic compliance rescan: an edited expiry_date/status can
+    # resolve or reopen a document alert (SUP-94 / SUP-55 / SUP-117).
+    _dispatch_compliance_rescan(document.client_id)
+
     # Reload with files relationship
     result = await db.exec(
         select(EntityDocument)
@@ -1099,6 +1140,12 @@ async def delete_document(
         user_id=current_user.id,
         client_id=client.id,
     )
+
+    # Opportunistic compliance rescan: deleting a document can re-trigger a
+    # "missing document" alert (or leave a stale expiry alert dangling) —
+    # nothing previously re-ran generate_client_alerts() after a delete, so
+    # deleted documents' alerts sat unresolved indefinitely (SUP-94).
+    _dispatch_compliance_rescan(client.id)
 
 
 @router.patch(
