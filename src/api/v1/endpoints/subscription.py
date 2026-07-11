@@ -5,8 +5,9 @@ the subscription belongs to the carrier-owner *user*.  Every route is gated by
 :func:`require_carrier_owner`.
 
 Subscription payment is collected via Stripe **hosted Checkout** (recurring,
-card + US bank) and managed via the Stripe **Customer Portal**; recurring
-charges are reconciled by the Stripe webhook (see ``webhooks.py``).
+card + US bank); the card/bank on file is updated via a **setup-mode Checkout**
+(``/subscription/update-payment-method``). Recurring charges and scheduled tier
+upgrades are reconciled by the Stripe webhook (see ``webhooks.py``).
 """
 
 from __future__ import annotations
@@ -35,12 +36,12 @@ from src.schemas.subscription import (
     OwnerUsageCarrierBreakdown,
     OwnerUsageSummary,
     OwnerUsageTotals,
-    PortalUrlRead,
     ScheduledChange,
     SubscriptionPaymentRead,
     SubscriptionRead,
     SubscriptionTierRead,
 )
+from src.services import subscription_billing
 from src.settings import get_settings
 
 logger = structlog.get_logger()
@@ -100,10 +101,12 @@ async def get_subscription(
     discount_cents = await subscription_service.get_discount_cents(db, owner.id)
 
     # Re-evaluate the scheduled auto-upgrade on read so the banner + advance
-    # notification stay fresh even without the daily sweep.
+    # notification stay fresh even without the daily sweep. When a change is
+    # scheduled/cleared this also updates the Stripe price (proration none) so
+    # the new tier bills from the next cycle.
     scheduled: ScheduledChange | None = None
     if sub.status == "active":
-        await subscription_service.evaluate_scheduled_upgrade(db, sub, tiers=tiers)
+        await subscription_billing.evaluate_and_sync(db, sub, tiers=tiers)
     if sub.scheduled_tier_id is not None:
         to_tier = tier_by_id.get(sub.scheduled_tier_id)
         scheduled = ScheduledChange(
@@ -257,9 +260,16 @@ async def create_checkout(
     return CheckoutUrlRead(url=session["url"])
 
 
-@router.post("/subscription/portal", response_model=PortalUrlRead)
-async def create_portal(owner: CarrierOwnerDep, db: AsyncSessionDep) -> PortalUrlRead:
-    """Create a Stripe Customer Portal session to manage card / bank / plan."""
+@router.post("/subscription/update-payment-method", response_model=CheckoutUrlRead)
+async def update_payment_method(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> CheckoutUrlRead:
+    """Create a hosted Checkout (setup mode) to update the card / bank on file.
+
+    Returns a Stripe-hosted URL where the owner enters a new card or US bank
+    account; the webhook then makes it the default payment method for their
+    subscription. Replaces the Stripe Customer Portal.
+    """
     svc = _require_stripe()
     account = await balance_service.get_or_create_account(db, owner)
     if not account.stripe_customer_id:
@@ -267,20 +277,23 @@ async def create_portal(owner: CarrierOwnerDep, db: AsyncSessionDep) -> PortalUr
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="No billing account to manage yet",
         )
-    return_url = f"{_frontend_base()}/settings/billing"
+    base = _frontend_base()
     try:
         session = await asyncio.to_thread(
-            lambda: svc.create_billing_portal_session(
-                customer_id=account.stripe_customer_id, return_url=return_url
+            lambda: svc.create_setup_checkout_session(
+                customer_id=account.stripe_customer_id,
+                success_url=f"{base}/settings/billing?setup=success",
+                cancel_url=f"{base}/settings/billing?setup=cancel",
+                metadata={"user_id": str(owner.id)},
             )
         )
     except Exception as exc:  # noqa: BLE001
-        logger.exception("subscription_portal_failed", user_id=owner.id)
+        logger.exception("subscription_setup_checkout_failed", user_id=owner.id)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Could not open the billing portal",
+            detail="Could not start payment-method update",
         ) from exc
-    return PortalUrlRead(url=session["url"])
+    return CheckoutUrlRead(url=session["url"])
 
 
 @router.post("/subscription/cancel", response_model=SubscriptionRead)

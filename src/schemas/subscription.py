@@ -85,10 +85,6 @@ class CheckoutUrlRead(BaseModel):
     url: str
 
 
-class PortalUrlRead(BaseModel):
-    url: str
-
-
 class SubscriptionPaymentRead(BaseModel):
     id: int
     tier_name: str | None = None

@@ -112,15 +112,24 @@ async def process_stripe_event(db: AsyncSession, event: Any) -> None:
 # Handlers
 # ---------------------------------------------------------------------------
 async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
-    """A hosted Checkout completed — link + activate the owner's subscription."""
+    """A hosted Checkout completed.
+
+    ``mode == "subscription"`` links + activates the owner's subscription;
+    ``mode == "setup"`` saves the new card/bank as the default payment method.
+    """
     metadata = dict(session.get("metadata") or {})
     user_id = _safe_int(metadata.get("user_id"))
-    tier_id = _safe_int(metadata.get("tier_id"))
-    carrier_id = _safe_int(metadata.get("carrier_id"))
-    stripe_subscription_id = session.get("subscription")
     if user_id is None:
         logger.warning("stripe_checkout_missing_user")
         return
+
+    if session.get("mode") == "setup":
+        await _apply_setup_payment_method(db, user_id, session)
+        return
+
+    tier_id = _safe_int(metadata.get("tier_id"))
+    carrier_id = _safe_int(metadata.get("carrier_id"))
+    stripe_subscription_id = session.get("subscription")
 
     sub = await subscription_service.get_or_create_subscription(db, user_id)
     sub.stripe_subscription_id = stripe_subscription_id
@@ -149,6 +158,44 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
         await _complete_onboarding_step(db, carrier_id, OnboardingStep.select_plan)
 
     logger.info("subscription_activated", user_id=user_id, tier_id=tier_id)
+
+
+async def _apply_setup_payment_method(
+    db: AsyncSession, user_id: int, session: Any
+) -> None:
+    """A setup-mode Checkout completed — make the new card/bank the default.
+
+    Reads the SetupIntent's payment method and sets it as the default on the
+    Stripe customer + subscription, then mirrors it locally for display.
+    """
+    account = await balance_service.get_account(db, user_id)
+    if account is None or not account.stripe_customer_id:
+        return
+    setup_intent_id = session.get("setup_intent")
+    if not setup_intent_id:
+        return
+
+    svc = get_stripe_service()
+    try:
+        si = await asyncio.to_thread(svc.retrieve_setup_intent, setup_intent_id)
+        payment_method_id = si.get("payment_method")
+        if not payment_method_id:
+            return
+        sub = await subscription_service.get_subscription(db, user_id)
+        await asyncio.to_thread(
+            lambda: svc.set_default_payment_method(
+                customer_id=account.stripe_customer_id,
+                payment_method_id=payment_method_id,
+                subscription_id=sub.stripe_subscription_id if sub else None,
+            )
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("setup_payment_method_apply_failed", user_id=user_id)
+        return
+
+    account.default_payment_method_id = payment_method_id
+    await account.save(db)
+    logger.info("subscription_payment_method_updated", user_id=user_id)
 
 
 async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
@@ -189,8 +236,12 @@ async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
     sub.status = SubscriptionStatus.active
     await sub.save(db)
 
-    # Apply a scheduled auto-upgrade whose effective date has now passed.
-    await _apply_due_upgrade(db, sub)
+    # Move the stored tier to whatever the invoice actually billed. The
+    # scheduled upgrade's price was already pushed to Stripe when it was
+    # scheduled (subscription_billing._sync_stripe_price), so the renewal invoice
+    # already reflects the new tier — here we just advance tier_id + clear a
+    # consumed upgrade.
+    await _reconcile_tier_from_invoice(db, sub, invoice)
 
     carrier_id = await _primary_carrier_id(db, sub.user_id)
     if carrier_id is not None:
@@ -295,6 +346,15 @@ def _invoice_discount(invoice: Any) -> int:
     return sum(int(a.get("amount") or 0) for a in amounts)
 
 
+def _invoice_price_id(invoice: Any) -> str | None:
+    """The Stripe Price id billed on a subscription invoice's first line."""
+    lines = (invoice.get("lines") or {}).get("data") or []
+    if lines:
+        price = lines[0].get("price") or lines[0].get("plan") or {}
+        return price.get("id")
+    return None
+
+
 def _subscription_price_id(subscription: Any) -> str | None:
     items = (subscription.get("items") or {}).get("data") or []
     if items:
@@ -302,53 +362,41 @@ def _subscription_price_id(subscription: Any) -> str | None:
     return None
 
 
-async def _apply_due_upgrade(db: AsyncSession, sub: CarrierSubscription) -> None:
-    """If a scheduled tier upgrade's effective date has passed, apply it in Stripe.
+async def _reconcile_tier_from_invoice(
+    db: AsyncSession, sub: CarrierSubscription, invoice: Any
+) -> None:
+    """Point the local ``tier_id`` at the tier the invoice was actually billed at.
 
-    Swaps the subscription's price to the scheduled tier (no proration — it takes
-    effect from now) and points the local record at the new tier.
+    A scheduled upgrade's price is pushed to Stripe **when it is scheduled**
+    (``subscription_billing._sync_stripe_price``, ``proration_behavior="none"``),
+    so by the time the renewal invoice is paid it already reflects the new tier.
+    Here we just advance the stored tier to match the invoice's price and clear a
+    scheduled upgrade once it has been billed.  If a schedule-time Stripe sync had
+    failed, the invoice is still at the old tier — the pending upgrade is left in
+    place and re-synced on the next evaluation (self-healing).
     """
-    if sub.scheduled_tier_id is None:
-        return
-    effective = sub.scheduled_change_at
-    if effective is not None and datetime.now(UTC) < effective:
-        return  # not due yet
-
-    new_tier = await SubscriptionTier.find(db, sub.scheduled_tier_id)
-    if new_tier is None:
-        sub.scheduled_tier_id = None
-        sub.scheduled_change_at = None
-        await sub.save(db)
-        return
-
-    svc = get_stripe_service()
-    try:
-        if not new_tier.stripe_price_id:
-            price_id = await asyncio.to_thread(
-                svc.ensure_price,
-                tier_name=new_tier.name,
-                unit_amount_cents=new_tier.price_cents,
-            )
-            new_tier.stripe_price_id = price_id
-            await new_tier.save(db)
-        if sub.stripe_subscription_id:
-            await asyncio.to_thread(
-                lambda: svc.modify_subscription_price(
-                    subscription_id=sub.stripe_subscription_id,
-                    price_id=new_tier.stripe_price_id,
-                    proration_behavior="none",
+    price_id = _invoice_price_id(invoice)
+    if price_id:
+        billed_tier = (
+            await db.exec(
+                select(SubscriptionTier).where(
+                    SubscriptionTier.stripe_price_id == price_id
                 )
             )
-    except Exception:  # noqa: BLE001
-        logger.warning("scheduled_upgrade_apply_failed", user_id=sub.user_id)
-        return
+        ).first()
+        if billed_tier is not None and billed_tier.id != sub.tier_id:
+            sub.tier_id = billed_tier.id
 
-    sub.tier_id = new_tier.id
-    sub.scheduled_tier_id = None
-    sub.scheduled_change_at = None
-    sub.scheduled_change_notified_at = None
+    # Clear a scheduled upgrade that has now been billed (tier caught up to it).
+    if sub.scheduled_tier_id is not None and sub.scheduled_tier_id == sub.tier_id:
+        sub.scheduled_tier_id = None
+        sub.scheduled_change_at = None
+        sub.scheduled_change_notified_at = None
+
     await sub.save(db)
-    logger.info("scheduled_upgrade_applied", user_id=sub.user_id, tier=new_tier.name)
+    logger.info(
+        "subscription_tier_reconciled", user_id=sub.user_id, tier_id=sub.tier_id
+    )
 
 
 async def _complete_onboarding_step(

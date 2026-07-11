@@ -92,6 +92,10 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.delinquency_scan.scan_delinquency",
         "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
     },
+    "scan-subscriptions-daily": {
+        "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
+        "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -147,6 +151,8 @@ app.conf.include = [
     "src.workers.tasks.topup_receipt",
     # Billing — daily delinquency-flow scan
     "src.workers.tasks.delinquency_scan",
+    # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
+    "src.workers.tasks.subscription_scan",
 ]
 
 app.conf.task_routes = {

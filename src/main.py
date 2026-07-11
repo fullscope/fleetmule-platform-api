@@ -303,6 +303,14 @@ async def lifespan(app: FastAPI):
 
         get_sms_service()
 
+        # Auto-register the Stripe subscription webhook endpoint (idempotent,
+        # best-effort — only when Stripe + a public APP_API_BASE_URL are set).
+        from src.services.stripe_webhook_registration import (
+            ensure_stripe_webhook_registered,
+        )
+
+        await ensure_stripe_webhook_registered()
+
         await _configure_unifiedchat(app)
         _configure_medstop_session_cache(app)
 
