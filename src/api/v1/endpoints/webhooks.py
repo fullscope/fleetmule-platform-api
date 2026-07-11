@@ -8,11 +8,13 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
+from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
+from src.services import subscription_webhook
 from src.settings import get_settings
 from src.utils.svix_sig import verify_svix_signature
 
@@ -714,3 +716,43 @@ async def agentphone_sms_webhook(
     )
 
     return {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
+# Stripe — subscription / recurring billing webhook
+# ---------------------------------------------------------------------------
+@router.post("/stripe")
+async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
+    """Handle Stripe subscription webhooks (checkout, invoices, subscription).
+
+    Verifies the ``Stripe-Signature`` header against ``APP_STRIPE__WEBHOOK_SECRET``
+    and reconciles subscription state.  Handlers are idempotent, so a Stripe
+    re-delivery is safe.  Always returns 200 after a verified event is dispatched
+    (individual handlers swallow their own errors) so Stripe doesn't hammer
+    retries for a transient hiccup.
+    """
+    raw_body = await request.body()
+    sig_header = request.headers.get("stripe-signature", "")
+
+    svc = get_stripe_service()
+    if not svc.configured:
+        raise HTTPException(status_code=503, detail="Stripe is not configured")
+
+    try:
+        event = svc.construct_webhook_event(raw_body, sig_header)
+    except StripeNotConfigured as exc:
+        raise HTTPException(
+            status_code=503, detail="Stripe webhook secret is not configured"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 — signature/parse failure
+        logger.warning("stripe_webhook_invalid_signature")
+        raise HTTPException(
+            status_code=400, detail="Invalid webhook signature"
+        ) from exc
+
+    try:
+        await subscription_webhook.process_stripe_event(db, event)
+    except Exception:
+        logger.exception("stripe_webhook_processing_failed")
+
+    return {"received": True}

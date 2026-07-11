@@ -10,6 +10,8 @@ from src.api.v1.endpoints import (
     admin_delinquency,
     admin_mcp_usage,
     admin_stats,
+    admin_subscription_tiers,
+    admin_subscriptions,
     admin_usage,
     announcements,
     auth,
@@ -47,6 +49,7 @@ from src.api.v1.endpoints import (
     safety_events,
     scheduled_tasks,
     search,
+    subscription,
     tasks,
     telegram,
     telegram_auth,
@@ -111,6 +114,13 @@ api_router.include_router(
     prefix="/users/me/billing",
     tags=["billing", "mcp_exclude"],
 )
+# Carrier-owner monthly platform subscription + owner usage analytics. Same
+# owner-keyed surface as the balance; hidden from the MCP surface (payment).
+api_router.include_router(
+    subscription.router,
+    prefix="/users/me/billing",
+    tags=["billing", "mcp_exclude"],
+)
 # Owner permit-card pool + per-carrier assignment (raw cards for permit portals).
 # Global, keyed to the owner-user. Hidden from the MCP surface (payment surface).
 api_router.include_router(
@@ -136,6 +146,16 @@ api_router.include_router(
 )
 api_router.include_router(
     admin_delinquency.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_subscription_tiers.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_subscriptions.router,
     prefix="/admin",
     tags=["admin", "mcp_exclude"],
 )

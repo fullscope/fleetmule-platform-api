@@ -1,0 +1,501 @@
+"""Carrier-owner monthly platform subscription + owner usage analytics.
+
+Mounted globally at ``/api/v1/users/me/billing`` (not nested under a carrier):
+the subscription belongs to the carrier-owner *user*.  Every route is gated by
+:func:`require_carrier_owner`.
+
+Subscription payment is collected via Stripe **hosted Checkout** (recurring,
+card + US bank) and managed via the Stripe **Customer Portal**; recurring
+charges are reconciled by the Stripe webhook (see ``webhooks.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, date, datetime
+from typing import Annotated, Any
+
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.subscription import SubscriptionPayment, SubscriptionTier
+from fleetmule_core.models.user import User
+from fleetmule_core.services.billing import balance_service, subscription_service
+from sqlalchemy import func
+from sqlmodel import select
+
+from src.api.deps import AsyncSessionDep
+from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.deps.rbac import require_carrier_owner
+from src.schemas.subscription import (
+    CheckoutCreate,
+    CheckoutUrlRead,
+    OwnerUsageCarrier,
+    OwnerUsageCarrierBreakdown,
+    OwnerUsageSummary,
+    OwnerUsageTotals,
+    PortalUrlRead,
+    ScheduledChange,
+    SubscriptionPaymentRead,
+    SubscriptionRead,
+    SubscriptionTierRead,
+)
+from src.settings import get_settings
+
+logger = structlog.get_logger()
+
+router = APIRouter()
+
+CarrierOwnerDep = Annotated[User, Depends(require_carrier_owner)]
+
+# Platform subscription terms (linked from the acceptance checkbox).
+TERMS_URL = "https://fleetmule.com/terms"
+
+
+def _tier_read(tier: SubscriptionTier | None) -> SubscriptionTierRead | None:
+    if tier is None:
+        return None
+    return SubscriptionTierRead(
+        id=tier.id,
+        position=tier.position,
+        name=tier.name,
+        max_trucks=tier.max_trucks,
+        price_cents=tier.price_cents,
+        is_enterprise=tier.is_enterprise,
+        is_active=tier.is_active,
+    )
+
+
+def _require_stripe() -> Any:
+    svc = get_stripe_service()
+    if not svc.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Stripe is not configured",
+        )
+    return svc
+
+
+def _frontend_base() -> str:
+    return (get_settings().FRONTEND_BASE_URL or "").rstrip("/")
+
+
+# ---------------------------------------------------------------------------
+# Subscription state
+# ---------------------------------------------------------------------------
+@router.get("/subscription", response_model=SubscriptionRead)
+async def get_subscription(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> SubscriptionRead:
+    """Return the owner's subscription, live truck count, price, and any
+    scheduled upgrade banner."""
+    sub = await subscription_service.get_or_create_subscription(db, owner.id)
+    tiers = await subscription_service.get_or_seed_tiers(db)
+    tier_by_id = {t.id: t for t in tiers}
+
+    truck_count = await subscription_service.count_owner_trucks(db, owner.id)
+    matched = subscription_service.match_tier_for_trucks(tiers, truck_count)
+    current = tier_by_id.get(sub.tier_id)
+    discount_cents = await subscription_service.get_discount_cents(db, owner.id)
+
+    # Re-evaluate the scheduled auto-upgrade on read so the banner + advance
+    # notification stay fresh even without the daily sweep.
+    scheduled: ScheduledChange | None = None
+    if sub.status == "active":
+        await subscription_service.evaluate_scheduled_upgrade(db, sub, tiers=tiers)
+    if sub.scheduled_tier_id is not None:
+        to_tier = tier_by_id.get(sub.scheduled_tier_id)
+        scheduled = ScheduledChange(
+            to_tier_id=sub.scheduled_tier_id,
+            to_tier_name=to_tier.name if to_tier else None,
+            from_tier_name=current.name if current else None,
+            effective_at=sub.scheduled_change_at,
+        )
+
+    # Pricing is anchored to the current tier when subscribed, else the matched
+    # tier (what they'd pay if they subscribed now).
+    price_tier = current or matched
+    base_price = price_tier.price_cents if price_tier else 0
+    effective = subscription_service.effective_price_cents(price_tier, discount_cents)
+
+    account = await balance_service.get_account(db, owner.id)
+    has_pm = bool(account and account.default_payment_method_id) or (
+        sub.status == "active"
+    )
+
+    return SubscriptionRead(
+        status=str(sub.status),
+        tier=_tier_read(current),
+        current_period_start=sub.current_period_start,
+        current_period_end=sub.current_period_end,
+        started_at=sub.started_at,
+        cancel_at_period_end=sub.cancel_at_period_end,
+        truck_count=truck_count,
+        matched_tier=_tier_read(matched),
+        discount_cents=discount_cents,
+        base_price_cents=base_price,
+        effective_price_cents=effective,
+        scheduled_change=scheduled,
+        terms_url=TERMS_URL,
+        has_payment_method=has_pm,
+        stripe_configured=get_stripe_service().configured,
+    )
+
+
+@router.get("/subscription/tiers", response_model=list[SubscriptionTierRead])
+async def list_tiers(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> list[SubscriptionTierRead]:
+    """Return the active tier catalog for the plan picker."""
+    tiers = await subscription_service.list_active_tiers(db)
+    return [_tier_read(t) for t in tiers]
+
+
+@router.post("/subscription/checkout", response_model=CheckoutUrlRead)
+async def create_checkout(
+    payload: CheckoutCreate, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> CheckoutUrlRead:
+    """Create a Stripe hosted Checkout session to subscribe to / change a tier.
+
+    Requires the owner to have accepted the terms.  Enterprise tiers are
+    manual/negotiable and cannot be self-served (409 → contact sales).  The
+    resulting subscription is reconciled by the Stripe webhook.
+    """
+    if not payload.terms_accepted:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="You must accept the terms to subscribe.",
+        )
+
+    tier = await SubscriptionTier.find(db, payload.tier_id)
+    if tier is None or not tier.is_active:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    if tier.is_enterprise:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Enterprise plans are custom — please contact sales.",
+        )
+
+    svc = _require_stripe()
+    account = await balance_service.get_or_create_account(db, owner)
+    if not account.stripe_customer_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not create a Stripe customer",
+        )
+
+    # Ensure a recurring Stripe Price exists for this tier (memoized on the tier).
+    if not tier.stripe_price_id:
+        try:
+            price_id = await asyncio.to_thread(
+                svc.ensure_price,
+                tier_name=tier.name,
+                unit_amount_cents=tier.price_cents,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("subscription_price_create_failed", tier_id=tier.id)
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Could not set up the plan price",
+            ) from exc
+        tier.stripe_price_id = price_id
+        await tier.save(db)
+
+    # Apply the per-client discount as a Stripe coupon on the subscription.
+    discount_cents = await subscription_service.get_discount_cents(db, owner.id)
+    coupon_id: str | None = None
+    if discount_cents > 0:
+        try:
+            coupon_id = await asyncio.to_thread(
+                svc.ensure_coupon, amount_off_cents=discount_cents
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning("subscription_coupon_create_failed", user_id=owner.id)
+
+    base = _frontend_base()
+    if payload.carrier_id:
+        # Initiated from the onboarding wizard — return there to finish the step.
+        success_url = f"{base}/onboarding/{payload.carrier_id}?checkout=success"
+        cancel_url = f"{base}/onboarding/{payload.carrier_id}?checkout=cancel"
+    else:
+        success_url = f"{base}/settings/billing?checkout=success"
+        cancel_url = f"{base}/settings/billing?checkout=cancel"
+
+    metadata = {
+        "user_id": str(owner.id),
+        "tier_id": str(tier.id),
+    }
+    if payload.carrier_id:
+        metadata["carrier_id"] = str(payload.carrier_id)
+
+    try:
+        session = await asyncio.to_thread(
+            lambda: svc.create_checkout_session(
+                customer_id=account.stripe_customer_id,
+                price_id=tier.stripe_price_id,
+                success_url=success_url,
+                cancel_url=cancel_url,
+                coupon_id=coupon_id,
+                metadata=metadata,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("subscription_checkout_failed", user_id=owner.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not start checkout",
+        ) from exc
+
+    # Record terms acceptance now (the subscription itself is set live by the
+    # webhook on checkout.session.completed).
+    sub = await subscription_service.get_or_create_subscription(db, owner.id)
+    sub.terms_accepted_at = datetime.now(UTC)
+    sub.terms_url = TERMS_URL
+    await sub.save(db)
+
+    return CheckoutUrlRead(url=session["url"])
+
+
+@router.post("/subscription/portal", response_model=PortalUrlRead)
+async def create_portal(owner: CarrierOwnerDep, db: AsyncSessionDep) -> PortalUrlRead:
+    """Create a Stripe Customer Portal session to manage card / bank / plan."""
+    svc = _require_stripe()
+    account = await balance_service.get_or_create_account(db, owner)
+    if not account.stripe_customer_id:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="No billing account to manage yet",
+        )
+    return_url = f"{_frontend_base()}/settings/billing"
+    try:
+        session = await asyncio.to_thread(
+            lambda: svc.create_billing_portal_session(
+                customer_id=account.stripe_customer_id, return_url=return_url
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("subscription_portal_failed", user_id=owner.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not open the billing portal",
+        ) from exc
+    return PortalUrlRead(url=session["url"])
+
+
+@router.post("/subscription/cancel", response_model=SubscriptionRead)
+async def cancel_subscription(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> SubscriptionRead:
+    """Cancel the owner's subscription at the end of the current period."""
+    sub = await subscription_service.get_subscription(db, owner.id)
+    if sub is None or not sub.stripe_subscription_id:
+        raise HTTPException(status_code=404, detail="No active subscription")
+    svc = _require_stripe()
+    try:
+        await asyncio.to_thread(
+            lambda: svc.cancel_subscription(
+                sub.stripe_subscription_id, at_period_end=True
+            )
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("subscription_cancel_failed", user_id=owner.id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not cancel the subscription",
+        ) from exc
+    sub.cancel_at_period_end = True
+    await sub.save(db)
+    return await get_subscription(owner, db)
+
+
+@router.get("/subscription/payments", response_model=FleetPage[SubscriptionPaymentRead])
+async def list_subscription_payments(
+    owner: CarrierOwnerDep,
+    db: AsyncSessionDep,
+    sort: SortParams = Depends(),
+) -> Any:
+    """Paginated subscription payment history for the owner."""
+    stmt = select(SubscriptionPayment).where(SubscriptionPayment.user_id == owner.id)
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": SubscriptionPayment.created_at,
+            "amount_cents": SubscriptionPayment.amount_cents,
+        },
+        default_column=SubscriptionPayment.created_at,
+    )
+    return await paginate(
+        db,
+        stmt,
+        transformer=lambda items: [
+            SubscriptionPaymentRead(
+                id=p.id,
+                tier_name=p.tier_name,
+                amount_cents=p.amount_cents,
+                discount_cents=p.discount_cents,
+                status=p.status,
+                period_start=p.period_start,
+                period_end=p.period_end,
+                paid_at=p.paid_at,
+                card_brand=p.card_brand,
+                card_last4=p.card_last4,
+                created_at=p.created_at,
+            )
+            for p in items
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Owner usage analytics (Usage sub-tab)
+# ---------------------------------------------------------------------------
+def _month_range(month_str: str | None) -> tuple[date, str]:
+    """Return (first-of-month date, 'YYYY-MM'); default = current UTC month."""
+    if month_str:
+        try:
+            d = datetime.strptime(month_str, "%Y-%m").date().replace(day=1)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid month format. Use YYYY-MM.",
+            ) from exc
+    else:
+        d = datetime.now(UTC).date().replace(day=1)
+    return d, d.strftime("%Y-%m")
+
+
+@router.get("/usage/carriers", response_model=list[OwnerUsageCarrier])
+async def list_usage_carriers(
+    owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> list[OwnerUsageCarrier]:
+    """List the owner's carriers for the usage carrier dropdown."""
+    carrier_ids = await balance_service.list_owned_carrier_ids(db, owner.id)
+    if not carrier_ids:
+        return []
+    rows = (
+        await db.exec(
+            select(Carrier.id, Carrier.name)
+            .where(Carrier.id.in_(carrier_ids))
+            .order_by(Carrier.name)
+        )
+    ).all()
+    return [OwnerUsageCarrier(id=r[0], name=r[1]) for r in rows]
+
+
+@router.get("/usage/summary", response_model=OwnerUsageSummary)
+async def get_owner_usage_summary(
+    owner: CarrierOwnerDep,
+    db: AsyncSessionDep,
+    carrier_id: int | None = Query(
+        default=None, description="Scope to one owned carrier; omit for all."
+    ),
+    month: str | None = Query(
+        default=None, description="Month YYYY-MM; defaults to current month."
+    ),
+) -> OwnerUsageSummary:
+    """Owner-scoped usage analytics for the current month.
+
+    ``carrier_id`` omitted = an "All carriers" rollup across every carrier the
+    owner owns; otherwise scoped to that single carrier (must be owned).  Reuses
+    the per-carrier statistics services and sums them.
+    """
+    from fleetmule_core.models.driver import (  # noqa: PLC0415
+        Vehicle,
+        VehicleStatus,
+        VehicleType,
+    )
+    from fleetmule_core.services.usage.carrier_statistics_service import (  # noqa: PLC0415
+        get_entity_counts,
+        get_monthly_statistics,
+    )
+    from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+        get_monthly_summary,
+    )
+
+    month_start, month_label = _month_range(month)
+
+    owned_ids = await balance_service.list_owned_carrier_ids(db, owner.id)
+    if carrier_id is not None:
+        if carrier_id not in owned_ids:
+            raise HTTPException(status_code=404, detail="Carrier not found")
+        scope_ids = [carrier_id]
+    else:
+        scope_ids = owned_ids
+
+    # Names for the breakdown table.
+    name_by_id: dict[int, str] = {}
+    if scope_ids:
+        rows = (
+            await db.exec(
+                select(Carrier.id, Carrier.name).where(Carrier.id.in_(scope_ids))
+            )
+        ).all()
+        name_by_id = {r[0]: r[1] for r in rows}
+
+    # Active tractor counts per carrier (one grouped query).
+    truck_by_carrier: dict[int, int] = {}
+    if scope_ids:
+        truck_rows = (
+            await db.exec(
+                select(Vehicle.client_id, func.count(Vehicle.id))
+                .where(
+                    Vehicle.client_id.in_(scope_ids),
+                    Vehicle.type == VehicleType.tractor,
+                    Vehicle.status == VehicleStatus.active,
+                    Vehicle.archived_at.is_(None),
+                )
+                .group_by(Vehicle.client_id)
+            )
+        ).all()
+        truck_by_carrier = {r[0]: int(r[1]) for r in truck_rows}
+
+    totals = OwnerUsageTotals()
+    per_carrier: list[OwnerUsageCarrierBreakdown] = []
+
+    for cid in scope_ids:
+        stats = await get_monthly_statistics(db, cid, month_start)
+        entities = await get_entity_counts(db, cid)
+        summary = await get_monthly_summary(db, cid, month_start)
+        cats = summary.get("categories", {})
+
+        trucks = truck_by_carrier.get(cid, 0)
+        drivers = entities["active_drivers"]["count"]
+        apps = entities["driver_applications"]["count"]
+        mvr = stats["mvr_checks"]["count"]
+        psp = stats["psp_checks"]["count"]
+        ch = stats["clearinghouse_queries"]["count"]
+        agreements = stats["agreements_signed"]["count"]
+
+        per_carrier.append(
+            OwnerUsageCarrierBreakdown(
+                carrier_id=cid,
+                carrier_name=name_by_id.get(cid, f"Carrier {cid}"),
+                active_trucks=trucks,
+                active_drivers=drivers,
+                driver_applications=apps,
+                mvr_checks=mvr,
+                psp_checks=psp,
+                clearinghouse_queries=ch,
+                agreements_signed=agreements,
+            )
+        )
+
+        totals.active_trucks += trucks
+        totals.active_drivers += drivers
+        totals.driver_applications += apps
+        totals.mvr_checks += mvr
+        totals.psp_checks += psp
+        totals.clearinghouse_queries += ch
+        totals.agreements_signed += agreements
+        totals.molly_credits += cats.get("molly_agent", {}).get("credits", 0)
+        totals.document_ai_credits += cats.get("document_ai", {}).get("credits", 0)
+
+    return OwnerUsageSummary(
+        carrier_id=carrier_id,
+        carrier_name=name_by_id.get(carrier_id) if carrier_id else None,
+        month=month_label,
+        totals=totals,
+        per_carrier=per_carrier,
+    )
