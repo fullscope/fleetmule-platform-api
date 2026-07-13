@@ -84,6 +84,7 @@ class MyAgreementRead(SQLModel):
     status: EsignAgreementStatus
     entity_type: EsignAgreementEntityType
     entity_id: int
+    package_id: int | None = None
     archived_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime | None = None

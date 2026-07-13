@@ -91,6 +91,7 @@ async def _make_agreement(
     status: str = "pending",
     archived_at: datetime | None = None,
     name: str | None = None,
+    package_id: int | None = None,
 ) -> EsignAgreement:
     kwargs: dict = {
         "client_id": carrier_id,
@@ -99,6 +100,7 @@ async def _make_agreement(
         "entity_id": 1,
         "status": status,
         "archived_at": archived_at,
+        "package_id": package_id,
     }
     if name is not None:
         kwargs["name"] = name
@@ -729,11 +731,78 @@ class TestMyAgreementsTableShape:
             "status",
             "entity_type",
             "entity_id",
+            "package_id",
             "updated_at",
             "created_at",
         ]
         for f in required_fields:
             assert f in row, f"Missing field: {f}"
+
+    @pytest.mark.asyncio
+    async def test_list_row_package_id_null_for_standalone_agreement(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A standalone agreement (not part of a package) reports package_id=None."""
+        carrier = await _make_carrier(db, name="Standalone Carrier", usdot="ST001")
+        user, token = await _make_user(db, email="standalone_user@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        tmpl = await _make_template(db, carrier.id, name="Standalone Agreement")
+        await _make_agreement(db, carrier.id, tmpl.id)
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["package_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_list_row_package_id_set_for_package_child_agreement(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An agreement that belongs to a package exposes its parent package_id.
+
+        The frontend uses this to hide the "Notify Again" action on package
+        children, since the agreement-level notify endpoint rejects those
+        (400) — notify must be triggered at the package level instead.
+        """
+        from fleetmule_core.models.esign import EsignPackage
+
+        carrier = await _make_carrier(db, name="Package Carrier", usdot="PK001")
+        user, token = await _make_user(db, email="package_user@example.com")
+        await _give_carrier_access(db, user, carrier)
+
+        pkg = EsignPackage(
+            client_id=carrier.id,
+            name="Onboarding Package",
+            entity_type="driver",
+            entity_id=1,
+            signer_name="John Driver",
+            signer_email="john@example.com",
+            status="pending",
+        )
+        await pkg.save(db)
+
+        tmpl = await _make_template(db, carrier.id, name="Package Item Template")
+        await _make_agreement(db, carrier.id, tmpl.id, package_id=pkg.id)
+
+        resp = await client.get(
+            "/api/v1/esign/my-agreements",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["package_id"] == pkg.id
 
 
 # ---------------------------------------------------------------------------
