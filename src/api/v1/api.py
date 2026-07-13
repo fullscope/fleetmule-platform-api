@@ -9,6 +9,7 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_delinquency,
     admin_mcp_usage,
+    admin_stats,
     admin_usage,
     announcements,
     auth,
@@ -154,6 +155,14 @@ api_router.include_router(
 # stats via MCP would be a privacy issue.
 api_router.include_router(
     admin_mcp_usage.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+)
+# Admin stats — users↔carriers hierarchy + carrier-activity. Surfaces
+# billing-sensitive balance data, so mcp_exclude is load-bearing (precedent:
+# admin_delinquency).
+api_router.include_router(
+    admin_stats.router,
     prefix="/admin",
     tags=["admin", "mcp_exclude"],
 )
