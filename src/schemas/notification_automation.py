@@ -15,16 +15,34 @@ _MAX_EVENTS = 50
 
 
 def _validate_and_dedupe_event_names(v: list[str]) -> list[str]:
+    """Validate against ``NotificationEventType`` and canonicalize.
+
+    ``NotificationEventType`` is a case-insensitive ``CIEnum``, so
+    non-canonical casing (e.g. uppercase) still validates. Always store the
+    canonical ``.value`` — dispatch matching is a case-sensitive ``in``
+    against the canonical payload value, so storing raw input would create
+    rules that never fire. Deduping happens on the canonical value.
+    """
     seen: set[str] = set()
     deduped: list[str] = []
     for event_name in v:
         try:
-            NotificationEventType(event_name)
+            canonical = NotificationEventType(event_name).value
         except ValueError as exc:
             raise ValueError(f"Invalid event_names entry: {event_name!r}") from exc
-        if event_name not in seen:
-            seen.add(event_name)
-            deduped.append(event_name)
+        if canonical not in seen:
+            seen.add(canonical)
+            deduped.append(canonical)
+    return deduped
+
+
+def _dedupe_preserving_order(v: list[str]) -> list[str]:
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for item in v:
+        if item not in seen:
+            seen.add(item)
+            deduped.append(item)
     return deduped
 
 
@@ -52,6 +70,11 @@ class NotificationAutomationCreate(SQLModel):
     @classmethod
     def _validate_event_names(cls, v: list[str]) -> list[str]:
         return _validate_and_dedupe_event_names(v)
+
+    @field_validator("emails", "telegram_chat_ids")
+    @classmethod
+    def _dedupe_recipients(cls, v: list) -> list:
+        return _dedupe_preserving_order([str(item) for item in v])
 
 
 class NotificationAutomationUpdate(SQLModel):
@@ -84,6 +107,13 @@ class NotificationAutomationUpdate(SQLModel):
         if v is None:
             return v
         return _validate_and_dedupe_event_names(v)
+
+    @field_validator("emails", "telegram_chat_ids")
+    @classmethod
+    def _dedupe_recipients(cls, v: list | None) -> list | None:
+        if v is None:
+            return v
+        return _dedupe_preserving_order([str(item) for item in v])
 
 
 class NotificationAutomationRead(SQLModel):
