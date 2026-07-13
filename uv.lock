@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.24.1" }]
+overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.25.0" }]
 
 [[package]]
 name = "agentmail"
@@ -1248,11 +1248,12 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.6.29"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.6.29#0a2422bbc1dd0c8158c9336c0388ca8246c5dfea" }
+version = "0.9.1"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.9.1#7ada032ca618646fec8cc26116bae8a670031faa" }
 dependencies = [
     { name = "fleetmule-core" },
     { name = "httpx" },
+    { name = "openpyxl" },
     { name = "pydantic" },
     { name = "pydantic-ai-slim", extra = ["anthropic", "duckduckgo", "google", "openai"] },
     { name = "redis" },
@@ -1344,8 +1345,8 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.6.29" },
-    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.24.1" },
+    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.9.1" },
+    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.25.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
     { name = "mammoth", specifier = ">=1.8.0" },
@@ -1387,8 +1388,8 @@ dev = [
 
 [[package]]
 name = "fleetmule-core"
-version = "0.24.1"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.24.1#589222504bc8bb049c3f28deac849ff96f52b907" }
+version = "0.25.0"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.25.0#49ecc7d2f9fe2985165e4037f5d617c20c684fcc" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
