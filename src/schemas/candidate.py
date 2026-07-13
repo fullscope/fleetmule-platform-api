@@ -239,6 +239,8 @@ class MedStopCreateTestRequestBody(SQLModel):
     sendemail: Literal["Y", "N"] = "Y"
     toemail: str = ""
     save_to_fleetmule: bool = False
+    use_payment_card: bool = False
+    billing_address_id: str = ""
 
 
 class MedStopCreateTestRequestResponse(SQLModel):
@@ -255,6 +257,29 @@ class MedStopCreateTestRequestResponse(SQLModel):
     drugpanel: str | None = None
     tamount: str | None = None
     payment_mode: str | None = None
+    creditok: str | None = None
+    creditamount: str | None = None
+    creditrequest: str | None = None
+    employer_id: str | None = None
+    default_address_id: str | None = None
+    has_payment_card: bool = False
+    payment_card_label: str | None = None
+    payment_card_last_four: str | None = None
+    payment_card_holder: str | None = None
+
+
+class MedStopBillingAddressItem(SQLModel):
+    id: str
+    label: str
+    is_new: bool = False
+
+
+class MedStopBillingAddressListResponse(SQLModel):
+    success: bool
+    message: str = ""
+    category: str | None = None
+    employer_id: str | None = None
+    addresses: list[MedStopBillingAddressItem] = []
 
 
 class WithdrawRequest(SQLModel):

@@ -89,6 +89,8 @@ from src.schemas.candidate import (
     HiringFlagRead,
     InsuranceNotificationResponseRequest,
     MarkStepCompleteRequest,
+    MedStopBillingAddressItem,
+    MedStopBillingAddressListResponse,
     MedStopCreateTestRequestBody,
     MedStopCreateTestRequestResponse,
     MedStopFindApplicantResponse,
@@ -3010,8 +3012,10 @@ async def create_medstop_test_request(
 ) -> MedStopCreateTestRequestResponse:
     """Create a MedStop DOT drug-test request (Phase 4).
 
-    Payment mirrors permits: use MedStop prepaid credit when ``creditok=Y``,
-    otherwise charge the carrier's ``ClientPaymentCard`` vault card.
+    Always uses MedStop ``payment=EMPLOYER`` (COMPANY MED-STOP CREDIT).
+    When prepaid credit alone cannot complete payment, the first call returns
+    ``payment_confirmation_required``; retry with ``use_payment_card=true`` and
+    a MedStop billing ``addressid`` to attach the permits vault card.
     """
     from fleetmule_core.integrations.medstop.driver_sync import (
         sync_schedule_contacts_to_driver,
@@ -3063,6 +3067,8 @@ async def create_medstop_test_request(
         session_cache=medstop_session_cache_from_settings(settings),
         actor_name=actor_name or None,
         actor_id=str(current_user.id) if current_user.id is not None else None,
+        use_payment_card=body.use_payment_card,
+        billing_address_id=body.billing_address_id or "",
     )
 
     logger.info(
@@ -3074,6 +3080,7 @@ async def create_medstop_test_request(
         category=result.category,
         request_id=result.request_id,
         payment_mode=result.payment_mode,
+        use_payment_card=body.use_payment_card,
     )
     return MedStopCreateTestRequestResponse(
         success=result.success,
@@ -3089,6 +3096,83 @@ async def create_medstop_test_request(
         drugpanel=result.drugpanel,
         tamount=result.tamount,
         payment_mode=result.payment_mode,
+        creditok=result.creditok,
+        creditamount=result.creditamount,
+        creditrequest=result.creditrequest,
+        employer_id=result.employer_id,
+        default_address_id=result.default_address_id,
+        has_payment_card=result.has_payment_card,
+        payment_card_label=result.payment_card_label,
+        payment_card_last_four=result.payment_card_last_four,
+        payment_card_holder=result.payment_card_holder,
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/billing-addresses",
+    response_model=MedStopBillingAddressListResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="list_medstop_billing_addresses",
+)
+async def list_medstop_billing_addresses(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    employer_id: str = Query(..., min_length=1),
+) -> MedStopBillingAddressListResponse:
+    """List MedStop saved billing addresses for the employer (ADDRESSBILLING)."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import (
+        list_billing_addresses_for_carrier,
+    )
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    logger = structlog.get_logger()
+    try:
+        addresses = await list_billing_addresses_for_carrier(
+            db,
+            client.id,
+            employer_id,
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except MedStopCredentialsError as exc:
+        return MedStopBillingAddressListResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+            employer_id=employer_id,
+        )
+    except (MedStopLoginError, MedStopApiError) as exc:
+        return MedStopBillingAddressListResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+            employer_id=employer_id,
+        )
+
+    logger.info(
+        "medstop_billing_addresses_listed",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        employer_id=employer_id,
+        count=len(addresses),
+        actor_id=current_user.id,
+    )
+    return MedStopBillingAddressListResponse(
+        success=True,
+        message=f"Loaded {len(addresses)} billing address(es).",
+        employer_id=employer_id,
+        addresses=[
+            MedStopBillingAddressItem(id=a.id, label=a.label, is_new=a.is_new)
+            for a in addresses
+        ],
     )
 
 
