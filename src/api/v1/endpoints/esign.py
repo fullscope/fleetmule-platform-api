@@ -29,6 +29,7 @@ from fleetmule_core.models.esign import (
     EsignPackage,
     EsignPackageStatus,
     EsignSigner,
+    EsignSignerStatus,
     EsignStatus,
     EsignTemplate,
     EsignTemplatePackage,
@@ -99,6 +100,37 @@ from src.utils.filenames import detect_content_type, sanitize_filename
 logger = structlog.get_logger()
 
 global_router = APIRouter()
+
+# "Notify Again" reminder emails are rate-limited to once per this window,
+# tracked via `last_notified_at` on EsignAgreement / EsignPackage.
+NOTIFY_RATE_LIMIT = timedelta(minutes=15)
+
+
+def _enforce_notify_rate_limit(last_notified_at: datetime | None) -> None:
+    """Raise 429 if a reminder was sent within NOTIFY_RATE_LIMIT.
+
+    No-op when ``last_notified_at`` is None (never notified). Treats
+    tz-naive datetimes (e.g. from SQLite in tests) as UTC.
+    """
+    if last_notified_at is None:
+        return
+
+    last_notified = last_notified_at
+    if last_notified.tzinfo is None:
+        last_notified = last_notified.replace(tzinfo=UTC)
+
+    elapsed = datetime.now(UTC) - last_notified
+    if elapsed < NOTIFY_RATE_LIMIT:
+        remaining = NOTIFY_RATE_LIMIT - elapsed
+        remaining_minutes = max(1, -(-int(remaining.total_seconds()) // 60))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "A reminder was already sent in the last 15 minutes. "
+                f"Please wait about {remaining_minutes} minute(s) before "
+                "notifying again."
+            ),
+        )
 
 
 class EsignTemplatePreviewRequest(SQLModel):
@@ -2430,6 +2462,163 @@ async def void_agreement(
         ) from exc
 
 
+@router.post(
+    "/agreements/{agreement_id}/notify",
+    operation_id="notify_esign_agreement",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def notify_esign_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+    request: Request,
+) -> Any:
+    """Re-send the signing email to the pending signer(s) of an agreement.
+
+    Rate-limited to once per NOTIFY_RATE_LIMIT via ``last_notified_at``.
+    Sends the exact same email content/URL as agreement creation, with a
+    distinct idempotency key so the email provider does not dedupe it.
+    """
+    try:
+        from fleetmule_core.integrations.email import get_email_service
+
+        from src.settings.settings import get_settings
+
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
+        )
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        if agreement.status in (
+            EsignAgreementStatus.completed,
+            EsignAgreementStatus.voided,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot notify an agreement that is already {agreement.status.value}",
+            )
+        if agreement.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot notify an archived agreement",
+            )
+        if agreement.package_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "This agreement belongs to a package. Use the package "
+                    "notify action instead."
+                ),
+            )
+
+        pending_signers = [
+            s
+            for s in sorted(agreement.signers, key=lambda s: s.order)
+            if s.status != EsignSignerStatus.signed
+        ]
+        if not pending_signers:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No pending signers to notify",
+            )
+
+        _enforce_notify_rate_limit(agreement.last_notified_at)
+
+        settings = get_settings()
+        email_service = get_email_service()
+        agreement_title = agreement.template.name if agreement.template else "Document"
+
+        signers_to_email = (
+            pending_signers
+            if agreement.signer_order_mode == "parallel"
+            else pending_signers[:1]
+        )
+
+        from agentmail.messages.errors.message_rejected_error import (
+            MessageRejectedError,
+        )
+
+        from src.utils.email_compat import idem_kwargs
+
+        notified_count = 0
+        for signer_to_email in signers_to_email:
+            signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{signer_to_email.token}"
+            ts = int(datetime.now(UTC).timestamp())
+            try:
+                email_service.send_esign_request(
+                    signer_name=signer_to_email.name,
+                    signer_email=signer_to_email.email,
+                    agreement_title=agreement_title,
+                    signing_url=signing_url,
+                    client_name=client.name,
+                    **idem_kwargs(
+                        f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:notify:{ts}"
+                    ),
+                )
+            except MessageRejectedError as exc:
+                logger.warning(
+                    "esign_notify_email_bounced",
+                    signer_email=signer_to_email.email,
+                    error_body=str(exc.body),
+                )
+                # Persist any reminders that already went out earlier in this
+                # batch (and the rate-limit stamp set alongside the first
+                # one) before surfacing the bounce — an immediate retry
+                # after a 422 must not re-notify signers who were already
+                # emailed.
+                if notified_count > 0:
+                    await db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Email could not be delivered to {signer_to_email.email} — recipient "
+                        "address has bounced. Please update the driver's email address."
+                    ),
+                ) from exc
+
+            if notified_count == 0:
+                # Stamp the rate limit alongside the first successful send so
+                # a later bounce in the same batch can't leave already-
+                # notified signers without the rate-limit guard.
+                agreement.last_notified_at = datetime.now(UTC)
+                db.add(agreement)
+
+            email_event = EsignEvent(
+                agreement_id=agreement.id,
+                type=EsignEventType.email_sent,
+                description=f"Reminder sent to {signer_to_email.name} ({signer_to_email.email}) by {current_user.email}",
+                ip_address=request.client.host if request.client else None,
+            )
+            db.add(email_event)
+            notified_count += 1
+
+        await db.commit()
+        await db.refresh(agreement)
+
+        return {"detail": f"Reminder sent to {notified_count} signer(s)"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("notify_agreement_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to notify agreement: {exc}",
+        ) from exc
+
+
 @router.get(
     "/agreements/{agreement_id}/download",
     response_model=DownloadUrlResponse,
@@ -3549,6 +3738,224 @@ async def get_package_signing_link(
 
 
 @router.post(
+    "/packages/{package_id}/notify",
+    operation_id="notify_esign_package",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def notify_esign_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+    request: Request,
+) -> Any:
+    """Re-send the signing email(s) for a pending/in-progress package.
+
+    Rate-limited to once per NOTIFY_RATE_LIMIT via ``last_notified_at``.
+    Sequential packages re-send a single package-level email to
+    ``package.signer_email``; parallel packages re-send an individual
+    email per pending signer of each non-completed/voided child agreement.
+    """
+    try:
+        from fleetmule_core.integrations.email import get_email_service
+
+        from src.settings.settings import get_settings
+
+        result = await db.exec(
+            select(EsignPackage)
+            .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+            .options(
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.template
+                ),
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.signers
+                ),
+            )
+        )
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+
+        if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot notify a package that is already {package.status.value}",
+            )
+        if package.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot notify an archived package",
+            )
+
+        pkg_agreements = sorted(
+            package.agreements or [], key=lambda a: a.package_order or 0
+        )
+        is_parallel = bool(
+            pkg_agreements and pkg_agreements[0].signer_order_mode == "parallel"
+        )
+
+        settings = get_settings()
+        email_service = get_email_service()
+
+        from agentmail.messages.errors.message_rejected_error import (
+            MessageRejectedError,
+        )
+
+        from src.utils.email_compat import idem_kwargs
+
+        notified_count = 0
+
+        if is_parallel:
+            active_agreements = [
+                a
+                for a in pkg_agreements
+                if a.status
+                not in (EsignAgreementStatus.completed, EsignAgreementStatus.voided)
+            ]
+            pending_pairs: list[tuple[EsignAgreement, EsignSigner]] = []
+            for agr in active_agreements:
+                for signer in sorted(agr.signers, key=lambda s: s.order):
+                    if signer.status != EsignSignerStatus.signed:
+                        pending_pairs.append((agr, signer))
+
+            if not pending_pairs:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No pending signers to notify",
+                )
+
+            _enforce_notify_rate_limit(package.last_notified_at)
+
+            for agr, signer in pending_pairs:
+                agr_title = agr.template.name if agr.template else package.name
+                individual_signing_url = (
+                    f"{settings.FRONTEND_BASE_URL}/sign/{agr.uuid}/{signer.token}"
+                )
+                ts = int(datetime.now(UTC).timestamp())
+                try:
+                    email_service.send_esign_request(
+                        signer_name=signer.name,
+                        signer_email=signer.email,
+                        agreement_title=agr_title,
+                        signing_url=individual_signing_url,
+                        client_name=client.name,
+                        **idem_kwargs(
+                            f"esign:agr:{agr.id}:sgn:{signer.id}:notify:{ts}"
+                        ),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_notify_package_email_bounced",
+                        signer_email=signer.email,
+                        error_body=str(exc.body),
+                    )
+                    # Persist any reminders that already went out earlier in
+                    # this batch (and the rate-limit stamp set alongside the
+                    # first one) before surfacing the bounce — an immediate
+                    # retry after a 422 must not re-notify signers who were
+                    # already emailed.
+                    if notified_count > 0:
+                        await db.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {signer.email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
+
+                if notified_count == 0:
+                    # Stamp the rate limit alongside the first successful
+                    # send so a later bounce in the same batch can't leave
+                    # already-notified signers without the rate-limit guard.
+                    package.last_notified_at = datetime.now(UTC)
+                    db.add(package)
+
+                email_event = EsignEvent(
+                    agreement_id=agr.id,
+                    type=EsignEventType.email_sent,
+                    description=f"Reminder sent to {signer.name} ({signer.email}) by {current_user.email}",
+                    ip_address=request.client.host if request.client else None,
+                )
+                db.add(email_event)
+                notified_count += 1
+        else:
+            if not package.signer_email:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No pending signers to notify",
+                )
+
+            _enforce_notify_rate_limit(package.last_notified_at)
+
+            signing_url = (
+                f"{settings.FRONTEND_BASE_URL}/sign/package"
+                f"/{package.uuid}/{package.signer_token}"
+            )
+            document_names = [
+                a.template.name if a.template else a.name for a in pkg_agreements
+            ]
+            ts = int(datetime.now(UTC).timestamp())
+            try:
+                email_service.send_esign_package_request(
+                    signer_name=package.signer_name,
+                    signer_email=package.signer_email,
+                    package_name=package.name,
+                    document_count=len(pkg_agreements),
+                    document_names=document_names,
+                    signing_url=signing_url,
+                    client_name=client.name,
+                    **idem_kwargs(f"esign:pkg:{package.id}:notify:{ts}"),
+                )
+            except MessageRejectedError as exc:
+                logger.warning(
+                    "esign_notify_package_email_bounced",
+                    signer_email=package.signer_email,
+                    error_body=str(exc.body),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Email could not be delivered to {package.signer_email} — recipient "
+                        "address has bounced. Please update the driver's email address."
+                    ),
+                ) from exc
+
+            # Single email covers the whole package; stamp the rate limit
+            # and log one event per child agreement now that the send has
+            # actually succeeded.
+            package.last_notified_at = datetime.now(UTC)
+            db.add(package)
+            for agr in pkg_agreements:
+                email_event = EsignEvent(
+                    agreement_id=agr.id,
+                    type=EsignEventType.email_sent,
+                    description=f"Reminder sent to {package.signer_name} ({package.signer_email}) by {current_user.email}",
+                    ip_address=request.client.host if request.client else None,
+                )
+                db.add(email_event)
+            notified_count = 1
+
+        await db.commit()
+        await db.refresh(package)
+
+        return {"detail": f"Reminder sent to {notified_count} signer(s)"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("notify_package_failed", package_id=package_id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to notify package: {exc}",
+        ) from exc
+
+
+@router.post(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
     operation_id="void_esign_package",
@@ -4067,6 +4474,7 @@ async def list_my_agreements(
                     status=agreement.status,
                     entity_type=agreement.entity_type,
                     entity_id=agreement.entity_id,
+                    package_id=agreement.package_id,
                     archived_at=agreement.archived_at,
                     completed_at=agreement.completed_at,
                     created_at=agreement.created_at,
