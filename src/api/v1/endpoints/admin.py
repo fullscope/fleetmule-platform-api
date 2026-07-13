@@ -1,11 +1,12 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
-from sqlmodel import delete, select
+from sqlmodel import col, delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
@@ -33,12 +34,25 @@ async def list_users(
     db: AsyncSessionDep,
     current_user: AdminUser,
     sort: SortParams = Depends(),
+    search: str | None = Query(None, max_length=200),
 ) -> Any:
-    """List all users (admin only)."""
+    """List all users (admin only).
+
+    ``search`` filters case-insensitively across email, first_name, and
+    last_name using an ILIKE pattern (wildcard-escaped).
+    """
     stmt = select(User)
     # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
     if current_user.role != SystemRoleEnum.super_admin:
         stmt = stmt.where(User.role != SystemRoleEnum.super_admin)
+
+    if search:
+        search_term = f"%{escape_ilike(search)}%"
+        stmt = stmt.where(
+            col(User.email).ilike(search_term)
+            | col(User.first_name).ilike(search_term)
+            | col(User.last_name).ilike(search_term)
+        )
 
     stmt = apply_sorting(
         stmt,
@@ -47,6 +61,7 @@ async def list_users(
             "created_at": User.created_at,
             "email": User.email,
             "first_name": User.first_name,
+            "last_active_at": User.last_active_at,
         },
         default_column=User.created_at,
     )

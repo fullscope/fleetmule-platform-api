@@ -173,6 +173,72 @@ class TestAdminListUsers:
         ):
             assert field in item, f"Field '{field}' missing from response"
 
+    @pytest.mark.asyncio
+    async def test_list_users_search_matches_by_email(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """search filters case-insensitively across email."""
+        target = await _make_user(db, "searchableneedle@example.com")
+        await _make_user(db, "unrelatedhaystack@example.com")
+
+        response = await client.get(
+            "/api/v1/admin/users?search=SEARCHABLENEEDLE",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        emails = [u["email"] for u in data["items"]]
+        assert target.email in emails
+        assert all("unrelatedhaystack" not in e for e in emails)
+
+    @pytest.mark.asyncio
+    async def test_list_users_search_matches_by_first_or_last_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """search filters across first_name and last_name too."""
+        target = await _make_user(
+            db,
+            "namesearch@example.com",
+            first_name="Zephyrine",
+            last_name="Quilmark",
+        )
+
+        response = await client.get(
+            "/api/v1/admin/users?search=quilmark",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        emails = [u["email"] for u in data["items"]]
+        assert target.email in emails
+
+    @pytest.mark.asyncio
+    async def test_list_users_search_no_match_returns_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A search term matching nothing returns an empty item list."""
+        await _make_user(db, "someone@example.com")
+
+        response = await client.get(
+            "/api/v1/admin/users?search=zzz_no_such_user_zzz",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["items"] == []
+
 
 # ---------------------------------------------------------------------------
 # TestAdminCreateUser
