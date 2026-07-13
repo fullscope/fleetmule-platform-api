@@ -13,6 +13,7 @@ Durable primitives live in fleetmule-core's ``subscription_service`` /
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -45,6 +46,23 @@ _STATUS_MAP = {
     "incomplete": SubscriptionStatus.incomplete,
     "incomplete_expired": SubscriptionStatus.incomplete,
 }
+
+
+def _to_plain(obj: Any) -> dict:
+    """Convert a Stripe SDK object (or dict) to a plain recursive dict.
+
+    Stripe ``StripeObject`` instances don't implement ``.get()`` and have no
+    public recursive-dict method, so we round-trip their JSON string form. Plain
+    dicts (e.g. from tests or a re-parsed webhook payload) pass through.
+    """
+    if obj is None:
+        return {}
+    if isinstance(obj, dict):
+        return obj
+    try:
+        return json.loads(str(obj))
+    except (TypeError, ValueError):
+        return {}
 
 
 def _ts(value: Any) -> datetime | None:
@@ -91,8 +109,11 @@ async def _tier_by_price_id(
 
 async def process_stripe_event(db: AsyncSession, event: Any) -> None:
     """Dispatch a verified Stripe event to the matching handler (best-effort)."""
-    event_type = event.get("type") if hasattr(event, "get") else event["type"]
-    obj = event["data"]["object"]
+    # Normalize the Stripe event (a StripeObject) to a plain recursive dict so
+    # all handler `.get()` access works.
+    event = _to_plain(event)
+    event_type = event.get("type")
+    obj = (event.get("data") or {}).get("object") or {}
     logger.info("stripe_webhook_event", event_type=event_type)
 
     handlers = {
@@ -143,8 +164,10 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
     # Pull the live billing period off the created subscription.
     if stripe_subscription_id:
         try:
-            stripe_sub = await asyncio.to_thread(
-                get_stripe_service().get_subscription, stripe_subscription_id
+            stripe_sub = _to_plain(
+                await asyncio.to_thread(
+                    get_stripe_service().get_subscription, stripe_subscription_id
+                )
             )
             sub.current_period_start = _ts(stripe_sub.get("current_period_start"))
             sub.current_period_end = _ts(stripe_sub.get("current_period_end"))
@@ -177,7 +200,9 @@ async def _apply_setup_payment_method(
 
     svc = get_stripe_service()
     try:
-        si = await asyncio.to_thread(svc.retrieve_setup_intent, setup_intent_id)
+        si = _to_plain(
+            await asyncio.to_thread(svc.retrieve_setup_intent, setup_intent_id)
+        )
         payment_method_id = si.get("payment_method")
         if not payment_method_id:
             return

@@ -500,3 +500,44 @@ class TestSubscriptionWebhook:
         assert len(payments) == 1
         assert payments[0].amount_cents == 75000
         assert payments[0].status == "paid"
+
+    async def test_handles_real_stripe_object_event(
+        self, db: AsyncSession, test_user
+    ):
+        # Regression: Stripe SDK objects don't support .get(); the webhook must
+        # normalize a StripeObject event to a plain dict before dispatching.
+        from stripe import StripeObject
+
+        carrier = await _make_carrier(db, usdot="8880060")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_obj",
+        )
+        await sub.save(db)
+
+        event = StripeObject.construct_from(
+            {
+                "type": "invoice.payment_succeeded",
+                "data": {
+                    "object": {
+                        "id": "in_obj",
+                        "subscription": "sub_obj",
+                        "amount_paid": 75000,
+                        "status_transitions": {"paid_at": 1_700_000_000},
+                        "lines": {"data": [{"period": {"start": 1, "end": 2}}]},
+                        "total_discount_amounts": [],
+                    }
+                },
+            },
+            "sk_test",
+        )
+        # Must not raise (previously AttributeError: 'get' on StripeObject).
+        await subscription_webhook.process_stripe_event(db, event)
+
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        assert len(payments) == 1
+        assert payments[0].stripe_invoice_id == "in_obj"
