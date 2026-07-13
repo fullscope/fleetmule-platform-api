@@ -924,3 +924,97 @@ class TestNotificationAutomationsEvents:
         )
 
         assert response.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups: canonicalization, dedupe, explicit-null PATCH
+# ---------------------------------------------------------------------------
+
+
+class TestNotificationAutomationsReviewFollowups:
+    @pytest.mark.asyncio
+    async def test_create_uppercase_event_names_stored_canonical(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """CIEnum accepts any casing; the stored value must be canonical.
+
+        Dispatch matching is a case-sensitive ``in`` against the canonical
+        payload value — storing raw uppercase input would create rules that
+        never fire.
+        """
+        carrier = await _make_carrier(db, "9995001")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Uppercase Event",
+                "event_names": ["DOCUMENT_EXPIRING_SOON", "document_expiring_soon"],
+                "emails": ["ops@example.com"],
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        # Canonicalized AND case-insensitively deduped.
+        assert data["event_names"] == ["document_expiring_soon"]
+
+        rule = await UcAutomationRule.find(db, data["id"])
+        assert rule.event_names == ["document_expiring_soon"]
+        assert rule.event_name == "document_expiring_soon"
+
+    @pytest.mark.asyncio
+    async def test_create_duplicate_recipients_deduped(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "9995002")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Dupe Recipients",
+                "event_names": ["vehicle_pm_due"],
+                "emails": ["ops@example.com", "ops@example.com"],
+                "telegram_chat_ids": ["chat_1", "chat_1", "chat_2"],
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["emails"] == ["ops@example.com"]
+        assert data["telegram_chat_ids"] == ["chat_1", "chat_2"]
+
+    @pytest.mark.asyncio
+    async def test_update_explicit_null_active_is_ignored(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH with ``"active": null`` must not null the NOT-NULL column."""
+        carrier = await _make_carrier(db, "9995003")
+        await give_carrier_access(db, admin_user, carrier)
+
+        create = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Null Active",
+                "event_names": ["vehicle_pm_due"],
+                "emails": ["ops@example.com"],
+            },
+        )
+        assert create.status_code == 201
+        rule_id = create.json()["id"]
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{rule_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"active": None, "name": None, "description": "kept"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["active"] is True
+        assert data["name"] == "Null Active"
+        assert data["description"] == "kept"

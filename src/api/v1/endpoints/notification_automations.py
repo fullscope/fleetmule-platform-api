@@ -138,6 +138,14 @@ async def update_notification_automation(
 
     update_data = automation_in.model_dump(exclude_unset=True)
 
+    # PATCH semantics: an explicit ``null`` is meaningless for these fields
+    # (they are NOT NULL / list-typed) — drop it rather than 500 on the
+    # NOT-NULL constraint or poison the derived actions dict. ``description``
+    # is nullable, so an explicit null there is a legitimate "clear".
+    for key in ("name", "active", "event_names", "emails", "telegram_chat_ids"):
+        if key in update_data and update_data[key] is None:
+            del update_data[key]
+
     event_names = update_data.pop("event_names", None)
     if event_names is not None:
         update_data["event_names"] = event_names
