@@ -499,9 +499,11 @@ class TestAutomationDispatch:
 
         original_execute = nd_mod._execute_automation_rule
 
-        async def tracking_execute(rule_obj: UcAutomationRule, payload_obj: dict):
+        async def tracking_execute(
+            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+        ):
             executed_rule_ids.append(rule_obj.id)
-            return await original_execute(rule_obj, payload_obj)
+            return await original_execute(rule_obj, payload_obj, db=db)
 
         with (
             patch(
@@ -547,9 +549,11 @@ class TestAutomationDispatch:
 
         original_execute = nd_mod._execute_automation_rule
 
-        async def tracking_execute(rule_obj: UcAutomationRule, payload_obj: dict):
+        async def tracking_execute(
+            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+        ):
             executed_rule_ids.append(rule_obj.id)
-            return await original_execute(rule_obj, payload_obj)
+            return await original_execute(rule_obj, payload_obj, db=db)
 
         with (
             patch(
@@ -562,4 +566,113 @@ class TestAutomationDispatch:
 
         assert rule.id not in executed_rule_ids, (
             f"Inactive rule {rule.id} should not have been executed"
+        )
+
+    async def test_automation_rule_triggered_for_second_of_three_events(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """A multi-event rule fires when the incoming event is not the first
+        entry in its ``event_names`` list."""
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        rule = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Multi-Event Rule",
+            event_name="candidate_application_submitted",
+            event_names=[
+                "candidate_application_submitted",
+                "vehicle_pm_due",
+                "work_order_created",
+            ],
+            conditions={},
+            actions={"type": "log", "message": "multi-event rule fired"},
+            active=True,
+        )
+        await rule.save(db)
+
+        payload = _make_payload(
+            event_type="vehicle_pm_due",
+            client_id=carrier.id,
+        )
+
+        executed_rule_ids: list[int] = []
+
+        from src.workers.tasks import notification_dispatch as nd_mod
+
+        original_execute = nd_mod._execute_automation_rule
+
+        async def tracking_execute(
+            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+        ):
+            executed_rule_ids.append(rule_obj.id)
+            return await original_execute(rule_obj, payload_obj, db=db)
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", tracking_execute),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        assert rule.id in executed_rule_ids, (
+            f"Expected multi-event rule {rule.id} to be executed, "
+            f"got: {executed_rule_ids}"
+        )
+
+    async def test_automation_rule_not_triggered_for_non_listed_event(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """A multi-event rule does NOT fire for an event absent from its
+        ``event_names`` list."""
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        rule = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Multi-Event Rule Not Matching",
+            event_name="candidate_application_submitted",
+            event_names=["candidate_application_submitted", "vehicle_pm_due"],
+            conditions={},
+            actions={"type": "log", "message": "should not fire"},
+            active=True,
+        )
+        await rule.save(db)
+
+        payload = _make_payload(
+            event_type="task_assigned",
+            client_id=carrier.id,
+        )
+
+        executed_rule_ids: list[int] = []
+
+        from src.workers.tasks import notification_dispatch as nd_mod
+
+        original_execute = nd_mod._execute_automation_rule
+
+        async def tracking_execute(
+            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+        ):
+            executed_rule_ids.append(rule_obj.id)
+            return await original_execute(rule_obj, payload_obj, db=db)
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", tracking_execute),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        assert rule.id not in executed_rule_ids, (
+            f"Rule {rule.id} should not have been executed for a non-listed event"
         )
