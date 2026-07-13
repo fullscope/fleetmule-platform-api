@@ -79,7 +79,7 @@ class ComplianceBasicsResponse(BaseModel):
     crashes_injury: int | None = None
     crashes_tow: int | None = None
     carrier_overview: CarrierSafetyOverview | None = None
-    source: Literal["fmcsa", "computed"] | None = None
+    source: Literal["fmcsa", "socrata_sms", "computed", "mixed"] | None = None
 
 
 class InspectionRead(SQLModel):
@@ -164,6 +164,10 @@ class InspectionRead(SQLModel):
     vehicle_unit_number: str | None = None
     # True if any violation under this inspection has an associated dispute.
     has_dispute: bool = False
+    # True if at least one document is attached to this inspection.
+    has_documents: bool = False
+    # Number of documents attached to this inspection.
+    document_count: int = 0
 
 
 class InspectionUpdate(SQLModel):

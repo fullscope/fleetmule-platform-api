@@ -1,3 +1,4 @@
+import asyncio
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -14,6 +15,7 @@ from fleetmule_core.integrations.fmcsa import (
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
 from fleetmule_core.models.dispute import Dispute
+from fleetmule_core.models.document import EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCarrierProfile,
@@ -64,11 +66,34 @@ alerts_router = APIRouter()
 class _CachedBasics:
     data: "ComplianceBasicsResponse"
     expires_at: float  # time.monotonic() deadline
+    shape_version: int = 1
 
 
-# DOT number → cached response; single-process, no locking needed.
+# DOT number → cached response; single-process.
 _basics_cache: dict[str, _CachedBasics] = {}
-_BASICS_CACHE_TTL_SECONDS: int = 30 * 60  # 30 minutes
+_BASICS_CACHE_TTL_SECONDS: int = 30 * 60  # 30 minutes; cleared on Sync
+# Bump when BASIC response enrichment shape changes (forces rebuild).
+_BASICS_CACHE_SHAPE_VERSION: int = 3  # perf: parallel fetch + SMS TTL + lean enrich
+# Per-DOT locks prevent stampede on cold cache misses.
+_basics_locks: dict[str, asyncio.Lock] = {}
+
+
+def _basics_lock_for(dot: str) -> asyncio.Lock:
+    lock = _basics_locks.get(dot)
+    if lock is None:
+        lock = asyncio.Lock()
+        _basics_locks[dot] = lock
+    return lock
+
+
+def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | None:
+    cached = _basics_cache.get(dot)
+    if cached is None or cached.expires_at <= now:
+        return None
+    if cached.shape_version != _BASICS_CACHE_SHAPE_VERSION:
+        _basics_cache.pop(dot, None)
+        return None
+    return cached.data
 
 
 # ---------- Alerts ----------
@@ -243,13 +268,11 @@ async def get_basic_scores(
     """Get BASIC scores for this client from FMCSA SMS.
 
     Results are cached in-process for 30 minutes — FMCSA data changes at most
-    daily, so this eliminates the 1-1.3 s cold-path cost for repeat callers.
+    daily, so this eliminates the cold-path cost for repeat callers.
     Stale cache is returned as a fallback when FMCSA is unreachable.
 
-    When the FMCSA QCMobile API returns empty BASIC scores, the endpoint falls
-    back to locally-computed measures derived from synced inspection and
-    violation data.  The ``source`` field in the response indicates whether
-    scores came from ``"fmcsa"`` or were ``"computed"`` locally.
+    Cold path: QCMobile + SMS Output fetch in parallel, then local BASIC
+    measures from synced inspections. Per-DOT singleflight avoids stampedes.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -260,97 +283,174 @@ async def get_basic_scores(
     dot = client.usdot_number
     now = time.monotonic()
 
-    # Return cached response if still fresh.
-    cached = _basics_cache.get(dot)
-    if cached and cached.expires_at > now:
-        return cached.data
+    hit = _get_fresh_basics_cache(dot, now)
+    if hit is not None:
+        return hit
 
-    try:
-        carrier = await get_fmcsa_service().get_carrier_by_dot(dot)
-        basic_scores = get_fmcsa_service().parse_basics_array(
-            carrier.basics,
-            is_passenger_carrier=carrier.is_passenger_carrier or False,
-        )
-        source: str | None = "fmcsa" if basic_scores else None
+    async with _basics_lock_for(dot):
+        # Another waiter may have filled the cache while we awaited the lock.
+        now = time.monotonic()
+        hit = _get_fresh_basics_cache(dot, now)
+        if hit is not None:
+            return hit
 
-        # Fallback: compute locally if FMCSA returned empty BASIC scores.
-        if not basic_scores:
-            logger.info(
-                "fmcsa_basics_empty_using_local_computation",
-                dot=dot,
-                client_id=client.id,
+        stale = _basics_cache.get(dot)
+        try:
+            from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
+                fetch_sms_output_scores,
             )
-            try:
-                from fleetmule_core.services.basic_measure_service import (
-                    compute_basic_measures,
-                )
+            from fleetmule_core.models.fmcsa import FmcsaCarrierProfile
+            from fleetmule_core.services.basic_scores_service import (
+                resolve_basic_scores,
+            )
 
-                basic_scores = await compute_basic_measures(
-                    db,
-                    client.id,
-                    total_power_units=carrier.total_power_units,
-                    mcs150_mileage=carrier.mcs150_mileage,
-                )
-                if basic_scores:
-                    source = "computed"
-                    logger.info(
-                        "fmcsa_basics_computed_locally",
+            fmcsa_service = get_fmcsa_service()
+
+            # QCMobile (often cached 1h) + SMS Output (30m TTL) in parallel.
+            # Do not share the DB session across concurrent awaits.
+            carrier_res, sms_res = await asyncio.gather(
+                fmcsa_service.get_carrier_by_dot(dot),
+                fetch_sms_output_scores(dot, is_passenger_carrier=False),
+                return_exceptions=True,
+            )
+
+            if isinstance(carrier_res, BaseException):
+                if stale:
+                    logger.warning(
+                        "fmcsa_fetch_failed_returning_stale",
                         dot=dot,
-                        client_id=client.id,
-                        count=len(basic_scores),
+                        error=str(carrier_res),
                     )
-            except Exception:
+                    return stale.data
+                logger.error("Failed to fetch BASIC scores", error=str(carrier_res))
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Failed to fetch data from FMCSA",
+                ) from carrier_res
+
+            carrier = carrier_res
+            sms_scores: list = []
+            if isinstance(sms_res, BaseException):
                 logger.warning(
-                    "fmcsa_basics_local_computation_failed",
+                    "sms_output_parallel_fetch_failed",
                     dot=dot,
-                    exc_info=True,
+                    error=str(sms_res),
                 )
+            else:
+                sms_scores = sms_res
 
-        carrier_overview = CarrierSafetyOverview(
-            safety_rating=carrier.safety_rating,
-            safety_rating_date=carrier.safety_rating_date,
-            entity_status=carrier.entity_status,
-            authority_status=carrier.authority_status,
-            operation_classification=carrier.operation_classification,
-            total_drivers=carrier.total_drivers,
-            total_power_units=carrier.total_power_units,
-            iss_score=carrier.iss_score,
-            mcs150_date=carrier.mcs150_date,
-            mcs150_mileage=carrier.mcs150_mileage,
-            mcs150_outdated=carrier.mcs150_outdated,
-            out_of_service_date=carrier.out_of_service_date,
-            driver_oos_rate_national_average=carrier.driver_oos_rate_national_average,
-            vehicle_oos_rate_national_average=carrier.vehicle_oos_rate_national_average,
-        )
-        response = ComplianceBasicsResponse(
-            basic_scores=basic_scores,
-            inspections_total=carrier.inspections_total,
-            inspections_vehicle_oos_rate=carrier.inspections_vehicle_oos_rate,
-            inspections_driver_oos_rate=carrier.inspections_driver_oos_rate,
-            crashes_total=carrier.crashes_total,
-            crashes_fatal=carrier.crashes_fatal,
-            crashes_injury=carrier.crashes_injury,
-            crashes_tow=carrier.crashes_tow,
-            carrier_overview=carrier_overview,
-            source=source,
-        )
+            # Passenger carriers use a different SMS Output dataset.
+            if carrier.is_passenger_carrier:
+                try:
+                    sms_scores = await fetch_sms_output_scores(
+                        dot, is_passenger_carrier=True
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "sms_output_passenger_fetch_failed",
+                        dot=dot,
+                        error=str(exc),
+                    )
+                    sms_scores = []
 
-        # Store in cache for 30 minutes.
-        _basics_cache[dot] = _CachedBasics(
-            data=response,
-            expires_at=now + _BASICS_CACHE_TTL_SECONDS,
-        )
-        return response
-    except Exception as e:
-        # On FMCSA failure return stale cache if we have one (graceful degradation).
-        if cached:
-            logger.warning("fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e))
-            return cached.data
-        logger.error("Failed to fetch BASIC scores", error=str(e))
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to fetch data from FMCSA",
-        ) from e
+            profile_result = await db.execute(
+                select(FmcsaCarrierProfile).where(
+                    FmcsaCarrierProfile.client_id == client.id
+                )
+            )
+            profile = profile_result.scalar_one_or_none()
+
+            pu = carrier.total_power_units
+            if pu is None and profile is not None:
+                pu = profile.total_power_units
+            mileage = carrier.mcs150_mileage
+            if mileage is None and profile is not None:
+                mileage = profile.mcs150_mileage
+
+            basic_scores, source = await resolve_basic_scores(
+                db,
+                client_id=client.id,
+                dot_number=dot,
+                qcmobile_basics=carrier.basics,
+                is_passenger_carrier=carrier.is_passenger_carrier or False,
+                fmcsa_service=fmcsa_service,
+                total_power_units=pu,
+                mcs150_mileage=mileage,
+                sms_scores=sms_scores,
+            )
+
+            carrier_overview = CarrierSafetyOverview(
+                safety_rating=carrier.safety_rating,
+                safety_rating_date=carrier.safety_rating_date,
+                entity_status=carrier.entity_status,
+                authority_status=carrier.authority_status,
+                operation_classification=carrier.operation_classification,
+                total_drivers=carrier.total_drivers,
+                total_power_units=carrier.total_power_units,
+                iss_score=carrier.iss_score,
+                mcs150_date=carrier.mcs150_date,
+                mcs150_mileage=carrier.mcs150_mileage,
+                mcs150_outdated=carrier.mcs150_outdated,
+                out_of_service_date=carrier.out_of_service_date,
+                driver_oos_rate_national_average=carrier.driver_oos_rate_national_average,
+                vehicle_oos_rate_national_average=carrier.vehicle_oos_rate_national_average,
+            )
+            response = ComplianceBasicsResponse(
+                basic_scores=basic_scores,
+                inspections_total=carrier.inspections_total,
+                inspections_vehicle_oos_rate=carrier.inspections_vehicle_oos_rate,
+                inspections_driver_oos_rate=carrier.inspections_driver_oos_rate,
+                crashes_total=carrier.crashes_total,
+                crashes_fatal=carrier.crashes_fatal,
+                crashes_injury=carrier.crashes_injury,
+                crashes_tow=carrier.crashes_tow,
+                carrier_overview=carrier_overview,
+                source=source,
+            )
+
+            _basics_cache[dot] = _CachedBasics(
+                data=response,
+                expires_at=time.monotonic() + _BASICS_CACHE_TTL_SECONDS,
+                shape_version=_BASICS_CACHE_SHAPE_VERSION,
+            )
+            return response
+        except HTTPException:
+            raise
+        except Exception as e:
+            if stale:
+                logger.warning(
+                    "fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e)
+                )
+                return stale.data
+            logger.error("Failed to fetch BASIC scores", error=str(e))
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch data from FMCSA",
+            ) from e
+
+
+def _inspection_document_exprs():
+    """EXISTS + COUNT subqueries for documents attached to an inspection."""
+    docs_for_inspection = (
+        EntityDocument.entity_type == EntityType.inspection,
+        EntityDocument.entity_id == FmcsaInspection.id,
+    )
+    has_documents_expr = (
+        select(1)
+        .select_from(EntityDocument)
+        .where(*docs_for_inspection)
+        .exists()
+        .label("has_documents")
+    )
+    document_count_expr = (
+        select(func.count())
+        .select_from(EntityDocument)
+        .where(*docs_for_inspection)
+        .correlate(FmcsaInspection)
+        .scalar_subquery()
+        .label("document_count")
+    )
+    return has_documents_expr, document_count_expr
 
 
 def _enrich_inspection(
@@ -359,6 +459,8 @@ def _enrich_inspection(
     last_name: str | None = None,
     unit_number: str | None = None,
     has_dispute: bool = False,
+    has_documents: bool = False,
+    document_count: int = 0,
 ) -> InspectionRead:
     """Build an enriched InspectionRead from a model + optional JOIN columns."""
     data = InspectionRead.model_validate(insp, from_attributes=True)
@@ -430,6 +532,8 @@ def _enrich_inspection(
     data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
     data.vehicle_unit_number = unit_number
     data.has_dispute = has_dispute
+    data.has_documents = has_documents
+    data.document_count = document_count
 
     return data
 
@@ -462,6 +566,7 @@ async def get_inspections(
         .exists()
         .label("has_dispute")
     )
+    has_documents_expr, document_count_expr = _inspection_document_exprs()
 
     stmt = (
         select(
@@ -470,6 +575,8 @@ async def get_inspections(
             Driver.last_name,
             Vehicle.unit_number,
             has_dispute_expr,
+            has_documents_expr,
+            document_count_expr,
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
@@ -486,10 +593,24 @@ async def get_inspections(
     rows = result.all()
 
     enriched: list[InspectionRead] = []
-    for insp, first_name, last_name, unit_number, has_dispute in rows:
+    for (
+        insp,
+        first_name,
+        last_name,
+        unit_number,
+        has_dispute,
+        has_documents,
+        document_count,
+    ) in rows:
         enriched.append(
             _enrich_inspection(
-                insp, first_name, last_name, unit_number, bool(has_dispute)
+                insp,
+                first_name,
+                last_name,
+                unit_number,
+                bool(has_dispute),
+                bool(has_documents),
+                int(document_count or 0),
             )
         )
 
@@ -517,6 +638,7 @@ async def get_inspection_detail(
         .exists()
         .label("has_dispute")
     )
+    has_documents_expr, document_count_expr = _inspection_document_exprs()
     stmt = (
         select(
             FmcsaInspection,
@@ -524,6 +646,8 @@ async def get_inspection_detail(
             Driver.last_name,
             Vehicle.unit_number,
             has_dispute_expr,
+            has_documents_expr,
+            document_count_expr,
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
@@ -538,9 +662,23 @@ async def get_inspection_detail(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
-    insp, first_name, last_name, unit_number, has_dispute = row
+    (
+        insp,
+        first_name,
+        last_name,
+        unit_number,
+        has_dispute,
+        has_documents,
+        document_count,
+    ) = row
     return _enrich_inspection(
-        insp, first_name, last_name, unit_number, bool(has_dispute)
+        insp,
+        first_name,
+        last_name,
+        unit_number,
+        bool(has_dispute),
+        bool(has_documents),
+        int(document_count or 0),
     )
 
 
@@ -1108,6 +1246,13 @@ async def sync_compliance_data(
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
     try:
+        # Drop in-process basics + SMS Output caches so next GET recomputes.
+        _basics_cache.pop(client.usdot_number, None)
+        from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
+            clear_sms_output_cache,
+        )
+
+        clear_sms_output_cache(client.usdot_number)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )
