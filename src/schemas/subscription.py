@@ -96,7 +96,15 @@ class SubscriptionPaymentRead(BaseModel):
     paid_at: datetime | None = None
     card_brand: str | None = None
     card_last4: str | None = None
+    receipt_number: str | None = None
+    has_receipt: bool = False
     created_at: datetime
+
+
+class ReceiptUrlRead(BaseModel):
+    """Presigned download URL for a subscription payment's receipt PDF."""
+
+    url: str
 
 
 # ---------------------------------------------------------------------------

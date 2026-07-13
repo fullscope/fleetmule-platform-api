@@ -95,6 +95,53 @@ async def _sub_by_stripe_id(
     ).first()
 
 
+async def _resolve_subscription_for_invoice(
+    db: AsyncSession, invoice: Any
+) -> CarrierSubscription | None:
+    """Find the local subscription for an invoice, robust across Stripe versions.
+
+    Two failure modes are handled:
+
+    * **Field move.** Stripe API versions from 2025 on (e.g. ``2026-06-24``)
+      dropped the top-level ``invoice.subscription`` field and moved the id under
+      ``invoice.parent.subscription_details``.  ``_invoice_subscription_id`` reads
+      both shapes.
+    * **First-invoice race.** ``invoice.payment_succeeded`` for a brand-new
+      subscription can arrive before ``checkout.session.completed`` has linked the
+      Stripe subscription id onto the local row, so a lookup by id misses.  The
+      webhook returns 200, so Stripe never retries and the *first* payment would
+      be lost.  We self-heal by resolving the owner from the subscription
+      metadata (``user_id``) and linking the id on the fly.
+    """
+    stripe_subscription_id = _invoice_subscription_id(invoice)
+    sub = await _sub_by_stripe_id(db, stripe_subscription_id)
+    if sub is not None:
+        return sub
+
+    meta = _invoice_subscription_metadata(invoice)
+    user_id = _safe_int(meta.get("user_id"))
+    if user_id is None:
+        return None
+
+    sub = await subscription_service.get_or_create_subscription(db, user_id)
+    changed = False
+    if stripe_subscription_id and sub.stripe_subscription_id != stripe_subscription_id:
+        sub.stripe_subscription_id = stripe_subscription_id
+        changed = True
+    tier_id = _safe_int(meta.get("tier_id"))
+    if tier_id is not None and sub.tier_id is None:
+        sub.tier_id = tier_id
+        changed = True
+    if changed:
+        await sub.save(db)
+        logger.info(
+            "stripe_invoice_subscription_linked",
+            user_id=user_id,
+            stripe_subscription_id=stripe_subscription_id,
+        )
+    return sub
+
+
 async def _tier_by_price_id(
     db: AsyncSession, price_id: str | None
 ) -> SubscriptionTier | None:
@@ -225,8 +272,7 @@ async def _apply_setup_payment_method(
 
 async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
     """A recurring invoice was paid — record it + advance the period + upgrade."""
-    stripe_subscription_id = invoice.get("subscription")
-    sub = await _sub_by_stripe_id(db, stripe_subscription_id)
+    sub = await _resolve_subscription_for_invoice(db, invoice)
     if sub is None:
         logger.warning("stripe_invoice_no_subscription", invoice_id=invoice.get("id"))
         return
@@ -285,7 +331,7 @@ async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
 
 async def _handle_invoice_failed(db: AsyncSession, invoice: Any) -> None:
     """A recurring charge failed — mark past_due, record it, notify."""
-    sub = await _sub_by_stripe_id(db, invoice.get("subscription"))
+    sub = await _resolve_subscription_for_invoice(db, invoice)
     if sub is None:
         return
     tier = await SubscriptionTier.find(db, sub.tier_id) if sub.tier_id else None
@@ -358,6 +404,35 @@ def _safe_int(value: Any) -> int | None:
         return None
 
 
+def _invoice_subscription_id(invoice: Any) -> str | None:
+    """Return the Stripe subscription id for an invoice, across API versions.
+
+    Legacy invoices expose ``invoice.subscription``.  Stripe API versions from
+    2025 on removed that field and nest the id under
+    ``invoice.parent.subscription_details.subscription``.
+    """
+    sub = invoice.get("subscription")
+    if isinstance(sub, dict):
+        sub = sub.get("id")
+    if sub:
+        return sub
+    details = (invoice.get("parent") or {}).get("subscription_details") or {}
+    sub = details.get("subscription")
+    if isinstance(sub, dict):
+        sub = sub.get("id")
+    return sub
+
+
+def _invoice_subscription_metadata(invoice: Any) -> dict:
+    """Subscription metadata mirrored onto the invoice (newer API versions).
+
+    ``invoice.parent.subscription_details.metadata`` reflects the subscription's
+    metadata at invoice creation — for us ``{user_id, tier_id, carrier_id}``.
+    """
+    details = (invoice.get("parent") or {}).get("subscription_details") or {}
+    return dict(details.get("metadata") or {})
+
+
 def _invoice_period(invoice: Any) -> tuple[datetime | None, datetime | None]:
     lines = (invoice.get("lines") or {}).get("data") or []
     if lines:
@@ -372,12 +447,20 @@ def _invoice_discount(invoice: Any) -> int:
 
 
 def _invoice_price_id(invoice: Any) -> str | None:
-    """The Stripe Price id billed on a subscription invoice's first line."""
+    """The Stripe Price id billed on a subscription invoice's first line.
+
+    Newer API versions replace the line's ``price``/``plan`` object with a
+    ``pricing.price_details.price`` id string.
+    """
     lines = (invoice.get("lines") or {}).get("data") or []
-    if lines:
-        price = lines[0].get("price") or lines[0].get("plan") or {}
+    if not lines:
+        return None
+    line = lines[0]
+    price = line.get("price") or line.get("plan") or {}
+    if price.get("id"):
         return price.get("id")
-    return None
+    pricing = line.get("pricing") or {}
+    return (pricing.get("price_details") or {}).get("price")
 
 
 def _subscription_price_id(subscription: Any) -> str | None:

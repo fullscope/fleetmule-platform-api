@@ -18,6 +18,7 @@ from typing import Annotated, Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.subscription import SubscriptionPayment, SubscriptionTier
@@ -36,12 +37,13 @@ from src.schemas.subscription import (
     OwnerUsageCarrierBreakdown,
     OwnerUsageSummary,
     OwnerUsageTotals,
+    ReceiptUrlRead,
     ScheduledChange,
     SubscriptionPaymentRead,
     SubscriptionRead,
     SubscriptionTierRead,
 )
-from src.services import subscription_billing
+from src.services import subscription_billing, subscription_receipt
 from src.settings import get_settings
 
 logger = structlog.get_logger()
@@ -354,11 +356,50 @@ async def list_subscription_payments(
                 paid_at=p.paid_at,
                 card_brand=p.card_brand,
                 card_last4=p.card_last4,
+                receipt_number=p.receipt_number,
+                has_receipt=bool(p.receipt_s3_key),
                 created_at=p.created_at,
             )
             for p in items
         ],
     )
+
+
+@router.get(
+    "/subscription/payments/{payment_id}/receipt", response_model=ReceiptUrlRead
+)
+async def get_subscription_receipt(
+    payment_id: int, owner: CarrierOwnerDep, db: AsyncSessionDep
+) -> ReceiptUrlRead:
+    """Presigned download URL for a subscription charge's receipt PDF.
+
+    Mirrors the top-up receipt download: the PDF is built + stored on demand
+    (idempotent) if it hasn't been generated yet, then a short-lived presigned
+    S3 URL is returned.
+    """
+    payment = await SubscriptionPayment.find(db, payment_id)
+    if payment is None or payment.user_id != owner.id:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    if payment.status != "paid":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Receipt is only available for successful payments",
+        )
+
+    s3_key = await subscription_receipt.ensure_receipt_stored(db, payment)
+    if not s3_key:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not generate the receipt. Please try again shortly.",
+        )
+
+    url = get_s3_service().get_presigned_download_url(
+        object_name=s3_key,
+        filename=f"{payment.receipt_number or f'subscription-{payment.id}'}.pdf",
+    )
+    if not url:
+        raise HTTPException(status_code=500, detail="Could not generate download URL")
+    return ReceiptUrlRead(url=url)
 
 
 # ---------------------------------------------------------------------------
