@@ -239,6 +239,34 @@ class TestAdminListUsers:
         data = response.json()
         assert data["items"] == []
 
+    @pytest.mark.asyncio
+    async def test_list_users_sort_by_last_active_at_orders_correctly(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """sort_by=last_active_at orders users by their last activity timestamp."""
+        from datetime import UTC, datetime, timedelta
+
+        older = await _make_user(db, "older_active@example.com")
+        newer = await _make_user(db, "newer_active@example.com")
+        now = datetime.now(UTC)
+        older.last_active_at = now - timedelta(days=5)
+        newer.last_active_at = now
+        await older.save(db)
+        await newer.save(db)
+
+        response = await client.get(
+            "/api/v1/admin/users?sort_by=last_active_at&sort_order=desc",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        emails = [u["email"] for u in data["items"]]
+        assert emails.index(newer.email) < emails.index(older.email)
+
 
 # ---------------------------------------------------------------------------
 # TestAdminCreateUser
