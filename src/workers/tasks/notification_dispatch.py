@@ -11,13 +11,15 @@ preferences at delivery time so that a preference change after enqueue is
 respected.
 
 # TODO(task-34-followup): Alembic — add user_notification_preferences table
-# TODO(task-34-followup): Alembic — add UcAutomationRule index on (event_name, active, carrier_id)
 """
 
 from __future__ import annotations
 
 import structlog
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule
+from fleetmule_core.services.notification_automation_service import (
+    deliver_to_custom_channels,
+)
 from fleetmule_core.services.telegram_share_service import (
     TelegramRateLimitError,
     TelegramShareService,
@@ -322,8 +324,10 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
 def dispatch_notification_automations(payload: dict) -> None:
     """Trigger ``UcAutomationRule`` rows that match the notification event.
 
-    Queries rules where ``event_name == payload["event_type"]``,
-    ``active == True``, and ``carrier_id == payload["client_id"]``.
+    Queries active rules for ``carrier_id == payload["client_id"]``, then
+    filters in Python for rules whose ``event_names`` (or, for legacy single-
+    event rules, ``event_name``) includes the event. Per-carrier active rule
+    counts are small, so the Python-side filtering step is cheap.
     For each matching rule the ``actions`` dict is evaluated against the
     payload.
     """
@@ -346,24 +350,30 @@ async def _dispatch_notification_automations_async(payload: dict) -> None:
 
     async with get_async_db() as db:
         stmt = select(UcAutomationRule).where(
-            UcAutomationRule.event_name == event_type_value,
             UcAutomationRule.active.is_(True),
             UcAutomationRule.carrier_id == client_id,
         )
         result = await db.exec(stmt)
-        rules = list(result.all())
+        candidate_rules = list(result.all())
+
+        rules = [
+            rule
+            for rule in candidate_rules
+            if event_type_value in (rule.event_names or [rule.event_name])
+        ]
 
         if not rules:
             logger.debug(
                 "notification_automations_no_matching_rules",
                 event_type=event_type_value,
                 client_id=client_id,
+                candidate_count=len(candidate_rules),
             )
             return
 
         for rule in rules:
             try:
-                await _execute_automation_rule(rule, payload)
+                await _execute_automation_rule(rule, payload, db=db)
             except Exception as exc:
                 logger.exception(
                     "notification_automations_rule_error",
@@ -381,7 +391,9 @@ async def _dispatch_notification_automations_async(payload: dict) -> None:
         )
 
 
-async def _execute_automation_rule(rule: UcAutomationRule, payload: dict) -> None:
+async def _execute_automation_rule(
+    rule: UcAutomationRule, payload: dict, *, db=None
+) -> None:
     """Evaluate rule conditions and execute rule actions against the event payload.
 
     Conditions dict — simple key/value match against payload fields.
@@ -390,12 +402,18 @@ async def _execute_automation_rule(rule: UcAutomationRule, payload: dict) -> Non
     Actions dict — supports the following action types from the existing
     automation vocabulary:
     - ``{"type": "log", "message": "..."}`` — log an info message.
-    - ``{"type": "notify_channel", ...}`` — reserved for future use.
+    - ``{"type": "notify_channels", "emails": [...], "telegram_chat_ids": [...]}``
+      — deliver the notification payload to arbitrary email addresses and/or
+      Telegram chat ids via ``deliver_to_custom_channels`` (Phase 1,
+      fleetmule-core#150).
+
+    ``db`` is an optional open ``AsyncSession`` (supplied by the dispatcher)
+    used only to resolve the carrier's display name for the ``notify_channels``
+    action; carrier-name resolution is best-effort and never blocks delivery.
 
     # TODO(task-34-followup): Extend _execute_automation_rule to support the
     # full automation action vocabulary from automation_runner.py (e.g.
-    # send_email, send_sms, create_task actions).  Add Alembic index on
-    # (event_name, active, carrier_id) for query performance.
+    # send_email, send_sms, create_task actions).
     """
     # -- Condition evaluation: simple match-all --
     conditions = rule.conditions or {}
@@ -422,6 +440,33 @@ async def _execute_automation_rule(rule: UcAutomationRule, payload: dict) -> Non
             rule_name=rule.name,
             message=actions.get("message", ""),
             payload_event_type=payload.get("event_type"),
+        )
+    elif action_type == "notify_channels":
+        emails = actions.get("emails", [])
+        telegram_chat_ids = actions.get("telegram_chat_ids", [])
+
+        carrier_name = None
+        client_id = payload.get("client_id")
+        if db is not None and client_id is not None:
+            from fleetmule_core.models.carrier import Carrier as Client
+
+            carrier = await db.get(Client, client_id)
+            carrier_name = carrier.name if carrier else None
+
+        result = await deliver_to_custom_channels(
+            payload,
+            emails,
+            telegram_chat_ids,
+            carrier_name=carrier_name,
+        )
+        logger.info(
+            "notification_automations_rule_notify_channels_action",
+            rule_id=rule.id,
+            rule_name=rule.name,
+            payload_event_type=payload.get("event_type"),
+            emails_sent=result.get("emails_sent", 0),
+            telegram_sent=result.get("telegram_sent", 0),
+            failure_count=len(result.get("failures", [])),
         )
     elif action_type is not None:
         # TODO(task-34-followup): Wire remaining action types from

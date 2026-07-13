@@ -33,6 +33,7 @@ from src.api.v1.endpoints import (
     insurance_contacts,
     integrations,
     molly_memories,
+    notification_automations,
     notification_preferences,
     notifications,
     onboarding,
@@ -332,6 +333,13 @@ api_router.include_router(
     scheduled_tasks.router,
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks", "agent:tasks"],
+)
+# notification_automations: carrier-configured "notify_channels" automation
+# rules (Notification Automations Phase 2, fleetmule-core#150)
+api_router.include_router(
+    notification_automations.router,
+    prefix="/carriers/{client_id}/notification-automations",
+    tags=["notification-automations", "agent:settings"],
 )
 # search: per-carrier command-palette search across drivers and vehicles
 api_router.include_router(

@@ -648,14 +648,19 @@ class TestDispatchNotificationAutomationsAsync:
             _dispatch_notification_automations_async,
         )
 
-        # Build two fake rule objects
+        # Build two fake rule objects, one matching via legacy single
+        # event_name and one via the new event_names list.
         rule_a = MagicMock()
         rule_a.id = 10
         rule_a.name = "Rule A"
+        rule_a.event_name = "candidate_application_submitted"
+        rule_a.event_names = None
 
         rule_b = MagicMock()
         rule_b.id = 11
         rule_b.name = "Rule B"
+        rule_b.event_name = "candidate_application_submitted"
+        rule_b.event_names = ["candidate_application_submitted", "task_assigned"]
 
         mock_result = MagicMock()
         mock_result.all.return_value = [rule_a, rule_b]
@@ -678,6 +683,79 @@ class TestDispatchNotificationAutomationsAsync:
         assert mock_execute_rule.call_count == 2
         called_rule_ids = {call.args[0].id for call in mock_execute_rule.call_args_list}
         assert called_rule_ids == {10, 11}
+
+    async def test_automations_fires_for_second_of_three_events_in_list(self):
+        """A rule with ``event_names`` matches when the incoming event is not
+        the first configured event (multi-event matching, not just index 0)."""
+        from src.workers.tasks import notification_dispatch as nd_mod
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        rule = MagicMock()
+        rule.id = 20
+        rule.name = "Multi-Event Rule"
+        rule.event_name = "document_expiring_soon"
+        rule.event_names = [
+            "document_expiring_soon",
+            "vehicle_pm_due",
+            "work_order_created",
+        ]
+
+        mock_result = MagicMock()
+        mock_result.all.return_value = [rule]
+
+        mock_db = MagicMock()
+        mock_db.exec = AsyncMock(return_value=mock_result)
+
+        mock_execute_rule = AsyncMock()
+        payload = _make_payload(event_type="vehicle_pm_due")
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", mock_execute_rule),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        mock_execute_rule.assert_awaited_once()
+        assert mock_execute_rule.call_args.args[0].id == 20
+
+    async def test_automations_does_not_fire_for_non_listed_event(self):
+        """A rule with ``event_names`` does NOT match when the incoming event
+        is absent from its configured list."""
+        from src.workers.tasks import notification_dispatch as nd_mod
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        rule = MagicMock()
+        rule.id = 21
+        rule.name = "Multi-Event Rule"
+        rule.event_name = "document_expiring_soon"
+        rule.event_names = ["document_expiring_soon", "vehicle_pm_due"]
+
+        mock_result = MagicMock()
+        mock_result.all.return_value = [rule]
+
+        mock_db = MagicMock()
+        mock_db.exec = AsyncMock(return_value=mock_result)
+
+        mock_execute_rule = AsyncMock()
+        payload = _make_payload(event_type="task_assigned")
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch.object(nd_mod, "_execute_automation_rule", mock_execute_rule),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        mock_execute_rule.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
