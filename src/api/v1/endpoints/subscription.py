@@ -21,7 +21,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.carrier import Carrier
-from fleetmule_core.models.subscription import SubscriptionPayment, SubscriptionTier
+from fleetmule_core.models.subscription import (
+    SubscriptionInterval,
+    SubscriptionPayment,
+    SubscriptionTier,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.services.billing import balance_service, subscription_service
 from sqlalchemy import func
@@ -65,6 +69,7 @@ def _tier_read(tier: SubscriptionTier | None) -> SubscriptionTierRead | None:
         name=tier.name,
         max_trucks=tier.max_trucks,
         price_cents=tier.price_cents,
+        annual_price_cents=tier.annual_price_cents,
         is_enterprise=tier.is_enterprise,
         is_active=tier.is_active,
     )
@@ -119,10 +124,13 @@ async def get_subscription(
         )
 
     # Pricing is anchored to the current tier when subscribed, else the matched
-    # tier (what they'd pay if they subscribed now).
+    # tier (what they'd pay if they subscribed now), for the owner's interval.
     price_tier = current or matched
-    base_price = price_tier.price_cents if price_tier else 0
-    effective = subscription_service.effective_price_cents(price_tier, discount_cents)
+    interval = sub.billing_interval
+    base_price = subscription_service.list_price_cents(price_tier, interval)
+    effective = subscription_service.effective_price_cents(
+        price_tier, discount_cents, interval
+    )
 
     account = await balance_service.get_account(db, owner.id)
     has_pm = bool(account and account.default_payment_method_id) or (
@@ -132,6 +140,7 @@ async def get_subscription(
     return SubscriptionRead(
         status=str(sub.status),
         tier=_tier_read(current),
+        billing_interval=str(sub.billing_interval),
         current_period_start=sub.current_period_start,
         current_period_end=sub.current_period_end,
         started_at=sub.started_at,
@@ -182,6 +191,15 @@ async def create_checkout(
             detail="Enterprise plans are custom — please contact sales.",
         )
 
+    interval = payload.billing_interval
+    is_annual = interval == "year"
+    unit_amount_cents = tier.annual_price_cents if is_annual else tier.price_cents
+    if unit_amount_cents <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Annual billing isn't available for this plan.",
+        )
+
     svc = _require_stripe()
     account = await balance_service.get_or_create_account(db, owner)
     if not account.stripe_customer_id:
@@ -190,13 +208,16 @@ async def create_checkout(
             detail="Could not create a Stripe customer",
         )
 
-    # Ensure a recurring Stripe Price exists for this tier (memoized on the tier).
-    if not tier.stripe_price_id:
+    # Ensure a recurring Stripe Price exists for this tier + interval (memoized on
+    # the tier's matching monthly/annual price column).
+    price_id = tier.annual_stripe_price_id if is_annual else tier.stripe_price_id
+    if not price_id:
         try:
             price_id = await asyncio.to_thread(
                 svc.ensure_price,
                 tier_name=tier.name,
-                unit_amount_cents=tier.price_cents,
+                unit_amount_cents=unit_amount_cents,
+                interval=interval,
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("subscription_price_create_failed", tier_id=tier.id)
@@ -204,16 +225,21 @@ async def create_checkout(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Could not set up the plan price",
             ) from exc
-        tier.stripe_price_id = price_id
+        if is_annual:
+            tier.annual_stripe_price_id = price_id
+        else:
+            tier.stripe_price_id = price_id
         await tier.save(db)
 
-    # Apply the per-client discount as a Stripe coupon on the subscription.
+    # Apply the per-client discount as a Stripe coupon on the subscription.  The
+    # discount is a flat per-month amount, so an annual invoice gets 12× off.
     discount_cents = await subscription_service.get_discount_cents(db, owner.id)
     coupon_id: str | None = None
     if discount_cents > 0:
         try:
             coupon_id = await asyncio.to_thread(
-                svc.ensure_coupon, amount_off_cents=discount_cents
+                svc.ensure_coupon,
+                amount_off_cents=discount_cents * (12 if is_annual else 1),
             )
         except Exception:  # noqa: BLE001
             logger.warning("subscription_coupon_create_failed", user_id=owner.id)
@@ -230,6 +256,7 @@ async def create_checkout(
     metadata = {
         "user_id": str(owner.id),
         "tier_id": str(tier.id),
+        "billing_interval": interval,
     }
     if payload.carrier_id:
         metadata["carrier_id"] = str(payload.carrier_id)
@@ -238,7 +265,7 @@ async def create_checkout(
         session = await asyncio.to_thread(
             lambda: svc.create_checkout_session(
                 customer_id=account.stripe_customer_id,
-                price_id=tier.stripe_price_id,
+                price_id=price_id,
                 success_url=success_url,
                 cancel_url=cancel_url,
                 coupon_id=coupon_id,
@@ -252,11 +279,13 @@ async def create_checkout(
             detail="Could not start checkout",
         ) from exc
 
-    # Record terms acceptance now (the subscription itself is set live by the
-    # webhook on checkout.session.completed).
+    # Record terms acceptance + chosen interval now (the subscription itself is
+    # set live by the webhook on checkout.session.completed, which re-confirms
+    # the interval from the session metadata).
     sub = await subscription_service.get_or_create_subscription(db, owner.id)
     sub.terms_accepted_at = datetime.now(UTC)
     sub.terms_url = TERMS_URL
+    sub.billing_interval = SubscriptionInterval(interval)
     await sub.save(db)
 
     return CheckoutUrlRead(url=session["url"])

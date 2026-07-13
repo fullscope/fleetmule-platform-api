@@ -21,6 +21,7 @@ import structlog
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.subscription import (
     CarrierSubscription,
+    SubscriptionInterval,
     SubscriptionStatus,
     SubscriptionTier,
 )
@@ -66,20 +67,30 @@ async def _sync_stripe_price(db: AsyncSession, sub: CarrierSubscription) -> None
     if tier is None:
         return
 
+    # Keep the subscriber on their chosen billing interval when swapping tiers.
+    is_annual = sub.billing_interval == SubscriptionInterval.year
+    interval = "year" if is_annual else "month"
+    price_id = tier.annual_stripe_price_id if is_annual else tier.stripe_price_id
+    unit_amount_cents = tier.annual_price_cents if is_annual else tier.price_cents
+
     svc = get_stripe_service()
     try:
-        if not tier.stripe_price_id:
+        if not price_id:
             price_id = await asyncio.to_thread(
                 svc.ensure_price,
                 tier_name=tier.name,
-                unit_amount_cents=tier.price_cents,
+                unit_amount_cents=unit_amount_cents,
+                interval=interval,
             )
-            tier.stripe_price_id = price_id
+            if is_annual:
+                tier.annual_stripe_price_id = price_id
+            else:
+                tier.stripe_price_id = price_id
             await tier.save(db)
         await asyncio.to_thread(
             lambda: svc.modify_subscription_price(
                 subscription_id=sub.stripe_subscription_id,
-                price_id=tier.stripe_price_id,
+                price_id=price_id,
                 proration_behavior="none",
             )
         )
@@ -87,6 +98,7 @@ async def _sync_stripe_price(db: AsyncSession, sub: CarrierSubscription) -> None
             "subscription_stripe_price_synced",
             user_id=sub.user_id,
             effective_tier=tier.name,
+            interval=interval,
         )
     except Exception:  # noqa: BLE001
         logger.warning("subscription_stripe_price_sync_failed", user_id=sub.user_id)

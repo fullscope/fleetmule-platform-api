@@ -41,13 +41,27 @@ async def _seed_account(db: AsyncSession, user_id: int) -> None:
 class _FakeStripe:
     configured = True
 
-    def ensure_price(self, *, tier_name, unit_amount_cents):
-        return "price_fake"
+    def __init__(self):
+        self.ensure_price_calls: list[dict] = []
+        self.ensure_coupon_calls: list[dict] = []
+        self.checkout_calls: list[dict] = []
+
+    def ensure_price(self, *, tier_name, unit_amount_cents, interval="month"):
+        self.ensure_price_calls.append(
+            {
+                "tier_name": tier_name,
+                "unit_amount_cents": unit_amount_cents,
+                "interval": interval,
+            }
+        )
+        return f"price_fake_{interval}"
 
     def ensure_coupon(self, *, amount_off_cents, name=None):
+        self.ensure_coupon_calls.append({"amount_off_cents": amount_off_cents})
         return "coupon_fake"
 
     def create_checkout_session(self, **kwargs):
+        self.checkout_calls.append(kwargs)
         return {"id": "cs_fake", "url": "https://checkout.stripe.test/cs_fake"}
 
 
@@ -88,7 +102,38 @@ class TestSubscriptionState:
         assert body["status"] == "incomplete"
         assert body["truck_count"] == 0
         assert body["matched_tier"]["name"] == "Tier 1"
+        assert body["matched_tier"]["annual_price_cents"] == 750_000
+        assert body["billing_interval"] == "month"
         assert body["terms_url"].startswith("https://fleetmule.com/terms")
+
+    async def test_annual_subscription_prices_at_annual_rate(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8880011")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]  # $750/mo, $7,500/yr
+        await subscription_service.set_discount(db, test_user.id, discount_cents=5_000)
+
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            billing_interval="year",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_year",
+        )
+        await sub.save(db)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["billing_interval"] == "year"
+        assert body["base_price_cents"] == 750_000
+        # $50/mo discount → $600 off the annual price.
+        assert body["effective_price_cents"] == 690_000
 
 
 class TestCheckout:
@@ -138,6 +183,92 @@ class TestCheckout:
         )
         assert res.status_code == 200
         assert res.json()["url"].startswith("https://checkout.stripe.test/")
+
+    async def test_checkout_annual_uses_annual_price(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880023")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]  # $750/mo, $7,500/yr
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tier1.id,
+                "billing_interval": "year",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 200
+
+        # The annual price (not the monthly one) was created at interval=year.
+        assert fake.ensure_price_calls == [
+            {
+                "tier_name": tier1.name,
+                "unit_amount_cents": tier1.annual_price_cents,
+                "interval": "year",
+            }
+        ]
+        # The created price id was memoized on the annual column, and the chosen
+        # interval was stamped on both the session metadata and the sub row.
+        refreshed_tier = await subscription_service.get_or_seed_tiers(db)
+        assert refreshed_tier[0].annual_stripe_price_id == "price_fake_year"
+        assert refreshed_tier[0].stripe_price_id is None
+        assert fake.checkout_calls[0]["metadata"]["billing_interval"] == "year"
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert str(sub.billing_interval) == "year"
+
+    async def test_checkout_annual_applies_12x_discount_coupon(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880024")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        await subscription_service.set_discount(db, test_user.id, discount_cents=5_000)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "billing_interval": "year",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 200
+        # $50/mo discount → $600 off the annual invoice.
+        assert fake.ensure_coupon_calls == [{"amount_off_cents": 60_000}]
+
+    async def test_checkout_annual_blocked_when_no_annual_price(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880025")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: _FakeStripe())
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+        tier1.annual_price_cents = 0  # no annual price configured
+        await tier1.save(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tier1.id,
+                "billing_interval": "year",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 409
 
 
 class TestAdminTiers:
@@ -312,8 +443,9 @@ class _FakeSyncStripe:
     def __init__(self):
         self.modify_calls: list[dict] = []
 
-    def ensure_price(self, *, tier_name, unit_amount_cents):
-        return f"price_{tier_name.replace(' ', '_')}"
+    def ensure_price(self, *, tier_name, unit_amount_cents, interval="month"):
+        suffix = "_year" if interval == "year" else ""
+        return f"price_{tier_name.replace(' ', '_')}{suffix}"
 
     def modify_subscription_price(
         self, *, subscription_id, price_id, proration_behavior
@@ -453,6 +585,56 @@ class TestExactNextCycleUpgrade:
         assert refreshed.tier_id == tier3.id  # caught up to the billed tier
         assert refreshed.scheduled_tier_id is None  # consumed upgrade cleared
 
+    async def test_invoice_reconciles_annual_price_and_sets_interval(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880054")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+        tier1.annual_stripe_price_id = "price_t1_year"
+        await tier1.save(db)
+
+        # A monthly sub whose renewal invoice is billed at the annual price id —
+        # the reconcile must match the annual column and flip the interval.
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_annual",
+        )
+        await sub.save(db)
+
+        event = {
+            "type": "invoice.payment_succeeded",
+            "data": {
+                "object": {
+                    "id": "in_annual",
+                    "subscription": "sub_annual",
+                    "amount_paid": 750000,
+                    "status_transitions": {"paid_at": 1_700_000_000},
+                    "lines": {
+                        "data": [
+                            {
+                                "period": {
+                                    "start": 1_700_000_000,
+                                    "end": 1_731_536_000,
+                                },
+                                "price": {"id": "price_t1_year"},
+                            }
+                        ]
+                    },
+                    "total_discount_amounts": [],
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.tier_id == tier1.id
+        assert str(refreshed.billing_interval) == "year"
+
 
 class TestSubscriptionWebhook:
     async def test_invoice_paid_records_payment_idempotent(
@@ -501,9 +683,7 @@ class TestSubscriptionWebhook:
         assert payments[0].amount_cents == 75000
         assert payments[0].status == "paid"
 
-    async def test_handles_real_stripe_object_event(
-        self, db: AsyncSession, test_user
-    ):
+    async def test_handles_real_stripe_object_event(self, db: AsyncSession, test_user):
         # Regression: Stripe SDK objects don't support .get(); the webhook must
         # normalize a StripeObject event to a plain dict before dispatching.
         from stripe import StripeObject

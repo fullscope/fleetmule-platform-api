@@ -7,6 +7,7 @@ Owner-facing (``/users/me/billing/subscription/*``) and super-admin-facing
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,6 +21,7 @@ class SubscriptionTierRead(BaseModel):
     name: str
     max_trucks: int | None = None
     price_cents: int
+    annual_price_cents: int = 0
     is_enterprise: bool = False
     is_active: bool = True
 
@@ -30,6 +32,7 @@ class SubscriptionTierInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     max_trucks: int | None = Field(default=None, ge=0)
     price_cents: int = Field(ge=0)
+    annual_price_cents: int = Field(default=0, ge=0)
     is_enterprise: bool = False
     is_active: bool = True
 
@@ -51,6 +54,9 @@ class ScheduledChange(BaseModel):
 class SubscriptionRead(BaseModel):
     status: str
     tier: SubscriptionTierRead | None = None
+    # Billing cadence the owner is on ("month" | "year"); drives the current-plan
+    # price label and which tier price is charged.
+    billing_interval: str = "month"
     current_period_start: datetime | None = None
     current_period_end: datetime | None = None
     started_at: datetime | None = None
@@ -75,6 +81,8 @@ class CheckoutCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     tier_id: int
+    # Billing cadence to subscribe on; "year" charges the tier's annual price.
+    billing_interval: Literal["month", "year"] = "month"
     terms_accepted: bool = False
     # When initiated from the onboarding wizard, the carrier whose onboarding
     # `select_plan` step should be marked complete on return.

@@ -26,12 +26,13 @@ from fleetmule_core.models.onboarding import (
 )
 from fleetmule_core.models.subscription import (
     CarrierSubscription,
+    SubscriptionInterval,
     SubscriptionStatus,
     SubscriptionTier,
 )
 from fleetmule_core.services import notification_service
 from fleetmule_core.services.billing import balance_service, subscription_service
-from sqlmodel import select
+from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = structlog.get_logger()
@@ -145,13 +146,28 @@ async def _resolve_subscription_for_invoice(
 async def _tier_by_price_id(
     db: AsyncSession, price_id: str | None
 ) -> SubscriptionTier | None:
+    """Find the tier billed at *price_id*, matching either interval's Stripe Price."""
     if not price_id:
         return None
     return (
         await db.exec(
-            select(SubscriptionTier).where(SubscriptionTier.stripe_price_id == price_id)
+            select(SubscriptionTier).where(
+                or_(
+                    SubscriptionTier.stripe_price_id == price_id,
+                    SubscriptionTier.annual_stripe_price_id == price_id,
+                )
+            )
         )
     ).first()
+
+
+def _interval_for_price_id(
+    tier: SubscriptionTier | None, price_id: str | None
+) -> SubscriptionInterval:
+    """Which billing interval *price_id* corresponds to on *tier* (default month)."""
+    if tier is not None and price_id and tier.annual_stripe_price_id == price_id:
+        return SubscriptionInterval.year
+    return SubscriptionInterval.month
 
 
 async def process_stripe_event(db: AsyncSession, event: Any) -> None:
@@ -203,6 +219,9 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
     sub.stripe_subscription_id = stripe_subscription_id
     if tier_id is not None:
         sub.tier_id = tier_id
+    interval = metadata.get("billing_interval")
+    if interval in ("month", "year"):
+        sub.billing_interval = SubscriptionInterval(interval)
     sub.status = SubscriptionStatus.active
     if sub.started_at is None:
         sub.started_at = datetime.now(UTC)
@@ -381,6 +400,7 @@ async def _handle_subscription_updated(db: AsyncSession, subscription: Any) -> N
     tier = await _tier_by_price_id(db, price_id)
     if tier is not None:
         sub.tier_id = tier.id
+        sub.billing_interval = _interval_for_price_id(tier, price_id)
     await sub.save(db)
 
 
@@ -485,15 +505,12 @@ async def _reconcile_tier_from_invoice(
     """
     price_id = _invoice_price_id(invoice)
     if price_id:
-        billed_tier = (
-            await db.exec(
-                select(SubscriptionTier).where(
-                    SubscriptionTier.stripe_price_id == price_id
-                )
-            )
-        ).first()
-        if billed_tier is not None and billed_tier.id != sub.tier_id:
-            sub.tier_id = billed_tier.id
+        billed_tier = await _tier_by_price_id(db, price_id)
+        if billed_tier is not None:
+            if billed_tier.id != sub.tier_id:
+                sub.tier_id = billed_tier.id
+            # Self-heal the interval from the price the invoice actually billed.
+            sub.billing_interval = _interval_for_price_id(billed_tier, price_id)
 
     # Clear a scheduled upgrade that has now been billed (tier caught up to it).
     if sub.scheduled_tier_id is not None and sub.scheduled_tier_id == sub.tier_id:
