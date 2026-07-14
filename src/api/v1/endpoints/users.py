@@ -92,12 +92,23 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
             perms = await get_carrier_permissions_for(db, user, cid)
             entry["permissions"] = sorted(perms)
 
+    # Per-carrier delinquency status: each carrier reflects ONLY its own billing
+    # owner's account step.  Delinquency is scoped to the carrier the owner funds
+    # and is never propagated onto a member's account — a member on several
+    # carriers gets an independent status per carrier, so a suspended owner locks
+    # only that carrier while the member's other carriers stay unaffected.  Drives
+    # the web per-carrier charge-gating + suspended gate.
+    carrier_statuses = await delinquency_service.evaluate_carrier_statuses(db, user)
+    for cid, entry in carrier_map.items():
+        entry["delinquency"] = carrier_statuses.get(cid)
+
     user_data["carriers"] = list(carrier_map.values())
 
-    # Effective delinquency status: the owner's own step, or — for members — the
-    # most-severe step among their carriers' billing owners.  Drives the web
-    # charge-gating and /suspended redirect.
-    user_data["delinquency"] = await delinquency_service.evaluate_user_status(db, user)
+    # Top-level delinquency = the user's OWN billing account step (owners only;
+    # members are always Active here).  Display-only — drives the owner's stage
+    # badge.  It is NOT derived from any other owner's balance, so a member is
+    # never marked delinquent/suspended by their carrier's owner.
+    user_data["delinquency"] = await delinquency_service.evaluate_own_status(db, user)
 
     # App-wide feature flags so the web client can hide disabled feature surfaces
     # (subscription/usage/billing pages, onboarding plan step) instead of hitting
