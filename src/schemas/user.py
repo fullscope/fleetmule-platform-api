@@ -29,6 +29,17 @@ class DelinquencyStatus(SQLModel):
     blocks_platform: bool = False
 
 
+class FeatureFlags(SQLModel):
+    """App-wide feature flags surfaced to the web client.
+
+    Global (not user-specific) toggles that let the frontend hide whole feature
+    surfaces so a disabled backend feature is never presented in the UI.  Mirror
+    the ``*_ENABLED`` settings; extend as more features become togglable.
+    """
+
+    subscription_enabled: bool = False
+
+
 class UserPublic(UserBase):
     id: int
     uuid: UUID
@@ -50,6 +61,8 @@ class UserPublic(UserBase):
     totp_configured: bool = False
     # Effective delinquency status (drives web charge-gating + /suspended redirect).
     delinquency: DelinquencyStatus | None = None
+    # App-wide feature flags (drives web feature gating; see settings *_ENABLED).
+    feature_flags: FeatureFlags = Field(default_factory=FeatureFlags)
 
 
 class UserUpdate(SQLModel):

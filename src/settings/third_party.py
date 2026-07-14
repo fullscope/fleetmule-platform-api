@@ -326,3 +326,11 @@ class ThirdPartySettings(BaseSettings):
     # UnifiedChat — feature flag (APP_UNIFIEDCHAT_ENABLED) + grouped credentials
     UNIFIEDCHAT_ENABLED: bool = False
     unifiedchat: UnifiedChatConfig = Field(default_factory=UnifiedChatConfig)
+
+    # Carrier-owner monthly platform subscription — feature flag
+    # (APP_SUBSCRIPTION_ENABLED). When off, the subscription/usage endpoints,
+    # super-admin tier/discount management, the Stripe subscription webhook,
+    # its startup auto-registration, the daily scan, and the onboarding
+    # ``select_plan`` step are all disabled. Stripe balance top-ups are a
+    # separate feature and are unaffected.
+    SUBSCRIPTION_ENABLED: bool = False

@@ -70,7 +70,7 @@ class TestGetOnboardingState:
         assert data["completed_steps"] == []
         assert data["skipped_steps"] == []
         assert data["is_complete"] is False
-        assert len(data["remaining_steps"]) == 7  # all 7 steps pending
+        assert len(data["remaining_steps"]) == 8  # all 8 steps pending
 
     @pytest.mark.asyncio
     async def test_get_idempotent(
@@ -118,6 +118,35 @@ class TestGetOnboardingState:
 
         assert response.status_code in (403, 404)
 
+    @pytest.mark.asyncio
+    async def test_select_plan_dropped_when_subscription_disabled(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        monkeypatch,
+    ):
+        """With APP_SUBSCRIPTION_ENABLED off, select_plan is not a required step.
+
+        The subscription checkout that drives ``select_plan`` 404s when the
+        feature is disabled, so onboarding must not list it as remaining (which
+        would deadlock completion).
+        """
+        import src.settings as settings_module
+
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/onboarding",
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "select_plan" not in data["remaining_steps"]
+        assert len(data["remaining_steps"]) == 7  # 8 steps minus select_plan
+
 
 # ---------------------------------------------------------------------------
 # TestCompleteOnboardingStep
@@ -162,7 +191,7 @@ class TestCompleteOnboardingStep:
 
         assert response.status_code == 200
         data = response.json()
-        assert data["current_step"] == "setup_paperwork"
+        assert data["current_step"] == "select_plan"
 
     @pytest.mark.asyncio
     async def test_complete_step_idempotent(
@@ -236,6 +265,7 @@ class TestCompleteOnboardingStep:
         """Completing all steps sets completed_at and is_complete=True."""
         steps = [
             "connect_carrier",
+            "select_plan",
             "setup_paperwork",
             "connect_messaging",
             "enable_screening",
@@ -334,6 +364,7 @@ class TestSkipOnboardingStep:
         """Skipping all steps also sets completed_at and is_complete=True."""
         steps = [
             "connect_carrier",
+            "select_plan",
             "setup_paperwork",
             "connect_messaging",
             "enable_screening",
@@ -403,7 +434,7 @@ class TestSkipOnboardingStep:
         assert response.status_code == 200
         data = response.json()
         # connect_carrier is skipped, so current_step should advance
-        assert data["current_step"] == "setup_paperwork"
+        assert data["current_step"] == "select_plan"
         assert "connect_carrier" in data["skipped_steps"]
         assert "connect_carrier" not in data["remaining_steps"]
 

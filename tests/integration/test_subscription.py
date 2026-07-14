@@ -1,0 +1,1451 @@
+"""Integration tests for carrier-owner subscriptions + super-admin config."""
+
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+from fleetmule_core.models.billing import UserBillingAccount
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.driver import Vehicle, VehicleStatus, VehicleType
+from fleetmule_core.models.notification import NotificationType, UserNotification
+from fleetmule_core.models.subscription import (
+    CarrierSubscription,
+    SubscriptionStatus,
+)
+from fleetmule_core.services.billing import subscription_service
+from httpx import AsyncClient
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.v1.endpoints import admin_subscriptions as admin_sub_ep
+from src.api.v1.endpoints import subscription as sub_ep
+from src.services import stripe_webhook_registration as swr
+from src.services import subscription_billing as sb_billing
+from src.services import subscription_webhook
+from tests.conftest import give_carrier_access
+
+pytestmark = pytest.mark.asyncio
+
+
+async def _make_carrier(db: AsyncSession, usdot: str = "8880001") -> Client:
+    carrier = Client(
+        name="Sub Carrier", usdot_number=usdot, driver_count=0, vehicle_count=0
+    )
+    await carrier.save(db)
+    return carrier
+
+
+async def _seed_account(db: AsyncSession, user_id: int) -> None:
+    """Pre-create a billing account with a customer id so checkout skips Stripe."""
+    account = UserBillingAccount(user_id=user_id, stripe_customer_id="cus_test")
+    await account.save(db)
+
+
+class _FakeStripe:
+    configured = True
+
+    def __init__(self):
+        self.ensure_price_calls: list[dict] = []
+        self.ensure_coupon_calls: list[dict] = []
+        self.checkout_calls: list[dict] = []
+        self.modify_calls: list[dict] = []
+
+    def ensure_price(self, *, tier_name, unit_amount_cents, interval="month"):
+        self.ensure_price_calls.append(
+            {
+                "tier_name": tier_name,
+                "unit_amount_cents": unit_amount_cents,
+                "interval": interval,
+            }
+        )
+        return f"price_fake_{interval}"
+
+    def ensure_coupon(self, *, amount_off_cents, name=None):
+        self.ensure_coupon_calls.append({"amount_off_cents": amount_off_cents})
+        return "coupon_fake"
+
+    def create_checkout_session(self, **kwargs):
+        self.checkout_calls.append(kwargs)
+        return {"id": "cs_fake", "url": "https://checkout.stripe.test/cs_fake"}
+
+    def modify_subscription_price(self, **kwargs):
+        self.modify_calls.append(kwargs)
+        return {"id": kwargs.get("subscription_id")}
+
+
+class TestSubscriptionTiers:
+    async def test_non_owner_gets_403(self, client: AsyncClient, test_token: str):
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription/tiers",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+    async def test_owner_gets_seeded_tiers(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db)
+        await give_carrier_access(db, test_user, carrier)
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription/tiers",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        names = [t["name"] for t in res.json()]
+        assert names == ["Tier 1", "Tier 2", "Tier 3", "Tier 4", "Enterprise"]
+
+
+class TestSubscriptionState:
+    async def test_defaults_to_tier1_for_zero_trucks(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8880010")
+        await give_carrier_access(db, test_user, carrier)
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["status"] == "incomplete"
+        assert body["truck_count"] == 0
+        assert body["matched_tier"]["name"] == "Tier 1"
+        assert body["matched_tier"]["annual_price_cents"] == 750_000
+        assert body["billing_interval"] == "month"
+        assert body["terms_url"].startswith("https://fleetmule.com/terms")
+
+    async def test_annual_subscription_prices_at_annual_rate(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8880011")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]  # $750/mo, $7,500/yr
+        await subscription_service.set_discount(db, test_user.id, discount_cents=5_000)
+
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            billing_interval="year",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_year",
+        )
+        await sub.save(db)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["billing_interval"] == "year"
+        assert body["base_price_cents"] == 750_000
+        # $50/mo discount → $600 off the annual price.
+        assert body["effective_price_cents"] == 690_000
+
+    async def test_exposes_custom_price_before_subscribe(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8880012")
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000, annual_cents=900_000
+        )
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["custom_price_cents"] == 90_000
+        assert body["custom_annual_price_cents"] == 900_000
+        # Offered, but not yet the active plan.
+        assert body["is_custom_price"] is False
+
+    async def test_custom_subscription_prices_at_custom_rate(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="8880013")
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000, annual_cents=900_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            billing_interval="year",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_custom",
+        )
+        await sub.save(db)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["is_custom_price"] is True
+        assert body["tier"] is None
+        # Priced at the annual custom amount (no tier, no discount math).
+        assert body["base_price_cents"] == 900_000
+        assert body["effective_price_cents"] == 900_000
+
+
+class TestCheckout:
+    async def test_checkout_requires_terms(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880020")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: _FakeStripe())
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[0].id, "terms_accepted": False},
+        )
+        assert res.status_code == 400
+
+    async def test_checkout_enterprise_blocked(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880021")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: _FakeStripe())
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        enterprise = next(t for t in tiers if t.is_enterprise)
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": enterprise.id, "terms_accepted": True},
+        )
+        assert res.status_code == 409
+
+    async def test_checkout_returns_url(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880022")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: _FakeStripe())
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tiers[0].id, "terms_accepted": True},
+        )
+        assert res.status_code == 200
+        assert res.json()["url"].startswith("https://checkout.stripe.test/")
+
+    async def test_checkout_annual_uses_annual_price(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880023")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]  # $750/mo, $7,500/yr
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tier1.id,
+                "billing_interval": "year",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 200
+
+        # The annual price (not the monthly one) was created at interval=year.
+        assert fake.ensure_price_calls == [
+            {
+                "tier_name": tier1.name,
+                "unit_amount_cents": tier1.annual_price_cents,
+                "interval": "year",
+            }
+        ]
+        # The created price id was memoized on the annual column, and the chosen
+        # interval was stamped on both the session metadata and the sub row.
+        refreshed_tier = await subscription_service.get_or_seed_tiers(db)
+        assert refreshed_tier[0].annual_stripe_price_id == "price_fake_year"
+        assert refreshed_tier[0].stripe_price_id is None
+        assert fake.checkout_calls[0]["metadata"]["billing_interval"] == "year"
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert str(sub.billing_interval) == "year"
+
+    async def test_checkout_annual_applies_12x_discount_coupon(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880024")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        await subscription_service.set_discount(db, test_user.id, discount_cents=5_000)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "billing_interval": "year",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 200
+        # $50/mo discount → $600 off the annual invoice.
+        assert fake.ensure_coupon_calls == [{"amount_off_cents": 60_000}]
+
+    async def test_checkout_annual_blocked_when_no_annual_price(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880025")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: _FakeStripe())
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+        tier1.annual_price_cents = 0  # no annual price configured
+        await tier1.save(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tier1.id,
+                "billing_interval": "year",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 409
+
+    async def test_checkout_custom_price_uses_client_price(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880026")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000, annual_cents=900_000
+        )
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"custom": True, "terms_accepted": True},
+        )
+        assert res.status_code == 200
+        # Priced at the client's custom monthly amount, no discount coupon.
+        assert fake.ensure_price_calls == [
+            {
+                "tier_name": "Custom plan",
+                "unit_amount_cents": 90_000,
+                "interval": "month",
+            }
+        ]
+        assert fake.ensure_coupon_calls == []
+        # Metadata flags a custom checkout and carries no tier id.
+        meta = fake.checkout_calls[0]["metadata"]
+        assert meta["custom"] == "1"
+        assert "tier_id" not in meta
+        # The per-client Stripe Price id is memoized on the client_discounts row
+        # (not on a shared tier).
+        row = await subscription_service.get_custom_price(db, test_user.id)
+        assert row.custom_stripe_price_id == "price_fake_month"
+
+    async def test_checkout_custom_price_annual(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880027")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000, annual_cents=900_000
+        )
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"custom": True, "billing_interval": "year", "terms_accepted": True},
+        )
+        assert res.status_code == 200
+        assert fake.ensure_price_calls[0]["unit_amount_cents"] == 900_000
+        assert fake.ensure_price_calls[0]["interval"] == "year"
+
+    async def test_checkout_custom_blocked_when_no_price_set(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880028")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: _FakeStripe())
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"custom": True, "terms_accepted": True},
+        )
+        assert res.status_code == 409
+
+
+class TestPlanChangeInPlace:
+    """Changing tier on a live subscription modifies it in place (one sub, prorated).
+
+    Regression: previously every tier change opened a fresh Checkout, minting a
+    second Stripe subscription and re-charging the full price.
+    """
+
+    async def test_change_tier_modifies_existing_sub_no_new_checkout(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880060")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1, tier3 = tiers[0], tiers[2]
+        tier3.stripe_price_id = "price_t3"
+        await tier3.save(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_live",
+            scheduled_tier_id=tier3.id,  # a pending truck-count auto-upgrade
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"tier_id": tier3.id, "terms_accepted": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["url"] is None
+        assert body["updated"] is True
+
+        # No second subscription was created — the existing one was modified.
+        assert fake.checkout_calls == []
+        assert len(fake.modify_calls) == 1
+        call = fake.modify_calls[0]
+        assert call["subscription_id"] == "sub_live"
+        assert call["price_id"] == "price_t3"
+        assert call["proration_behavior"] == "create_prorations"
+
+        # Local row reflects the new tier; the stale auto-upgrade was cleared.
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.tier_id == tier3.id
+        assert refreshed.is_custom_price is False
+        assert refreshed.scheduled_tier_id is None
+
+    async def test_change_to_custom_plan_in_place(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880061")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=42_000
+        )
+        row = await subscription_service.get_custom_price(db, test_user.id)
+        row.custom_stripe_price_id = "price_custom"
+        await row.save(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_live2",
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"custom": True, "terms_accepted": True},
+        )
+        assert res.status_code == 200
+        assert res.json()["updated"] is True
+        assert fake.checkout_calls == []
+        assert len(fake.modify_calls) == 1
+        call = fake.modify_calls[0]
+        assert call["price_id"] == "price_custom"
+        # Custom price is absolute — any prior discount coupon is cleared.
+        assert call["coupon_id"] is None
+        assert call["clear_discounts"] is True
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is True
+        assert refreshed.tier_id is None
+
+    async def test_custom_sub_not_auto_upgraded_on_truck_growth(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880062")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        await _tractors(db, carrier.id, 200)  # far beyond every standard tier
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_custom_big",
+            current_period_end=datetime.now(UTC) + timedelta(days=15),
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        # The custom plan is preserved — no upgrade scheduled despite 200 trucks.
+        assert body["is_custom_price"] is True
+        assert body["scheduled_change"] is None
+        assert fake.modify_calls == []
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.scheduled_tier_id is None
+
+
+class TestAdminTiers:
+    async def test_non_super_admin_403(self, client: AsyncClient, test_token: str):
+        res = await client.get(
+            "/api/v1/admin/subscription/tiers",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+    async def test_super_admin_reads_and_updates(
+        self, client: AsyncClient, super_admin_token: str
+    ):
+        res = await client.get(
+            "/api/v1/admin/subscription/tiers",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert len(body) == 5
+        # The admin read must expose the seeded annual price (regression: the
+        # admin _tier_read dropped annual_price_cents → the editor showed $0).
+        assert body[0]["annual_price_cents"] == 750_000
+
+        res = await client.put(
+            "/api/v1/admin/subscription/tiers",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "tiers": [
+                    {
+                        "name": "Small",
+                        "max_trucks": 10,
+                        "price_cents": 50000,
+                        "annual_price_cents": 500000,
+                    },
+                    {
+                        "name": "Big",
+                        "max_trucks": None,
+                        "price_cents": 0,
+                        "is_enterprise": True,
+                    },
+                ]
+            },
+        )
+        assert res.status_code == 200
+        updated = res.json()
+        assert [t["name"] for t in updated] == ["Small", "Big"]
+        # The edited annual price round-trips back through the write + read.
+        assert updated[0]["annual_price_cents"] == 500000
+
+
+class TestAdminDiscount:
+    async def test_non_super_admin_403(
+        self, client: AsyncClient, test_token: str, test_user
+    ):
+        res = await client.get(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/discount",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+    async def test_set_and_read_discount(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8880030")
+        await give_carrier_access(db, test_user, carrier)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/discount",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"discount_cents": 10000, "note": "loyal"},
+        )
+        assert res.status_code == 200
+        assert res.json()["discount_cents"] == 10000
+
+        res = await client.get(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/discount",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+        assert res.json()["discount_cents"] == 10000
+
+
+class TestAdminCustomPrice:
+    async def test_non_super_admin_403(
+        self, client: AsyncClient, test_token: str, test_user
+    ):
+        res = await client.get(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+    async def test_set_and_read_custom_price(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"custom_price_cents": 90_000, "custom_annual_price_cents": 900_000},
+        )
+        assert res.status_code == 200
+        assert res.json()["custom_price_cents"] == 90_000
+
+        res = await client.get(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["custom_price_cents"] == 90_000
+        assert body["custom_annual_price_cents"] == 900_000
+
+    async def test_clear_custom_price(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000
+        )
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"custom_price_cents": 0, "custom_annual_price_cents": None},
+        )
+        assert res.status_code == 200
+        assert res.json()["custom_price_cents"] is None
+
+
+class _FakeCancelStripe:
+    configured = True
+
+    def __init__(self):
+        self.refund_calls: list[dict] = []
+        self.cancel_calls: list[dict] = []
+
+    def refund_payment_intent(
+        self, *, payment_intent_id, amount_cents=None, idempotency_key=None
+    ):
+        self.refund_calls.append(
+            {
+                "payment_intent_id": payment_intent_id,
+                "amount_cents": amount_cents,
+                "idempotency_key": idempotency_key,
+            }
+        )
+        return {"id": "re_fake", "amount": amount_cents, "status": "succeeded"}
+
+    def cancel_subscription(self, subscription_id, *, at_period_end=True):
+        self.cancel_calls.append(
+            {"subscription_id": subscription_id, "at_period_end": at_period_end}
+        )
+        return {"id": subscription_id, "status": "canceled"}
+
+
+class TestAdminCancelSubscription:
+    """Super-admin cancels a subscription → immediate cancel + prorated refund."""
+
+    async def test_cancel_refunds_unused_period_to_card(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        carrier = await _make_carrier(db, usdot="8880070")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        now = datetime.now(UTC)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[2].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_cancel",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        await sub.save(db)
+        # A paid charge covering the current 30-day period (2/3 unused).
+        await subscription_service.record_payment(
+            db,
+            user_id=test_user.id,
+            subscription_id=sub.id,
+            tier_id=tiers[2].id,
+            tier_name=tiers[2].name,
+            amount_cents=150_000,
+            status="paid",
+            stripe_invoice_id="in_cancel",
+            stripe_payment_intent_id="pi_cancel",
+            period_start=now - timedelta(days=10),
+            period_end=now + timedelta(days=20),
+            paid_at=now - timedelta(days=10),
+        )
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["refund_issued"] is True
+        # ~2/3 of $1,500 = ~$1,000 (allow a small clock-skew tolerance).
+        assert 99_900 <= body["refunded_cents"] <= 100_100
+
+        # Refund hit the stored PaymentIntent for the prorated amount; the sub was
+        # canceled immediately (not at period end).
+        assert len(fake.refund_calls) == 1
+        assert fake.refund_calls[0]["payment_intent_id"] == "pi_cancel"
+        assert fake.refund_calls[0]["amount_cents"] == body["refunded_cents"]
+        assert len(fake.cancel_calls) == 1
+        assert fake.cancel_calls[0]["at_period_end"] is False
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "canceled"
+
+        # A "refunded" row was appended to payment history.
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        refunded = [p for p in payments if p.status == "refunded"]
+        assert len(refunded) == 1
+        assert refunded[0].amount_cents == body["refunded_cents"]
+
+        # The owner was notified of the cancellation + refund.
+        notes = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.user_id == test_user.id,
+                    UserNotification.type == NotificationType.subscription_canceled,
+                )
+            )
+        ).all()
+        assert len(notes) == 1
+
+    async def test_cancel_without_paid_charge_cancels_without_refund(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        carrier = await _make_carrier(db, usdot="8880071")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_norefund",
+        )
+        await sub.save(db)
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["refund_issued"] is False
+        assert body["refunded_cents"] == 0
+        assert fake.refund_calls == []
+        assert len(fake.cancel_calls) == 1
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "canceled"
+
+    async def test_cancel_already_canceled_conflicts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        carrier = await _make_carrier(db, usdot="8880072")
+        await give_carrier_access(db, test_user, carrier)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            status=SubscriptionStatus.canceled,
+            stripe_subscription_id="sub_dead",
+        )
+        await sub.save(db)
+        monkeypatch.setattr(
+            admin_sub_ep, "get_stripe_service", lambda: _FakeCancelStripe()
+        )
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 409
+
+    async def test_cancel_requires_super_admin(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+
+class TestInviteCustomPrice:
+    async def test_invite_user_stores_custom_price(
+        self, client: AsyncClient, db: AsyncSession, super_admin_token: str
+    ):
+        res = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "email": "client-custom@example.com",
+                "first_name": "Client",
+                "role": "user",
+                "custom_price_cents": 90_000,
+                "custom_annual_price_cents": 900_000,
+            },
+        )
+        assert res.status_code == 200
+        new_user_id = res.json()["id"]
+        row = await subscription_service.get_custom_price(db, new_user_id)
+        assert row is not None
+        assert row.custom_price_cents == 90_000
+        assert row.custom_annual_price_cents == 900_000
+
+    async def test_invite_non_user_role_ignores_custom_price(
+        self, client: AsyncClient, db: AsyncSession, super_admin_token: str
+    ):
+        res = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "email": "manager-custom@example.com",
+                "first_name": "Manager",
+                "role": "manager",
+                "custom_price_cents": 90_000,
+            },
+        )
+        assert res.status_code == 200
+        row = await subscription_service.get_custom_price(db, res.json()["id"])
+        assert row is None
+
+
+class _FakeWebhookStripe:
+    def __init__(self, *, configured=True, result=None, secret_configured=False):
+        self.configured = configured
+        self._result = result or {
+            "id": "we_1",
+            "url": "",
+            "secret": None,
+            "created": False,
+            "updated": False,
+        }
+        self._secret_configured = secret_configured
+        self.secret_set: str | None = None
+        self.ensure_called_with: dict | None = None
+
+    def ensure_webhook_endpoint(self, *, url, enabled_events):
+        self.ensure_called_with = {"url": url, "events": enabled_events}
+        return self._result
+
+    def set_webhook_secret(self, secret):
+        self.secret_set = secret
+
+    @property
+    def webhook_secret_configured(self):
+        return self._secret_configured or self.secret_set is not None
+
+
+class TestWebhookAutoRegister:
+    async def test_skips_when_no_public_url(self, monkeypatch):
+        fake = _FakeWebhookStripe()
+        monkeypatch.setattr(swr, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(
+            swr, "get_settings", lambda: SimpleNamespace(API_BASE_URL="")
+        )
+        await swr.ensure_stripe_webhook_registered()
+        assert fake.ensure_called_with is None
+
+    async def test_skips_localhost(self, monkeypatch):
+        fake = _FakeWebhookStripe()
+        monkeypatch.setattr(swr, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(
+            swr,
+            "get_settings",
+            lambda: SimpleNamespace(API_BASE_URL="http://localhost:8000"),
+        )
+        await swr.ensure_stripe_webhook_registered()
+        assert fake.ensure_called_with is None
+
+    async def test_creates_and_captures_secret(self, monkeypatch):
+        fake = _FakeWebhookStripe(
+            result={
+                "id": "we_1",
+                "url": "",
+                "secret": "whsec_x",
+                "created": True,
+                "updated": False,
+            }
+        )
+        monkeypatch.setattr(swr, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(
+            swr,
+            "get_settings",
+            lambda: SimpleNamespace(API_BASE_URL="https://api.example.com"),
+        )
+        await swr.ensure_stripe_webhook_registered()
+        assert (
+            fake.ensure_called_with["url"]
+            == "https://api.example.com/api/v1/webhooks/stripe"
+        )
+        assert set(fake.ensure_called_with["events"]) == set(swr.WEBHOOK_EVENTS)
+        assert fake.secret_set == "whsec_x"
+
+    async def test_idempotent_when_exists(self, monkeypatch):
+        fake = _FakeWebhookStripe(secret_configured=True)  # created=False
+        monkeypatch.setattr(swr, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(
+            swr,
+            "get_settings",
+            lambda: SimpleNamespace(API_BASE_URL="https://api.example.com"),
+        )
+        await swr.ensure_stripe_webhook_registered()
+        assert fake.ensure_called_with is not None  # it checked/ensured
+        assert fake.secret_set is None  # did not create → nothing to capture
+
+
+async def _tractors(db: AsyncSession, carrier_id: int, n: int) -> None:
+    for i in range(n):
+        v = Vehicle(
+            client_id=carrier_id,
+            unit_number=f"U{carrier_id}-{i}",
+            type=VehicleType.tractor,
+            status=VehicleStatus.active,
+        )
+        await v.save(db)
+
+
+class _FakeSyncStripe:
+    def __init__(self):
+        self.modify_calls: list[dict] = []
+
+    def ensure_price(self, *, tier_name, unit_amount_cents, interval="month"):
+        suffix = "_year" if interval == "year" else ""
+        return f"price_{tier_name.replace(' ', '_')}{suffix}"
+
+    def modify_subscription_price(
+        self, *, subscription_id, price_id, proration_behavior
+    ):
+        self.modify_calls.append(
+            {
+                "sub": subscription_id,
+                "price": price_id,
+                "proration": proration_behavior,
+            }
+        )
+
+
+class TestExactNextCycleUpgrade:
+    async def test_scheduling_syncs_stripe_price_next_cycle(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880050")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1, tier3 = tiers[0], tiers[2]
+        await _tractors(db, carrier.id, 60)  # → Tier 3
+
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_x",
+            current_period_end=datetime.now(UTC) + timedelta(days=20),
+        )
+        await sub.save(db)
+
+        fake = _FakeSyncStripe()
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        await sb_billing.evaluate_and_sync(db, sub, tiers=tiers)
+
+        # Upgrade scheduled AND pushed to Stripe with proration none (next cycle).
+        assert sub.scheduled_tier_id == tier3.id
+        assert len(fake.modify_calls) == 1
+        assert fake.modify_calls[0]["sub"] == "sub_x"
+        assert fake.modify_calls[0]["proration"] == "none"
+        # Current tier is unchanged this cycle (still billed Tier 1).
+        assert sub.tier_id == tier1.id
+
+    async def test_dropback_reverts_stripe_price(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880051")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier2, tier4 = tiers[1], tiers[3]
+        await _tractors(db, carrier.id, 10)  # within Tier 2
+
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier2.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_y",
+            scheduled_tier_id=tier4.id,  # stale pending upgrade
+        )
+        await sub.save(db)
+
+        fake = _FakeSyncStripe()
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        await sb_billing.evaluate_and_sync(db, sub, tiers=tiers)
+
+        # Pending upgrade cleared AND Stripe reverted to the current tier price.
+        assert sub.scheduled_tier_id is None
+        assert len(fake.modify_calls) == 1
+        assert fake.modify_calls[0]["price"] == "price_Tier_2"
+
+    async def test_no_stripe_call_when_nothing_changes(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880053")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await _tractors(db, carrier.id, 10)  # within Tier 1? 10 → Tier 1
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_n",
+        )
+        await sub.save(db)
+        fake = _FakeSyncStripe()
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        await sb_billing.evaluate_and_sync(db, sub, tiers=tiers)
+        assert sub.scheduled_tier_id is None
+        assert fake.modify_calls == []  # no transition → no Stripe call
+
+    async def test_invoice_reconciles_tier_to_billed_price(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880052")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1, tier3 = tiers[0], tiers[2]
+        tier3.stripe_price_id = "price_t3"
+        await tier3.save(db)
+
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_z",
+            scheduled_tier_id=tier3.id,
+        )
+        await sub.save(db)
+
+        event = {
+            "type": "invoice.payment_succeeded",
+            "data": {
+                "object": {
+                    "id": "in_z",
+                    "subscription": "sub_z",
+                    "amount_paid": 150000,
+                    "status_transitions": {"paid_at": 1_700_000_000},
+                    "lines": {
+                        "data": [
+                            {
+                                "period": {
+                                    "start": 1_700_000_000,
+                                    "end": 1_702_600_000,
+                                },
+                                "price": {"id": "price_t3"},
+                            }
+                        ]
+                    },
+                    "total_discount_amounts": [],
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.tier_id == tier3.id  # caught up to the billed tier
+        assert refreshed.scheduled_tier_id is None  # consumed upgrade cleared
+
+    async def test_invoice_reconciles_annual_price_and_sets_interval(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880054")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+        tier1.annual_stripe_price_id = "price_t1_year"
+        await tier1.save(db)
+
+        # A monthly sub whose renewal invoice is billed at the annual price id —
+        # the reconcile must match the annual column and flip the interval.
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tier1.id,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_annual",
+        )
+        await sub.save(db)
+
+        event = {
+            "type": "invoice.payment_succeeded",
+            "data": {
+                "object": {
+                    "id": "in_annual",
+                    "subscription": "sub_annual",
+                    "amount_paid": 750000,
+                    "status_transitions": {"paid_at": 1_700_000_000},
+                    "lines": {
+                        "data": [
+                            {
+                                "period": {
+                                    "start": 1_700_000_000,
+                                    "end": 1_731_536_000,
+                                },
+                                "price": {"id": "price_t1_year"},
+                            }
+                        ]
+                    },
+                    "total_discount_amounts": [],
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.tier_id == tier1.id
+        assert str(refreshed.billing_interval) == "year"
+
+
+class TestSubscriptionWebhook:
+    async def test_invoice_paid_records_payment_idempotent(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8880040")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_test",
+        )
+        await sub.save(db)
+
+        event = {
+            "type": "invoice.payment_succeeded",
+            "data": {
+                "object": {
+                    "id": "in_test",
+                    "subscription": "sub_test",
+                    "amount_paid": 75000,
+                    "payment_intent": "pi_test",
+                    "status_transitions": {"paid_at": 1_700_000_000},
+                    "lines": {
+                        "data": [
+                            {
+                                "period": {
+                                    "start": 1_700_000_000,
+                                    "end": 1_702_600_000,
+                                }
+                            }
+                        ]
+                    },
+                    "total_discount_amounts": [],
+                }
+            },
+        }
+
+        await subscription_webhook.process_stripe_event(db, event)
+        await subscription_webhook.process_stripe_event(db, event)  # re-delivery
+
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        assert len(payments) == 1
+        assert payments[0].amount_cents == 75000
+        assert payments[0].status == "paid"
+
+    async def test_handles_real_stripe_object_event(self, db: AsyncSession, test_user):
+        # Regression: Stripe SDK objects don't support .get(); the webhook must
+        # normalize a StripeObject event to a plain dict before dispatching.
+        from stripe import StripeObject
+
+        carrier = await _make_carrier(db, usdot="8880060")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_obj",
+        )
+        await sub.save(db)
+
+        event = StripeObject.construct_from(
+            {
+                "type": "invoice.payment_succeeded",
+                "data": {
+                    "object": {
+                        "id": "in_obj",
+                        "subscription": "sub_obj",
+                        "amount_paid": 75000,
+                        "status_transitions": {"paid_at": 1_700_000_000},
+                        "lines": {"data": [{"period": {"start": 1, "end": 2}}]},
+                        "total_discount_amounts": [],
+                    }
+                },
+            },
+            "sk_test",
+        )
+        # Must not raise (previously AttributeError: 'get' on StripeObject).
+        await subscription_webhook.process_stripe_event(db, event)
+
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        assert len(payments) == 1
+        assert payments[0].stripe_invoice_id == "in_obj"
+
+
+class _FakeCheckoutStripe:
+    """Minimal Stripe for checkout.session.completed (period fetch returns empty)."""
+
+    configured = True
+
+    def get_subscription(self, subscription_id):
+        return {}
+
+
+class TestCustomPriceWebhook:
+    async def test_checkout_completed_marks_custom(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8880070")
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.get_or_create_subscription(db, test_user.id)
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        )
+
+        event = {
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "mode": "subscription",
+                    "subscription": "sub_custom_wh",
+                    "metadata": {
+                        "user_id": str(test_user.id),
+                        "custom": "1",
+                        "billing_interval": "month",
+                    },
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert sub.is_custom_price is True
+        assert sub.tier_id is None
+        assert str(sub.status) == "active"
+
+    async def test_invoice_paid_records_custom_plan(self, db: AsyncSession, test_user):
+        carrier = await _make_carrier(db, usdot="8880071")
+        await give_carrier_access(db, test_user, carrier)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_custom_inv",
+        )
+        await sub.save(db)
+
+        event = {
+            "type": "invoice.payment_succeeded",
+            "data": {
+                "object": {
+                    "id": "in_custom",
+                    "subscription": "sub_custom_inv",
+                    "amount_paid": 90_000,
+                    "status_transitions": {"paid_at": 1_700_000_000},
+                    "lines": {"data": [{"period": {"start": 1, "end": 2}}]},
+                    "total_discount_amounts": [],
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        assert len(payments) == 1
+        assert payments[0].tier_name == "Custom plan"
+        assert payments[0].tier_id is None
+        assert payments[0].amount_cents == 90_000
+        # Still custom, no tier reconciled onto it.
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is True
+        assert refreshed.tier_id is None
+
+    async def test_invoice_relabels_after_switch_from_custom_to_tier(
+        self, db: AsyncSession, test_user
+    ):
+        # A client switched from the custom plan to Tier 1; the Tier-1 invoice
+        # must be labeled "Tier 1" even if is_custom_price is momentarily stale
+        # (e.g. invoice.paid raced ahead of checkout.session.completed).
+        carrier = await _make_carrier(db, usdot="8880072")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+        tier1.stripe_price_id = "price_t1_switch"
+        await tier1.save(db)
+
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,  # stale flag from the custom era
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_switch",
+        )
+        await sub.save(db)
+
+        event = {
+            "type": "invoice.payment_succeeded",
+            "data": {
+                "object": {
+                    "id": "in_switch",
+                    "subscription": "sub_switch",
+                    "amount_paid": 75_000,
+                    "status_transitions": {"paid_at": 1_700_000_000},
+                    "lines": {
+                        "data": [
+                            {
+                                "period": {"start": 1, "end": 2},
+                                "price": {"id": "price_t1_switch"},
+                            }
+                        ]
+                    },
+                    "total_discount_amounts": [],
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
+
+        payments = await subscription_service.list_payments(db, user_id=test_user.id)
+        assert len(payments) == 1
+        assert payments[0].tier_name == "Tier 1"
+        # The stale custom flag was corrected from the billed price.
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is False
+        assert refreshed.tier_id == tier1.id
+
+
+class TestSubscriptionFeatureFlag:
+    """APP_SUBSCRIPTION_ENABLED gates the whole subscription surface."""
+
+    async def test_owner_subscription_404s_when_disabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        test_token: str,
+        monkeypatch,
+    ):
+        """Owner subscription routes 404 (feature invisible) when off."""
+        import src.settings as settings_module
+
+        carrier = await _make_carrier(db)
+        await give_carrier_access(db, test_user, carrier)
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 404
+
+    async def test_admin_tiers_404_when_disabled(
+        self,
+        client: AsyncClient,
+        super_admin_user,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        """Super-admin tier management 404s when the feature is off."""
+        import src.settings as settings_module
+
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+        res = await client.get(
+            "/api/v1/admin/subscription/tiers",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 404
+
+    async def test_stripe_webhook_404s_when_disabled(
+        self, client: AsyncClient, monkeypatch
+    ):
+        """The Stripe subscription webhook is not reachable when off."""
+        import src.settings as settings_module
+
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+        res = await client.post("/api/v1/webhooks/stripe", content=b"{}")
+        assert res.status_code == 404

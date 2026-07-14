@@ -47,3 +47,33 @@ class TestRequireUnifiedchatEnabled:
                 require_unifiedchat_enabled()
 
             assert exc_info.value.detail == "UnifiedChat feature is not enabled"
+
+
+def _make_subscription_settings(enabled: bool) -> MagicMock:
+    settings = MagicMock()
+    settings.SUBSCRIPTION_ENABLED = enabled
+    return settings
+
+
+class TestRequireSubscriptionEnabled:
+    """Tests for the require_subscription_enabled dependency."""
+
+    def test_raises_404_when_disabled(self):
+        """HTTPException 404 raised when SUBSCRIPTION_ENABLED is False."""
+        from src.deps.feature_flags import require_subscription_enabled
+
+        with patch(_MODULE, return_value=_make_subscription_settings(enabled=False)):
+            with pytest.raises(HTTPException) as exc_info:
+                require_subscription_enabled()
+
+            assert exc_info.value.status_code == 404
+            assert exc_info.value.detail == "Subscription feature is not enabled"
+
+    def test_returns_none_when_enabled(self):
+        """No exception raised and None returned when SUBSCRIPTION_ENABLED is True."""
+        from src.deps.feature_flags import require_subscription_enabled
+
+        with patch(_MODULE, return_value=_make_subscription_settings(enabled=True)):
+            result = require_subscription_enabled()
+
+        assert result is None

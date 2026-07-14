@@ -10,6 +10,8 @@ from src.api.v1.endpoints import (
     admin_delinquency,
     admin_mcp_usage,
     admin_stats,
+    admin_subscription_tiers,
+    admin_subscriptions,
     admin_usage,
     announcements,
     auth,
@@ -47,6 +49,7 @@ from src.api.v1.endpoints import (
     safety_events,
     scheduled_tasks,
     search,
+    subscription,
     tasks,
     telegram,
     telegram_auth,
@@ -71,7 +74,10 @@ from src.api.v1.endpoints import (
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
 from src.api.v1.endpoints.search import global_router as search_global_router
-from src.deps.feature_flags import require_unifiedchat_enabled
+from src.deps.feature_flags import (
+    require_subscription_enabled,
+    require_unifiedchat_enabled,
+)
 
 api_router = APIRouter()
 
@@ -111,6 +117,16 @@ api_router.include_router(
     prefix="/users/me/billing",
     tags=["billing", "mcp_exclude"],
 )
+# Carrier-owner monthly platform subscription + owner usage analytics. Same
+# owner-keyed surface as the balance; hidden from the MCP surface (payment).
+# Feature-gated by APP_SUBSCRIPTION_ENABLED (routes 404 at request time when
+# off); registered unconditionally so router-mount tests stay stable.
+api_router.include_router(
+    subscription.router,
+    prefix="/users/me/billing",
+    tags=["billing", "mcp_exclude"],
+    dependencies=[Depends(require_subscription_enabled)],
+)
 # Owner permit-card pool + per-carrier assignment (raw cards for permit portals).
 # Global, keyed to the owner-user. Hidden from the MCP surface (payment surface).
 api_router.include_router(
@@ -138,6 +154,18 @@ api_router.include_router(
     admin_delinquency.router,
     prefix="/admin",
     tags=["admin", "mcp_exclude"],
+)
+api_router.include_router(
+    admin_subscription_tiers.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+    dependencies=[Depends(require_subscription_enabled)],
+)
+api_router.include_router(
+    admin_subscriptions.router,
+    prefix="/admin",
+    tags=["admin", "mcp_exclude"],
+    dependencies=[Depends(require_subscription_enabled)],
 )
 api_router.include_router(
     admin_audit_log.router,

@@ -99,6 +99,14 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
     # charge-gating and /suspended redirect.
     user_data["delinquency"] = await delinquency_service.evaluate_user_status(db, user)
 
+    # App-wide feature flags so the web client can hide disabled feature surfaces
+    # (subscription/usage/billing pages, onboarding plan step) instead of hitting
+    # 404s.  Global toggles, not user-specific.
+    settings = get_settings()
+    user_data["feature_flags"] = {
+        "subscription_enabled": settings.SUBSCRIPTION_ENABLED,
+    }
+
     return user_data
 
 
