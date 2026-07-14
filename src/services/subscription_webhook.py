@@ -133,6 +133,9 @@ async def _resolve_subscription_for_invoice(
     if tier_id is not None and sub.tier_id is None:
         sub.tier_id = tier_id
         changed = True
+    if meta.get("custom") == "1" and not sub.is_custom_price:
+        sub.is_custom_price = True
+        changed = True
     if changed:
         await sub.save(db)
         logger.info(
@@ -168,6 +171,22 @@ def _interval_for_price_id(
     if tier is not None and price_id and tier.annual_stripe_price_id == price_id:
         return SubscriptionInterval.year
     return SubscriptionInterval.month
+
+
+async def _is_client_custom_price_id(
+    db: AsyncSession, user_id: int, price_id: str | None
+) -> bool:
+    """Whether *price_id* is this client's negotiated custom Stripe Price (either
+    interval).  Used to authoritatively label a paid invoice as the custom plan."""
+    if not price_id:
+        return False
+    row = await subscription_service.get_custom_price(db, user_id)
+    if row is None:
+        return False
+    return price_id in (
+        row.custom_stripe_price_id,
+        row.custom_annual_stripe_price_id,
+    )
 
 
 async def process_stripe_event(db: AsyncSession, event: Any) -> None:
@@ -212,12 +231,18 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
         return
 
     tier_id = _safe_int(metadata.get("tier_id"))
+    is_custom = metadata.get("custom") == "1"
     carrier_id = _safe_int(metadata.get("carrier_id"))
     stripe_subscription_id = session.get("subscription")
 
     sub = await subscription_service.get_or_create_subscription(db, user_id)
     sub.stripe_subscription_id = stripe_subscription_id
-    if tier_id is not None:
+    if is_custom:
+        # Negotiated custom price — no tier, exempt from truck-count upgrade.
+        sub.is_custom_price = True
+        sub.tier_id = None
+    elif tier_id is not None:
+        sub.is_custom_price = False
         sub.tier_id = tier_id
     interval = metadata.get("billing_interval")
     if interval in ("month", "year"):
@@ -296,7 +321,24 @@ async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
         logger.warning("stripe_invoice_no_subscription", invoice_id=invoice.get("id"))
         return
 
+    # The invoice's billed price is authoritative for whether this charge was a
+    # standard tier or the client's custom price.  A plan switch (custom → tier or
+    # tier → custom) can leave the stored ``is_custom_price`` flag momentarily
+    # stale — e.g. ``invoice.payment_succeeded`` arriving before
+    # ``checkout.session.completed`` — so reconcile the flag from the billed price.
+    billed_price_id = _invoice_price_id(invoice)
+    billed_tier = await _tier_by_price_id(db, billed_price_id)
+    if billed_tier is not None:
+        if sub.is_custom_price:
+            sub.is_custom_price = False
+            sub.tier_id = billed_tier.id
+    elif await _is_client_custom_price_id(db, sub.user_id, billed_price_id):
+        if not sub.is_custom_price:
+            sub.is_custom_price = True
+            sub.tier_id = None
+
     tier = await SubscriptionTier.find(db, sub.tier_id) if sub.tier_id else None
+    plan_name = "Custom plan" if sub.is_custom_price else (tier.name if tier else None)
     period_start, period_end = _invoice_period(invoice)
     amount = int(invoice.get("amount_paid") or invoice.get("total") or 0)
     discount = _invoice_discount(invoice)
@@ -306,7 +348,7 @@ async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
         user_id=sub.user_id,
         subscription_id=sub.id,
         tier_id=sub.tier_id,
-        tier_name=tier.name if tier else None,
+        tier_name=plan_name,
         amount_cents=amount,
         discount_cents=discount,
         status="paid",
@@ -330,15 +372,16 @@ async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:
     # scheduled upgrade's price was already pushed to Stripe when it was
     # scheduled (subscription_billing._sync_stripe_price), so the renewal invoice
     # already reflects the new tier — here we just advance tier_id + clear a
-    # consumed upgrade.
-    await _reconcile_tier_from_invoice(db, sub, invoice)
+    # consumed upgrade.  Custom-priced subs have no tier, so skip reconciliation.
+    if not sub.is_custom_price:
+        await _reconcile_tier_from_invoice(db, sub, invoice)
 
     carrier_id = await _primary_carrier_id(db, sub.user_id)
     if carrier_id is not None:
         try:
             await notification_service.notify_subscription_payment_succeeded(
                 client_id=carrier_id,
-                tier_name=(tier.name if tier else "platform"),
+                tier_name=(plan_name or "platform"),
                 amount_cents=amount,
                 payment_id=payment.id,
                 db=db,
@@ -354,6 +397,7 @@ async def _handle_invoice_failed(db: AsyncSession, invoice: Any) -> None:
     if sub is None:
         return
     tier = await SubscriptionTier.find(db, sub.tier_id) if sub.tier_id else None
+    plan_name = "Custom plan" if sub.is_custom_price else (tier.name if tier else None)
     amount = int(invoice.get("amount_due") or invoice.get("total") or 0)
 
     payment = await subscription_service.record_payment(
@@ -361,7 +405,7 @@ async def _handle_invoice_failed(db: AsyncSession, invoice: Any) -> None:
         user_id=sub.user_id,
         subscription_id=sub.id,
         tier_id=sub.tier_id,
-        tier_name=tier.name if tier else None,
+        tier_name=plan_name,
         amount_cents=amount,
         status="failed",
         stripe_invoice_id=invoice.get("id"),
@@ -376,7 +420,7 @@ async def _handle_invoice_failed(db: AsyncSession, invoice: Any) -> None:
         try:
             await notification_service.notify_subscription_payment_failed(
                 client_id=carrier_id,
-                tier_name=(tier.name if tier else "platform"),
+                tier_name=(plan_name or "platform"),
                 amount_cents=amount,
                 payment_id=payment.id,
                 db=db,

@@ -24,6 +24,7 @@ from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.subscription import (
     SubscriptionInterval,
     SubscriptionPayment,
+    SubscriptionStatus,
     SubscriptionTier,
 )
 from fleetmule_core.models.user import User
@@ -105,7 +106,10 @@ async def get_subscription(
     truck_count = await subscription_service.count_owner_trucks(db, owner.id)
     matched = subscription_service.match_tier_for_trucks(tiers, truck_count)
     current = tier_by_id.get(sub.tier_id)
-    discount_cents = await subscription_service.get_discount_cents(db, owner.id)
+    # The client_discounts row carries both the flat discount and any absolute
+    # per-client custom price (both keyed by user id, settable pre-subscribe).
+    pricing = await subscription_service.get_custom_price(db, owner.id)
+    discount_cents = pricing.discount_cents if pricing else 0
 
     # Re-evaluate the scheduled auto-upgrade on read so the banner + advance
     # notification stay fresh even without the daily sweep. When a change is
@@ -123,14 +127,22 @@ async def get_subscription(
             effective_at=sub.scheduled_change_at,
         )
 
-    # Pricing is anchored to the current tier when subscribed, else the matched
-    # tier (what they'd pay if they subscribed now), for the owner's interval.
-    price_tier = current or matched
+    # Pricing.  A custom-priced subscription bills the negotiated absolute amount
+    # for its interval (no tier, no discount math).  Otherwise it's anchored to
+    # the current tier when subscribed, else the matched tier (what they'd pay if
+    # they subscribed now), minus the flat discount, for the owner's interval.
     interval = sub.billing_interval
-    base_price = subscription_service.list_price_cents(price_tier, interval)
-    effective = subscription_service.effective_price_cents(
-        price_tier, discount_cents, interval
-    )
+    if sub.is_custom_price:
+        base_price = (
+            subscription_service.custom_price_for_interval(pricing, interval) or 0
+        )
+        effective = base_price
+    else:
+        price_tier = current or matched
+        base_price = subscription_service.list_price_cents(price_tier, interval)
+        effective = subscription_service.effective_price_cents(
+            price_tier, discount_cents, interval
+        )
 
     account = await balance_service.get_account(db, owner.id)
     has_pm = bool(account and account.default_payment_method_id) or (
@@ -150,6 +162,11 @@ async def get_subscription(
         discount_cents=discount_cents,
         base_price_cents=base_price,
         effective_price_cents=effective,
+        custom_price_cents=pricing.custom_price_cents if pricing else None,
+        custom_annual_price_cents=(
+            pricing.custom_annual_price_cents if pricing else None
+        ),
+        is_custom_price=sub.is_custom_price,
         scheduled_change=scheduled,
         terms_url=TERMS_URL,
         has_payment_method=has_pm,
@@ -182,23 +199,8 @@ async def create_checkout(
             detail="You must accept the terms to subscribe.",
         )
 
-    tier = await SubscriptionTier.find(db, payload.tier_id)
-    if tier is None or not tier.is_active:
-        raise HTTPException(status_code=404, detail="Plan not found")
-    if tier.is_enterprise:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Enterprise plans are custom — please contact sales.",
-        )
-
     interval = payload.billing_interval
     is_annual = interval == "year"
-    unit_amount_cents = tier.annual_price_cents if is_annual else tier.price_cents
-    if unit_amount_cents <= 0:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Annual billing isn't available for this plan.",
-        )
 
     svc = _require_stripe()
     account = await balance_service.get_or_create_account(db, owner)
@@ -208,42 +210,168 @@ async def create_checkout(
             detail="Could not create a Stripe customer",
         )
 
-    # Ensure a recurring Stripe Price exists for this tier + interval (memoized on
-    # the tier's matching monthly/annual price column).
-    price_id = tier.annual_stripe_price_id if is_annual else tier.stripe_price_id
-    if not price_id:
+    coupon_id: str | None = None
+    tier: SubscriptionTier | None = None
+
+    if payload.custom:
+        # --- Custom negotiated price (absolute amount, no tier, no discount) ---
+        pricing = await subscription_service.get_custom_price(db, owner.id)
+        unit_amount_cents = subscription_service.custom_price_for_interval(
+            pricing, interval
+        )
+        if not unit_amount_cents or unit_amount_cents <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="No custom price is set for this billing interval.",
+            )
+        # Per-client Stripe Price, memoized on the client_discounts row (never on
+        # a shared tier column).
+        price_id = subscription_service.custom_stripe_price_id_for_interval(
+            pricing, interval
+        )
+        if not price_id:
+            try:
+                price_id = await asyncio.to_thread(
+                    svc.ensure_price,
+                    tier_name="Custom plan",
+                    unit_amount_cents=unit_amount_cents,
+                    interval=interval,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "subscription_custom_price_create_failed", user_id=owner.id
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Could not set up the plan price",
+                ) from exc
+            if is_annual:
+                pricing.custom_annual_stripe_price_id = price_id
+            else:
+                pricing.custom_stripe_price_id = price_id
+            await pricing.save(db)
+    else:
+        # --- Standard tier -----------------------------------------------------
+        tier = await SubscriptionTier.find(db, payload.tier_id)
+        if tier is None or not tier.is_active:
+            raise HTTPException(status_code=404, detail="Plan not found")
+        if tier.is_enterprise:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Enterprise plans are custom — please contact sales.",
+            )
+        unit_amount_cents = tier.annual_price_cents if is_annual else tier.price_cents
+        if unit_amount_cents <= 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Annual billing isn't available for this plan.",
+            )
+
+        # Ensure a recurring Stripe Price exists for this tier + interval
+        # (memoized on the tier's matching monthly/annual price column).
+        price_id = tier.annual_stripe_price_id if is_annual else tier.stripe_price_id
+        if not price_id:
+            try:
+                price_id = await asyncio.to_thread(
+                    svc.ensure_price,
+                    tier_name=tier.name,
+                    unit_amount_cents=unit_amount_cents,
+                    interval=interval,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("subscription_price_create_failed", tier_id=tier.id)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Could not set up the plan price",
+                ) from exc
+            if is_annual:
+                tier.annual_stripe_price_id = price_id
+            else:
+                tier.stripe_price_id = price_id
+            await tier.save(db)
+
+        # Apply the per-client discount as a Stripe coupon on the subscription.
+        # The discount is a flat per-month amount, so annual gets 12× off.
+        discount_cents = await subscription_service.get_discount_cents(db, owner.id)
+        if discount_cents > 0:
+            try:
+                coupon_id = await asyncio.to_thread(
+                    svc.ensure_coupon,
+                    amount_off_cents=discount_cents * (12 if is_annual else 1),
+                )
+            except Exception:  # noqa: BLE001
+                logger.warning("subscription_coupon_create_failed", user_id=owner.id)
+
+    metadata = {
+        "user_id": str(owner.id),
+        "billing_interval": interval,
+    }
+    if payload.custom:
+        metadata["custom"] = "1"
+    else:
+        metadata["tier_id"] = str(tier.id)
+    if payload.carrier_id:
+        metadata["carrier_id"] = str(payload.carrier_id)
+
+    # --- Plan change on an existing subscription ---------------------------
+    # If the owner already has a live Stripe subscription, change the tier/price
+    # IN PLACE instead of opening a second Checkout — a fresh Checkout would mint
+    # a new subscription and leave the old one active, double-billing the owner.
+    # Proration credits the unused portion of the current plan and bills only the
+    # difference on the next invoice, so the full price is never re-collected.
+    existing = await subscription_service.get_subscription(db, owner.id)
+    if (
+        existing is not None
+        and existing.stripe_subscription_id
+        and existing.status
+        in (SubscriptionStatus.active, SubscriptionStatus.past_due)
+    ):
         try:
-            price_id = await asyncio.to_thread(
-                svc.ensure_price,
-                tier_name=tier.name,
-                unit_amount_cents=unit_amount_cents,
-                interval=interval,
+            await asyncio.to_thread(
+                lambda: svc.modify_subscription_price(
+                    subscription_id=existing.stripe_subscription_id,
+                    price_id=price_id,
+                    proration_behavior="create_prorations",
+                    metadata=metadata,
+                    coupon_id=coupon_id,
+                    clear_discounts=coupon_id is None,
+                    cancel_at_period_end=False,
+                )
             )
         except Exception as exc:  # noqa: BLE001
-            logger.exception("subscription_price_create_failed", tier_id=tier.id)
+            logger.exception("subscription_change_failed", user_id=owner.id)
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Could not set up the plan price",
+                detail="Could not change your plan",
             ) from exc
-        if is_annual:
-            tier.annual_stripe_price_id = price_id
+
+        # Reflect the new plan locally right away (the webhook's
+        # customer.subscription.updated reconciles too).  A manual change
+        # supersedes any pending truck-count auto-upgrade and reactivates a sub
+        # that was set to cancel at period end.
+        if payload.custom:
+            existing.is_custom_price = True
+            existing.tier_id = None
         else:
-            tier.stripe_price_id = price_id
-        await tier.save(db)
+            existing.is_custom_price = False
+            existing.tier_id = tier.id
+        existing.billing_interval = SubscriptionInterval(interval)
+        existing.cancel_at_period_end = False
+        existing.scheduled_tier_id = None
+        existing.scheduled_change_at = None
+        existing.scheduled_change_notified_at = None
+        existing.terms_accepted_at = datetime.now(UTC)
+        existing.terms_url = TERMS_URL
+        await existing.save(db)
+        logger.info(
+            "subscription_changed_in_place",
+            user_id=owner.id,
+            custom=payload.custom,
+            tier_id=None if payload.custom else tier.id,
+        )
+        return CheckoutUrlRead(url=None, updated=True)
 
-    # Apply the per-client discount as a Stripe coupon on the subscription.  The
-    # discount is a flat per-month amount, so an annual invoice gets 12× off.
-    discount_cents = await subscription_service.get_discount_cents(db, owner.id)
-    coupon_id: str | None = None
-    if discount_cents > 0:
-        try:
-            coupon_id = await asyncio.to_thread(
-                svc.ensure_coupon,
-                amount_off_cents=discount_cents * (12 if is_annual else 1),
-            )
-        except Exception:  # noqa: BLE001
-            logger.warning("subscription_coupon_create_failed", user_id=owner.id)
-
+    # --- First-time subscribe: hosted Checkout ----------------------------
     base = _frontend_base()
     if payload.carrier_id:
         # Initiated from the onboarding wizard — return there to finish the step.
@@ -252,14 +380,6 @@ async def create_checkout(
     else:
         success_url = f"{base}/settings/billing?checkout=success"
         cancel_url = f"{base}/settings/billing?checkout=cancel"
-
-    metadata = {
-        "user_id": str(owner.id),
-        "tier_id": str(tier.id),
-        "billing_interval": interval,
-    }
-    if payload.carrier_id:
-        metadata["carrier_id"] = str(payload.carrier_id)
 
     try:
         session = await asyncio.to_thread(

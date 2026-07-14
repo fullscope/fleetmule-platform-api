@@ -66,10 +66,19 @@ class SubscriptionRead(BaseModel):
     truck_count: int = 0
     matched_tier: SubscriptionTierRead | None = None
 
-    # Pricing (all cents).  base = tier list price, effective = base - discount.
+    # Pricing (all cents).  base = tier list price, effective = base - discount;
+    # for a custom-priced subscription both are the negotiated custom amount.
     discount_cents: int = 0
     base_price_cents: int = 0
     effective_price_cents: int = 0
+
+    # Super-admin-negotiated absolute custom price offered to this client, if any
+    # (cents; null = that interval isn't offered).  Drives the "Your prices"
+    # block shown above the standard tiers.  ``is_custom_price`` is true when the
+    # current subscription is on the custom price (not a standard tier).
+    custom_price_cents: int | None = None
+    custom_annual_price_cents: int | None = None
+    is_custom_price: bool = False
 
     scheduled_change: ScheduledChange | None = None
     terms_url: str | None = None
@@ -80,17 +89,25 @@ class SubscriptionRead(BaseModel):
 class CheckoutCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    tier_id: int
-    # Billing cadence to subscribe on; "year" charges the tier's annual price.
+    # For a custom-price checkout (``custom=True``) the tier is ignored; default
+    # 0 keeps the field optional for that path.
+    tier_id: int = 0
+    # Billing cadence to subscribe on; "year" charges the annual price.
     billing_interval: Literal["month", "year"] = "month"
     terms_accepted: bool = False
+    # Subscribe on the client's negotiated custom price instead of a tier.
+    custom: bool = False
     # When initiated from the onboarding wizard, the carrier whose onboarding
     # `select_plan` step should be marked complete on return.
     carrier_id: int | None = None
 
 
 class CheckoutUrlRead(BaseModel):
-    url: str
+    # A hosted-Checkout redirect URL for a first-time subscribe.  ``null`` when an
+    # existing subscription was changed in place (``updated=True``) — the client
+    # just refreshes rather than redirecting.
+    url: str | None = None
+    updated: bool = False
 
 
 class SubscriptionPaymentRead(BaseModel):
@@ -133,6 +150,23 @@ class ClientDiscountUpdate(BaseModel):
     note: str | None = Field(default=None, max_length=512)
 
 
+class ClientCustomPriceRead(BaseModel):
+    user_id: int
+    custom_price_cents: int | None = None
+    custom_annual_price_cents: int | None = None
+    updated_by: int | None = None
+    updated_at: datetime | None = None
+
+
+class ClientCustomPriceUpdate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    # Absolute custom monthly / annual price in cents.  ``null`` or 0 clears that
+    # interval's offer.
+    custom_price_cents: int | None = Field(default=None, ge=0)
+    custom_annual_price_cents: int | None = Field(default=None, ge=0)
+
+
 # ---------------------------------------------------------------------------
 # Super-admin: client subscription overview + payment history
 # ---------------------------------------------------------------------------
@@ -146,7 +180,19 @@ class AdminClientSubscriptionRead(BaseModel):
     discount_cents: int = 0
     base_price_cents: int = 0
     effective_price_cents: int = 0
+    custom_price_cents: int | None = None
+    custom_annual_price_cents: int | None = None
     current_period_end: datetime | None = None
+
+
+class AdminCancelSubscriptionResult(BaseModel):
+    """Outcome of a super-admin cancelling a client's subscription."""
+
+    user_id: int
+    status: str
+    # Prorated amount refunded to the card (cents); 0 when nothing was refundable.
+    refunded_cents: int = 0
+    refund_issued: bool = False
 
 
 class SubscriptionPaymentAdminRead(BaseModel):

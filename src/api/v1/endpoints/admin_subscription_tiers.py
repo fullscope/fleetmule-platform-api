@@ -30,6 +30,7 @@ def _tier_read(tier: Any) -> SubscriptionTierRead:
         name=tier.name,
         max_trucks=tier.max_trucks,
         price_cents=tier.price_cents,
+        annual_price_cents=tier.annual_price_cents,
         is_enterprise=tier.is_enterprise,
         is_active=tier.is_active,
     )

@@ -1,10 +1,12 @@
 """Admin subscriptions router — super-admin per-client discounts + payment history.
 
 Mounted at:
-- ``GET  /api/v1/admin/subscription/clients``                       — client overview
-- ``GET  /api/v1/admin/subscription/clients/{user_id}/discount``    — read a discount
-- ``PUT  /api/v1/admin/subscription/clients/{user_id}/discount``    — set a discount
-- ``GET  /api/v1/admin/subscription/payments``                      — payment history
+- ``GET  /api/v1/admin/subscription/clients``                        — client overview
+- ``GET  /api/v1/admin/subscription/clients/{user_id}/discount``     — read a discount
+- ``PUT  /api/v1/admin/subscription/clients/{user_id}/discount``     — set a discount
+- ``GET  /api/v1/admin/subscription/clients/{user_id}/custom-price`` — read custom price
+- ``PUT  /api/v1/admin/subscription/clients/{user_id}/custom-price`` — set custom price
+- ``GET  /api/v1/admin/subscription/payments``                       — payment history
 
 Requires the ``super_admin`` system role; hidden from the MCP surface.
 """
@@ -14,8 +16,13 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Path, Query, status
+from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.carrier import Carrier
-from fleetmule_core.models.subscription import CarrierSubscription
+from fleetmule_core.models.subscription import (
+    CarrierSubscription,
+    SubscriptionStatus,
+    SubscriptionTier,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.services import audit_service, notification_service
 from fleetmule_core.services.billing import balance_service, subscription_service
@@ -24,13 +31,17 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
 from src.schemas.subscription import (
+    AdminCancelSubscriptionResult,
     AdminClientSubscriptionRead,
+    ClientCustomPriceRead,
+    ClientCustomPriceUpdate,
     ClientDiscountRead,
     ClientDiscountUpdate,
     SubscriptionPaymentAdminRead,
     SubscriptionPaymentMetrics,
     SubscriptionPaymentsResponse,
 )
+from src.services import subscription_billing
 
 log = structlog.get_logger()
 
@@ -108,7 +119,9 @@ async def list_subscription_clients(
     for owner_id in owner_ids:
         sub = subs.get(owner_id)
         tier = tier_by_id.get(sub.tier_id) if sub and sub.tier_id else None
-        discount_cents = await subscription_service.get_discount_cents(db, owner_id)
+        # One row carries both the discount and any custom price for this owner.
+        pricing = await subscription_service.get_discount(db, owner_id)
+        discount_cents = pricing.discount_cents if pricing else 0
         truck_count = await subscription_service.count_owner_trucks(db, owner_id)
         base = tier.price_cents if tier else 0
         rows.append(
@@ -123,6 +136,10 @@ async def list_subscription_clients(
                 base_price_cents=base,
                 effective_price_cents=subscription_service.effective_price_cents(
                     tier, discount_cents
+                ),
+                custom_price_cents=pricing.custom_price_cents if pricing else None,
+                custom_annual_price_cents=(
+                    pricing.custom_annual_price_cents if pricing else None
                 ),
                 current_period_end=sub.current_period_end if sub else None,
             )
@@ -215,6 +232,175 @@ async def set_client_discount(
         note=discount.note,
         updated_by=discount.updated_by,
         updated_at=discount.updated_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Per-client custom price (absolute negotiated monthly / annual price)
+# ---------------------------------------------------------------------------
+@router.get(
+    "/subscription/clients/{user_id}/custom-price",
+    response_model=ClientCustomPriceRead,
+)
+async def get_client_custom_price(
+    db: AsyncSessionDep,
+    current_user: SuperAdminUser,
+    user_id: int = Path(...),
+) -> Any:
+    """Return the per-client custom monthly/annual price (null if unset)."""
+    row = await subscription_service.get_custom_price(db, user_id)
+    if row is None:
+        return ClientCustomPriceRead(user_id=user_id)
+    return ClientCustomPriceRead(
+        user_id=row.user_id,
+        custom_price_cents=row.custom_price_cents,
+        custom_annual_price_cents=row.custom_annual_price_cents,
+        updated_by=row.updated_by,
+        updated_at=row.updated_at,
+    )
+
+
+@router.put(
+    "/subscription/clients/{user_id}/custom-price",
+    response_model=ClientCustomPriceRead,
+)
+async def set_client_custom_price(
+    db: AsyncSessionDep,
+    current_user: SuperAdminUser,
+    body: ClientCustomPriceUpdate,
+    user_id: int = Path(...),
+) -> Any:
+    """Set/update the per-client absolute custom price (super_admin only).
+
+    ``null``/0 for an interval clears that interval's offer.  Changing an amount
+    invalidates the memoized Stripe Price so a fresh one is minted at checkout.
+    """
+    owner = await User.find(db, user_id)
+    if owner is None:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    row = await subscription_service.set_custom_price(
+        db,
+        user_id,
+        monthly_cents=body.custom_price_cents,
+        annual_cents=body.custom_annual_price_cents,
+        updated_by=current_user.id,
+    )
+
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="subscription.custom_price.updated",
+        target_type="client_discount",
+        target_id=row.id,
+        metadata={
+            "user_id": user_id,
+            "custom_price_cents": row.custom_price_cents,
+            "custom_annual_price_cents": row.custom_annual_price_cents,
+        },
+    )
+
+    log.info(
+        "admin_subscription_custom_price_updated",
+        user_id=current_user.id,
+        target_user_id=user_id,
+        custom_price_cents=row.custom_price_cents,
+        custom_annual_price_cents=row.custom_annual_price_cents,
+    )
+    return ClientCustomPriceRead(
+        user_id=row.user_id,
+        custom_price_cents=row.custom_price_cents,
+        custom_annual_price_cents=row.custom_annual_price_cents,
+        updated_by=row.updated_by,
+        updated_at=row.updated_at,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Cancel a client's subscription (immediate + prorated card refund)
+# ---------------------------------------------------------------------------
+@router.post(
+    "/subscription/clients/{user_id}/cancel",
+    response_model=AdminCancelSubscriptionResult,
+)
+async def cancel_client_subscription(
+    db: AsyncSessionDep,
+    current_user: SuperAdminUser,
+    user_id: int = Path(...),
+) -> Any:
+    """Cancel a client's subscription now and refund the unused period to the card.
+
+    Super-admin only.  Cancels the Stripe subscription immediately (no further
+    invoices), refunds the prorated remaining portion of the current period to
+    the owner's card, and records the refund in payment history.
+    """
+    sub = await subscription_service.get_subscription(db, user_id)
+    if sub is None or not sub.stripe_subscription_id:
+        raise HTTPException(status_code=404, detail="No subscription to cancel")
+    if sub.status == SubscriptionStatus.canceled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Subscription is already canceled",
+        )
+
+    svc = get_stripe_service()
+    if not svc.configured:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Stripe is not configured",
+        )
+
+    try:
+        result = await subscription_billing.cancel_and_refund(db, sub)
+    except Exception as exc:  # noqa: BLE001
+        log.exception("admin_subscription_cancel_failed", target_user_id=user_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Could not cancel the subscription",
+        ) from exc
+
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="subscription.canceled",
+        target_type="carrier_subscription",
+        target_id=sub.id,
+        metadata={
+            "user_id": user_id,
+            "refunded_cents": result["refunded_cents"],
+            "refund_issued": result["refund_issued"],
+        },
+    )
+
+    # Notify the owner (best-effort — never block the cancel/refund result).
+    plan_name = "Custom plan" if sub.is_custom_price else None
+    if sub.tier_id:
+        tier = await SubscriptionTier.find(db, sub.tier_id)
+        plan_name = tier.name if tier else None
+    try:
+        carrier_ids = await balance_service.list_owned_carrier_ids(db, user_id)
+        if carrier_ids:
+            await notification_service.notify_subscription_canceled(
+                client_id=carrier_ids[0],
+                tier_name=plan_name or "platform",
+                refunded_cents=result["refunded_cents"],
+                db=db,
+            )
+            await db.commit()
+    except Exception:  # noqa: BLE001
+        log.warning("subscription_cancel_notify_failed", target_user_id=user_id)
+
+    log.info(
+        "admin_subscription_canceled",
+        user_id=current_user.id,
+        target_user_id=user_id,
+        refunded_cents=result["refunded_cents"],
+    )
+    return AdminCancelSubscriptionResult(
+        user_id=user_id,
+        status=str(sub.status),
+        refunded_cents=result["refunded_cents"],
+        refund_issued=result["refund_issued"],
     )
 
 

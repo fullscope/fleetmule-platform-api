@@ -24,6 +24,11 @@ class UserAdminCreate(SQLModel):
     last_name: str | None = None
     role: SystemRoleEnum
     password: str | None = None
+    # Optional per-client custom subscription price (in cents), only meaningful
+    # for role ``user`` (a future carrier-owner / "client").  Ignored for other
+    # roles.  ``None`` / 0 for an interval means it isn't offered.
+    custom_price_cents: int | None = None
+    custom_annual_price_cents: int | None = None
 
 
 class UserAdminUpdate(SQLModel):

@@ -16,12 +16,14 @@ billing-page load never makes a redundant Stripe call.
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 
 import structlog
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.subscription import (
     CarrierSubscription,
     SubscriptionInterval,
+    SubscriptionPayment,
     SubscriptionStatus,
     SubscriptionTier,
 )
@@ -102,6 +104,121 @@ async def _sync_stripe_price(db: AsyncSession, sub: CarrierSubscription) -> None
         )
     except Exception:  # noqa: BLE001
         logger.warning("subscription_stripe_price_sync_failed", user_id=sub.user_id)
+
+
+def _unused_refund_cents(
+    payment: SubscriptionPayment | None, now: datetime
+) -> int:
+    """Prorated unused portion (cents) of *payment* remaining after *now*.
+
+    ``amount_cents`` scaled by the fraction of the paid period still in the
+    future.  Zero when the period has ended, hasn't started, or is unknown.
+    """
+    if payment is None or not payment.period_start or not payment.period_end:
+        return 0
+    start, end = payment.period_start, payment.period_end
+    # Stored datetimes are tz-aware UTC; guard just in case.
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=UTC)
+    if end.tzinfo is None:
+        end = end.replace(tzinfo=UTC)
+    total = (end - start).total_seconds()
+    remaining = (end - now).total_seconds()
+    if total <= 0 or remaining <= 0:
+        return 0
+    fraction = min(1.0, remaining / total)
+    return max(0, int(round(payment.amount_cents * fraction)))
+
+
+async def cancel_and_refund(db: AsyncSession, sub: CarrierSubscription) -> dict:
+    """Cancel *sub* immediately and refund the unused period to the owner's card.
+
+    Refunds the prorated remaining portion of the most recent paid charge back to
+    the card (idempotent on a deterministic key), cancels the Stripe subscription
+    so no further invoices are raised, marks the local row canceled, and appends a
+    ``"refunded"`` row to payment history.  Returns
+    ``{refunded_cents, refund_issued, payment_id}``.
+
+    Refund is attempted *before* cancellation so a refund failure aborts the whole
+    operation (nothing is canceled); the idempotency key makes a retry safe.
+    """
+    svc = get_stripe_service()
+    now = datetime.now(UTC)
+
+    # The current period's charge = newest paid payment that has a refundable
+    # PaymentIntent.  Its proration gives the amount to return.
+    payments = await subscription_service.list_payments(db, user_id=sub.user_id)
+    current = next(
+        (
+            p
+            for p in payments
+            if p.status == "paid" and p.stripe_payment_intent_id
+        ),
+        None,
+    )
+    refund_cents = _unused_refund_cents(current, now)
+
+    refund_id: str | None = None
+    if current is not None and refund_cents > 0:
+        period_key = int(current.period_end.timestamp()) if current.period_end else 0
+        result = await asyncio.to_thread(
+            lambda: svc.refund_payment_intent(
+                payment_intent_id=current.stripe_payment_intent_id,
+                amount_cents=refund_cents,
+                idempotency_key=f"subcancel-{sub.id}-{period_key}",
+            )
+        )
+        refund_id = result["id"]
+
+    # Cancel now so no further invoices are raised.
+    if sub.stripe_subscription_id:
+        await asyncio.to_thread(
+            lambda: svc.cancel_subscription(
+                sub.stripe_subscription_id, at_period_end=False
+            )
+        )
+
+    sub.status = SubscriptionStatus.canceled
+    sub.cancel_at_period_end = False
+    sub.scheduled_tier_id = None
+    sub.scheduled_change_at = None
+    sub.scheduled_change_notified_at = None
+    await sub.save(db)
+
+    # Record the refund in payment history (idempotent by the synthetic invoice
+    # id built from the Stripe refund id).
+    payment_row: SubscriptionPayment | None = None
+    if refund_id is not None and refund_cents > 0:
+        tier = await SubscriptionTier.find(db, sub.tier_id) if sub.tier_id else None
+        plan_name = (
+            "Custom plan" if sub.is_custom_price else (tier.name if tier else None)
+        )
+        payment_row = await subscription_service.record_payment(
+            db,
+            user_id=sub.user_id,
+            subscription_id=sub.id,
+            tier_id=sub.tier_id,
+            tier_name=plan_name,
+            amount_cents=refund_cents,
+            status="refunded",
+            stripe_invoice_id=f"refund:{refund_id}",
+            stripe_payment_intent_id=current.stripe_payment_intent_id,
+            period_start=current.period_start,
+            period_end=current.period_end,
+            paid_at=now,
+        )
+
+    logger.info(
+        "subscription_canceled_and_refunded",
+        user_id=sub.user_id,
+        refunded_cents=refund_cents if refund_id else 0,
+        refund_issued=bool(refund_id),
+    )
+    return {
+        "refunded_cents": refund_cents if refund_id else 0,
+        "refund_issued": bool(refund_id),
+        "payment_id": payment_row.id if payment_row else None,
+    }
 
 
 async def evaluate_all_and_sync(db: AsyncSession) -> int:

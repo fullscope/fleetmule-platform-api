@@ -6,6 +6,7 @@ from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services.billing import subscription_service
 from sqlmodel import col, delete, select
 
 from src.api.deps import AdminUser, AsyncSessionDep
@@ -121,6 +122,21 @@ async def create_user(
     db.add(user)
     await db.commit()
     await db.refresh(user)
+
+    # An invited "client" (system role ``user``) may carry an optional per-client
+    # custom subscription price the super-admin negotiated.  Stored against the
+    # user id so it's ready when they later become a carrier-owner and subscribe.
+    if user_in.role == SystemRoleEnum.user and (
+        user_in.custom_price_cents is not None
+        or user_in.custom_annual_price_cents is not None
+    ):
+        await subscription_service.set_custom_price(
+            db,
+            user.id,
+            monthly_cents=user_in.custom_price_cents,
+            annual_cents=user_in.custom_annual_price_cents,
+            updated_by=current_user.id,
+        )
 
     async def _send_invite() -> None:
         try:
