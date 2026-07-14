@@ -696,7 +696,12 @@ class TestAdminCancelSubscription:
     """Super-admin cancels a subscription → immediate cancel + prorated refund."""
 
     async def test_cancel_refunds_unused_period_to_card(
-        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token, monkeypatch
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
     ):
         carrier = await _make_carrier(db, usdot="8880070")
         await give_carrier_access(db, test_user, carrier)
@@ -771,7 +776,12 @@ class TestAdminCancelSubscription:
         assert len(notes) == 1
 
     async def test_cancel_without_paid_charge_cancels_without_refund(
-        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token, monkeypatch
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
     ):
         carrier = await _make_carrier(db, usdot="8880071")
         await give_carrier_access(db, test_user, carrier)
@@ -803,7 +813,12 @@ class TestAdminCancelSubscription:
         assert str(refreshed.status) == "canceled"
 
     async def test_cancel_already_canceled_conflicts(
-        self, client: AsyncClient, db: AsyncSession, test_user, super_admin_token, monkeypatch
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
     ):
         carrier = await _make_carrier(db, usdot="8880072")
         await give_carrier_access(db, test_user, carrier)
@@ -813,7 +828,9 @@ class TestAdminCancelSubscription:
             stripe_subscription_id="sub_dead",
         )
         await sub.save(db)
-        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: _FakeCancelStripe())
+        monkeypatch.setattr(
+            admin_sub_ep, "get_stripe_service", lambda: _FakeCancelStripe()
+        )
         res = await client.post(
             f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
             headers={"Authorization": f"Bearer {super_admin_token}"},

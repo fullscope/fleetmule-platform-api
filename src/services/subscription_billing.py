@@ -106,9 +106,7 @@ async def _sync_stripe_price(db: AsyncSession, sub: CarrierSubscription) -> None
         logger.warning("subscription_stripe_price_sync_failed", user_id=sub.user_id)
 
 
-def _unused_refund_cents(
-    payment: SubscriptionPayment | None, now: datetime
-) -> int:
+def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> int:
     """Prorated unused portion (cents) of *payment* remaining after *now*.
 
     ``amount_cents`` scaled by the fraction of the paid period still in the
@@ -149,11 +147,7 @@ async def cancel_and_refund(db: AsyncSession, sub: CarrierSubscription) -> dict:
     # PaymentIntent.  Its proration gives the amount to return.
     payments = await subscription_service.list_payments(db, user_id=sub.user_id)
     current = next(
-        (
-            p
-            for p in payments
-            if p.status == "paid" and p.stripe_payment_intent_id
-        ),
+        (p for p in payments if p.status == "paid" and p.stripe_payment_intent_id),
         None,
     )
     refund_cents = _unused_refund_cents(current, now)

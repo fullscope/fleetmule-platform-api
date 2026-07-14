@@ -323,8 +323,7 @@ async def create_checkout(
     if (
         existing is not None
         and existing.stripe_subscription_id
-        and existing.status
-        in (SubscriptionStatus.active, SubscriptionStatus.past_due)
+        and existing.status in (SubscriptionStatus.active, SubscriptionStatus.past_due)
     ):
         try:
             await asyncio.to_thread(
