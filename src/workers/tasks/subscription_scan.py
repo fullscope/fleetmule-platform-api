@@ -36,6 +36,13 @@ def scan_subscriptions(self) -> dict:
 
 async def _async_scan() -> dict:
     from src.services import subscription_billing
+    from src.settings import get_settings
+
+    if not get_settings().SUBSCRIPTION_ENABLED:
+        logger.info(
+            "subscription_scan_skipped", reason="APP_SUBSCRIPTION_ENABLED=false"
+        )
+        return {"subscription_count": 0, "skipped": True}
 
     async with get_async_db() as db:
         # evaluate + push any scheduled tier change to Stripe (proration none)

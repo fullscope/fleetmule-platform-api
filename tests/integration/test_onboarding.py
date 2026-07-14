@@ -118,6 +118,35 @@ class TestGetOnboardingState:
 
         assert response.status_code in (403, 404)
 
+    @pytest.mark.asyncio
+    async def test_select_plan_dropped_when_subscription_disabled(
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        carrier_token: str,
+        monkeypatch,
+    ):
+        """With APP_SUBSCRIPTION_ENABLED off, select_plan is not a required step.
+
+        The subscription checkout that drives ``select_plan`` 404s when the
+        feature is disabled, so onboarding must not list it as remaining (which
+        would deadlock completion).
+        """
+        import src.settings as settings_module
+
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/onboarding",
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "select_plan" not in data["remaining_steps"]
+        assert len(data["remaining_steps"]) == 7  # 8 steps minus select_plan
+
 
 # ---------------------------------------------------------------------------
 # TestCompleteOnboardingStep

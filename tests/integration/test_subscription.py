@@ -1378,3 +1378,57 @@ class TestCustomPriceWebhook:
         refreshed = await subscription_service.get_subscription(db, test_user.id)
         assert refreshed.is_custom_price is False
         assert refreshed.tier_id == tier1.id
+
+
+class TestSubscriptionFeatureFlag:
+    """APP_SUBSCRIPTION_ENABLED gates the whole subscription surface."""
+
+    async def test_owner_subscription_404s_when_disabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        test_token: str,
+        monkeypatch,
+    ):
+        """Owner subscription routes 404 (feature invisible) when off."""
+        import src.settings as settings_module
+
+        carrier = await _make_carrier(db)
+        await give_carrier_access(db, test_user, carrier)
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+        res = await client.get(
+            "/api/v1/users/me/billing/subscription",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 404
+
+    async def test_admin_tiers_404_when_disabled(
+        self,
+        client: AsyncClient,
+        super_admin_user,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        """Super-admin tier management 404s when the feature is off."""
+        import src.settings as settings_module
+
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+        res = await client.get(
+            "/api/v1/admin/subscription/tiers",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 404
+
+    async def test_stripe_webhook_404s_when_disabled(
+        self, client: AsyncClient, monkeypatch
+    ):
+        """The Stripe subscription webhook is not reachable when off."""
+        import src.settings as settings_module
+
+        real_settings = settings_module.get_settings()
+        monkeypatch.setattr(real_settings, "SUBSCRIPTION_ENABLED", False)
+        res = await client.post("/api/v1/webhooks/stripe", content=b"{}")
+        assert res.status_code == 404

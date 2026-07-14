@@ -21,6 +21,7 @@ from sqlmodel import select
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.onboarding import OnboardingStateRead, OnboardingStepRequest
+from src.settings import get_settings
 
 logger = structlog.get_logger()
 
@@ -38,13 +39,26 @@ _VALID_STEPS = {s.value for s in OnboardingStep}
 # ---------------------------------------------------------------------------
 
 
+def _effective_step_order() -> list[OnboardingStep]:
+    """Onboarding steps that actually apply given the current feature flags.
+
+    The ``select_plan`` step drives the carrier-owner through the monthly
+    subscription checkout, which 404s when ``APP_SUBSCRIPTION_ENABLED`` is off.
+    Dropping it here keeps that step out of ``remaining``/``current_step`` and
+    out of the "all done" check so onboarding can still complete when the
+    subscription feature is disabled.
+    """
+    if get_settings().SUBSCRIPTION_ENABLED:
+        return list(ONBOARDING_STEP_ORDER)
+    return [s for s in ONBOARDING_STEP_ORDER if s != OnboardingStep.select_plan]
+
+
 def _build_read(state: CarrierOnboardingState) -> OnboardingStateRead:
     """Convert a model instance into the response schema."""
     completed = set(state.completed_steps or [])
     skipped = set(state.skipped_steps or [])
-    remaining = [
-        s for s in ONBOARDING_STEP_ORDER if s not in completed and s not in skipped
-    ]
+    step_order = _effective_step_order()
+    remaining = [s for s in step_order if s not in completed and s not in skipped]
     is_complete = state.completed_at is not None or len(remaining) == 0
     return OnboardingStateRead(
         id=state.id,
@@ -62,7 +76,7 @@ def _build_read(state: CarrierOnboardingState) -> OnboardingStateRead:
 
 def _next_step(completed: set[str], skipped: set[str]) -> str | None:
     """Return the first step in the ordered sequence that is neither done nor skipped."""
-    for s in ONBOARDING_STEP_ORDER:
+    for s in _effective_step_order():
         if s not in completed and s not in skipped:
             return s
     return None
@@ -150,7 +164,7 @@ async def complete_onboarding_step(
         state.current_step = _next_step(completed, skipped)
 
         # Mark fully complete when no steps remain
-        all_done = all(s in completed or s in skipped for s in ONBOARDING_STEP_ORDER)
+        all_done = all(s in completed or s in skipped for s in _effective_step_order())
         if all_done and state.completed_at is None:
             state.completed_at = datetime.now(UTC)
 
@@ -231,7 +245,7 @@ async def skip_onboarding_step(
         state.current_step = _next_step(completed, skipped)
 
         # Mark fully complete when no steps remain
-        all_done = all(s in completed or s in skipped for s in ONBOARDING_STEP_ORDER)
+        all_done = all(s in completed or s in skipped for s in _effective_step_order())
         if all_done and state.completed_at is None:
             state.completed_at = datetime.now(UTC)
 

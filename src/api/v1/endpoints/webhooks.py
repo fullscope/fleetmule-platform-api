@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
 from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.driver import Driver
@@ -731,6 +731,15 @@ async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
     (individual handlers swallow their own errors) so Stripe doesn't hammer
     retries for a transient hiccup.
     """
+    # Subscription webhooks are the only Stripe webhooks in the codebase
+    # (balance top-ups confirm inline). When the subscription feature is off,
+    # the endpoint should not exist — mirror the router-level 404 gate.
+    if not get_settings().SUBSCRIPTION_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Subscription feature is not enabled",
+        )
+
     raw_body = await request.body()
     sig_header = request.headers.get("stripe-signature", "")
 
