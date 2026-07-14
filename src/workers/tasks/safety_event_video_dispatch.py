@@ -2,6 +2,11 @@
 
 Downloads video from Samsara's temporary signed URLs, sends to eligible
 users via Telegram, and discards the bytes.  No permanent video storage.
+Also delivers the same videos to Telegram group chats configured on active
+``UcAutomationRule`` "notify_channels" rows for the ``safety_event_created``
+event (the same rules that already receive the text summary via
+``deliver_to_custom_channels`` in ``notification_dispatch.py``), reusing the
+rule-matching semantics from ``notification_dispatch._find_matching_automation_rules``.
 
 Separate from notification_dispatch.py because video downloads are slow
 (5-50 MB, network-bound) and need a higher time limit.
@@ -97,23 +102,32 @@ async def _send_safety_event_videos(
         result = await db.exec(stmt)
         candidate_user_ids = set(result.all())
 
+        users: list[User] = []
         if not candidate_user_ids:
             logger.debug(
                 "safety_video_dispatch_no_eligible_users",
                 client_id=client_id,
             )
-            return
-
-        # Load users in batch
-        user_result = await db.exec(
-            select(User).where(
-                User.id.in_(list(candidate_user_ids)),
-                User.is_active.is_(True),
+        else:
+            # Load users in batch
+            user_result = await db.exec(
+                select(User).where(
+                    User.id.in_(list(candidate_user_ids)),
+                    User.is_active.is_(True),
+                )
             )
-        )
-        users = list(user_result.all())
+            users = list(user_result.all())
 
-        if not users:
+        # Resolve Telegram group chat ids configured on active automation
+        # rules for this event (same rules already used for the text-summary
+        # "notify_channels" delivery in notification_dispatch.py). Resolved
+        # once — independent of per-user DM eligibility — so groups still
+        # receive videos even when there are zero eligible DM users.
+        group_chat_ids = await _resolve_automation_telegram_chat_ids(
+            db, client_id, event_type.value
+        )
+
+        if not users and not group_chat_ids:
             return
 
         # Process each event
@@ -193,6 +207,31 @@ async def _send_safety_event_videos(
                             bot_token,
                             file_id_cache,
                         )
+
+            # Also deliver to Telegram groups configured via active
+            # "notify_channels" automation rules for this event. Runs after
+            # DM delivery so any DM upload has already populated
+            # file_id_cache — the first group send reuses the cached
+            # file_id (or uploads bytes if there were no DM recipients). A
+            # failure sending to one group chat must not affect DM delivery
+            # (already complete above) or delivery to other group chats.
+            for chat_id in group_chat_ids:
+                try:
+                    await _send_videos_to_chat(
+                        chat_id,
+                        video_files,
+                        caption,
+                        bot_token,
+                        file_id_cache,
+                        automation_delivery=True,
+                    )
+                except Exception:
+                    logger.exception(
+                        "safety_video_telegram_group_failed",
+                        chat_id=chat_id,
+                        event_id=evt.id,
+                        automation_delivery=True,
+                    )
 
             # Explicitly discard video bytes
             del video_files
@@ -317,6 +356,47 @@ async def _refetch_media_urls(evt, integration_id: int, db) -> list[str]:
     return []
 
 
+async def _resolve_automation_telegram_chat_ids(
+    db, client_id: int, event_type_value: str
+) -> list[str]:
+    """Resolve de-duplicated Telegram chat ids from matching automation rules.
+
+    Reuses the exact rule-matching semantics of the text-summary
+    "notify_channels" automation path — see
+    ``notification_dispatch._find_matching_automation_rules`` (active rules
+    scoped to *client_id* whose ``event_names``/``event_name`` include
+    *event_type_value*). Only rules whose ``actions`` dict has
+    ``type == "notify_channels"`` with a non-empty ``telegram_chat_ids`` list
+    contribute chat ids; chat ids are de-duplicated across rules.
+
+    ``conditions`` are intentionally not evaluated here: the notification
+    automations API never exposes a way to set ``conditions`` on a rule (it
+    is always persisted as ``{}`` — see
+    ``src/api/v1/endpoints/notification_automations.py``), and there is no
+    payload equivalent for a raw safety-event video dispatch to evaluate
+    conditions against.
+    """
+    from src.workers.tasks.notification_dispatch import (
+        _find_matching_automation_rules,
+    )
+
+    rules, _candidate_count = await _find_matching_automation_rules(
+        db, client_id, event_type_value
+    )
+
+    chat_ids: list[str] = []
+    seen: set[str] = set()
+    for rule in rules:
+        actions = rule.actions or {}
+        if actions.get("type") != "notify_channels":
+            continue
+        for chat_id in actions.get("telegram_chat_ids") or []:
+            if chat_id and chat_id not in seen:
+                seen.add(chat_id)
+                chat_ids.append(chat_id)
+    return chat_ids
+
+
 async def _send_telegram_with_video(
     user,
     video_files: list[tuple[str, bytes]],
@@ -324,23 +404,60 @@ async def _send_telegram_with_video(
     bot_token: str,
     file_id_cache: dict[str, str],
 ) -> None:
-    """Send video files to user's Telegram chat.
+    """Send video files to a user's personal Telegram DM chat.
 
-    Uses ``file_id_cache`` to avoid re-uploading the same video bytes to
-    Telegram for every user.  The first user triggers a full upload; all
-    subsequent users receive the video via the cached Telegram ``file_id``
+    Thin wrapper around ``_send_videos_to_chat`` — kept for backwards
+    compatibility and to preserve the ``user_id``-keyed log fields used by
+    the DM delivery path.
+    """
+    await _send_videos_to_chat(
+        user.telegram_chat_id,
+        video_files,
+        caption,
+        bot_token,
+        file_id_cache,
+        user_id=user.id,
+    )
+
+
+async def _send_videos_to_chat(
+    chat_id: str,
+    video_files: list[tuple[str, bytes]],
+    caption: str,
+    bot_token: str,
+    file_id_cache: dict[str, str],
+    *,
+    user_id: int | None = None,
+    automation_delivery: bool = False,
+) -> None:
+    """Send video files to a raw Telegram ``chat_id``.
+
+    Used for both personal DM delivery (``user_id`` set) and automation-rule
+    group delivery (``automation_delivery=True``). Uses ``file_id_cache`` to
+    avoid re-uploading the same video bytes to Telegram for every
+    recipient — the first send (DM or group) triggers a full upload; all
+    subsequent sends receive the video via the cached Telegram ``file_id``
     (instant, no upload).
     """
     from fleetmule_core.services.telegram_share_service import TelegramShareService
+
+    # DM sends are keyed by user_id only (a personal telegram_chat_id is
+    # PII we avoid logging); group sends log the configured chat_id.
+    log_fields: dict = {}
+    if user_id is not None:
+        log_fields["user_id"] = user_id
+    if automation_delivery:
+        log_fields["chat_id"] = chat_id
+        log_fields["automation_delivery"] = True
 
     service = TelegramShareService(bot_token=bot_token)
     for filename, content in video_files:
         if len(content) > MAX_TELEGRAM_VIDEO_BYTES:
             logger.warning(
                 "safety_video_telegram_too_large",
-                user_id=user.id,
                 filename=filename,
                 size_bytes=len(content),
+                **log_fields,
             )
             continue
         try:
@@ -348,19 +465,19 @@ async def _send_telegram_with_video(
             if cached_id:
                 # Reuse cached file_id — no upload needed
                 await service.send_video_by_file_id(
-                    chat_id=user.telegram_chat_id,
+                    chat_id=chat_id,
                     file_id=cached_id,
                     caption=caption,
                 )
                 logger.debug(
                     "safety_video_telegram_reused_file_id",
-                    user_id=user.id,
                     filename=filename,
+                    **log_fields,
                 )
             else:
                 # First send — upload bytes and cache the file_id
                 file_id = await service.send_video(
-                    chat_id=user.telegram_chat_id,
+                    chat_id=chat_id,
                     file_bytes=content,
                     filename=filename,
                     caption=caption,
@@ -369,12 +486,12 @@ async def _send_telegram_with_video(
                     file_id_cache[filename] = file_id
                     logger.debug(
                         "safety_video_telegram_cached_file_id",
-                        user_id=user.id,
                         filename=filename,
+                        **log_fields,
                     )
         except Exception:
             logger.exception(
                 "safety_video_telegram_failed",
-                user_id=user.id,
                 filename=filename,
+                **log_fields,
             )

@@ -334,9 +334,43 @@ def dispatch_notification_automations(payload: dict) -> None:
     run_async(_dispatch_notification_automations_async(payload))
 
 
-async def _dispatch_notification_automations_async(payload: dict) -> None:
+async def _find_matching_automation_rules(
+    db, carrier_id: int, event_type_value: str
+) -> tuple[list[UcAutomationRule], int]:
+    """Query active ``UcAutomationRule`` rows for *carrier_id* whose event
+    matches *event_type_value*.
+
+    Matching semantics: rule must be ``active`` and scoped to *carrier_id*;
+    the event matches if it is present in ``event_names`` (or, for legacy
+    single-event rules, falls back to ``[event_name]``).
+
+    Returns ``(matching_rules, candidate_count)`` where *candidate_count* is
+    the number of active rules for the carrier before event filtering (used
+    for observability in the no-match debug log).
+
+    Shared by the text-notification automation dispatcher
+    (``_dispatch_notification_automations_async`` below) and the safety-event
+    video dispatcher (``src/workers/tasks/safety_event_video_dispatch.py``)
+    so both delivery paths apply identical rule-matching semantics.
+    """
     from sqlmodel import select
 
+    stmt = select(UcAutomationRule).where(
+        UcAutomationRule.active.is_(True),
+        UcAutomationRule.carrier_id == carrier_id,
+    )
+    result = await db.exec(stmt)
+    candidate_rules = list(result.all())
+
+    matching = [
+        rule
+        for rule in candidate_rules
+        if event_type_value in (rule.event_names or [rule.event_name])
+    ]
+    return matching, len(candidate_rules)
+
+
+async def _dispatch_notification_automations_async(payload: dict) -> None:
     event_type_value: str = payload.get("event_type", "")
     client_id: int | None = payload.get("client_id")
 
@@ -349,25 +383,16 @@ async def _dispatch_notification_automations_async(payload: dict) -> None:
         return
 
     async with get_async_db() as db:
-        stmt = select(UcAutomationRule).where(
-            UcAutomationRule.active.is_(True),
-            UcAutomationRule.carrier_id == client_id,
+        rules, candidate_count = await _find_matching_automation_rules(
+            db, client_id, event_type_value
         )
-        result = await db.exec(stmt)
-        candidate_rules = list(result.all())
-
-        rules = [
-            rule
-            for rule in candidate_rules
-            if event_type_value in (rule.event_names or [rule.event_name])
-        ]
 
         if not rules:
             logger.debug(
                 "notification_automations_no_matching_rules",
                 event_type=event_type_value,
                 client_id=client_id,
-                candidate_count=len(candidate_rules),
+                candidate_count=candidate_count,
             )
             return
 
