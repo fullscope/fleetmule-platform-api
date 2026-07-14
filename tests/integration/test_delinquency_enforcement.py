@@ -70,9 +70,7 @@ async def _add_member(db: AsyncSession, user: User, carrier: Client) -> None:
     db.add(role)
     await db.flush()
     db.add(
-        UserCarrierRole(
-            user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
-        )
+        UserCarrierRole(user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id)
     )
     await db.commit()
 
@@ -84,9 +82,7 @@ async def _add_member(db: AsyncSession, user: User, carrier: Client) -> None:
 
 class TestEnsureCanChargeIsCarrierScoped:
     @pytest.mark.asyncio
-    async def test_suspended_owner_blocks_only_their_carrier(
-        self, db: AsyncSession
-    ):
+    async def test_suspended_owner_blocks_only_their_carrier(self, db: AsyncSession):
         from src.api.v1.endpoints.candidates import ensure_can_charge
 
         owner_bad = await _make_user(db, "owner-bad@example.com")
