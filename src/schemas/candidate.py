@@ -241,6 +241,7 @@ class MedStopCreateTestRequestBody(SQLModel):
     save_to_fleetmule: bool = False
     use_payment_card: bool = False
     billing_address_id: str = ""
+    billing_address_label: str = ""
 
 
 class MedStopCreateTestRequestResponse(SQLModel):

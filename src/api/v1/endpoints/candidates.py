@@ -3069,6 +3069,7 @@ async def create_medstop_test_request(
         actor_id=str(current_user.id) if current_user.id is not None else None,
         use_payment_card=body.use_payment_card,
         billing_address_id=body.billing_address_id or "",
+        billing_address_label=body.billing_address_label or "",
     )
 
     logger.info(
