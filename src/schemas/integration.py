@@ -104,6 +104,16 @@ class CarrierIntegrationRead(SQLModel):
 class ValidateResult(SQLModel):
     valid: bool
     error: str | None = None
+    # Samsara-only: per-scope probe results, keyed by "vehicles", "drivers",
+    # "safety_events". Each value is tri-state: True (2xx), False (401/403 —
+    # bad token or missing scope), or None (indeterminate — other HTTP error
+    # or network failure; not a confirmed scope problem). None (the whole
+    # field) for non-Samsara providers.
+    scopes: dict[str, bool | None] | None = None
+    # Samsara-only: human-readable names of missing/failed scopes (e.g.
+    # "Read Safety Events & Scores"). Empty list when valid. None for
+    # non-Samsara providers.
+    missing_scopes: list[str] | None = None
 
 
 class DatatruckSyncResult(SQLModel):

@@ -37,6 +37,14 @@ from src.schemas.safety_event import SyncResult
 router = APIRouter()
 logger = structlog.get_logger(__name__)
 
+# Maps SamsaraService.check_scopes() probe keys to the human-readable Samsara
+# API token scope names shown in the UI / used in error messages.
+_SAMSARA_SCOPE_NAMES: dict[str, str] = {
+    "vehicles": "Read Vehicles",
+    "drivers": "Read Drivers",
+    "safety_events": "Read Safety Events & Scores",
+}
+
 
 async def _get_integration(
     db: AsyncSessionDep,
@@ -265,9 +273,71 @@ async def validate_integration(
                 qm_client_id, token
             )
         else:
-            valid = await get_samsara_service().validate_token(
-                token, integration.region.value
-            )
+            samsara_svc = get_samsara_service()
+            # TODO: remove this hasattr fallback (and the paired
+            # test_core_without_check_scopes_falls_back_to_validate_token
+            # test) once the fleetmule-core pin in pyproject.toml is bumped
+            # past v0.26.1 to a tag that includes check_scopes().
+            if hasattr(samsara_svc, "check_scopes"):
+                # Scope-aware validation: probe all 3 required scopes
+                # concurrently so we can tell the user exactly which one is
+                # missing instead of a generic "invalid token" error. Each
+                # probe result is tri-state: True (2xx), False (401/403 —
+                # definitively bad token/missing scope), or None
+                # (indeterminate — other HTTP error or network failure;
+                # Samsara-side or connectivity issue, not a scope problem).
+                scope_results = await samsara_svc.check_scopes(
+                    token, integration.region.value
+                )
+                missing_scopes = [
+                    _SAMSARA_SCOPE_NAMES.get(key, key)
+                    for key, ok in scope_results.items()
+                    if ok is False
+                ]
+                indeterminate = any(ok is None for ok in scope_results.values())
+                valid = all(ok is True for ok in scope_results.values())
+
+                if valid:
+                    error = None
+                elif missing_scopes and len(missing_scopes) == len(scope_results):
+                    error = (
+                        "Invalid API token or wrong region — Samsara "
+                        "rejected all requests."
+                    )
+                elif missing_scopes:
+                    error = (
+                        "API token is missing required scopes: "
+                        f"{', '.join(missing_scopes)}. Edit the token in "
+                        "Samsara (Settings → API Tokens) and enable them."
+                    )
+                elif indeterminate:
+                    error = (
+                        "Could not fully verify the connection — Samsara "
+                        "returned a temporary error. Please try again in a "
+                        "few minutes."
+                    )
+                else:
+                    error = None
+
+                logger.info(
+                    "integration_validated",
+                    integration_id=integration.id,
+                    client_id=client.id,
+                    provider=integration.provider,
+                    valid=valid,
+                    scopes=scope_results,
+                    missing_scopes=missing_scopes,
+                    user_id=current_user.id,
+                )
+                return ValidateResult(
+                    valid=valid,
+                    error=error,
+                    scopes=scope_results,
+                    missing_scopes=missing_scopes,
+                )
+
+            # Fallback: pinned fleetmule-core version predates check_scopes().
+            valid = await samsara_svc.validate_token(token, integration.region.value)
     except Exception as e:
         logger.warning(
             "integration_validation_failed",

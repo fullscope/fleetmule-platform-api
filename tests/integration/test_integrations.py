@@ -7,6 +7,7 @@ Routes: /api/v1/carriers/{client_id}/integrations/
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.integrations.samsara.samsara_service import SamsaraService
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_integration import (
@@ -436,7 +437,10 @@ class TestIntegrationsValidateEndpoint:
         with patch(
             "src.api.v1.endpoints.integrations.get_samsara_service"
         ) as mock_factory:
-            mock_svc = MagicMock()
+            # spec=SamsaraService (the actually-installed, pinned core class,
+            # which predates check_scopes) so hasattr(svc, "check_scopes")
+            # is False and the endpoint exercises the legacy fallback path.
+            mock_svc = MagicMock(spec=SamsaraService)
             mock_svc.validate_token = AsyncMock(return_value=True)
             mock_factory.return_value = mock_svc
 
@@ -449,6 +453,8 @@ class TestIntegrationsValidateEndpoint:
         data = response.json()
         assert data["valid"] is True
         assert data.get("error") is None
+        assert data.get("scopes") is None
+        assert data.get("missing_scopes") is None
 
     @pytest.mark.asyncio
     async def test_validate_integration_samsara_invalid_token_returns_200_valid_false(
@@ -465,7 +471,7 @@ class TestIntegrationsValidateEndpoint:
         with patch(
             "src.api.v1.endpoints.integrations.get_samsara_service"
         ) as mock_factory:
-            mock_svc = MagicMock()
+            mock_svc = MagicMock(spec=SamsaraService)
             mock_svc.validate_token = AsyncMock(return_value=False)
             mock_factory.return_value = mock_svc
 
@@ -501,7 +507,7 @@ class TestIntegrationsValidateEndpoint:
         with patch(
             "src.api.v1.endpoints.integrations.get_samsara_service"
         ) as mock_factory:
-            mock_svc = MagicMock()
+            mock_svc = MagicMock(spec=SamsaraService)
             mock_svc.validate_token = AsyncMock(
                 side_effect=RuntimeError("Connection refused")
             )
@@ -570,6 +576,236 @@ class TestIntegrationsValidateEndpoint:
         )
 
         assert response.status_code in (403, 404)
+
+
+class TestIntegrationsValidateSamsaraScopesEndpoint:
+    """Scope-aware Samsara validation: POST .../{integration_id}/validate.
+
+    Exercises the check_scopes() branch (mocked directly on the samsara
+    service, since the pinned fleetmule-core version doesn't have the
+    method yet — see the fallback test at the bottom of this class).
+
+    NOTE: the fallback test (and the `hasattr(samsara_svc, "check_scopes")`
+    guard in src/api/v1/endpoints/integrations.py) should be removed and
+    these tests revisited once the fleetmule-core pin in pyproject.toml is
+    bumped past v0.26.1 to a tag containing check_scopes().
+    """
+
+    @pytest.mark.asyncio
+    async def test_all_scopes_valid_returns_valid_true_empty_missing_scopes(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1610001")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": True,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data["missing_scopes"] == []
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_safety_events_scope_missing_returns_valid_false_with_scope_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1610002")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": False,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data["missing_scopes"] == ["Read Safety Events & Scores"]
+        assert "Read Safety Events & Scores" in data["error"]
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_all_scopes_fail_returns_invalid_token_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1610003")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": False,
+                    "drivers": False,
+                    "safety_events": False,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert set(data["missing_scopes"]) == {
+            "Read Vehicles",
+            "Read Drivers",
+            "Read Safety Events & Scores",
+        }
+        assert "Invalid API token or wrong region" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_one_scope_indeterminate_returns_valid_false_temporary_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A None probe result (404/429/5xx or network error — not a
+        confirmed 401/403 scope failure) must NOT be reported as a missing
+        scope. It should surface as a distinct "try again later" error with
+        an empty missing_scopes list."""
+        carrier = await _make_carrier(db, admin_user, usdot="1610005")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": None,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data["missing_scopes"] == []
+        assert "temporary" in data["error"].lower()
+        assert "try again" in data["error"].lower()
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_core_without_check_scopes_falls_back_to_validate_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When the pinned fleetmule-core service lacks check_scopes(), the
+        endpoint must fall back to the legacy validate_token() behavior and
+        leave scopes/missing_scopes unset.
+
+        NOTE: remove this fallback branch (and this test) once the
+        fleetmule-core pin in pyproject.toml is bumped past v0.26.1 to a tag
+        that includes check_scopes().
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1610004")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            # spec=SamsaraService restricts the mock to attributes that
+            # actually exist on the installed (pinned) class, so
+            # hasattr(mock_svc, "check_scopes") is False.
+            mock_svc = MagicMock(spec=SamsaraService)
+            mock_svc.validate_token = AsyncMock(return_value=True)
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data.get("scopes") is None
+        assert data.get("missing_scopes") is None
+        mock_svc.validate_token.assert_awaited_once()
 
 
 class TestIntegrationsSyncEndpoint:
