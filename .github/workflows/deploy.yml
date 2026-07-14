@@ -342,6 +342,20 @@ jobs:
             --query 'Parameter.Value' \
             --output text > container-config.json
 
+          # Subscription-feature extra secrets (APP_STRIPE__WEBHOOK_SECRET,
+          # APP_SUBSCRIPTION_ENABLED). Kept in a separate, small SSM parameter because
+          # the main container-config is near/at the 8192-char Advanced-tier ceiling
+          # in production and cannot absorb more entries — see
+          # infrastructure/terraform/environments/{staging,production}/main.tf
+          # (`subscription_extra_secrets` local). Merged into BOTH the api and celery
+          # task definitions below (unlike browser-worker-extra-config, which is
+          # browser-worker-only).
+          aws ssm get-parameter \
+            --name "/fleetmule-platform-api/${DEPLOY_ENV}/subscription-extra-config" \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text > subscription-extra-config.json
+
           # --- Register API task definition ---
           aws ecs describe-task-definition \
             --task-definition fleetmule-platform-${DEPLOY_ENV}-api \
@@ -349,8 +363,9 @@ jobs:
 
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
+             --slurpfile SUB_EXTRA subscription-extra-config.json \
             '.containerDefinitions[0].image = $IMAGE |
-             .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+             .containerDefinitions[0].secrets = ($CONFIG[0].secrets + $SUB_EXTRA[0].secrets) |
              .containerDefinitions[0].environment = $CONFIG[0].environment |
              del(.containerDefinitions[0].command) |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
@@ -369,8 +384,9 @@ jobs:
 
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
+             --slurpfile SUB_EXTRA subscription-extra-config.json \
             '(.containerDefinitions[].image) = $IMAGE |
-             (.containerDefinitions[].secrets) = $CONFIG[0].secrets |
+             (.containerDefinitions[].secrets) = ($CONFIG[0].secrets + $SUB_EXTRA[0].secrets) |
              (.containerDefinitions[].environment) = $CONFIG[0].environment |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             celery-task-def.json > new-celery-task-def.json
