@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.27.1" }]
+overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.28.0" }]
 
 [[package]]
 name = "agentmail"
@@ -1346,7 +1346,7 @@ requires-dist = [
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
     { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.9.6" },
-    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.27.1" },
+    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.28.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
     { name = "mammoth", specifier = ">=1.8.0" },
@@ -1388,8 +1388,8 @@ dev = [
 
 [[package]]
 name = "fleetmule-core"
-version = "0.27.1"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.27.1#2917205ad859ec6740e43087860cc1d602c464f8" }
+version = "0.28.0"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.28.0#371c4a060bf85baac4127010a967cb20be248397" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
