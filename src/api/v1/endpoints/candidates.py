@@ -91,6 +91,8 @@ from src.schemas.candidate import (
     MarkStepCompleteRequest,
     MedStopBillingAddressItem,
     MedStopBillingAddressListResponse,
+    MedStopCancelTestRequestBody,
+    MedStopCancelTestRequestResponse,
     MedStopCreateTestRequestBody,
     MedStopCreateTestRequestResponse,
     MedStopFindApplicantResponse,
@@ -3013,9 +3015,11 @@ async def create_medstop_test_request(
     """Create a MedStop DOT drug-test request (Phase 4).
 
     Always uses MedStop ``payment=EMPLOYER`` (COMPANY MED-STOP CREDIT).
-    When prepaid credit alone cannot complete payment, the first call returns
-    ``payment_confirmation_required``; retry with ``use_payment_card=true`` and
-    a MedStop billing ``addressid`` to attach the permits vault card.
+    While card payment is temporarily disabled
+    (``MEDSTOP_CARD_PAYMENT_ENABLED=False``), insufficient prepaid credit
+    returns ``insufficient_credit`` and fails the request. When card payment
+    is re-enabled, ``creditok=N`` returns ``payment_confirmation_required``;
+    retry with ``use_payment_card=true`` and a MedStop billing ``addressid``.
     """
     from fleetmule_core.integrations.medstop.driver_sync import (
         sync_schedule_contacts_to_driver,
@@ -3105,6 +3109,9 @@ async def create_medstop_test_request(
         payment_card_label=result.payment_card_label,
         payment_card_last_four=result.payment_card_last_four,
         payment_card_holder=result.payment_card_holder,
+        provider=result.provider,
+        lab_reference_id=result.lab_reference_id,
+        authorization_pdf_url=result.authorization_pdf_url,
     )
 
 
@@ -3173,6 +3180,54 @@ async def list_medstop_billing_addresses(
             MedStopBillingAddressItem(id=a.id, label=a.label, is_new=a.is_new)
             for a in addresses
         ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/cancel-test-request",
+    response_model=MedStopCancelTestRequestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_medstop_test_request",
+)
+async def cancel_medstop_test_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopCancelTestRequestBody,
+) -> MedStopCancelTestRequestResponse:
+    """Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."""
+    from fleetmule_core.services.medstop_service import (
+        cancel_test_request_for_candidate,
+    )
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    result = await cancel_test_request_for_candidate(
+        db,
+        client.id,
+        candidate,
+        comment=(body.comment or "").strip(),
+        session_cache=medstop_session_cache_from_settings(settings),
+        actor_name=f"{current_user.first_name} {current_user.last_name}".strip(),
+        actor_id=str(current_user.id) if current_user.id is not None else None,
+    )
+    logger.info(
+        "medstop_cancel_test_request_endpoint",
+        actor_id=current_user.id,
+        candidate_id=candidate.id,
+        client_id=client.id,
+        success=result.success,
+        category=result.category,
+        request_id=result.request_id,
+    )
+    return MedStopCancelTestRequestResponse(
+        success=result.success,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        request_id=result.request_id,
     )
 
 
