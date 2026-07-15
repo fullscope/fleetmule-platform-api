@@ -266,6 +266,9 @@ class MedStopCreateTestRequestResponse(SQLModel):
     payment_card_label: str | None = None
     payment_card_last_four: str | None = None
     payment_card_holder: str | None = None
+    provider: str | None = None
+    lab_reference_id: str | None = None
+    authorization_pdf_url: str | None = None
 
 
 class MedStopBillingAddressItem(SQLModel):
@@ -280,6 +283,18 @@ class MedStopBillingAddressListResponse(SQLModel):
     category: str | None = None
     employer_id: str | None = None
     addresses: list[MedStopBillingAddressItem] = []
+
+
+class MedStopCancelTestRequestBody(SQLModel):
+    comment: str = ""
+
+
+class MedStopCancelTestRequestResponse(SQLModel):
+    success: bool
+    message: str
+    category: str | None = None
+    credential_source: str | None = None
+    request_id: str | None = None
 
 
 class WithdrawRequest(SQLModel):
