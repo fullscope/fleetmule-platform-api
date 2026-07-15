@@ -56,6 +56,7 @@ from fleetmule_core.services.docs.esign import (
 from fleetmule_core.services.docs.esign import (
     preprocess_overlay_field_values as _core_preprocess_overlay,
 )
+from fleetmule_core.services.docs.pdf import normalize_signature_image
 from fleetmule_core.services.employment_validation import (
     compute_employment_validation,
     employment_effective_end,
@@ -129,6 +130,21 @@ def _token_is_expired(expires_at: datetime | None) -> bool:
 
 
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+# Log-only guardrail for signed/final PDFs (ENG-387). No hard cap — a
+# legally-completed signature must never be blocked by this check.
+_SIGNED_PDF_WARN_BYTES = 10 * 1024 * 1024
+
+
+def _warn_if_pdf_large(pdf_bytes: bytes, *, agreement_id: int, s3_key: str) -> None:
+    """Log a warning (never raise) when a signed/final PDF exceeds 10 MB."""
+    if len(pdf_bytes) > _SIGNED_PDF_WARN_BYTES:
+        logger.warning(
+            "signed_pdf_size_exceeds_threshold",
+            agreement_id=agreement_id,
+            s3_key=s3_key,
+            size_bytes=len(pdf_bytes),
+        )
 
 
 class ConsentType(StrEnum):
@@ -764,6 +780,16 @@ async def patch_consents(
         driver.phone = body.phone
 
     data = body.model_dump(exclude_unset=True, exclude={"send_copy_email", "phone"})
+
+    if data.get("signature_data"):
+        import asyncio
+
+        # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent
+        # the ~48 MB signed-document bug (ENG-387). Pillow work is CPU-bound.
+        data["signature_data"] = await asyncio.get_running_loop().run_in_executor(
+            None, normalize_signature_image, data["signature_data"]
+        )
+
     for field, value in data.items():
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue  # irrevocable: True cannot go back to False
@@ -1647,17 +1673,31 @@ async def sign_application(
     await db.refresh(app_obj, ["employment_history"])
     _validate_psp_employment_for_submit(driver, app_obj)
 
+    # Normalize the signature image once (trim/downscale/re-encode as
+    # grayscale PNG) to prevent the ~48 MB signed-document bug (ENG-387),
+    # then reuse the normalized value for both persistence sites below.
+    # Pillow work is CPU-bound; run via executor.
+    signature_payload = signature_in.model_dump()
+    if signature_payload.get("signature_data"):
+        import asyncio
+
+        signature_payload[
+            "signature_data"
+        ] = await asyncio.get_running_loop().run_in_executor(
+            None, normalize_signature_image, signature_payload["signature_data"]
+        )
+
     # Save signature (old behavior)
     signature = ApplicationSignature(
         driver_id=driver.id,
-        **signature_in.model_dump(),
+        **signature_payload,
         ip_address=request.client.host,  # real IP from FastAPI Request
     )
     await signature.save(db)
 
     # Save logic to DriverApplication
     app_obj.signature_name = signature_in.signer_name
-    app_obj.signature_data = signature_in.signature_data
+    app_obj.signature_data = signature_payload["signature_data"]
     app_obj.submitted_at = datetime.now(UTC)
     app_obj.submission_ip = request.client.host
     await app_obj.save(db)
@@ -3031,7 +3071,14 @@ async def sign_esign_document(
     signer.status = EsignSignerStatus.signed
     signer.signed_at = datetime.now(UTC)
     signer.ip_address = request.client.host if request.client else None
-    signer.signature_data = signature_in.signature_data
+    if signature_in.signature_data:
+        # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent
+        # the ~48 MB signed-document bug (ENG-387). Pillow work is CPU-bound.
+        signer.signature_data = await asyncio.get_running_loop().run_in_executor(
+            None, normalize_signature_image, signature_in.signature_data
+        )
+    else:
+        signer.signature_data = signature_in.signature_data
     if signature_in.send_copy_email:
         signer.send_copy_email = signature_in.send_copy_email
     db.add(signer)
@@ -3118,6 +3165,9 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                document_pdf_bytes, agreement_id=agreement.id, s3_key=doc_s3_key
+            )
             doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
@@ -3151,6 +3201,9 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                document_pdf_bytes, agreement_id=agreement.id, s3_key=doc_s3_key
+            )
             doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
@@ -3184,6 +3237,9 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                document_pdf_bytes, agreement_id=agreement.id, s3_key=doc_s3_key
+            )
             doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
@@ -3218,6 +3274,7 @@ async def sign_esign_document(
             )
 
             s3_key = f"esign/agreements/{agreement.uuid}/signed.pdf"
+            _warn_if_pdf_large(pdf_bytes, agreement_id=agreement.id, s3_key=s3_key)
             legacy_upload_ok = s3_service.upload_file(
                 file_content=pdf_bytes,
                 object_name=s3_key,
@@ -3334,6 +3391,9 @@ async def sign_esign_document(
 
             # Re-upload the combined PDF to the same S3 key
             final_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                combined_pdf_bytes, agreement_id=agreement.id, s3_key=final_s3_key
+            )
             combined_upload_ok = s3_service.upload_file(
                 file_content=combined_pdf_bytes,
                 object_name=final_s3_key,
