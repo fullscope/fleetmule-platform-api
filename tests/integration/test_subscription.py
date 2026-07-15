@@ -1612,9 +1612,7 @@ class TestFreeUsePeriod:
         )
         headers = {"Authorization": f"Bearer {test_token}"}
 
-        res = await client.get(
-            "/api/v1/users/me/billing/subscription", headers=headers
-        )
+        res = await client.get("/api/v1/users/me/billing/subscription", headers=headers)
         assert res.status_code == 200
         assert res.json()["free_use"]["active"] is True
 
@@ -1638,7 +1636,9 @@ class TestFreeUsePeriod:
             start_at=now - timedelta(days=30),
             end_at=now - timedelta(days=1),
         )
-        res = await client.get("/api/v1/users/me", headers={"Authorization": f"Bearer {test_token}"})
+        res = await client.get(
+            "/api/v1/users/me", headers={"Authorization": f"Bearer {test_token}"}
+        )
         assert res.json()["free_use"]["active"] is False
 
 
@@ -1923,7 +1923,11 @@ class TestConfigClearsCustomPrice:
         # minted for the new amount, and the sub stays active.
         assert len(fake.modify_calls) == 1
         assert fake.modify_calls[0]["proration_behavior"] == "create_prorations"
-        assert {"tier_name": "Custom plan", "unit_amount_cents": 95_000, "interval": "month"} in fake.ensure_price_calls
+        assert {
+            "tier_name": "Custom plan",
+            "unit_amount_cents": 95_000,
+            "interval": "month",
+        } in fake.ensure_price_calls
         refreshed = await subscription_service.get_subscription(db, test_user.id)
         assert str(refreshed.status) == "active"
 
