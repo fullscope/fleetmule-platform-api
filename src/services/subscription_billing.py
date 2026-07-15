@@ -51,6 +51,10 @@ async def evaluate_and_sync(
     await subscription_service.evaluate_scheduled_upgrade(db, sub, tiers=tiers)
     if sub.scheduled_tier_id != old_scheduled:
         await _sync_stripe_price(db, sub)
+    # Independently keep the Stripe coupon in step with the client's *active*
+    # (period-aware) discount — applies/removes it exactly once as a bounded
+    # discount window opens or closes.
+    await _sync_stripe_discount(db, sub)
 
 
 async def _sync_stripe_price(db: AsyncSession, sub: CarrierSubscription) -> None:
@@ -104,6 +108,115 @@ async def _sync_stripe_price(db: AsyncSession, sub: CarrierSubscription) -> None
         )
     except Exception:  # noqa: BLE001
         logger.warning("subscription_stripe_price_sync_failed", user_id=sub.user_id)
+
+
+async def _sync_stripe_discount(db: AsyncSession, sub: CarrierSubscription) -> None:
+    """Bring the Stripe subscription's coupon in line with the active discount.
+
+    Compares the client's *active* per-month discount (period-aware, 0 outside its
+    window) with ``sub.discount_synced_cents`` (what's currently on Stripe) and,
+    only on a transition, applies a fresh coupon or clears it — then records the
+    new synced amount.  Skips custom-price subs (their price is absolute, no
+    discount).  Never raises — a Stripe hiccup self-heals on the next evaluation.
+    """
+    if not sub.stripe_subscription_id or sub.is_custom_price:
+        return
+
+    pricing = await subscription_service.get_discount(db, sub.user_id)
+    target = subscription_service.active_discount_cents(pricing)
+    current = sub.discount_synced_cents or 0
+    if target == current:
+        return
+
+    is_annual = sub.billing_interval == SubscriptionInterval.year
+    svc = get_stripe_service()
+    try:
+        if target > 0:
+            coupon_id = await asyncio.to_thread(
+                svc.ensure_coupon,
+                amount_off_cents=target * (12 if is_annual else 1),
+            )
+            await asyncio.to_thread(
+                lambda: svc.set_subscription_discount(
+                    subscription_id=sub.stripe_subscription_id, coupon_id=coupon_id
+                )
+            )
+        else:
+            await asyncio.to_thread(
+                lambda: svc.set_subscription_discount(
+                    subscription_id=sub.stripe_subscription_id, coupon_id=None
+                )
+            )
+        sub.discount_synced_cents = target
+        await sub.save(db)
+        logger.info(
+            "subscription_stripe_discount_synced",
+            user_id=sub.user_id,
+            discount_cents=target,
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning("subscription_stripe_discount_sync_failed", user_id=sub.user_id)
+
+
+async def reprice_custom_subscription(
+    db: AsyncSession,
+    sub: CarrierSubscription,
+    *,
+    unit_amount_cents: int,
+) -> None:
+    """Re-price an active custom subscription in place (prorated) to a new amount.
+
+    Mints (or reuses) a per-client Stripe Price for ``unit_amount_cents`` on the
+    subscription's billing interval, memoizes it on the client's
+    ``client_discounts`` row, then modifies the live Stripe subscription with
+    ``proration_behavior="create_prorations"`` — the unused portion of the old
+    price is credited and only the difference bills on the next invoice (nothing is
+    charged at change time).  Used when a super-admin changes a client's custom
+    price while they hold an active custom subscription.  Raises on Stripe failure
+    so the caller can surface it (nothing else is mutated on failure).
+    """
+    if not sub.stripe_subscription_id:
+        return
+    interval = sub.billing_interval
+    interval_str = "year" if interval == SubscriptionInterval.year else "month"
+
+    svc = get_stripe_service()
+    row = await subscription_service.get_custom_price(db, sub.user_id)
+    price_id = subscription_service.custom_stripe_price_id_for_interval(row, interval)
+    if not price_id:
+        price_id = await asyncio.to_thread(
+            svc.ensure_price,
+            tier_name="Custom plan",
+            unit_amount_cents=unit_amount_cents,
+            interval=interval_str,
+        )
+        if interval == SubscriptionInterval.year:
+            row.custom_annual_stripe_price_id = price_id
+        else:
+            row.custom_stripe_price_id = price_id
+        await row.save(db)
+
+    await asyncio.to_thread(
+        lambda: svc.modify_subscription_price(
+            subscription_id=sub.stripe_subscription_id,
+            price_id=price_id,
+            proration_behavior="create_prorations",
+            metadata={
+                "user_id": str(sub.user_id),
+                "billing_interval": interval_str,
+                "custom": "1",
+            },
+            clear_discounts=True,
+        )
+    )
+    sub.discount_synced_cents = None
+    await sub.save(db)
+    logger.info(
+        "custom_subscription_repriced",
+        user_id=sub.user_id,
+        unit_amount_cents=unit_amount_cents,
+        interval=interval_str,
+    )
 
 
 def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> int:

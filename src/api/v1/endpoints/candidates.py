@@ -298,20 +298,18 @@ async def _debit_screening(
 async def ensure_can_charge(db: AsyncSession, client_id: int) -> None:
     """Block paid screenings when the carrier-owner is in a restricted step.
 
-    Resolves the carrier's billing owner and their current delinquency step; if
-    that step has ``blocks_charges`` set (Restricted / Suspended by default),
-    raise **402 Payment Required** before any external order is placed.  When no
+    Resolves *this carrier's* billing owner and their current delinquency step;
+    if that step has ``blocks_charges`` set (Restricted / Suspended by default),
+    raise **402 Payment Required** before any external order is placed.  The
+    check is scoped to the carrier being charged — an owner's delinquency locks
+    only the carriers they fund, never the caller's other carriers.  When no
     owner / account / step applies, the charge is allowed (fail-open).
     """
     from fleetmule_core.services.billing import (  # noqa: PLC0415
-        balance_service,
         delinquency_service,
     )
 
-    owner = await balance_service.resolve_billing_owner(db, client_id)
-    if owner is None:
-        return
-    status_info = await delinquency_service.evaluate_user_status(db, owner)
+    status_info = await delinquency_service.evaluate_carrier_status(db, client_id)
     if status_info["blocks_charges"]:
         raise HTTPException(
             status_code=status.HTTP_402_PAYMENT_REQUIRED,

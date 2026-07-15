@@ -10,7 +10,7 @@ from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.seed import _CARRIER_PERMISSIONS
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from fleetmule_core.services import user_service
-from fleetmule_core.services.billing import delinquency_service
+from fleetmule_core.services.billing import delinquency_service, subscription_service
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -92,12 +92,23 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
             perms = await get_carrier_permissions_for(db, user, cid)
             entry["permissions"] = sorted(perms)
 
+    # Per-carrier delinquency status: each carrier reflects ONLY its own billing
+    # owner's account step.  Delinquency is scoped to the carrier the owner funds
+    # and is never propagated onto a member's account — a member on several
+    # carriers gets an independent status per carrier, so a suspended owner locks
+    # only that carrier while the member's other carriers stay unaffected.  Drives
+    # the web per-carrier charge-gating + suspended gate.
+    carrier_statuses = await delinquency_service.evaluate_carrier_statuses(db, user)
+    for cid, entry in carrier_map.items():
+        entry["delinquency"] = carrier_statuses.get(cid)
+
     user_data["carriers"] = list(carrier_map.values())
 
-    # Effective delinquency status: the owner's own step, or — for members — the
-    # most-severe step among their carriers' billing owners.  Drives the web
-    # charge-gating and /suspended redirect.
-    user_data["delinquency"] = await delinquency_service.evaluate_user_status(db, user)
+    # Top-level delinquency = the user's OWN billing account step (owners only;
+    # members are always Active here).  Display-only — drives the owner's stage
+    # badge.  It is NOT derived from any other owner's balance, so a member is
+    # never marked delinquent/suspended by their carrier's owner.
+    user_data["delinquency"] = await delinquency_service.evaluate_own_status(db, user)
 
     # App-wide feature flags so the web client can hide disabled feature surfaces
     # (subscription/usage/billing pages, onboarding plan step) instead of hitting
@@ -105,6 +116,16 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
     settings = get_settings()
     user_data["feature_flags"] = {
         "subscription_enabled": settings.SUBSCRIPTION_ENABLED,
+    }
+
+    # Per-owner free-use window: while active the owner may use the platform
+    # without a subscription, so the web hides the onboarding plan step + shows a
+    # billing notice.  One indexed lookup on the client_discounts row; inactive
+    # (and harmless) for non-owners who never have such a row.
+    pricing = await subscription_service.get_discount(db, user.id)
+    user_data["free_use"] = {
+        "active": subscription_service.free_use_active(pricing),
+        "until": subscription_service.free_use_until(pricing),
     }
 
     return user_data

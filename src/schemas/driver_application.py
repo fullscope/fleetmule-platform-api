@@ -1,7 +1,10 @@
 from datetime import date, datetime
 from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+_SIGNATURE_DATA_MAX_LENGTH = 500_000
+_SIGNATURE_DATA_PREFIX = "data:image/"
 
 
 def parse_flexible_date(value):
@@ -304,6 +307,21 @@ class ConsentSubmission(BaseModel):
     signature_data: str | None = None
     send_copy_email: str | None = None
     phone: str | None = Field(default=None, max_length=20)
+
+    @field_validator("signature_data")
+    @classmethod
+    def validate_signature_data(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        if len(v) > _SIGNATURE_DATA_MAX_LENGTH:
+            raise ValueError(
+                f"signature_data exceeds maximum allowed size of {_SIGNATURE_DATA_MAX_LENGTH} characters"
+            )
+        if not v.startswith(_SIGNATURE_DATA_PREFIX):
+            raise ValueError(
+                "signature_data must be a valid image data URI starting with 'data:image/'"
+            )
+        return v
 
 
 class MilitaryUpdate(BaseModel):

@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from fleetmule_core.models.user import UserBase
@@ -12,6 +13,14 @@ class UserClientMembershipRead(SQLModel):
     access_scope: str
 
 
+class DelinquencyStatus(SQLModel):
+    """Delinquency enforcement status (of a carrier's billing owner's account)."""
+
+    step: str = "Active"
+    blocks_charges: bool = False
+    blocks_platform: bool = False
+
+
 class CarrierMembershipRead(SQLModel):
     """RBV2.6: carrier membership with carrier-tier roles."""
 
@@ -19,14 +28,10 @@ class CarrierMembershipRead(SQLModel):
     carrier_name: str
     roles: list[str] = []
     permissions: list[str] = Field(default_factory=list)
-
-
-class DelinquencyStatus(SQLModel):
-    """Effective delinquency enforcement for the current user."""
-
-    step: str = "Active"
-    blocks_charges: bool = False
-    blocks_platform: bool = False
+    # Delinquency status of THIS carrier's billing owner — scoped to the carrier,
+    # so an owner's suspension locks only their carriers, never the member's
+    # other carriers.  Drives per-carrier web charge-gating + suspended gate.
+    delinquency: DelinquencyStatus | None = None
 
 
 class FeatureFlags(SQLModel):
@@ -38,6 +43,18 @@ class FeatureFlags(SQLModel):
     """
 
     subscription_enabled: bool = False
+
+
+class FreeUseStatus(SQLModel):
+    """Per-owner free-use window (no subscription required while active).
+
+    Unlike :class:`FeatureFlags` this IS user-specific — the super-admin grants a
+    free-use period per client.  Drives the onboarding plan-step skip + the
+    Usage & Billing "free until …" notice.  ``active`` is false for non-owners.
+    """
+
+    active: bool = False
+    until: datetime | None = None
 
 
 class UserPublic(UserBase):
@@ -59,10 +76,14 @@ class UserPublic(UserBase):
     # Account 2FA status (the secret itself is never exposed).
     totp_enabled: bool = False
     totp_configured: bool = False
-    # Effective delinquency status (drives web charge-gating + /suspended redirect).
+    # The user's OWN billing account status (owners only; members are Active).
+    # Display-only (owner stage badge) — enforcement is per-carrier via
+    # ``carriers[].delinquency``.  Never derived from another owner's balance.
     delinquency: DelinquencyStatus | None = None
     # App-wide feature flags (drives web feature gating; see settings *_ENABLED).
     feature_flags: FeatureFlags = Field(default_factory=FeatureFlags)
+    # Per-owner free-use window (drives onboarding plan-step skip + billing notice).
+    free_use: FreeUseStatus = Field(default_factory=FreeUseStatus)
 
 
 class UserUpdate(SQLModel):
