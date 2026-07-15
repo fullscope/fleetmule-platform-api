@@ -95,7 +95,10 @@ async def _sync(integration_id: int) -> dict:
     """Load integration and run safety event sync."""
     from fleetmule_core.db.encryption import get_encryption_service
     from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
-    from fleetmule_core.models.carrier_integration import CarrierIntegration
+    from fleetmule_core.models.carrier_integration import (
+        CarrierIntegration,
+        TelematicsProvider,
+    )
     from fleetmule_core.services import safety_event_service
 
     async with get_async_db() as db:
@@ -104,6 +107,14 @@ async def _sync(integration_id: int) -> dict:
             logger.warning(
                 "safety_event_sync_integration_not_found",
                 integration_id=integration_id,
+            )
+            return {"fetched": 0, "created": 0, "updated": 0}
+
+        if integration.provider != TelematicsProvider.samsara:
+            logger.warning(
+                "safety_event_sync_wrong_provider",
+                integration_id=integration_id,
+                provider=str(integration.provider),
             )
             return {"fetched": 0, "created": 0, "updated": 0}
 

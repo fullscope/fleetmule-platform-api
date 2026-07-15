@@ -28,13 +28,15 @@ async def _poll() -> None:
     from fleetmule_core.models.carrier_integration import (
         CarrierIntegration,
         IntegrationStatus,
+        TelematicsProvider,
     )
     from sqlmodel import select
 
     async with get_async_db() as db:
         result = await db.exec(
             select(CarrierIntegration).where(
-                CarrierIntegration.status == IntegrationStatus.active
+                CarrierIntegration.status == IntegrationStatus.active,
+                CarrierIntegration.provider == TelematicsProvider.samsara,
             )
         )
         integrations = list(result.all())
