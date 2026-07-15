@@ -251,6 +251,15 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
     if sub.started_at is None:
         sub.started_at = datetime.now(UTC)
     sub.cancel_at_period_end = False
+    # The Checkout session applied the client's active discount as a coupon, so
+    # record it as the synced amount — otherwise the next evaluate_and_sync read
+    # would redundantly re-apply an identical coupon.  Custom subs carry no
+    # discount (their price is absolute).
+    sub.discount_synced_cents = (
+        None
+        if is_custom
+        else await subscription_service.get_discount_cents(db, user_id)
+    )
 
     # Pull the live billing period off the created subscription.
     if stripe_subscription_id:

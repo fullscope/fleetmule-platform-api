@@ -1,3 +1,4 @@
+from datetime import datetime
 from uuid import UUID
 
 from fleetmule_core.models.user import UserBase
@@ -44,6 +45,18 @@ class FeatureFlags(SQLModel):
     subscription_enabled: bool = False
 
 
+class FreeUseStatus(SQLModel):
+    """Per-owner free-use window (no subscription required while active).
+
+    Unlike :class:`FeatureFlags` this IS user-specific — the super-admin grants a
+    free-use period per client.  Drives the onboarding plan-step skip + the
+    Usage & Billing "free until …" notice.  ``active`` is false for non-owners.
+    """
+
+    active: bool = False
+    until: datetime | None = None
+
+
 class UserPublic(UserBase):
     id: int
     uuid: UUID
@@ -69,6 +82,8 @@ class UserPublic(UserBase):
     delinquency: DelinquencyStatus | None = None
     # App-wide feature flags (drives web feature gating; see settings *_ENABLED).
     feature_flags: FeatureFlags = Field(default_factory=FeatureFlags)
+    # Per-owner free-use window (drives onboarding plan-step skip + billing notice).
+    free_use: FreeUseStatus = Field(default_factory=FreeUseStatus)
 
 
 class UserUpdate(SQLModel):

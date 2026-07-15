@@ -51,6 +51,14 @@ class ScheduledChange(BaseModel):
     effective_at: datetime | None = None
 
 
+class FreeUsePeriod(BaseModel):
+    """A super-admin-granted window during which no subscription is required."""
+
+    active: bool = False
+    start: datetime | None = None
+    end: datetime | None = None
+
+
 class SubscriptionRead(BaseModel):
     status: str
     tier: SubscriptionTierRead | None = None
@@ -81,6 +89,11 @@ class SubscriptionRead(BaseModel):
     is_custom_price: bool = False
 
     scheduled_change: ScheduledChange | None = None
+
+    # Super-admin-granted free-use window (no subscription required while active).
+    # Drives the onboarding plan-step skip + the Usage & Billing inline notice.
+    free_use: FreeUsePeriod = Field(default_factory=FreeUsePeriod)
+
     terms_url: str | None = None
     has_payment_method: bool = False
     stripe_configured: bool = True
@@ -138,6 +151,9 @@ class ReceiptUrlRead(BaseModel):
 class ClientDiscountRead(BaseModel):
     user_id: int
     discount_cents: int = 0
+    # Effective window for the discount (null bound = unbounded on that side).
+    discount_start_at: datetime | None = None
+    discount_end_at: datetime | None = None
     note: str | None = None
     updated_by: int | None = None
     updated_at: datetime | None = None
@@ -147,6 +163,9 @@ class ClientDiscountUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     discount_cents: int = Field(ge=0)
+    # Optional effective window; both null = always on (legacy behavior).
+    discount_start_at: datetime | None = None
+    discount_end_at: datetime | None = None
     note: str | None = Field(default=None, max_length=512)
 
 
@@ -176,13 +195,83 @@ class AdminClientSubscriptionRead(BaseModel):
     email: str | None = None
     status: str | None = None
     tier_name: str | None = None
+    billing_interval: str | None = None
+    # True when the current subscription is billed on the negotiated custom price
+    # (drives the "clearing custom price cancels the sub" admin confirm).
+    is_custom_price: bool = False
     truck_count: int = 0
+    # ``discount_cents`` is the configured amount; ``discount_active`` reflects
+    # whether it is currently within its effective window.
     discount_cents: int = 0
+    discount_active: bool = False
+    discount_start_at: datetime | None = None
+    discount_end_at: datetime | None = None
     base_price_cents: int = 0
     effective_price_cents: int = 0
     custom_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
+    has_custom_price: bool = False
+    # Total-billing columns: lifetime collected (all paid payments) + current MRR
+    # (effective recurring amount normalized to monthly; 0 when not active).
+    total_collected_cents: int = 0
+    current_mrr_cents: int = 0
+    # Free-use window.
+    free_use_active: bool = False
+    free_use_until: datetime | None = None
     current_period_end: datetime | None = None
+
+
+class AdminClientSubscriptionPage(BaseModel):
+    """A page of admin client-subscription rows (mirrors the web PaginatedResponse)."""
+
+    items: list[AdminClientSubscriptionRead] = []
+    total: int = 0
+    page: int = 1
+    size: int = 50
+    pages: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Super-admin: consolidated per-client config (drawer)
+# ---------------------------------------------------------------------------
+class ClientConfigRead(BaseModel):
+    """Everything the per-client config drawer edits, in one payload."""
+
+    user_id: int
+    name: str | None = None
+    email: str | None = None
+    discount_cents: int = 0
+    discount_start_at: datetime | None = None
+    discount_end_at: datetime | None = None
+    custom_price_cents: int | None = None
+    custom_annual_price_cents: int | None = None
+    free_use_start_at: datetime | None = None
+    free_use_end_at: datetime | None = None
+    note: str | None = None
+    updated_by: int | None = None
+    updated_at: datetime | None = None
+    # Set on the PUT response when clearing the custom price canceled the client's
+    # active custom subscription (immediate cancel + prorated card refund).
+    canceled_subscription: bool = False
+    refunded_cents: int = 0
+    # Set on the PUT response when a non-zero custom-price change was applied to
+    # the client's active custom subscription in place (prorated on next invoice).
+    repriced_subscription: bool = False
+
+
+class ClientConfigUpdate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    discount_cents: int = Field(default=0, ge=0)
+    discount_start_at: datetime | None = None
+    discount_end_at: datetime | None = None
+    # ``null``/0 clears that interval's custom price.
+    custom_price_cents: int | None = Field(default=None, ge=0)
+    custom_annual_price_cents: int | None = Field(default=None, ge=0)
+    # Both null clears the free-use grant.
+    free_use_start_at: datetime | None = None
+    free_use_end_at: datetime | None = None
+    note: str | None = Field(default=None, max_length=512)
 
 
 class AdminCancelSubscriptionResult(BaseModel):
