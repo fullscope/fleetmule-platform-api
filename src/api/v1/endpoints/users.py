@@ -10,7 +10,7 @@ from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.seed import _CARRIER_PERMISSIONS
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
 from fleetmule_core.services import user_service
-from fleetmule_core.services.billing import delinquency_service
+from fleetmule_core.services.billing import delinquency_service, subscription_service
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -116,6 +116,16 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
     settings = get_settings()
     user_data["feature_flags"] = {
         "subscription_enabled": settings.SUBSCRIPTION_ENABLED,
+    }
+
+    # Per-owner free-use window: while active the owner may use the platform
+    # without a subscription, so the web hides the onboarding plan step + shows a
+    # billing notice.  One indexed lookup on the client_discounts row; inactive
+    # (and harmless) for non-owners who never have such a row.
+    pricing = await subscription_service.get_discount(db, user.id)
+    user_data["free_use"] = {
+        "active": subscription_service.free_use_active(pricing),
+        "until": subscription_service.free_use_until(pricing),
     }
 
     return user_data

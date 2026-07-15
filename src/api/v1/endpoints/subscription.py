@@ -38,6 +38,7 @@ from src.deps.rbac import require_carrier_owner
 from src.schemas.subscription import (
     CheckoutCreate,
     CheckoutUrlRead,
+    FreeUsePeriod,
     OwnerUsageCarrier,
     OwnerUsageCarrierBreakdown,
     OwnerUsageSummary,
@@ -109,7 +110,8 @@ async def get_subscription(
     # The client_discounts row carries both the flat discount and any absolute
     # per-client custom price (both keyed by user id, settable pre-subscribe).
     pricing = await subscription_service.get_custom_price(db, owner.id)
-    discount_cents = pricing.discount_cents if pricing else 0
+    # Period-aware: a discount outside its effective window shows as 0.
+    discount_cents = subscription_service.active_discount_cents(pricing)
 
     # Re-evaluate the scheduled auto-upgrade on read so the banner + advance
     # notification stay fresh even without the daily sweep. When a change is
@@ -168,6 +170,11 @@ async def get_subscription(
         ),
         is_custom_price=sub.is_custom_price,
         scheduled_change=scheduled,
+        free_use=FreeUsePeriod(
+            active=subscription_service.free_use_active(pricing),
+            start=pricing.free_use_start_at if pricing else None,
+            end=pricing.free_use_end_at if pricing else None,
+        ),
         terms_url=TERMS_URL,
         has_payment_method=has_pm,
         stripe_configured=get_stripe_service().configured,
@@ -212,6 +219,10 @@ async def create_checkout(
 
     coupon_id: str | None = None
     tier: SubscriptionTier | None = None
+    # Active (period-aware) per-month discount applied to a standard-tier
+    # subscription; recorded as the Stripe-synced amount so the coupon sync
+    # doesn't re-fire on the next read.  0 for the custom-price path.
+    applied_discount_cents: int = 0
 
     if payload.custom:
         # --- Custom negotiated price (absolute amount, no tier, no discount) ---
@@ -292,7 +303,10 @@ async def create_checkout(
 
         # Apply the per-client discount as a Stripe coupon on the subscription.
         # The discount is a flat per-month amount, so annual gets 12× off.
+        # ``get_discount_cents`` is period-aware, so an out-of-window discount
+        # resolves to 0 (no coupon).
         discount_cents = await subscription_service.get_discount_cents(db, owner.id)
+        applied_discount_cents = discount_cents
         if discount_cents > 0:
             try:
                 coupon_id = await asyncio.to_thread(
@@ -354,6 +368,11 @@ async def create_checkout(
         else:
             existing.is_custom_price = False
             existing.tier_id = tier.id
+        # The modify call above set (or cleared, when coupon_id is None) the
+        # coupon, so keep the sync marker in step with what Stripe now holds.
+        existing.discount_synced_cents = (
+            None if payload.custom else applied_discount_cents
+        )
         existing.billing_interval = SubscriptionInterval(interval)
         existing.cancel_at_period_end = False
         existing.scheduled_tier_id = None
