@@ -462,3 +462,58 @@ class CsaTrendResponse(BaseModel):
     carrier_id: int
     computed_at: datetime
     basics: list[BasicCsaTrend] = []
+
+
+# ---------------------------------------------------------------------------
+# BASIC measure monthly prediction (SMS aging + clean Level-1 inspections)
+# ---------------------------------------------------------------------------
+
+
+class BasicPredictionAssumptions(BaseModel):
+    """Assumptions used for the local SMS BASIC trajectory forecast."""
+
+    no_new_violations: bool = True
+    power_units_unchanged: bool = True
+    clean_level1_inspection_per_month: bool = True
+    months_ahead: int = 12
+
+
+class BasicPredictionMonth(BaseModel):
+    """One monthly SMS snapshot in the BASIC prediction timeline."""
+
+    offset_months: int
+    snap_date: date
+    basics: list[BasicScoreItem] = []
+
+
+class BasicPredictionResponse(BaseModel):
+    """Response for POST /compliance/basics/predict."""
+
+    carrier_id: int
+    computed_at: datetime
+    assumptions: BasicPredictionAssumptions
+    months: list[BasicPredictionMonth] = []
+
+
+# ---------------------------------------------------------------------------
+# Per-VIN BASIC impact (CAB VINS-style numerator contribution)
+# ---------------------------------------------------------------------------
+
+
+class VinBasicImpactItem(BaseModel):
+    """Weighted severity contribution of one VIN across BASIC categories."""
+
+    vin: str
+    vehicle_id: int | None = None
+    impacts: dict[str, float] = {}
+    total: float = 0.0
+    inspection_count: int = 0
+
+
+class BasicsByVinResponse(BaseModel):
+    """Response for GET /compliance/basics/by-vin."""
+
+    carrier_id: int
+    snap_date: date
+    window_months: int = 24
+    vins: list[VinBasicImpactItem] = []

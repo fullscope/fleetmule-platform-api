@@ -38,6 +38,10 @@ from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
+    BasicPredictionAssumptions,
+    BasicPredictionMonth,
+    BasicPredictionResponse,
+    BasicsByVinResponse,
     CarrierProfileRead,
     CarrierSafetyOverview,
     ComplianceBasicsResponse,
@@ -50,6 +54,7 @@ from src.schemas.compliance import (
     LinkingResultRead,
     SyncResponse,
     SyncStatusRead,
+    VinBasicImpactItem,
     ViolationRead,
 )
 
@@ -427,6 +432,142 @@ async def get_basic_scores(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Failed to fetch data from FMCSA",
             ) from e
+
+
+@router.post(
+    "/basics/predict",
+    response_model=BasicPredictionResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="predict_basic_scores",
+)
+async def predict_basic_scores(
+    current_user: CurrentUser,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    months_ahead: int = 12,
+) -> BasicPredictionResponse:
+    """Project local SMS BASIC measures for the next N months.
+
+    Assumptions:
+    - No new violations
+    - Power units / mileage unchanged
+    - One clean Level-1 inspection each future month (driver + vehicle relevant)
+
+    Uses local SMS Methodology equations (not published SMS Output percentiles).
+    Computation can take a few seconds; intended to be user-triggered.
+    """
+    if months_ahead < 0 or months_ahead > 24:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="months_ahead must be between 0 and 24",
+        )
+
+    from fleetmule_core.services.basic_measure_service import (
+        project_basic_measures_monthly,
+    )
+
+    profile_result = await db.execute(
+        select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    pu = profile.total_power_units if profile is not None else None
+    mileage = profile.mcs150_mileage if profile is not None else None
+
+    try:
+        projections = await project_basic_measures_monthly(
+            db,
+            client_id=client.id,
+            months_ahead=months_ahead,
+            total_power_units=pu,
+            mcs150_mileage=mileage,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "basic_prediction_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to compute BASIC score prediction",
+        ) from exc
+
+    return BasicPredictionResponse(
+        carrier_id=client.id,
+        computed_at=datetime.now(UTC),
+        assumptions=BasicPredictionAssumptions(
+            no_new_violations=True,
+            power_units_unchanged=True,
+            clean_level1_inspection_per_month=True,
+            months_ahead=months_ahead,
+        ),
+        months=[
+            BasicPredictionMonth(
+                offset_months=p.offset_months,
+                snap_date=p.snap_date,
+                basics=p.basics,
+            )
+            for p in projections
+        ],
+    )
+
+
+@router.get(
+    "/basics/by-vin",
+    response_model=BasicsByVinResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_basics_by_vin",
+)
+async def get_basics_by_vin(
+    current_user: CurrentUser,
+    client: ClientDep,
+    db: AsyncSessionDep,
+) -> BasicsByVinResponse:
+    """CAB-style per-VIN BASIC impact (weighted severity contribution).
+
+    Returns SMS numerator points per VIN × BASIC for the current 24-month
+    window — not full BASIC measures.
+    """
+    from fleetmule_core.services.basic_measure_service import (
+        compute_basic_impacts_by_vin,
+    )
+
+    snap_date = datetime.now(UTC).date()
+    try:
+        rows = await compute_basic_impacts_by_vin(
+            db, client_id=client.id, snap_date=snap_date
+        )
+    except Exception as exc:
+        logger.error(
+            "basics_by_vin_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to compute per-VIN BASIC impacts",
+        ) from exc
+
+    return BasicsByVinResponse(
+        carrier_id=client.id,
+        snap_date=snap_date,
+        window_months=24,
+        vins=[
+            VinBasicImpactItem(
+                vin=r.vin,
+                vehicle_id=r.vehicle_id,
+                impacts=r.impacts,
+                total=r.total,
+                inspection_count=r.inspection_count,
+            )
+            for r in rows
+        ],
+    )
 
 
 def _inspection_document_exprs():
