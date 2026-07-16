@@ -139,8 +139,15 @@ def _client_filters(
             )
         )
     if status_filter:
-        if status_filter == "none":
-            filters.append(CarrierSubscription.id.is_(None))
+        # "unsubscribed" = never successfully subscribed: no subscription row at
+        # all, or a row still stuck in Stripe's ``incomplete`` state.
+        if status_filter in ("unsubscribed", "none"):
+            filters.append(
+                or_(
+                    CarrierSubscription.id.is_(None),
+                    CarrierSubscription.status == SubscriptionStatus.incomplete,
+                )
+            )
         else:
             filters.append(CarrierSubscription.status == status_filter)
     if has_discount:
@@ -170,7 +177,10 @@ async def list_subscription_clients(
     status_filter: str | None = Query(
         default=None,
         alias="status",
-        description="Subscription status, or 'none' for owners with no subscription.",
+        description=(
+            "Subscription status, or 'unsubscribed' for owners who never "
+            "successfully subscribed (no row or Stripe-incomplete)."
+        ),
     ),
     has_discount: bool | None = Query(default=None),
     has_free_use: bool | None = Query(default=None),
