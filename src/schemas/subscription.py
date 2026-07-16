@@ -219,6 +219,19 @@ class AdminClientSubscriptionRead(BaseModel):
     free_use_active: bool = False
     free_use_until: datetime | None = None
     current_period_end: datetime | None = None
+    # Prepaid top-up balance snapshot.  ``balance_cents`` is null when the owner
+    # has no billing account yet (never topped up / ran a paid screening); it may
+    # be negative (screenings never block on funds).  ``auto_topup_enabled`` shows
+    # whether an off-session recharge rule is armed.
+    balance_cents: int | None = None
+    auto_topup_enabled: bool = False
+    # Delinquency flow stage the owner's balance currently sits in (e.g. "Active",
+    # "Grace", "Warning", "Suspended").  Null = no billing account (trivially OK).
+    # The two flags mirror the stage's enforcement (no paid screenings / no
+    # platform access) so the UI can color by severity.
+    delinquency_stage: str | None = None
+    delinquency_blocks_charges: bool = False
+    delinquency_blocks_platform: bool = False
 
 
 class AdminClientSubscriptionPage(BaseModel):

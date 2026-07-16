@@ -92,6 +92,10 @@ class LedgerEntryRead(SQLModel):
     balance_after_cents: int
     description: str
     carrier_id: int | None = None
+    # Name of the carrier whose operation triggered this entry (null for direct
+    # topups / entries with no carrier).  Resolved from ``carrier_id`` at read
+    # time — not a stored column on the ledger row.
+    carrier_name: str | None = None
     driver_id: int | None = None
     topup_id: int | None = None
     reference: str | None = None
