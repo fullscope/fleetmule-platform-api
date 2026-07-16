@@ -24,6 +24,7 @@ from typing import Any, Literal
 import structlog
 from fastapi import APIRouter, HTTPException, Path, Query, status
 from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.driver import Vehicle, VehicleStatus, VehicleType
 from fleetmule_core.models.subscription import (
@@ -36,7 +37,11 @@ from fleetmule_core.models.subscription import (
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.services import audit_service, notification_service
-from fleetmule_core.services.billing import balance_service, subscription_service
+from fleetmule_core.services.billing import (
+    balance_service,
+    delinquency_service,
+    subscription_service,
+)
 from sqlalchemy import distinct, func, or_
 from sqlmodel import select
 
@@ -284,8 +289,31 @@ async def list_subscription_clients(
     tiers = await subscription_service.get_or_seed_tiers(db)
     tier_by_id = {t.id: t for t in tiers}
 
+    # Prepaid balance + delinquency stage per owner (batched — no N+1).  The
+    # delinquency flow is a single global step list; a null/unknown stored step
+    # id resolves to the first (Active) step, mirroring delinquency_service.
+    billing_by_owner: dict[int, UserBillingAccount] = {}
+    if page_owner_ids:
+        billing_rows = (
+            await db.exec(
+                select(UserBillingAccount).where(
+                    UserBillingAccount.user_id.in_(page_owner_ids)
+                )
+            )
+        ).all()
+        billing_by_owner = {a.user_id: a for a in billing_rows}
+    delinquency_steps = await delinquency_service.get_or_seed_flow(db)
+    step_by_id = {s.id: s for s in delinquency_steps}
+    first_step = delinquency_steps[0] if delinquency_steps else None
+
     items: list[AdminClientSubscriptionRead] = []
     for user, sub, pricing, collected in rows:
+        account = billing_by_owner.get(user.id)
+        stage = (
+            (step_by_id.get(account.delinquency_step_id) or first_step)
+            if account is not None
+            else None
+        )
         tier = tier_by_id.get(sub.tier_id) if sub and sub.tier_id else None
         active_discount = subscription_service.active_discount_cents(pricing)
         items.append(
@@ -321,6 +349,11 @@ async def list_subscription_clients(
                 free_use_active=subscription_service.free_use_active(pricing),
                 free_use_until=subscription_service.free_use_until(pricing),
                 current_period_end=sub.current_period_end if sub else None,
+                balance_cents=account.balance_cents if account else None,
+                auto_topup_enabled=bool(account and account.auto_topup_enabled),
+                delinquency_stage=stage.name if stage else None,
+                delinquency_blocks_charges=bool(stage and stage.blocks_charges),
+                delinquency_blocks_platform=bool(stage and stage.blocks_platform),
             )
         )
 
