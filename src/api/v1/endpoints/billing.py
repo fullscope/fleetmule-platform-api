@@ -16,6 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.billing import LedgerEntry, Topup, TopupStatus
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.user import User
 from fleetmule_core.services.billing import balance_service
 from sqlmodel import select
@@ -412,17 +413,37 @@ async def list_ledger(
     db: AsyncSessionDep,
     sort: SortParams = Depends(),
 ) -> Any:
-    stmt = select(LedgerEntry).where(LedgerEntry.user_id == owner.id)
+    # Outer-join the carrier so its name comes back in the same query (no N+1)
+    # and can be used as a sort key. carrier_name is NULL for direct topups /
+    # carrier-less entries.
+    stmt = (
+        select(LedgerEntry, Carrier.name)
+        .outerjoin(Carrier, Carrier.id == LedgerEntry.carrier_id)
+        .where(LedgerEntry.user_id == owner.id)
+    )
     stmt = apply_sorting(
         stmt,
         sort,
         allowed_columns={
             "created_at": LedgerEntry.created_at,
             "amount_cents": LedgerEntry.amount_cents,
+            "carrier_name": Carrier.name,
         },
         default_column=LedgerEntry.created_at,
     )
-    return await paginate(db, stmt)
+
+    def _to_read(entry: LedgerEntry, carrier_name: str | None) -> LedgerEntryRead:
+        read = LedgerEntryRead.model_validate(entry, from_attributes=True)
+        read.carrier_name = carrier_name
+        return read
+
+    # The 2-column select makes paginate yield (LedgerEntry, name) rows; the
+    # transformer just merges each pair into the response schema.
+    return await paginate(
+        db,
+        stmt,
+        transformer=lambda rows: [_to_read(entry, name) for entry, name in rows],
+    )
 
 
 @router.get("/topups/{topup_id}/receipt", response_model=ReceiptUrlRead)
