@@ -841,6 +841,9 @@ async def _add_vehicle(
             "Country": "US",
             "ModelYear": str(getattr(vehicle, "year", "") or ""),
             "Make": getattr(vehicle, "make", "") or "",
+            # Engine/fuel type drives portals' Fuel Type field (e.g. CA CTC).
+            "EngineType": getattr(vehicle, "engine_type", "") or "",
+            "FuelType": getattr(vehicle, "fuel_type", "") or "",
         }
 
         op_result = await portal_client.add_vehicle(vehicle_data)

@@ -10,6 +10,7 @@ from the worker environment.
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 
 import structlog
@@ -165,11 +166,24 @@ _TECH_MARKERS = (
 
 
 def _parse_gvwr(gvwr_str: str | None) -> int | None:
-    """Parse GVWR string (e.g. "80000", "80,000") to int, or None."""
+    """Parse a GVWR value to an int, ignoring any trailing units/text.
+
+    Extracts the leading numeric portion (digits with optional thousands
+    separators) and drops anything after it::
+
+        "80000"       -> 80000
+        "80,000"      -> 80000
+        "80,000 lbs"  -> 80000
+        "80,000 xxx " -> 80000
+        None / ""     -> None
+    """
     if not gvwr_str or not gvwr_str.strip():
         return None
+    match = re.match(r"\s*([\d,]+)", gvwr_str)
+    if not match:
+        return None
     try:
-        return int(gvwr_str.strip().replace(",", ""))
+        return int(match.group(1).replace(",", ""))
     except (ValueError, TypeError):
         return None
 
@@ -711,11 +725,8 @@ async def _get_document_browser(
             "PlateNumber": vehicle.license_plate or "",
             "RegisteredState": registered_state,
             # Use the vehicle's GVWR (Gross Vehicle Weight Rating) when
-            # available, falling back to unloaded weight, then to a typical
-            # Class-8 combined gross weight.
-            "CombinedGrossWeight": str(
-                _parse_gvwr(vehicle.gvwr) or vehicle.unloaded_weight_lbs or 80000
-            ),
+            # available, then to a typical Class-8 combined gross weight.
+            "CombinedGrossWeight": str(_parse_gvwr(vehicle.gvwr) or 80000),
             "Country": "USA",
             "ModelYear": str(vehicle.year or ""),
             "Make": vehicle.make or "",
@@ -1302,13 +1313,8 @@ async def _get_document_browser(
                     "PlateNumber": vehicle_license_plate,
                     "RegisteredState": vehicle_license_plate_state,
                     # Use the vehicle's GVWR (Gross Vehicle Weight Rating) when
-                    # available, falling back to unloaded weight, then to a typical
-                    # Class-8 combined gross weight.
-                    "CombinedGrossWeight": str(
-                        _parse_gvwr(vehicle_gvwr)
-                        or vehicle_unloaded_weight_lbs
-                        or 80000
-                    ),
+                    # available, falling back to Class-8 combined gross weight.
+                    "CombinedGrossWeight": str(_parse_gvwr(vehicle_gvwr) or 80000),
                     "Country": "US",
                     "ModelYear": str(vehicle_year or ""),
                     "Make": vehicle_make,
