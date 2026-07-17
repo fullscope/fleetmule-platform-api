@@ -2050,9 +2050,15 @@ def _compile_esign_html_public(
     content_html: str,
     values: dict,
     fields_definition: dict | None = None,
-    use_label_fallback: bool = True,
+    use_label_fallback: bool = False,
 ) -> str:
-    """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
+    """Replace {{field_id}} placeholders with values.
+
+    Unfilled placeholders become empty strings by default so PDF preview and
+    final documents never show field labels as if they were answers. Pass
+    ``use_label_fallback=True`` only for debug/authoring previews that want
+    human-readable hints for missing fields.
+    """
     from fleetmule_core.services.docs.pdf.utils import format_field_label
 
     # Phase 1: Expand repeatable group blocks
@@ -2068,11 +2074,24 @@ def _compile_esign_html_public(
                 if fid:
                     label_lookup[fid] = field.get("label", "")
                     type_lookup[fid] = field.get("type", "text")
+                # Index nested sub-fields from repeatable groups too
+                if field.get("type") == "repeatable_group":
+                    for sub in field.get("fields", []) or []:
+                        sid = sub.get("id", "")
+                        if sid:
+                            # Keys are expanded as group__INDEX__sub — type/label
+                            # lookups still use the bare sub-id for non-indexed
+                            # refs; indexed keys fall through to format_field_label.
+                            label_lookup.setdefault(sid, sub.get("label", ""))
+                            type_lookup.setdefault(sid, sub.get("type", "text"))
+
+    def _is_blank(value: object) -> bool:
+        return value is None or (isinstance(value, str) and value.strip() == "")
 
     def replacer(match: re.Match) -> str:
         key = match.group(1)
         value = values.get(key)
-        if value is None:
+        if _is_blank(value):
             if use_label_fallback:
                 label = label_lookup.get(key)
                 if label:
@@ -2080,10 +2099,14 @@ def _compile_esign_html_public(
                 return format_field_label(key)
             return ""
         # Render checkbox values as human-readable text
-        if type_lookup.get(key) == "checkbox":
+        field_type = type_lookup.get(key)
+        # Indexed repeatable keys: accidents__0__date → look up "date" type
+        if field_type is None and "__" in key:
+            field_type = type_lookup.get(key.rsplit("__", 1)[-1])
+        if field_type == "checkbox":
             return "Yes" if str(value).lower() in ("true", "1", "yes") else "No"
         # Render ISO dates as human-readable MM/DD/YYYY
-        if type_lookup.get(key) == "date":
+        if field_type == "date":
             _val = str(value)
             iso_m = _ISO_DATE_RE.match(_val)
             if iso_m:
@@ -2581,7 +2604,10 @@ async def get_esign_document(
     compiled_html_preview: str | None = None
     if template.content_html:
         compiled_html_preview = _compile_esign_html_public(
-            template.content_html, existing_values, template.fields_definition
+            template.content_html,
+            existing_values,
+            template.fields_definition,
+            use_label_fallback=False,
         )
 
     return {
@@ -2753,9 +2779,12 @@ async def preview_esign_pdf(
                 detail="Unable to generate document preview. Please contact support.",
             ) from None
     elif template.renderer_type == RendererType.weasyprint:
-        # 5. Compile HTML and replace remaining placeholders
+        # 5. Compile HTML — never substitute labels for empty answers (matches final PDF)
         compiled_html = _compile_esign_html_public(
-            template.content_html, merged, template.fields_definition
+            template.content_html,
+            merged,
+            template.fields_definition,
+            use_label_fallback=False,
         )
         # WeasyPrint: render full HTML+CSS document directly
         pdf_bytes = await asyncio.get_running_loop().run_in_executor(
@@ -2764,9 +2793,12 @@ async def preview_esign_pdf(
             compiled_html,
         )
     else:
-        # 5. Compile HTML and replace remaining placeholders
+        # 5. Compile HTML — never substitute labels for empty answers (matches final PDF)
         compiled_html = _compile_esign_html_public(
-            template.content_html, merged, template.fields_definition
+            template.content_html,
+            merged,
+            template.fields_definition,
+            use_label_fallback=False,
         )
         # Default: ReportLab pipeline with appended mock signatures
         pdf_bytes = await asyncio.get_running_loop().run_in_executor(
