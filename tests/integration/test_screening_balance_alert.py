@@ -119,7 +119,7 @@ class TestScreeningBalanceAlert:
         alert = resp.json()["balance_alert"]
         assert alert is not None
         assert alert["is_negative"] is True
-        assert alert["balance_cents"] == -1150  # PSP_PRICE_CENTS, from a 0 balance
+        assert alert["balance_cents"] == -1000  # PSP_PRICE_CENTS, from a 0 balance
         assert alert["can_topup"] is True  # admin_user is the billing owner
         assert alert["topup_url"] == "/settings/balance"
 

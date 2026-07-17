@@ -6,7 +6,7 @@ them here in a deploy, not via environment overrides. Amounts are integer cents.
 """
 
 # Amount debited from the owner's balance per screening run.
-PSP_PRICE_CENTS = 1150  # PSP report (FMCSA) — $11.50 (incl. subscription fee)
+PSP_PRICE_CENTS = 1000  # PSP report (FMCSA) — $10.00 (real price, no added fee)
 # Clearinghouse limited query is no longer billed. Leaving this at 0 makes
 # `_debit_screening(kind="ch")` a no-op (it returns early on amount <= 0), so
 # no ledger debit/refund is recorded — the query still runs. Restore a positive
@@ -15,16 +15,18 @@ CH_PRICE_CENTS = 0  # Clearinghouse limited query — not charged
 
 # --- MVR pricing ---------------------------------------------------------
 # MVR is priced per state: the total debited is the state's MVRcheck report
-# price plus a flat TazWorks fee. `mvr_price_cents()` computes the total from a
-# driver's 2-letter license state at order time (see `_debit_screening`).
+# price (the real price, no added fee). `mvr_price_cents()` computes the total
+# from a driver's 2-letter license state at order time (see `_debit_screening`).
 #
 # State prices are the published MVRcheck per-report prices
 # (https://mvrcheck.com/mvr-pricing/), keyed by USPS 2-letter code, in cents.
-TAZWORKS_MVR_FEE_CENTS = 950  # Flat TazWorks fee added on top of every MVR — $9.50
+# The flat TazWorks fee was removed: leaving this at 0 keeps `mvr_price_cents()`
+# returning just the state price. Restore a positive value here to re-add a fee.
+TAZWORKS_MVR_FEE_CENTS = 0  # No fee added on top of MVR — real price only
 
 # Fallback when a driver's license state is missing/unknown (an edge case — an
 # MVR normally can't be ordered without a state). Median-ish state price so we
-# never undercharge. Combined with the TazWorks fee by `mvr_price_cents()`.
+# never undercharge.
 MVR_DEFAULT_STATE_PRICE_CENTS = 1995  # $19.95
 
 MVR_STATE_PRICE_CENTS: dict[str, int] = {
@@ -83,7 +85,7 @@ MVR_STATE_PRICE_CENTS: dict[str, int] = {
 
 
 def mvr_price_cents(license_state: str | None) -> int:
-    """Total debited for an MVR run: state MVRcheck price + flat TazWorks fee.
+    """Total debited for an MVR run: the state MVRcheck price (real price).
 
     ``license_state`` is a driver's 2-letter USPS license state. Missing or
     unrecognized states fall back to ``MVR_DEFAULT_STATE_PRICE_CENTS`` so a
