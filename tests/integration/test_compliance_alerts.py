@@ -163,9 +163,7 @@ async def _make_document(
 
 
 class TestUpsertAlert:
-    async def test_dismissed_reactivated_on_recurrence(
-        self, sqlmodel_db: AsyncSession
-    ):
+    async def test_dismissed_reactivated_on_recurrence(self, sqlmodel_db: AsyncSession):
         """A previously dismissed alert reactivates when the condition recurs.
 
         ALERT-1: manual resolve/dismiss endpoints were removed — alerts only

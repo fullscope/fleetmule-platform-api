@@ -164,12 +164,15 @@ class TestDocumentAiBackfillSelection:
         # Not eligible: no attached file.
         await _make_document(db, carrier.id, entity_id=4, with_file=False)
 
-        with patch(
-            "fleetmule_core.services.docs.documents.extract_document_data",
-            new=AsyncMock(side_effect=_ok_extract()),
-        ), patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            new=AsyncMock(return_value=(True, 0, 2_000_000)),
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
         ):
             result = await _handle_document_ai_backfill(db, task, run)
 
@@ -193,12 +196,15 @@ class TestDocumentAiBackfillSelection:
         for i in range(BACKFILL_BATCH_LIMIT + 5):
             await _make_document(db, carrier.id, entity_id=100 + i)
 
-        with patch(
-            "fleetmule_core.services.docs.documents.extract_document_data",
-            new=AsyncMock(side_effect=_ok_extract()),
-        ), patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            new=AsyncMock(return_value=(True, 0, 2_000_000)),
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
         ):
             result = await _handle_document_ai_backfill(db, task, run)
 
@@ -229,12 +235,15 @@ class TestDocumentAiBackfillSelection:
             await doc.save(db_)
             return doc.extracted_data
 
-        with patch(
-            "fleetmule_core.services.docs.documents.extract_document_data",
-            new=AsyncMock(side_effect=_fake_extract),
-        ), patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            new=AsyncMock(return_value=(True, 0, 2_000_000)),
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_fake_extract),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
         ):
             await _handle_document_ai_backfill(db, task, run)
 
@@ -262,12 +271,15 @@ class TestDocumentAiBackfillFailureHandling:
             await doc.save(db_)
             return doc.extracted_data
 
-        with patch(
-            "fleetmule_core.services.docs.documents.extract_document_data",
-            new=AsyncMock(side_effect=_fake_extract),
-        ), patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            new=AsyncMock(return_value=(True, 0, 2_000_000)),
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_fake_extract),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
         ):
             result = await _handle_document_ai_backfill(db, task, run)
 
@@ -294,12 +306,15 @@ class TestDocumentAiBackfillCreditLimit:
         await _make_document(db, carrier.id, entity_id=1)
         await _make_document(db, carrier.id, entity_id=2)
 
-        with patch(
-            "fleetmule_core.services.docs.documents.extract_document_data",
-            new=AsyncMock(side_effect=_ok_extract()),
-        ), patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            new=AsyncMock(return_value=(False, 2_000_000, 2_000_000)),
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(False, 2_000_000, 2_000_000)),
+            ),
         ):
             result = await _handle_document_ai_backfill(db, task, run)
 
@@ -324,7 +339,13 @@ class TestDocumentAiBackfillOutputShape:
 
         assert "output_text" in result
         data = result["output_data"]
-        for key in ("scanned", "extracted", "expiry_captured", "failed", "credit_blocked"):
+        for key in (
+            "scanned",
+            "extracted",
+            "expiry_captured",
+            "failed",
+            "credit_blocked",
+        ):
             assert key in data
 
     async def test_expiry_captured_counted_when_extraction_sets_expiry(
@@ -339,12 +360,15 @@ class TestDocumentAiBackfillOutputShape:
         await _make_document(db, carrier.id, entity_id=1)
         future_expiry = datetime.now(UTC) + timedelta(days=180)
 
-        with patch(
-            "fleetmule_core.services.docs.documents.extract_document_data",
-            new=AsyncMock(side_effect=_ok_extract(expiry_date=future_expiry)),
-        ), patch(
-            "fleetmule_core.services.usage.usage_service.check_credit_limit",
-            new=AsyncMock(return_value=(True, 0, 2_000_000)),
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract(expiry_date=future_expiry)),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
         ):
             result = await _handle_document_ai_backfill(db, task, run)
 
