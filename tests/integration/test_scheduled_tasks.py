@@ -107,10 +107,10 @@ class TestScheduledTasksCreate:
         assert data["agent_tools"] == ["list_drivers", "send_telegram_message"]
 
     @pytest.mark.asyncio
-    async def test_create_expiration_reminder_with_config_returns_201(
+    async def test_create_weekly_kpi_report_with_config_returns_201(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """POST /scheduled-tasks — create an expiration_reminder with config."""
+        """POST /scheduled-tasks — create a weekly_kpi_report with config."""
         carrier = await _make_carrier(db, "1230003")
         await _add_membership(db, admin_user, carrier)
 
@@ -118,17 +118,17 @@ class TestScheduledTasksCreate:
             f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
-                "name": "CDL Expiry Reminder",
-                "task_type": "expiration_reminder",
+                "name": "Bi-Weekly KPI Report",
+                "task_type": "weekly_kpi_report",
                 "interval_minutes": 720,
-                "config": {"days_ahead": 14},
+                "config": {"days": 14},
             },
         )
 
         assert response.status_code == 201
         data = response.json()
-        assert data["task_type"] == "expiration_reminder"
-        assert data["config"] == {"days_ahead": 14}
+        assert data["task_type"] == "weekly_kpi_report"
+        assert data["config"] == {"days": 14}
 
     @pytest.mark.asyncio
     async def test_create_cron_agent_without_prompt_returns_422(
@@ -362,9 +362,9 @@ class TestScheduledTasksGet:
             headers={"Authorization": f"Bearer {admin_token}"},
             json={
                 "name": "Get Test Task",
-                "task_type": "expiration_reminder",
+                "task_type": "weekly_kpi_report",
                 "interval_minutes": 720,
-                "config": {"days_ahead": 14},
+                "config": {"days": 14},
             },
         )
         assert create_resp.status_code == 201
@@ -379,7 +379,7 @@ class TestScheduledTasksGet:
         data = response.json()
         assert data["id"] == task_id
         assert data["name"] == "Get Test Task"
-        assert data["config"] == {"days_ahead": 14}
+        assert data["config"] == {"days": 14}
 
     @pytest.mark.asyncio
     async def test_get_scheduled_task_not_found_returns_404(
@@ -846,10 +846,9 @@ class TestScheduledTaskMetadata:
         type_values = {t["type"] for t in data}
         expected = {
             "compliance_scan",
-            "expiration_reminder",
             "inactive_candidate_followup",
             "weekly_kpi_report",
-            "missing_documents_check",
+            "document_ai_backfill",
         }
         assert expected.issubset(type_values)
 
@@ -1066,6 +1065,62 @@ class TestEnsureComplianceScanTask:
                 ScheduledTask.client_id == carrier.id,
                 ScheduledTask.is_system.is_(True),
                 ScheduledTask.task_type == ScheduledTaskType.compliance_scan,
+            )
+        )
+        result = await db.execute(stmt)
+        count = result.scalar_one()
+        assert count == 1
+
+
+class TestEnsureDocumentAiBackfillTask:
+    """Tests for ensure_document_ai_backfill_task idempotency."""
+
+    @pytest.mark.asyncio
+    async def test_creates_system_task_for_new_client(self, db: AsyncSession):
+        """ensure_document_ai_backfill_task creates a task when none exists."""
+        from fleetmule_core.services.compliance_service import (
+            ensure_document_ai_backfill_task,
+        )
+
+        carrier = await _make_carrier(db, "1239003")
+        await ensure_document_ai_backfill_task(db, carrier.id)
+
+        from sqlmodel import select
+
+        stmt = select(ScheduledTask).where(
+            ScheduledTask.client_id == carrier.id,
+            ScheduledTask.is_system.is_(True),
+            ScheduledTask.task_type == ScheduledTaskType.document_ai_backfill,
+        )
+        result = await db.exec(stmt)
+        task = result.one_or_none()
+
+        assert task is not None
+        assert task.task_type == ScheduledTaskType.document_ai_backfill
+        assert task.is_system is True
+        assert task.delivery_channels == []
+        assert task.interval_minutes == 1440
+
+    @pytest.mark.asyncio
+    async def test_idempotent_no_duplicate(self, db: AsyncSession):
+        """Calling ensure_document_ai_backfill_task twice creates only one task."""
+        from fleetmule_core.services.compliance_service import (
+            ensure_document_ai_backfill_task,
+        )
+
+        carrier = await _make_carrier(db, "1239004")
+        await ensure_document_ai_backfill_task(db, carrier.id)
+        await ensure_document_ai_backfill_task(db, carrier.id)
+
+        from sqlmodel import func, select
+
+        stmt = (
+            select(func.count())
+            .select_from(ScheduledTask)
+            .where(
+                ScheduledTask.client_id == carrier.id,
+                ScheduledTask.is_system.is_(True),
+                ScheduledTask.task_type == ScheduledTaskType.document_ai_backfill,
             )
         )
         result = await db.execute(stmt)

@@ -1881,3 +1881,51 @@ class TestUnlinkVehicleFromInspection:
         assert response.status_code == 200
         data = response.json()
         assert data["vehicle_id"] is None
+
+
+# ---------------------------------------------------------------------------
+# ALERT-1: manual alert resolve/dismiss removed — alerts only ever close via
+# the system compliance scan's auto-resolve.
+# ---------------------------------------------------------------------------
+
+
+class TestAlertResolveDismissEndpointsRemoved:
+    """POST /alerts/{id}/resolve and /alerts/{id}/dismiss no longer exist."""
+
+    @pytest.mark.asyncio
+    async def test_resolve_alert_route_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The manual resolve endpoint has been removed — route no longer exists."""
+        carrier = await _make_client_with_dot(db, usdot="7700002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/1/resolve",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_dismiss_alert_route_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The manual dismiss endpoint has been removed — route no longer exists."""
+        carrier = await _make_client_with_dot(db, usdot="7700003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/alerts/1/dismiss",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404

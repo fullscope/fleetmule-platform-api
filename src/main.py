@@ -284,6 +284,14 @@ async def lifespan(app: FastAPI):
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
+            # Backfill the document_ai_backfill system automation for
+            # carriers created before ALERT-1 (idempotent, all environments).
+            from src.bootstrap.data_seeder import (
+                ensure_document_ai_backfill_for_existing_carriers,
+            )
+
+            await ensure_document_ai_backfill_for_existing_carriers(db)
+
             if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 

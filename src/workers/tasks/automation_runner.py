@@ -454,212 +454,6 @@ async def _compliance_scan_report(db, task):
     }
 
 
-async def _handle_expiration_reminder(db, task, _run):
-    """Scan all expiry date fields across drivers, vehicles, and documents."""
-    from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.models.document import (
-        DocumentStatus,
-        EntityDocument,
-        EntityType,
-    )
-    from fleetmule_core.models.driver import Driver, Vehicle
-    from sqlmodel import select
-
-    config = task.config or {}
-    days_ahead = config.get("days_ahead", 30)
-    now = datetime.now(UTC)
-    cutoff = now + timedelta(days=days_ahead)
-    warning_cutoff = now + timedelta(days=7)
-
-    expiring_items = []
-
-    # Fetch all non-archived drivers for this client (used for CDL expiry check
-    # and for building name lookup dict for document entity labels)
-    stmt = select(Driver).where(
-        Driver.client_id == task.client_id,
-        Driver.archived_at.is_(None),
-    )
-    result = await db.exec(stmt)
-    all_drivers = result.all()
-
-    # --- Drivers: license_expiry ---
-    for driver in all_drivers:
-        expiry = driver.license_expiry
-        if expiry is None:
-            continue
-        expiry = _ensure_utc(expiry)
-        if expiry > cutoff:
-            continue
-        if expiry < now:
-            urgency = "expired"
-        elif expiry < warning_cutoff:
-            urgency = "critical"
-        else:
-            urgency = "warning"
-        expiring_items.append(
-            {
-                "entity": f"Driver: {driver.first_name} {driver.last_name}",
-                "field": "CDL License",
-                "expiry": str(expiry.date())
-                if hasattr(expiry, "date")
-                else str(expiry),
-                "urgency": urgency,
-                "days_until": (expiry - now).days,
-            }
-        )
-
-    # --- Vehicles: registration_expiry and inspection_expiry ---
-    stmt = select(Vehicle).where(
-        Vehicle.client_id == task.client_id,
-        Vehicle.archived_at.is_(None),
-    )
-    result = await db.exec(stmt)
-    all_vehicles = result.all()
-
-    for vehicle in all_vehicles:
-        label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
-        for field_name, field_label in [
-            ("registration_expiry", "Registration"),
-            ("inspection_expiry", "Annual Inspection"),
-        ]:
-            expiry = getattr(vehicle, field_name)
-            if expiry is None:
-                continue
-            expiry = _ensure_utc(expiry)
-            if expiry > cutoff:
-                continue
-            if expiry < now:
-                urgency = "expired"
-            elif expiry < warning_cutoff:
-                urgency = "critical"
-            else:
-                urgency = "warning"
-            expiring_items.append(
-                {
-                    "entity": f"Vehicle: {label}",
-                    "field": field_label,
-                    "expiry": str(expiry.date())
-                    if hasattr(expiry, "date")
-                    else str(expiry),
-                    "urgency": urgency,
-                    "days_until": (expiry - now).days,
-                }
-            )
-
-    # Build name lookup dicts for document entity labels
-    driver_names = {d.id: f"{d.first_name} {d.last_name}" for d in all_drivers}
-    vehicle_labels = {
-        v.id: v.unit_number or v.vin or f"ID {v.id}" for v in all_vehicles
-    }
-
-    # Fetch client name for carrier-level document labels
-    client_obj = await db.get(Client, task.client_id)
-    client_name = client_obj.name if client_obj else f"ID {task.client_id}"
-
-    # --- Entity documents: expiry_date (only valid/pending_review) ---
-    # Exclude rejected/expired docs — they are already known-bad and alerting
-    # on their expiry date is noise.
-    stmt = select(EntityDocument).where(
-        EntityDocument.client_id == task.client_id,
-        EntityDocument.expiry_date.isnot(None),
-        EntityDocument.expiry_date <= cutoff,
-        EntityDocument.status.in_(
-            [DocumentStatus.valid, DocumentStatus.pending_review]
-        ),
-    )
-    result = await db.exec(stmt)
-    for doc in result.all():
-        expiry = _ensure_utc(doc.expiry_date)
-        if expiry < now:
-            urgency = "expired"
-            # Auto-transition document status
-            if doc.status != DocumentStatus.expired:
-                doc.status = DocumentStatus.expired
-                db.add(doc)
-        elif expiry < warning_cutoff:
-            urgency = "critical"
-        else:
-            urgency = "warning"
-
-        # Resolve entity name from pre-fetched lookup dicts
-        if doc.entity_type in (
-            EntityType.driver.value,
-            EntityType.candidate.value,
-            "driver",
-            "candidate",
-        ):
-            name = driver_names.get(doc.entity_id, f"ID {doc.entity_id}")
-            if doc.entity_type in (EntityType.candidate.value, "candidate"):
-                entity_label = f"Candidate: {name}"
-            else:
-                entity_label = f"Driver: {name}"
-        elif doc.entity_type in (EntityType.vehicle.value, "vehicle"):
-            entity_label = (
-                f"Vehicle: {vehicle_labels.get(doc.entity_id, f'ID {doc.entity_id}')}"
-            )
-        elif doc.entity_type in (EntityType.carrier.value, "carrier"):
-            entity_label = f"Carrier: {client_name}"
-        else:
-            entity_label = f"{doc.entity_type}: ID {doc.entity_id}"
-
-        expiring_items.append(
-            {
-                "entity": entity_label,
-                "field": str(doc.document_type),
-                "expiry": str(expiry.date())
-                if hasattr(expiry, "date")
-                else str(expiry),
-                "urgency": urgency,
-                "days_until": (expiry - now).days,
-            }
-        )
-
-    await db.commit()
-
-    # Sort: expired first, then critical, then warning
-    urgency_order = {"expired": 0, "critical": 1, "warning": 2}
-    expiring_items.sort(key=lambda x: urgency_order.get(x["urgency"], 3))
-
-    expired_count = sum(1 for i in expiring_items if i["urgency"] == "expired")
-    critical_count = sum(1 for i in expiring_items if i["urgency"] == "critical")
-    warning_count = sum(1 for i in expiring_items if i["urgency"] == "warning")
-
-    lines = [f"Expiration Report ({len(expiring_items)} items found):\n"]
-    if expired_count:
-        lines.append(f"EXPIRED ({expired_count}):")
-        for item in expiring_items:
-            if item["urgency"] == "expired":
-                lines.append(
-                    f"  - {item['entity']} — {item['field']} expired {item['expiry']} ({abs(item['days_until'])}d overdue)"
-                )
-    if critical_count:
-        lines.append(f"\nEXPIRING WITHIN 7 DAYS ({critical_count}):")
-        for item in expiring_items:
-            if item["urgency"] == "critical":
-                lines.append(
-                    f"  - {item['entity']} — {item['field']} expires {item['expiry']} ({item['days_until']}d)"
-                )
-    if warning_count:
-        lines.append(f"\nEXPIRING WITHIN {days_ahead} DAYS ({warning_count}):")
-        for item in expiring_items:
-            if item["urgency"] == "warning":
-                lines.append(
-                    f"  - {item['entity']} — {item['field']} expires {item['expiry']} ({item['days_until']}d)"
-                )
-    if not expiring_items:
-        lines.append("No expiring items found.")
-
-    return {
-        "output_text": "\n".join(lines),
-        "output_data": {
-            "expired": expired_count,
-            "critical": critical_count,
-            "warning": warning_count,
-            "items": expiring_items,
-        },
-    }
-
-
 async def _handle_inactive_candidate_followup(db, task, _run):
     """Find candidates with no recent activity and optionally auto-archive stale ones."""
     from fleetmule_core.models.carrier import Activity
@@ -887,104 +681,6 @@ async def _handle_weekly_kpi_report(db, task, _run):
     }
 
 
-async def _handle_missing_documents_check(db, task, _run):
-    """Find active drivers and vehicles missing required document types."""
-    from fleetmule_core.models.document import (
-        DocumentStatus,
-        EntityDocument,
-        EntityType,
-    )
-    from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
-    from sqlmodel import select
-
-    # Required document types per entity class
-    REQUIRED_DRIVER_DOCS = ["CDL", "Medical Card"]
-    REQUIRED_VEHICLE_DOCS = ["Vehicle Registration", "Insurance Certificate"]
-
-    missing_report = []
-
-    # --- Active drivers ---
-    stmt = select(Driver).where(
-        Driver.client_id == task.client_id,
-        Driver.archived_at.is_(None),
-        Driver.lifecycle_stage == LifecycleStage.active,
-    )
-    result = await db.exec(stmt)
-    active_drivers = result.all()
-
-    for driver in active_drivers:
-        # Fetch document_types already uploaded for this driver (valid or pending_review only)
-        doc_stmt = select(EntityDocument.document_type).where(
-            EntityDocument.client_id == task.client_id,
-            EntityDocument.entity_type == EntityType.driver,
-            EntityDocument.entity_id == driver.id,
-            EntityDocument.status.in_(
-                [DocumentStatus.valid, DocumentStatus.pending_review]
-            ),
-        )
-        doc_result = await db.exec(doc_stmt)
-        uploaded_types = set(doc_result.all())
-
-        missing_types = [dt for dt in REQUIRED_DRIVER_DOCS if dt not in uploaded_types]
-        if missing_types:
-            missing_report.append(
-                {
-                    "entity": f"Driver: {driver.first_name} {driver.last_name}",
-                    "entity_type": "driver",
-                    "entity_id": driver.id,
-                    "missing_documents": missing_types,
-                }
-            )
-
-    # --- Active vehicles ---
-    stmt = select(Vehicle).where(
-        Vehicle.client_id == task.client_id,
-        Vehicle.archived_at.is_(None),
-    )
-    result = await db.exec(stmt)
-    active_vehicles = result.all()
-
-    for vehicle in active_vehicles:
-        label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
-        doc_stmt = select(EntityDocument.document_type).where(
-            EntityDocument.client_id == task.client_id,
-            EntityDocument.entity_type == EntityType.vehicle,
-            EntityDocument.entity_id == vehicle.id,
-            EntityDocument.status.in_(
-                [DocumentStatus.valid, DocumentStatus.pending_review]
-            ),
-        )
-        doc_result = await db.exec(doc_stmt)
-        uploaded_types = set(doc_result.all())
-
-        missing_types = [dt for dt in REQUIRED_VEHICLE_DOCS if dt not in uploaded_types]
-        if missing_types:
-            missing_report.append(
-                {
-                    "entity": f"Vehicle: {label}",
-                    "entity_type": "vehicle",
-                    "entity_id": vehicle.id,
-                    "missing_documents": missing_types,
-                }
-            )
-
-    lines = [f"Missing Documents Report ({len(missing_report)} entities with gaps):\n"]
-    if missing_report:
-        for entry in missing_report:
-            docs_str = ", ".join(entry["missing_documents"])
-            lines.append(f"  - {entry['entity']}: missing {docs_str}")
-    else:
-        lines.append("All active drivers and vehicles have required documents on file.")
-
-    return {
-        "output_text": "\n".join(lines),
-        "output_data": {
-            "missing": missing_report,
-            "total_with_gaps": len(missing_report),
-        },
-    }
-
-
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
@@ -1031,12 +727,162 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     }
 
 
+# Cap per run so a single automation execution can't exceed the Celery soft
+# time limit on a carrier with a large document backlog.
+BACKFILL_BATCH_LIMIT = 50
+
+
+async def _handle_document_ai_backfill(db, task, _run):
+    """System task: run AI extraction on documents that have never been processed.
+
+    Selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument`` rows per run —
+    oldest first — where ``extracted_data IS NULL``, excluding rejected
+    documents and documents with no attached files. A failed extraction
+    writes an ``{"error": ...}`` blob to ``extracted_data`` (see
+    ``process_document`` in ``fleetmule_core.services.docs.documents``), so
+    broken documents are not re-attempted on every subsequent daily run.
+    Stops early once the carrier's monthly Document AI credit limit is
+    exhausted.
+    """
+    import sqlalchemy as sa
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityDocumentFile,
+    )
+    from fleetmule_core.services.docs.documents import extract_document_data
+    from fleetmule_core.services.usage.constants import (
+        CATEGORY_DOCUMENT_AI,
+        SOURCE_DOC_EXTRACTION,
+    )
+    from fleetmule_core.services.usage.usage_service import (
+        check_credit_limit,
+        record_usage,
+    )
+    from sqlmodel import select
+
+    has_file_exists = (
+        select(EntityDocumentFile.id)
+        .where(EntityDocumentFile.document_id == EntityDocument.id)
+        .exists()
+    )
+
+    # "Not yet extracted" must match both a true SQL NULL (columns added via
+    # ALTER TABLE ADD COLUMN on rows that pre-date this feature) and a JSON
+    # 'null' literal (SQLAlchemy's JSON type default is `none_as_null=False`,
+    # so ORM writes of Python `None` are stored as JSON null, not SQL NULL).
+    # NOTE: compare via a text cast — Postgres `json` has no `=` operator,
+    # so `extracted_data == sa.JSON.NULL` would raise at runtime.
+    not_yet_extracted = sa.or_(
+        EntityDocument.extracted_data.is_(None),
+        sa.cast(EntityDocument.extracted_data, sa.Text) == "null",
+    )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == task.client_id,
+            not_yet_extracted,
+            EntityDocument.status != DocumentStatus.rejected,
+            has_file_exists,
+        )
+        .order_by(EntityDocument.created_at.asc())
+        .limit(BACKFILL_BATCH_LIMIT)
+    )
+    result = await db.exec(stmt)
+    docs = list(result.all())
+    scanned = len(docs)
+
+    extracted = 0
+    expiry_captured = 0
+    failed = 0
+    credit_blocked = 0
+
+    for i, doc in enumerate(docs):
+        allowed, used, limit = await check_credit_limit(
+            db, task.client_id, CATEGORY_DOCUMENT_AI
+        )
+        if not allowed:
+            credit_blocked = scanned - i
+            logger.info(
+                "document_ai_backfill_credit_exhausted",
+                client_id=task.client_id,
+                used=used,
+                limit=limit,
+                remaining=credit_blocked,
+            )
+            break
+
+        expiry_before = doc.expiry_date
+        usage_out: list[tuple[int, int]] = []
+        try:
+            await extract_document_data(db, doc.id, usage_out=usage_out)
+        except Exception as exc:
+            failed += 1
+            logger.warning(
+                "document_ai_backfill_extraction_failed",
+                client_id=task.client_id,
+                document_id=doc.id,
+                error=str(exc),
+            )
+        else:
+            extracted += 1
+            if expiry_before is None and doc.expiry_date is not None:
+                expiry_captured += 1
+
+        # Record Document AI usage for the tokens consumed processing this
+        # document — success or failure (partial usage still counts) — so
+        # check_credit_limit above actually reflects backfill consumption.
+        if usage_out:
+            total_input = sum(t[0] for t in usage_out)
+            total_output = sum(t[1] for t in usage_out)
+            if total_input or total_output:
+                try:
+                    await record_usage(
+                        db=db,
+                        carrier_id=task.client_id,
+                        user_id=None,
+                        category=CATEGORY_DOCUMENT_AI,
+                        source=SOURCE_DOC_EXTRACTION,
+                        input_tokens=total_input,
+                        output_tokens=total_output,
+                        metadata={
+                            "document_id": doc.id,
+                            "trigger": "document_ai_backfill",
+                        },
+                    )
+                except Exception:
+                    logger.warning(
+                        "document_ai_backfill_usage_record_failed",
+                        client_id=task.client_id,
+                        document_id=doc.id,
+                        exc_info=True,
+                    )
+
+    output_data = {
+        "scanned": scanned,
+        "extracted": extracted,
+        "expiry_captured": expiry_captured,
+        "failed": failed,
+        "credit_blocked": credit_blocked,
+    }
+    output_text = (
+        f"Document analysis complete. Scanned: {scanned}, "
+        f"Extracted: {extracted}, Expiry captured: {expiry_captured}, "
+        f"Failed: {failed}, Credit blocked: {credit_blocked}."
+    )
+
+    return {
+        "output_text": output_text,
+        "output_data": output_data,
+    }
+
+
 # Handler registry — maps ScheduledTaskType to async handler functions
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
     ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
-    ScheduledTaskType.expiration_reminder: _handle_expiration_reminder,
     ScheduledTaskType.inactive_candidate_followup: _handle_inactive_candidate_followup,
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
-    ScheduledTaskType.missing_documents_check: _handle_missing_documents_check,
+    ScheduledTaskType.document_ai_backfill: _handle_document_ai_backfill,
 }

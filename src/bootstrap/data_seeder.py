@@ -303,6 +303,27 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
     print(f"[INITIAL ADMIN] Created super_admin for {email} — password: {raw_password}")  # noqa: T201
 
 
+async def ensure_document_ai_backfill_for_existing_carriers(db: AsyncSession) -> None:
+    """Backfill the system ``document_ai_backfill`` ScheduledTask for every
+    existing carrier. Idempotent (``ensure_document_ai_backfill_task`` no-ops
+    if the task already exists) — runs on every startup so carriers created
+    before ALERT-1 get the new automation without a manual migration step.
+    """
+    from fleetmule_core.services.compliance_service import (
+        ensure_document_ai_backfill_task,
+    )
+
+    result = await db.exec(select(Client.id))
+    carrier_ids = list(result.all())
+    for carrier_id in carrier_ids:
+        await ensure_document_ai_backfill_task(db, carrier_id)
+    if carrier_ids:
+        await db.commit()
+    logger.info(
+        "document_ai_backfill_backfill_complete", carrier_count=len(carrier_ids)
+    )
+
+
 async def seed_dev_data(db: AsyncSession) -> None:
     """
     Seeds the database with initial development data (Users, Clients, Drivers).

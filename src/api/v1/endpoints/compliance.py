@@ -176,56 +176,6 @@ async def trigger_alert_generation(
     return AlertGenerateResponse(**counts)
 
 
-@alerts_router.post(
-    "/alerts/{alert_id}/resolve",
-    response_model=AlertRead,
-    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
-)
-async def resolve_alert(
-    alert_id: int,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Mark an alert as resolved."""
-    alert = await Alert.find(db, alert_id)
-    if alert is None or alert.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
-        )
-
-    alert.status = AlertStatus.resolved
-    alert.resolved_at = datetime.now(UTC)
-    alert.resolved_by = str(current_user.id)
-    await alert.save(db)
-    return alert
-
-
-@alerts_router.post(
-    "/alerts/{alert_id}/dismiss",
-    response_model=AlertRead,
-    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
-)
-async def dismiss_alert(
-    alert_id: int,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Dismiss an alert."""
-    alert = await Alert.find(db, alert_id)
-    if alert is None or alert.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
-        )
-
-    alert.status = AlertStatus.dismissed
-    alert.resolved_at = datetime.now(UTC)
-    alert.resolved_by = str(current_user.id)
-    await alert.save(db)
-    return alert
-
-
 @alerts_router.get(
     "/alerts/summary",
     response_model=AlertSummary,

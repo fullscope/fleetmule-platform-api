@@ -14,11 +14,12 @@ Test groups:
 - TestIdempotencyGuard       — SELECT FOR UPDATE / SKIP LOCKED path and fallback
 - TestHandlerDispatch        — AUTOMATION_HANDLERS registry and unknown-type error
 - TestComplianceScanHandler  — _handle_compliance_scan() branching
-- TestExpirationReminder     — _handle_expiration_reminder() urgency classification
 - TestInactiveCandidateFollowup — _handle_inactive_candidate_followup()
 - TestWeeklyKpiReport        — _handle_weekly_kpi_report() output shape
-- TestMissingDocumentsCheck  — _handle_missing_documents_check() output shape
 - TestFmcsaAutoSync          — _handle_fmcsa_auto_sync() skip/success paths
+
+_handle_document_ai_backfill() batch/credit/failure paths are covered in
+tests/integration/test_automation_document_ai_backfill.py.
 """
 
 from __future__ import annotations
@@ -1149,10 +1150,9 @@ class TestHandlerDispatch:
         expected = {
             ScheduledTaskType.compliance_scan,
             ScheduledTaskType.fmcsa_auto_sync,
-            ScheduledTaskType.expiration_reminder,
             ScheduledTaskType.inactive_candidate_followup,
             ScheduledTaskType.weekly_kpi_report,
-            ScheduledTaskType.missing_documents_check,
+            ScheduledTaskType.document_ai_backfill,
         }
         assert expected.issubset(set(AUTOMATION_HANDLERS.keys()))
 
@@ -1253,71 +1253,6 @@ class TestComplianceScanHandler:
         assert "output_text" in result
         assert "output_data" in result
         assert result["output_data"]["active_alerts"] == 0
-
-
-# ---------------------------------------------------------------------------
-# TestExpirationReminder
-# ---------------------------------------------------------------------------
-
-
-class TestExpirationReminder:
-    async def test_expired_item_urgency_is_expired(self):
-        """Items whose expiry < now should be labelled 'expired'."""
-        from src.workers.tasks.automation_runner import _ensure_utc
-
-        now = datetime.now(UTC)
-        expiry = now - timedelta(days=5)  # already past
-
-        # _ensure_utc should work and the function should classify correctly
-        assert _ensure_utc(expiry).tzinfo is not None
-
-    async def test_critical_item_urgency_within_7_days(self):
-        """Items expiring in < 7 days (but not yet expired) → 'critical'."""
-        now = datetime.now(UTC)
-        expiry = now + timedelta(days=3)
-
-        # Within warning_cutoff (7d) but not expired
-        urgency = "critical" if expiry < now + timedelta(days=7) else "warning"
-        assert urgency == "critical"
-
-    async def test_expiration_reminder_returns_correct_keys(self):
-        """_handle_expiration_reminder must return output_text and output_data keys."""
-        mock_task = _make_task(client_id=10, config={"days_ahead": 30})
-        mock_db = AsyncMock()
-
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-        mock_db.exec = AsyncMock(return_value=empty_result)
-        mock_db.get = AsyncMock(return_value=None)
-        mock_db.commit = AsyncMock()
-
-        from src.workers.tasks.automation_runner import _handle_expiration_reminder
-
-        result = await _handle_expiration_reminder(mock_db, mock_task, None)
-
-        assert "output_text" in result
-        assert "output_data" in result
-        assert "expired" in result["output_data"]
-        assert "critical" in result["output_data"]
-        assert "warning" in result["output_data"]
-        assert "items" in result["output_data"]
-
-    async def test_expiration_reminder_no_items_message(self):
-        """When no expiring items are found, output says 'No expiring items found'."""
-        mock_task = _make_task(client_id=10, config={"days_ahead": 30})
-        mock_db = AsyncMock()
-
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-        mock_db.exec = AsyncMock(return_value=empty_result)
-        mock_db.get = AsyncMock(return_value=None)
-        mock_db.commit = AsyncMock()
-
-        from src.workers.tasks.automation_runner import _handle_expiration_reminder
-
-        result = await _handle_expiration_reminder(mock_db, mock_task, None)
-
-        assert "No expiring items found" in result["output_text"]
 
 
 # ---------------------------------------------------------------------------
@@ -1481,57 +1416,6 @@ class TestWeeklyKpiReport:
 # ---------------------------------------------------------------------------
 # TestMissingDocumentsCheck
 # ---------------------------------------------------------------------------
-
-
-class TestMissingDocumentsCheck:
-    async def test_no_active_drivers_or_vehicles_produces_clean_report(self):
-        """When there are no active drivers or vehicles, report says no gaps."""
-        mock_task = _make_task(client_id=10)
-        mock_db = AsyncMock()
-
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-        mock_db.exec = AsyncMock(return_value=empty_result)
-
-        from src.workers.tasks.automation_runner import _handle_missing_documents_check
-
-        result = await _handle_missing_documents_check(mock_db, mock_task, None)
-
-        assert result["output_data"]["total_with_gaps"] == 0
-        assert "All active drivers" in result["output_text"]
-
-    async def test_driver_missing_documents_appear_in_report(self):
-        """A driver missing required docs should appear in the missing_report."""
-        mock_task = _make_task(client_id=10)
-        mock_db = AsyncMock()
-
-        mock_driver = MagicMock()
-        mock_driver.id = 1
-        mock_driver.first_name = "Bob"
-        mock_driver.last_name = "Builder"
-
-        drivers_result = MagicMock()
-        drivers_result.all.return_value = [mock_driver]
-
-        # Driver has NO uploaded documents
-        uploaded_result = MagicMock()
-        uploaded_result.all.return_value = []
-
-        # No vehicles
-        vehicles_result = MagicMock()
-        vehicles_result.all.return_value = []
-
-        mock_db.exec = AsyncMock(
-            side_effect=[drivers_result, uploaded_result, vehicles_result]
-        )
-
-        from src.workers.tasks.automation_runner import _handle_missing_documents_check
-
-        result = await _handle_missing_documents_check(mock_db, mock_task, None)
-
-        assert result["output_data"]["total_with_gaps"] == 1
-        assert result["output_data"]["missing"][0]["entity"] == "Driver: Bob Builder"
-        assert len(result["output_data"]["missing"][0]["missing_documents"]) == 2
 
 
 # ---------------------------------------------------------------------------

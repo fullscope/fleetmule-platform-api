@@ -111,18 +111,6 @@ class TestInferAction:
         result = _infer_action("POST", "vehicles/10/archive")
         assert result == ("vehicle.archived", "vehicle", "10")
 
-    def test_special_action_resolve_alert(self):
-        from src.middleware.audit_middleware import _infer_action
-
-        result = _infer_action("POST", "compliance/alerts/2/resolve")
-        assert result == ("alert.resolved", "alert", "2")
-
-    def test_special_action_dismiss_alert(self):
-        from src.middleware.audit_middleware import _infer_action
-
-        result = _infer_action("POST", "compliance/alerts/2/dismiss")
-        assert result == ("alert.dismissed", "alert", "2")
-
     def test_special_action_advance_candidate(self):
         from src.middleware.audit_middleware import _infer_action
 

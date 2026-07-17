@@ -381,11 +381,13 @@ async def create_carrier(
     # Seed system automations for the new carrier (idempotent).
     from fleetmule_core.services.compliance_service import (
         ensure_compliance_scan_task,
+        ensure_document_ai_backfill_task,
         ensure_fmcsa_auto_sync_task,
     )
 
     await ensure_compliance_scan_task(db, carrier.id)
     await ensure_fmcsa_auto_sync_task(db, carrier.id)
+    await ensure_document_ai_backfill_task(db, carrier.id)
 
     from src.services.permit_credential_service import ensure_permit_portal_credentials
 
@@ -446,11 +448,13 @@ async def update_carrier(
 
     from fleetmule_core.services.compliance_service import (
         ensure_compliance_scan_task,
+        ensure_document_ai_backfill_task,
         ensure_fmcsa_auto_sync_task,
     )
 
     await ensure_compliance_scan_task(db, carrier.id)
     await ensure_fmcsa_auto_sync_task(db, carrier.id)
+    await ensure_document_ai_backfill_task(db, carrier.id)
     await db.commit()
 
     return await _build_carrier_read(db, carrier)

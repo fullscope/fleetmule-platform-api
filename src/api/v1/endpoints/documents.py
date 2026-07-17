@@ -452,18 +452,20 @@ async def upload_document(
     entity_type: str = Form(...),
     entity_id: int = Form(...),
     document_type: str = Form("Other", max_length=50),
-    use_ai: bool = Form(True),
+    use_ai: bool = Form(False),
 ) -> Any:
     """Upload a document file directly to the backend.
 
     The backend handles S3 upload, creates document + file records, and returns
     the full document with file info.
 
-    When ``use_ai`` is ``True`` (default), AI extraction runs automatically
-    after the upload completes. Extraction is best-effort — if it fails the
-    upload still succeeds and the error is logged as a warning. The returned
-    document will include ``labels``, ``summary``, and ``extracted_data`` when
-    extraction succeeds.
+    When ``use_ai`` is ``True``, AI extraction runs automatically after the
+    upload completes. Extraction is best-effort — if it fails the upload still
+    succeeds and the error is logged as a warning. The returned document will
+    include ``labels``, ``summary``, and ``extracted_data`` when extraction
+    succeeds. Defaults to ``False``: documents uploaded without immediate
+    extraction are picked up by the daily "Document Analysis" system
+    automation (``document_ai_backfill``) within 24 hours.
     """
     # Validate entity_type
     from fleetmule_core.models.document import EntityType as ET

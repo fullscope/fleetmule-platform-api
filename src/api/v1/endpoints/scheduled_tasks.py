@@ -144,18 +144,6 @@ TASK_TYPES = [
         "config_schema": None,
     },
     {
-        "type": "expiration_reminder",
-        "name": "Expiration Reminder",
-        "description": "Alert when documents, licenses, or inspections are expiring soon",
-        "config_schema": {
-            "days_ahead": {
-                "type": "integer",
-                "default": 30,
-                "description": "Number of days to look ahead",
-            }
-        },
-    },
-    {
         "type": "inactive_candidate_followup",
         "name": "Inactive Candidate Follow-up",
         "description": "Track and follow up on candidates with no recent activity",
@@ -171,15 +159,15 @@ TASK_TYPES = [
         "config_schema": {"days": {"type": "integer", "default": 7}},
     },
     {
-        "type": "missing_documents_check",
-        "name": "Missing Documents Check",
-        "description": "Find drivers and vehicles missing required documents",
-        "config_schema": None,
-    },
-    {
         "type": "cron_agent",
         "name": "AI Agent",
         "description": "Custom AI-powered agent with your own prompt and selected data tools",
+        "config_schema": None,
+    },
+    {
+        "type": "document_ai_backfill",
+        "name": "Document Analysis",
+        "description": "Run AI extraction on documents that have not yet been processed",
         "config_schema": None,
     },
 ]

@@ -163,13 +163,14 @@ async def _make_document(
 
 
 class TestUpsertAlert:
-    async def test_dismissed_not_reactivated_on_recurrence(
+    async def test_dismissed_reactivated_on_recurrence(
         self, sqlmodel_db: AsyncSession
     ):
-        """A previously dismissed alert stays dismissed when the condition recurs.
+        """A previously dismissed alert reactivates when the condition recurs.
 
-        The upsert function returns the existing dismissed row unchanged —
-        dismissed is a terminal state that only a user action can undo.
+        ALERT-1: manual resolve/dismiss endpoints were removed — alerts only
+        ever close via the system compliance scan's auto-resolve. Dismissed
+        alerts must reactivate exactly like resolved ones.
         """
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880001")
@@ -181,6 +182,9 @@ class TestUpsertAlert:
             title="Original Title",
             message="Original message",
         )
+        existing.resolved_at = datetime.now(UTC)
+        existing.resolved_by = "user:1"
+        await existing.save(db)
         original_id = existing.id
 
         alert, is_new = await _upsert_alert(
@@ -196,11 +200,13 @@ class TestUpsertAlert:
         )
         await db.flush()
 
-        # Dismissed stays dismissed — not reactivated
+        # Dismissed reactivates — same behaviour as resolved.
         assert is_new is False
         assert alert.id == original_id
-        assert alert.status == AlertStatus.dismissed
-        assert alert.title == "Original Title"  # unchanged
+        assert alert.status == AlertStatus.active
+        assert alert.resolved_at is None
+        assert alert.resolved_by is None
+        assert alert.title == "New Title"
 
     async def test_resolved_reactivated(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
