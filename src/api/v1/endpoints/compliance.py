@@ -652,8 +652,7 @@ async def get_inspections(
     has_dispute_expr = (
         select(1)
         .select_from(Dispute)
-        .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
-        .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .where(Dispute.inspection_id == FmcsaInspection.id)
         .exists()
         .label("has_dispute")
     )
@@ -724,8 +723,7 @@ async def get_inspection_detail(
     has_dispute_expr = (
         select(1)
         .select_from(Dispute)
-        .join(FmcsaViolation, Dispute.violation_id == FmcsaViolation.id)
-        .where(FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .where(Dispute.inspection_id == FmcsaInspection.id)
         .exists()
         .label("has_dispute")
     )

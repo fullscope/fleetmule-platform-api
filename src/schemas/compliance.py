@@ -162,7 +162,8 @@ class InspectionRead(SQLModel):
     # Denormalized display fields (populated via JOIN)
     driver_name: str | None = None
     vehicle_unit_number: str | None = None
-    # True if any violation under this inspection has an associated dispute.
+    # True if this inspection has an associated dispute, keyed off the
+    # dispute's durable snapshot inspection_id (survives violation pruning).
     has_dispute: bool = False
     # True if at least one document is attached to this inspection.
     has_documents: bool = False

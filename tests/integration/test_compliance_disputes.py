@@ -13,6 +13,9 @@ from datetime import date
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
+    FMCSASocrataService,
+)
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.dispute import (
@@ -896,3 +899,168 @@ class TestDisputeDocumentUpload:
         body = resp.json()
         assert body["mime_type"] == "image/png"
         assert body["is_lawyer_doc"] is True
+
+
+# ---------------------------------------------------------------------------
+# Regression: disputes must survive an FMCSA violation sync
+# ---------------------------------------------------------------------------
+
+
+class TestDisputeSurvivesFmcsaSync:
+    """Regression coverage for the data-loss bug: every FMCSA sync used to
+    blanket delete-then-recreate ``fmcsa_violations``, and because
+    ``Dispute.violation_id`` was ``ON DELETE CASCADE`` this silently
+    cascade-deleted every dispute (manual "Sync" button and the daily
+    ``fmcsa_auto_sync`` Celery task alike). ``sync_violations`` now upserts
+    by natural key instead, and the FK is ``ON DELETE SET NULL``."""
+
+    @pytest.mark.asyncio
+    async def test_list_disputes_after_sync_keeps_dispute_and_violation_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, usdot="9995551")
+        await _grant_owner(db, admin_user, carrier)
+
+        insp = FmcsaInspection(
+            client_id=carrier.id,
+            carrier_usdot=carrier.usdot_number,
+            report_number="SYNC-SURVIVE-RPT",
+            inspection_date=date(2025, 1, 1),
+            fmcsa_inspection_id="FMCSA-SURVIVE-1",
+        )
+        await insp.save(db)
+        violation = FmcsaViolation(
+            inspection_id=insp.id,
+            violation_code="393.9A",
+            violation_type=ViolationType.vehicle,
+        )
+        await violation.save(db)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "Vehicle was not OOS at time of inspection."},
+            headers=_auth(admin_token),
+        )
+        assert open_resp.status_code == 201, open_resp.text
+        dispute_id = open_resp.json()["id"]
+
+        # Replay the identical violation through the sync service — exactly
+        # what the manual "Sync" button / daily fmcsa_auto_sync task do.
+        payload = [
+            {
+                "inspection_id": "FMCSA-SURVIVE-1",
+                "violation_code": "393.9A",
+                "out_of_service_indicator": "N",
+                "insp_violation_category_id": "5",
+            }
+        ]
+        service = FMCSASocrataService()
+        with patch.object(
+            service, "_fetch_socrata", new=AsyncMock(return_value=payload)
+        ):
+            result = await service.sync_violations(client_id=carrier.id, db=db)
+        assert result["violations_found"] == 1
+
+        list_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes",
+            headers=_auth(admin_token),
+        )
+        assert list_resp.status_code == 200
+        items = list_resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["id"] == dispute_id
+        assert items[0]["violation_id"] == violation.id
+        assert items[0]["violation_code"] == "393.9A"
+        assert items[0]["inspection_report_number"] == "SYNC-SURVIVE-RPT"
+
+        detail_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}",
+            headers=_auth(admin_token),
+        )
+        assert detail_resp.status_code == 200
+        detail_body = detail_resp.json()
+        assert detail_body["violation_id"] == violation.id
+        assert detail_body["violation"]["id"] == violation.id
+
+    @pytest.mark.asyncio
+    async def test_list_disputes_after_violation_pruned_falls_back_to_snapshot(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When a subsequent sync drops the specific violation a dispute was
+        opened against, the dispute must remain listed (never cascade
+        deleted) and fall back to its snapshot columns for violation_code /
+        inspection_report_number once the live violation is gone.
+
+        Note: the test SQLite DB (tests/conftest.py) doesn't enable
+        ``PRAGMA foreign_keys=ON``, so ``ON DELETE SET NULL`` isn't actually
+        enforced by SQLite here — that DB-level behavior is covered by the
+        fleetmule-core unit tests, which run with FK enforcement on. This
+        test instead verifies the API-level contract: the violation row is
+        actually gone, the dispute survives, and the list/detail responses
+        render the snapshot fallback correctly regardless of the raw
+        ``violation_id`` column value.
+        """
+        carrier = await _carrier(db, usdot="9995552")
+        await _grant_owner(db, admin_user, carrier)
+
+        insp = FmcsaInspection(
+            client_id=carrier.id,
+            carrier_usdot=carrier.usdot_number,
+            report_number="SYNC-PRUNE-RPT",
+            inspection_date=date(2025, 1, 1),
+            fmcsa_inspection_id="FMCSA-PRUNE-1",
+        )
+        await insp.save(db)
+        violation = FmcsaViolation(
+            inspection_id=insp.id,
+            violation_code="395.8",
+            violation_type=ViolationType.driver,
+        )
+        await violation.save(db)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "Disputing the HOS record violation."},
+            headers=_auth(admin_token),
+        )
+        assert open_resp.status_code == 201, open_resp.text
+        dispute_id = open_resp.json()["id"]
+
+        # Sync payload no longer reports this violation for the inspection.
+        service = FMCSASocrataService()
+        with patch.object(service, "_fetch_socrata", new=AsyncMock(return_value=[])):
+            result = await service.sync_violations(client_id=carrier.id, db=db)
+        assert result["violations_found"] == 0
+
+        # The specific violation row is gone (pruned, not blanket-deleted)...
+        remaining_violation = await db.exec(
+            select(FmcsaViolation).where(FmcsaViolation.id == violation.id)
+        )
+        assert remaining_violation.one_or_none() is None
+
+        # ...but the dispute itself was never touched by a cascade delete.
+        surviving_dispute = await db.exec(
+            select(Dispute).where(Dispute.id == dispute_id)
+        )
+        assert surviving_dispute.one_or_none() is not None
+
+        list_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes",
+            headers=_auth(admin_token),
+        )
+        assert list_resp.status_code == 200
+        items = list_resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["id"] == dispute_id
+        # Live violation join found nothing (row is gone) — falls back to
+        # the dispute's own snapshot columns for code + report number.
+        assert items[0]["violation_code"] == "395.8"
+        assert items[0]["inspection_report_number"] == "SYNC-PRUNE-RPT"

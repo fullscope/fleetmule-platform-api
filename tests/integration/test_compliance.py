@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.dispute import Dispute, DisputeStatus
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
@@ -110,6 +111,30 @@ async def _make_violation(
     v = FmcsaViolation(**defaults)
     await v.save(db)
     return v
+
+
+async def _make_dispute(
+    db: AsyncSession,
+    client_id: int,
+    violation: FmcsaViolation | None = None,
+    **kwargs,
+) -> Dispute:
+    """Create a Dispute, populating the durable snapshot columns from *violation*
+    the way ``dispute_service.open_dispute`` does at creation time."""
+    defaults: dict = {
+        "client_id": client_id,
+        "status": DisputeStatus.open,
+        "opened_at": datetime.now(UTC),
+    }
+    if violation is not None:
+        defaults["violation_id"] = violation.id
+        defaults["violation_code"] = violation.violation_code
+        defaults["inspection_id"] = violation.inspection_id
+        defaults["inspection_report_number"] = f"RPT-{violation.inspection_id}"
+    defaults.update(kwargs)
+    d = Dispute(**defaults)
+    await d.save(db)
+    return d
 
 
 async def _make_crash(db: AsyncSession, client_id: int, **kwargs) -> FmcsaCrash:
@@ -1416,6 +1441,138 @@ class TestGetInspectionsFilterParams:
         data = response.json()
         assert len(data) == 1
         assert data[0]["vehicle_unit_number"] == "TRUCK-42"
+
+
+# ---------------------------------------------------------------------------
+# GET /inspections & /inspections/{id} — has_dispute flag
+# ---------------------------------------------------------------------------
+
+
+class TestInspectionHasDisputeFlag:
+    """has_dispute must survive FMCSA violation pruning.
+
+    Dispute.violation_id is ON DELETE SET NULL — when a violation sync prunes
+    a violation row, its dispute survives with violation_id=NULL. has_dispute
+    must be computed off the durable Dispute.inspection_id snapshot, not off a
+    join through the (now possibly missing) violation.
+    """
+
+    @pytest.mark.asyncio
+    async def test_list_has_dispute_true_when_violation_still_live(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """has_dispute is True for a dispute whose violation still exists."""
+        carrier = await _make_client_with_dot(db, usdot="7800001")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-001")
+        violation = await _make_violation(db, insp.id)
+        await _make_dispute(db, carrier.id, violation=violation)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["has_dispute"] is True
+
+    @pytest.mark.asyncio
+    async def test_list_has_dispute_true_when_violation_pruned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """has_dispute stays True after the dispute's violation is pruned
+        (violation_id set NULL), because the snapshot inspection_id survives."""
+        carrier = await _make_client_with_dot(db, usdot="7800002")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-002")
+        violation = await _make_violation(db, insp.id)
+        dispute = await _make_dispute(db, carrier.id, violation=violation)
+
+        # Simulate an FMCSA sync pruning the violation. In production the FK
+        # is ON DELETE SET NULL so the dispute survives with violation_id set
+        # to NULL while its snapshot columns (inspection_id, violation_code,
+        # ...) remain populated. SQLite in tests doesn't enforce FK actions
+        # (no PRAGMA foreign_keys=ON), so we simulate the resulting state
+        # explicitly rather than relying on cascade behavior.
+        await violation.delete(db)
+        dispute.violation_id = None
+        await dispute.save(db)
+        assert dispute.violation_id is None
+        assert dispute.inspection_id == insp.id
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["has_dispute"] is True
+
+    @pytest.mark.asyncio
+    async def test_list_has_dispute_false_when_no_dispute(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """has_dispute is False when the inspection has no dispute at all."""
+        carrier = await _make_client_with_dot(db, usdot="7800003")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await _make_inspection(db, carrier.id, report_number="RPT-HD-003")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["has_dispute"] is False
+
+    @pytest.mark.asyncio
+    async def test_detail_has_dispute_true_when_violation_pruned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """GET /inspections/{id} also keys has_dispute off the snapshot, so it
+        stays True even after the dispute's violation has been pruned."""
+        carrier = await _make_client_with_dot(db, usdot="7800004")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-004")
+        violation = await _make_violation(db, insp.id)
+        dispute = await _make_dispute(db, carrier.id, violation=violation)
+
+        # See comment in the list-endpoint test above re: simulating
+        # ON DELETE SET NULL, which SQLite doesn't enforce in tests.
+        await violation.delete(db)
+        dispute.violation_id = None
+        await dispute.save(db)
+        assert dispute.violation_id is None
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["has_dispute"] is True
 
 
 # ---------------------------------------------------------------------------

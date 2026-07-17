@@ -270,35 +270,49 @@ async def list_disputes(
     async def transform(items: list[Dispute]) -> list[DisputeRead]:
         if not items:
             return []
-        violation_ids = {d.violation_id for d in items}
-        violations_result = await db.exec(
-            select(
-                FmcsaViolation.id,
-                FmcsaViolation.violation_code,
-                FmcsaViolation.inspection_id,
-            ).where(FmcsaViolation.id.in_(violation_ids))
-        )
-        violation_map: dict[int, tuple[str, int]] = {
-            v_id: (v_code, insp_id) for v_id, v_code, insp_id in violations_result.all()
-        }
+        # violation_id is nullable (ON DELETE SET NULL — see models/dispute.py)
+        # so a violation pruned by a later sync doesn't orphan the dispute.
+        violation_ids = {d.violation_id for d in items if d.violation_id is not None}
+        violation_map: dict[int, tuple[str, int]] = {}
+        if violation_ids:
+            violations_result = await db.exec(
+                select(
+                    FmcsaViolation.id,
+                    FmcsaViolation.violation_code,
+                    FmcsaViolation.inspection_id,
+                ).where(FmcsaViolation.id.in_(violation_ids))
+            )
+            violation_map = {
+                v_id: (v_code, insp_id)
+                for v_id, v_code, insp_id in violations_result.all()
+            }
 
         inspection_ids = {insp_id for _, insp_id in violation_map.values()}
-        inspections_result = await db.exec(
-            select(FmcsaInspection.id, FmcsaInspection.report_number).where(
-                FmcsaInspection.id.in_(inspection_ids)
+        inspection_map: dict[int, str] = {}
+        if inspection_ids:
+            inspections_result = await db.exec(
+                select(FmcsaInspection.id, FmcsaInspection.report_number).where(
+                    FmcsaInspection.id.in_(inspection_ids)
+                )
             )
-        )
-        inspection_map: dict[int, str] = dict(inspections_result.all())
+            inspection_map = dict(inspections_result.all())
 
         enriched: list[DisputeRead] = []
         for d in items:
             data = DisputeRead.model_validate(d, from_attributes=True).model_dump()
-            v = violation_map.get(d.violation_id)
+            v = violation_map.get(d.violation_id) if d.violation_id else None
             if v is not None:
                 violation_code, inspection_id = v
                 data["violation_code"] = violation_code
                 data["inspection_id"] = inspection_id
                 data["inspection_report_number"] = inspection_map.get(inspection_id)
+            else:
+                # Live violation/inspection is gone (or never existed on
+                # this dispute) — fall back to the dispute's own snapshot
+                # columns so the UI still has code + report number.
+                data["violation_code"] = d.violation_code
+                data["inspection_id"] = d.inspection_id
+                data["inspection_report_number"] = d.inspection_report_number
             enriched.append(DisputeRead.model_validate(data))
         return enriched
 
@@ -367,10 +381,15 @@ async def get_dispute(
         )
         lawyer = lawyer_result.one_or_none()
 
-    violation_result = await db.exec(
-        select(FmcsaViolation).where(FmcsaViolation.id == dispute.violation_id)
-    )
-    violation = violation_result.one_or_none()
+    # violation_id is nullable (ON DELETE SET NULL) — a violation pruned by
+    # a later sync doesn't orphan the dispute; fall back to the dispute's
+    # own snapshot columns (already present via model_validate below).
+    violation: FmcsaViolation | None = None
+    if dispute.violation_id is not None:
+        violation_result = await db.exec(
+            select(FmcsaViolation).where(FmcsaViolation.id == dispute.violation_id)
+        )
+        violation = violation_result.one_or_none()
 
     inspection: FmcsaInspection | None = None
     if violation is not None:
@@ -382,8 +401,17 @@ async def get_dispute(
         )
         inspection = inspection_result.one_or_none()
 
+    dispute_data = DisputeRead.model_validate(
+        dispute, from_attributes=True
+    ).model_dump()
+    if violation is not None:
+        dispute_data["violation_code"] = violation.violation_code
+        dispute_data["inspection_id"] = violation.inspection_id
+        if inspection is not None:
+            dispute_data["inspection_report_number"] = inspection.report_number
+
     return DisputeDetailRead(
-        **DisputeRead.model_validate(dispute, from_attributes=True).model_dump(),
+        **dispute_data,
         lawyer=LawyerRead.model_validate(lawyer, from_attributes=True)
         if lawyer
         else None,
