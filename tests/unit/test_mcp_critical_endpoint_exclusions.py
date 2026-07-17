@@ -1,0 +1,90 @@
+"""Regression tests for endpoints intentionally excluded from the MCP surface.
+
+MCP exposure is gated by an ``agent:*`` prefix allowlist in ``TagFilter``:
+a FastAPI route is callable as an MCP tool iff at least one of its tags
+starts with ``agent:``. The endpoints below have been deliberately kept off
+that surface because a prompt-injected agent call would produce irreversible
+or high-blast-radius damage (credential exfiltration, ownership transfer,
+role escalation, third-party integration takeover, tenant lifecycle mutation).
+
+If a future change re-adds an ``agent:*`` tag to any of these routes, this
+test fails immediately — that is the whole point. If an endpoint is
+deliberately re-authorized for agents, delete its line here in the same
+commit that adds the tag.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastapi.routing import APIRoute
+
+CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
+    {
+        # credentials — reads leak MFA-bypassing secrets; writes plant them.
+        "get_credential_totp",
+        "get_credential",
+        "create_credential",
+        "update_credential",
+        "delete_credential",
+        # carriers — tenant lifecycle, ownership + billing, membership grants.
+        # Custom-role authoring (create_role / update_role / delete_role) is
+        # deliberately NOT here — Molly is allowed to fully manage carrier
+        # role definitions. Member-role grants + revokes are excluded because
+        # invite/assign can escalate access to a bad actor and revoke can be
+        # weaponized to lock legitimate admins out.
+        "create_carrier",
+        "delete_carrier",
+        "transfer_carrier_ownership",
+        "invite_member",
+        "assign_member_role",
+        "revoke_member_role",
+        # client_users — second entry point for user invite + role grant.
+        "invite_carrier_member",
+        # integrations — install/rotate/validate third-party API tokens.
+        # validate is excluded because it decrypts + exercises the stored
+        # token against the upstream provider (Samsara/Datatruck/etc.),
+        # which is exactly the credential-exercise blast radius we're
+        # keeping off the agent surface.
+        "create_integration",
+        "update_integration",
+        "validate_integration",
+        # telegram — mints the deep link that puts Molly into a new group.
+        "create_telegram_group_connect_token",
+    }
+)
+
+
+@pytest.fixture(scope="module")
+def routes_by_operation_id() -> dict[str, APIRoute]:
+    """Return a map of ``operation_id -> APIRoute`` for the whole app."""
+    from src.main import app
+
+    return {
+        route.operation_id: route
+        for route in app.routes
+        if isinstance(route, APIRoute) and route.operation_id
+    }
+
+
+@pytest.mark.parametrize("operation_id", sorted(CRITICAL_OPERATION_IDS))
+def test_critical_endpoint_has_no_agent_tag(
+    operation_id: str,
+    routes_by_operation_id: dict[str, APIRoute],
+) -> None:
+    """Every endpoint in ``CRITICAL_OPERATION_IDS`` must lack any ``agent:*`` tag.
+
+    ``TagFilter(allow_tag_prefixes={"agent:"})`` in ``src/main.py`` exposes
+    a route as an MCP tool iff at least one tag starts with ``agent:``.
+    Excluded endpoints therefore hold the invariant: no such tag → not a tool.
+    """
+    route = routes_by_operation_id.get(operation_id)
+    assert route is not None, (
+        f"operation_id {operation_id!r} is no longer registered on the app — "
+        "either the endpoint was renamed or removed. Update this test."
+    )
+    agent_tags = [t for t in (route.tags or []) if str(t).startswith("agent:")]
+    assert not agent_tags, (
+        f"operation_id {operation_id!r} carries agent:* tag(s) {agent_tags!r} — "
+        "it will be exposed as an MCP tool. If this exposure is intentional, "
+        "remove the entry from CRITICAL_OPERATION_IDS in the same commit."
+    )

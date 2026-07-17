@@ -75,7 +75,7 @@ Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carri
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
-Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. Routes that must not be exposed via MCP carry `mcp_exclude`, which `TagFilter` strips out.
+Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents.
 
 ### MCP Server (src/mcp/)
 
@@ -130,7 +130,7 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Both live in `src/deps/rbac.py`; they read from `fleetmule_core.rbac` services
 - Partial updates: `model_dump(exclude_unset=True)` then `setattr` loop
 - Nested routes: `/api/v1/carriers/{client_id}/drivers/{driver_id}`
-- Tag each router with `agent:<domain>` where applicable so it appears on the MCP surface for the matching tgbot sub-agent; use `mcp_exclude` to hide a route from the MCP server entirely.
+- Tag each route with `agent:<domain>` where applicable so it appears on the MCP surface for the matching tgbot sub-agent. Routes without any `agent:*` tag are excluded automatically — that is the mechanism for keeping a specific handler off the agent tool surface.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`

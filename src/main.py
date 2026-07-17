@@ -432,7 +432,7 @@ app.include_router(api_router, prefix="/api/v1")
 app.include_router(
     admin_bot_router,
     prefix="/api/v1/admin/bot",
-    tags=["admin_bot", "mcp_exclude"],
+    tags=["admin_bot"],
 )
 
 
@@ -451,22 +451,22 @@ from src.routes.chat import (  # noqa: E402
 app.include_router(
     conversation_router,
     prefix="/api/v1/carriers/{client_id}/chat/conversations",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 app.include_router(
     global_chat_router,
     prefix="/api/v1/chat",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 app.include_router(
     global_conversation_router,
     prefix="/api/v1/chat",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 app.include_router(
     preferences_router,
     prefix="/api/v1/users/me",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 
 # Pagination: auto-injects page/size query params into all Page[T] endpoints
@@ -588,11 +588,8 @@ from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 from src.mcp.tag_filter import TagFilter  # noqa: E402
 
 _mcp_server.add_middleware(ToolCallLoggingMiddleware(mode=settings.MCP_USAGE_TRACKING))
-# A1: switched from deny-based mcp_exclude to an agent:-prefix allowlist.
-# An endpoint is exposed to the MCP server if and only if it carries at least
-# one tag with the "agent:" prefix (e.g. agent:hiring, agent:fleet).
-# Routes without any agent:* tag are excluded automatically — the old
-# "mcp_exclude" denylist is no longer used.
+# A route is exposed as an MCP tool iff at least one of its tags matches a
+# configured prefix (production: {"agent:"}). Everything else is hidden.
 TagFilter(allow_tag_prefixes=settings.MCP_ALLOW_TAG_PREFIXES).apply_to_server(
     _mcp_server
 )

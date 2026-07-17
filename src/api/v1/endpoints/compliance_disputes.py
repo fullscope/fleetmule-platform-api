@@ -534,7 +534,6 @@ async def list_dispute_documents(
     response_model=DisputeDocumentRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.disputes.manage"))],
-    tags=["mcp_exclude"],
     operation_id="upload_dispute_document",
 )
 async def upload_dispute_document(

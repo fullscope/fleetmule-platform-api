@@ -95,6 +95,7 @@ def _set_quickmanage_client_id(
     "/",
     response_model=list[CarrierIntegrationRead],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
+    tags=["agent:safety"],
     operation_id="list_integrations",
 )
 async def list_integrations(
@@ -158,6 +159,7 @@ async def create_integration(
     "/{integration_id}",
     response_model=CarrierIntegrationRead,
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
+    tags=["agent:safety"],
     operation_id="get_integration",
 )
 async def get_integration(
@@ -218,6 +220,7 @@ async def update_integration(
     "/{integration_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    tags=["agent:safety"],
     operation_id="delete_integration",
 )
 async def delete_integration(
@@ -364,6 +367,7 @@ async def validate_integration(
     "/{integration_id}/sync",
     response_model=SyncResult,
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    tags=["agent:safety"],
     operation_id="trigger_integration_sync",
 )
 async def trigger_sync(

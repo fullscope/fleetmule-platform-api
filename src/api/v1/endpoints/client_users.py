@@ -54,7 +54,10 @@ async def _build_client_user_read(
 
 
 @router.get(
-    "/", response_model=FleetPage[ClientUserRead], operation_id="list_carrier_members"
+    "/",
+    response_model=FleetPage[ClientUserRead],
+    tags=["agent:settings"],
+    operation_id="list_carrier_members",
 )
 async def list_client_users(
     db: AsyncSessionDep,

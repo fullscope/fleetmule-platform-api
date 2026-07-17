@@ -230,7 +230,12 @@ async def _build_carrier_read_bulk(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/", response_model=FleetPage[CarrierRead], operation_id="list_carriers")
+@router.get(
+    "/",
+    response_model=FleetPage[CarrierRead],
+    tags=["agent:settings"],
+    operation_id="list_carriers",
+)
 async def list_carriers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -408,7 +413,12 @@ async def create_carrier(
     return await _build_carrier_read(db, carrier)
 
 
-@router.get("/{carrier_id}", response_model=CarrierRead, operation_id="get_carrier")
+@router.get(
+    "/{carrier_id}",
+    response_model=CarrierRead,
+    tags=["agent:settings"],
+    operation_id="get_carrier",
+)
 async def get_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -431,6 +441,7 @@ async def get_carrier(
     "/{carrier_id}",
     response_model=CarrierRead,
     dependencies=[Depends(require_carrier_permission("carriers.edit"))],
+    tags=["agent:settings"],
     operation_id="update_carrier",
 )
 async def update_carrier(
@@ -492,7 +503,11 @@ async def delete_carrier(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/hiring/pipeline-defaults", operation_id="get_pipeline_defaults")
+@router.get(
+    "/hiring/pipeline-defaults",
+    tags=["agent:settings"],
+    operation_id="get_pipeline_defaults",
+)
 async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
     """Return the platform default hiring pipeline step configuration.
 
@@ -525,6 +540,7 @@ async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
     "/{carrier_id}/settings",
     response_model=ClientSettingsRead,
     dependencies=[Depends(require_carrier_permission("settings.view"))],
+    tags=["agent:settings"],
     operation_id="get_carrier_settings",
 )
 async def get_carrier_settings(
@@ -573,6 +589,7 @@ async def get_carrier_settings(
     "/{carrier_id}/settings",
     response_model=ClientSettingsRead,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    tags=["agent:settings"],
     operation_id="update_carrier_settings",
 )
 async def update_carrier_settings(
@@ -675,6 +692,7 @@ async def update_carrier_settings(
     "/{carrier_id}/settings/required-documents",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    tags=["agent:settings"],
     operation_id="reset_required_documents",
 )
 async def reset_required_documents(
@@ -700,6 +718,7 @@ async def reset_required_documents(
     "/{carrier_id}/members",
     response_model=list[CarrierMemberRead],
     dependencies=[Depends(require_carrier_permission("users.view"))],
+    tags=["agent:settings"],
     operation_id="list_members",
 )
 async def list_members(
@@ -1125,6 +1144,7 @@ def _derive_category(key: str) -> str:
     "/{carrier_id}/roles",
     response_model=list[CarrierRoleRead],
     dependencies=[Depends(require_carrier_permission("users.view"))],
+    tags=["agent:settings"],
     operation_id="list_roles",
 )
 async def list_roles(
@@ -1155,6 +1175,7 @@ async def list_roles(
     "/{carrier_id}/permissions-catalog",
     response_model=list[CarrierPermissionRead],
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
     operation_id="list_permissions_catalog",
 )
 async def list_permissions_catalog(
@@ -1183,6 +1204,7 @@ async def list_permissions_catalog(
     response_model=CarrierRoleRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
     operation_id="create_role",
 )
 async def create_role(
@@ -1252,6 +1274,7 @@ async def create_role(
     "/{carrier_id}/roles/{role_id}",
     response_model=CarrierRoleRead,
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
     operation_id="update_role",
 )
 async def update_role(
@@ -1320,6 +1343,7 @@ async def update_role(
     "/{carrier_id}/roles/{role_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
     operation_id="delete_role",
 )
 async def delete_role(

@@ -6,8 +6,9 @@ Mounted at:
 - ``GET /api/v1/admin/stats/carrier-activity`` — slim carrier list (no balances)
 
 Both endpoints are ``super_admin``-only (balance data is billing-sensitive)
-and must NOT be exposed to MCP sub-agents — see ``mcp_exclude`` on the router
-registration in ``src/api/v1/api.py`` (precedent: ``admin_delinquency``).
+and must NOT be exposed to MCP sub-agents — the router carries no ``agent:*``
+tag, so the ``TagFilter`` prefix allowlist hides it automatically (precedent:
+``admin_delinquency``).
 """
 
 from typing import Any

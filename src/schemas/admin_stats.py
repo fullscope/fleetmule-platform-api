@@ -3,7 +3,8 @@
 Backs the super_admin-only ``GET /admin/stats/hierarchy`` and
 ``GET /admin/stats/carrier-activity`` endpoints (``src/api/v1/endpoints/
 admin_stats.py``). Balance fields are billing-sensitive — these schemas must
-only ever be exposed on ``mcp_exclude``-tagged routes.
+only ever back routes that carry no ``agent:*`` tag (and therefore stay off
+the MCP tool surface).
 """
 
 from datetime import datetime

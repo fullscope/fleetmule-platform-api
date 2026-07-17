@@ -8,7 +8,8 @@ Mounted at:
 - ``/api/v1/admin/analytics/recent-activity`` — last 20 audit log entries
 
 All endpoints require ``super_admin`` system role and must NOT be exposed to
-MCP sub-agents (tagged ``mcp_exclude`` at the router registration site).
+MCP sub-agents — the router carries no ``agent:*`` tag, so the ``TagFilter``
+prefix allowlist hides it automatically.
 """
 
 from datetime import UTC, datetime, timedelta

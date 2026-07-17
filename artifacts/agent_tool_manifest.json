@@ -1,5 +1,5 @@
 {
-  "entry_count": 374,
+  "entry_count": 388,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -312,6 +312,85 @@
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/labels",
       "summary": "Add Document Label"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "add_psp_pev_employer",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "carrier_name": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Carrier Name",
+            "type": "string"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "dot": {
+            "maxLength": 20,
+            "minLength": 1,
+            "title": "Dot",
+            "type": "string"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "carrier_name",
+          "client_id",
+          "dot"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/psp-pev-comparison/add-employer",
+      "summary": "Add Psp Pev Employer"
     },
     {
       "agent_domains": [
@@ -1337,57 +1416,6 @@
     },
     {
       "agent_domains": [
-        "settings"
-      ],
-      "method": "POST",
-      "operation_id": "assign_member_role",
-      "parameters_json_schema": {
-        "properties": {
-          "carrier_id": {
-            "title": "Carrier Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "carrier_role_name": {
-            "title": "Carrier Role Name",
-            "type": "string"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "user_id": {
-            "title": "User Id",
-            "type": "integer",
-            "x-param-in": "path"
-          }
-        },
-        "required": [
-          "carrier_id",
-          "carrier_role_name",
-          "user_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{carrier_id}/members/{user_id}/roles",
-      "summary": "Assign Member Role"
-    },
-    {
-      "agent_domains": [
         "safety"
       ],
       "method": "POST",
@@ -1550,6 +1578,67 @@
     },
     {
       "agent_domains": [
+        "tasks"
+      ],
+      "method": "POST",
+      "operation_id": "bulk_update_task_status",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "status": {
+            "enum": [
+              "todo",
+              "in_progress",
+              "done",
+              "removed"
+            ],
+            "title": "TaskStatus",
+            "type": "string"
+          },
+          "task_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Task Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "status",
+          "task_ids"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/tasks/bulk-status",
+      "summary": "Bulk Update Task Status"
+    },
+    {
+      "agent_domains": [
         "hiring"
       ],
       "method": "POST",
@@ -1647,6 +1736,122 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-cancel",
       "summary": "Cancel Clearinghouse Check"
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "cancel_inventory_fetch",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "fetch_id": {
+            "title": "Fetch Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "fetch_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch/{fetch_id}/cancel",
+      "summary": "Cancel Inventory Fetch"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "cancel_medstop_test_request",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "comment": {
+            "default": "",
+            "title": "Comment",
+            "type": "string"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/cancel-test-request",
+      "summary": "Cancel Medstop Test Request"
     },
     {
       "agent_domains": [
@@ -2479,115 +2684,6 @@
     },
     {
       "agent_domains": [
-        "settings"
-      ],
-      "method": "POST",
-      "operation_id": "create_carrier",
-      "parameters_json_schema": {
-        "properties": {
-          "address": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Address"
-          },
-          "authority_status": {
-            "default": "active",
-            "enum": [
-              "active",
-              "pending",
-              "inactive"
-            ],
-            "title": "AuthorityStatus",
-            "type": "string"
-          },
-          "city": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "City"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "mc_number": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mc Number"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "state": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "State"
-          },
-          "usdot_number": {
-            "title": "Usdot Number",
-            "type": "string"
-          },
-          "zip_code": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Zip Code"
-          }
-        },
-        "required": [
-          "name",
-          "usdot_number"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/",
-      "summary": "Create Carrier"
-    },
-    {
-      "agent_domains": [
         "compliance",
         "driver_ops",
         "fleet"
@@ -3030,174 +3126,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/stakeholders",
       "summary": "Create Claim Stakeholder"
-    },
-    {
-      "agent_domains": [
-        "compliance"
-      ],
-      "method": "POST",
-      "operation_id": "create_credential",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "last_rotated_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Rotated At"
-          },
-          "mfa_backup_codes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mfa Backup Codes"
-          },
-          "notes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Notes"
-          },
-          "password": {
-            "title": "Password",
-            "type": "string"
-          },
-          "portal_name": {
-            "title": "Portal Name",
-            "type": "string"
-          },
-          "portal_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Portal Url"
-          },
-          "status": {
-            "default": "missing",
-            "enum": [
-              "missing",
-              "submitted",
-              "verified",
-              "rejected"
-            ],
-            "title": "CredentialStatus",
-            "type": "string"
-          },
-          "submitted_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Submitted At"
-          },
-          "submitted_by": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Submitted By"
-          },
-          "totp_secret": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Totp Secret"
-          },
-          "username": {
-            "title": "Username",
-            "type": "string"
-          },
-          "verified_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Verified At"
-          },
-          "verified_by": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Verified By"
-          }
-        },
-        "required": [
-          "client_id",
-          "password",
-          "portal_name",
-          "username"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/credentials/",
-      "summary": "Create Credential"
     },
     {
       "agent_domains": [
@@ -5618,102 +5546,6 @@
     },
     {
       "agent_domains": [
-        "safety"
-      ],
-      "method": "POST",
-      "operation_id": "create_integration",
-      "parameters_json_schema": {
-        "properties": {
-          "api_token": {
-            "minLength": 1,
-            "title": "Api Token",
-            "type": "string"
-          },
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "company_name": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Company Name"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "provider": {
-            "enum": [
-              "samsara",
-              "datatruck",
-              "quickmanage"
-            ],
-            "title": "TelematicsProvider",
-            "type": "string"
-          },
-          "quickmanage_client_id": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Quickmanage Client Id"
-          },
-          "region": {
-            "default": "us",
-            "enum": [
-              "us",
-              "eu"
-            ],
-            "title": "IntegrationRegion",
-            "type": "string"
-          },
-          "sync_interval_minutes": {
-            "default": 60,
-            "maximum": 1440.0,
-            "minimum": 1.0,
-            "title": "Sync Interval Minutes",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "api_token",
-          "client_id",
-          "provider"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/integrations/",
-      "summary": "Create Integration"
-    },
-    {
-      "agent_domains": [
         "compliance"
       ],
       "method": "POST",
@@ -5915,74 +5747,54 @@
     },
     {
       "agent_domains": [
-        "settings"
+        "hiring"
       ],
       "method": "POST",
-      "operation_id": "create_payment_card",
+      "operation_id": "create_medstop_test_request",
       "parameters_json_schema": {
         "properties": {
-          "billing_email": {
+          "applicant_id": {
+            "title": "Applicant Id",
+            "type": "string"
+          },
+          "billing_address_id": {
+            "default": "",
+            "title": "Billing Address Id",
+            "type": "string"
+          },
+          "candidate_id": {
             "anyOf": [
               {
-                "format": "email",
-                "type": "string"
+                "type": "integer"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Billing Email"
-          },
-          "billing_phone": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Billing Phone"
-          },
-          "billing_zip": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Billing Zip"
-          },
-          "card_cvv": {
-            "title": "Card Cvv",
-            "type": "string"
-          },
-          "card_expiry": {
-            "title": "Card Expiry",
-            "type": "string"
-          },
-          "card_holder_name": {
-            "title": "Card Holder Name",
-            "type": "string"
-          },
-          "card_label": {
-            "title": "Card Label",
-            "type": "string"
-          },
-          "card_last_four": {
-            "title": "Card Last Four",
-            "type": "string"
-          },
-          "card_number": {
-            "title": "Card Number",
-            "type": "string"
+            "title": "Candidate Id",
+            "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "employee_display": {
+            "default": "",
+            "title": "Employee Display",
+            "type": "string"
           },
           "env": {
             "anyOf": [
@@ -6002,25 +5814,172 @@
             "title": "Env",
             "x-param-in": "query"
           },
-          "is_default_backup": {
+          "loc": {
+            "default": "",
+            "title": "Loc",
+            "type": "string"
+          },
+          "location_id": {
+            "title": "Location Id",
+            "type": "string"
+          },
+          "request_date": {
+            "title": "Request Date",
+            "type": "string"
+          },
+          "request_time": {
+            "title": "Request Time",
+            "type": "string"
+          },
+          "save_to_fleetmule": {
             "default": false,
-            "title": "Is Default Backup",
+            "title": "Save To Fleetmule",
+            "type": "boolean"
+          },
+          "search_zip": {
+            "title": "Search Zip",
+            "type": "string"
+          },
+          "sendemail": {
+            "default": "Y",
+            "enum": [
+              "Y",
+              "N"
+            ],
+            "title": "Sendemail",
+            "type": "string"
+          },
+          "sendsms": {
+            "default": "Y",
+            "enum": [
+              "Y",
+              "N"
+            ],
+            "title": "Sendsms",
+            "type": "string"
+          },
+          "toemail": {
+            "default": "",
+            "title": "Toemail",
+            "type": "string"
+          },
+          "tosms": {
+            "default": "",
+            "title": "Tosms",
+            "type": "string"
+          },
+          "use_payment_card": {
+            "default": false,
+            "title": "Use Payment Card",
             "type": "boolean"
           }
         },
         "required": [
-          "card_cvv",
-          "card_expiry",
-          "card_holder_name",
-          "card_label",
-          "card_last_four",
-          "card_number",
-          "client_id"
+          "applicant_id",
+          "candidate_id",
+          "client_id",
+          "location_id",
+          "request_date",
+          "request_time",
+          "search_zip"
         ],
         "type": "object"
       },
-      "path": "/api/v1/carriers/{client_id}/payment-cards/",
-      "summary": "Create Payment Card"
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/create-test-request",
+      "summary": "Create Medstop Test Request"
+    },
+    {
+      "agent_domains": [
+        "settings"
+      ],
+      "method": "POST",
+      "operation_id": "create_notification_automation",
+      "parameters_json_schema": {
+        "properties": {
+          "active": {
+            "default": true,
+            "title": "Active",
+            "type": "boolean"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "emails": {
+            "default": [],
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 50,
+            "title": "Emails",
+            "type": "array"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "event_names": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Event Names",
+            "type": "array"
+          },
+          "name": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "telegram_chat_ids": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "title": "Telegram Chat Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "event_names",
+          "name"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/notification-automations/",
+      "summary": "Create Notification Automation"
     },
     {
       "agent_domains": [
@@ -7729,46 +7688,6 @@
     },
     {
       "agent_domains": [
-        "settings"
-      ],
-      "method": "DELETE",
-      "operation_id": "delete_carrier",
-      "parameters_json_schema": {
-        "properties": {
-          "carrier_id": {
-            "title": "Carrier Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "carrier_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{carrier_id}",
-      "summary": "Delete Carrier"
-    },
-    {
-      "agent_domains": [
         "compliance",
         "driver_ops",
         "fleet"
@@ -7946,52 +7865,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/stakeholders/{stakeholder_id}",
       "summary": "Delete Claim Stakeholder"
-    },
-    {
-      "agent_domains": [
-        "compliance"
-      ],
-      "method": "DELETE",
-      "operation_id": "delete_credential",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "credential_id": {
-            "title": "Credential Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id",
-          "credential_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/credentials/{credential_id}",
-      "summary": "Delete Credential"
     },
     {
       "agent_domains": [
@@ -8677,11 +8550,11 @@
         "settings"
       ],
       "method": "DELETE",
-      "operation_id": "delete_payment_card",
+      "operation_id": "delete_notification_automation",
       "parameters_json_schema": {
         "properties": {
-          "card_id": {
-            "title": "Card Id",
+          "automation_id": {
+            "title": "Automation Id",
             "type": "integer",
             "x-param-in": "path"
           },
@@ -8710,13 +8583,13 @@
           }
         },
         "required": [
-          "card_id",
+          "automation_id",
           "client_id"
         ],
         "type": "object"
       },
-      "path": "/api/v1/carriers/{client_id}/payment-cards/{card_id}",
-      "summary": "Delete Payment Card"
+      "path": "/api/v1/carriers/{client_id}/notification-automations/{automation_id}",
+      "summary": "Delete Notification Automation"
     },
     {
       "agent_domains": [
@@ -9984,6 +9857,71 @@
         "hiring"
       ],
       "method": "POST",
+      "operation_id": "find_medstop_applicant",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/find-applicant",
+      "summary": "Find Medstop Applicant"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
       "operation_id": "generate_pev_report",
       "parameters_json_schema": {
         "properties": {
@@ -10141,6 +10079,46 @@
     },
     {
       "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_assigned_permit_card",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/assigned-card",
+      "summary": "Get Assigned Permit Card"
+    },
+    {
+      "agent_domains": [
         "hiring"
       ],
       "method": "GET",
@@ -10243,6 +10221,46 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/basics",
       "summary": "Get Basic Scores"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_basics_by_vin",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/basics/by-vin",
+      "summary": "Get Basics By Vin"
     },
     {
       "agent_domains": [
@@ -10867,98 +10885,6 @@
         "compliance"
       ],
       "method": "GET",
-      "operation_id": "get_credential",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "credential_id": {
-            "title": "Credential Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id",
-          "credential_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/credentials/{credential_id}",
-      "summary": "Get Credential"
-    },
-    {
-      "agent_domains": [
-        "compliance"
-      ],
-      "method": "GET",
-      "operation_id": "get_credential_totp",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "credential_id": {
-            "title": "Credential Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id",
-          "credential_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/credentials/{credential_id}/totp",
-      "summary": "Get Credential Totp"
-    },
-    {
-      "agent_domains": [
-        "compliance"
-      ],
-      "method": "GET",
       "operation_id": "get_dispute",
       "parameters_json_schema": {
         "properties": {
@@ -11236,6 +11162,39 @@
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}",
       "summary": "Get Agreement"
+    },
+    {
+      "agent_domains": [
+        "docs_esign",
+        "esign"
+      ],
+      "method": "GET",
+      "operation_id": "get_esign_overlay_ai_config",
+      "parameters_json_schema": {
+        "properties": {
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/esign/templates/overlay-ai-config",
+      "summary": "Get Overlay Ai Config Endpoint"
     },
     {
       "agent_domains": [
@@ -11806,6 +11765,419 @@
     },
     {
       "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_inventory_fetch",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "fetch_id": {
+            "title": "Fetch Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "fetch_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch/{fetch_id}",
+      "summary": "Get Inventory Fetch"
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_inventory_snapshot",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "permit_type": {
+            "default": "kentucky",
+            "enum": [
+              "oregon",
+              "new_mexico",
+              "new_york",
+              "kentucky",
+              "california_ctc",
+              "lease_agreement",
+              "irp"
+            ],
+            "title": "PermitType",
+            "type": "string",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/vehicles",
+      "summary": "Get Inventory Snapshot"
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_latest_inventory_fetch",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "permit_type": {
+            "default": "kentucky",
+            "enum": [
+              "oregon",
+              "new_mexico",
+              "new_york",
+              "kentucky",
+              "california_ctc",
+              "lease_agreement",
+              "irp"
+            ],
+            "title": "PermitType",
+            "type": "string",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch/latest",
+      "summary": "Get Latest Inventory Fetch"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_medstop_credentials_status",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/credentials/medstop-status",
+      "summary": "Get Medstop Credentials Status"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_medstop_location_detail",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "location_id": {
+            "title": "Location Id",
+            "type": "string",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id",
+          "location_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/locations/{location_id}",
+      "summary": "Get Medstop Location Detail"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_medstop_registration_prefill",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/registration-prefill",
+      "summary": "Get Medstop Registration Prefill"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "get_medstop_schedule_prefill",
+      "parameters_json_schema": {
+        "properties": {
+          "applicant_id": {
+            "title": "Applicant Id",
+            "type": "string"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "employee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Employee"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "applicant_id",
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/schedule-prefill",
+      "summary": "Get Medstop Schedule Prefill"
+    },
+    {
+      "agent_domains": [
         "hiring"
       ],
       "method": "GET",
@@ -12244,6 +12616,71 @@
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory",
       "summary": "Get Portal Inventory"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_psp_pev_comparison",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/psp-pev-comparison",
+      "summary": "Get Psp Pev Comparison"
     },
     {
       "agent_domains": [
@@ -13030,6 +13467,38 @@
     },
     {
       "agent_domains": [
+        "esign"
+      ],
+      "method": "GET",
+      "operation_id": "global_get_esign_overlay_ai_config",
+      "parameters_json_schema": {
+        "properties": {
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "type": "object"
+      },
+      "path": "/api/v1/esign/overlay-ai-config",
+      "summary": "Global Get Overlay Ai Config"
+    },
+    {
+      "agent_domains": [
         "docs_esign"
       ],
       "method": "POST",
@@ -13115,122 +13584,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/summary",
       "summary": "Incidents Summary"
-    },
-    {
-      "agent_domains": [
-        "settings"
-      ],
-      "method": "POST",
-      "operation_id": "invite_carrier_member",
-      "parameters_json_schema": {
-        "properties": {
-          "carrier_role": {
-            "default": "recruiter",
-            "title": "Carrier Role",
-            "type": "string"
-          },
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "email": {
-            "title": "Email",
-            "type": "string"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "first_name": {
-            "title": "First Name",
-            "type": "string"
-          },
-          "last_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Name"
-          }
-        },
-        "required": [
-          "client_id",
-          "email",
-          "first_name"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/users/invite",
-      "summary": "Invite Client User"
-    },
-    {
-      "agent_domains": [
-        "settings"
-      ],
-      "method": "POST",
-      "operation_id": "invite_member",
-      "parameters_json_schema": {
-        "properties": {
-          "carrier_id": {
-            "title": "Carrier Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "carrier_role_name": {
-            "title": "Carrier Role Name",
-            "type": "string"
-          },
-          "email": {
-            "title": "Email",
-            "type": "string"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "carrier_id",
-          "carrier_role_name",
-          "email"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{carrier_id}/members/invite",
-      "summary": "Invite Member"
     },
     {
       "agent_domains": [
@@ -16373,6 +16726,78 @@
     },
     {
       "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "list_medstop_billing_addresses",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "employer_id": {
+            "minLength": 1,
+            "title": "Employer Id",
+            "type": "string",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id",
+          "employer_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/billing-addresses",
+      "summary": "List Medstop Billing Addresses"
+    },
+    {
+      "agent_domains": [
         "settings"
       ],
       "method": "GET",
@@ -16410,6 +16835,86 @@
       },
       "path": "/api/v1/carriers/{carrier_id}/members",
       "summary": "List Members"
+    },
+    {
+      "agent_domains": [
+        "settings"
+      ],
+      "method": "GET",
+      "operation_id": "list_notification_automation_events",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/notification-automations/events",
+      "summary": "List Notification Automation Events"
+    },
+    {
+      "agent_domains": [
+        "settings"
+      ],
+      "method": "GET",
+      "operation_id": "list_notification_automations",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/notification-automations/",
+      "summary": "List Notification Automations"
     },
     {
       "agent_domains": [
@@ -16581,86 +17086,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/odometer-history",
       "summary": "List Odometer Events"
-    },
-    {
-      "agent_domains": [
-        "settings"
-      ],
-      "method": "GET",
-      "operation_id": "list_payment_cards",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "page": {
-            "default": 1,
-            "description": "Page number",
-            "minimum": 1,
-            "title": "Page",
-            "type": "integer",
-            "x-param-in": "query"
-          },
-          "size": {
-            "default": 50,
-            "maximum": 100,
-            "minimum": 1,
-            "title": "Size",
-            "type": "integer",
-            "x-param-in": "query"
-          },
-          "sort_by": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Column to sort by",
-            "title": "Sort By",
-            "x-param-in": "query"
-          },
-          "sort_order": {
-            "default": "desc",
-            "description": "Sort direction: asc or desc",
-            "enum": [
-              "asc",
-              "desc"
-            ],
-            "title": "Sort Order",
-            "type": "string",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/payment-cards/",
-      "summary": "List Payment Cards"
     },
     {
       "agent_domains": [
@@ -17575,6 +18000,18 @@
             "title": "Module",
             "x-param-in": "query"
           },
+          "overdue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overdue",
+            "x-param-in": "query"
+          },
           "page": {
             "default": 1,
             "description": "Page number",
@@ -18444,6 +18881,98 @@
     },
     {
       "agent_domains": [
+        "docs_esign"
+      ],
+      "method": "POST",
+      "operation_id": "notify_esign_agreement",
+      "parameters_json_schema": {
+        "properties": {
+          "agreement_id": {
+            "title": "Agreement Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "agreement_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/notify",
+      "summary": "Notify Esign Agreement"
+    },
+    {
+      "agent_domains": [
+        "docs_esign"
+      ],
+      "method": "POST",
+      "operation_id": "notify_esign_package",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "package_id": {
+            "title": "Package Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "package_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/notify",
+      "summary": "Notify Esign Package"
+    },
+    {
+      "agent_domains": [
         "compliance"
       ],
       "method": "POST",
@@ -18581,6 +19110,52 @@
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/pay-past-due-fee",
       "summary": "Pay Past Due Fee"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "POST",
+      "operation_id": "predict_basic_scores",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "months_ahead": {
+            "default": 12,
+            "title": "Months Ahead",
+            "type": "integer",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/basics/predict",
+      "summary": "Predict Basic Scores"
     },
     {
       "agent_domains": [
@@ -19606,6 +20181,191 @@
     },
     {
       "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "register_medstop_applicant",
+      "parameters_json_schema": {
+        "properties": {
+          "address": {
+            "title": "Address",
+            "type": "string"
+          },
+          "address1": {
+            "default": "",
+            "title": "Address1",
+            "type": "string"
+          },
+          "birthdate": {
+            "title": "Birthdate",
+            "type": "string"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "city": {
+            "title": "City",
+            "type": "string"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "country": {
+            "default": "US",
+            "title": "Country",
+            "type": "string"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "email": {
+            "default": "",
+            "title": "Email",
+            "type": "string"
+          },
+          "emergencycontact": {
+            "default": "",
+            "title": "Emergencycontact",
+            "type": "string"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "fname": {
+            "title": "Fname",
+            "type": "string"
+          },
+          "gender": {
+            "default": "MALE",
+            "enum": [
+              "MALE",
+              "FEMALE"
+            ],
+            "title": "Gender",
+            "type": "string"
+          },
+          "license": {
+            "title": "License",
+            "type": "string"
+          },
+          "licenseclass": {
+            "title": "Licenseclass",
+            "type": "string"
+          },
+          "licenseexpiration": {
+            "title": "Licenseexpiration",
+            "type": "string"
+          },
+          "licensestate": {
+            "title": "Licensestate",
+            "type": "string"
+          },
+          "lname": {
+            "title": "Lname",
+            "type": "string"
+          },
+          "medexpiration": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Medexpiration"
+          },
+          "mname": {
+            "default": "",
+            "title": "Mname",
+            "type": "string"
+          },
+          "phone1": {
+            "title": "Phone1",
+            "type": "string"
+          },
+          "save_to_fleetmule": {
+            "default": false,
+            "title": "Save To Fleetmule",
+            "type": "boolean"
+          },
+          "ssn": {
+            "default": "",
+            "title": "Ssn",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "zip": {
+            "title": "Zip",
+            "type": "string"
+          },
+          "zip_validated": {
+            "default": false,
+            "title": "Zip Validated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "address",
+          "birthdate",
+          "candidate_id",
+          "city",
+          "client_id",
+          "fname",
+          "license",
+          "licenseclass",
+          "licenseexpiration",
+          "licensestate",
+          "lname",
+          "phone1",
+          "state",
+          "zip"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/register-applicant",
+      "summary": "Register Medstop Applicant"
+    },
+    {
+      "agent_domains": [
         "hiring",
         "hiring"
       ],
@@ -20510,58 +21270,6 @@
     },
     {
       "agent_domains": [
-        "settings"
-      ],
-      "method": "DELETE",
-      "operation_id": "revoke_member_role",
-      "parameters_json_schema": {
-        "properties": {
-          "carrier_id": {
-            "title": "Carrier Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "role_name": {
-            "title": "Role Name",
-            "type": "string",
-            "x-param-in": "path"
-          },
-          "user_id": {
-            "title": "User Id",
-            "type": "integer",
-            "x-param-in": "path"
-          }
-        },
-        "required": [
-          "carrier_id",
-          "role_name",
-          "user_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{carrier_id}/members/{user_id}/roles/{role_name}",
-      "summary": "Revoke Member Role"
-    },
-    {
-      "agent_domains": [
         "hiring"
       ],
       "method": "POST",
@@ -21258,6 +21966,94 @@
         "hiring"
       ],
       "method": "POST",
+      "operation_id": "search_medstop_locations",
+      "parameters_json_schema": {
+        "properties": {
+          "applicant_id": {
+            "title": "Applicant Id",
+            "type": "string"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "request_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Date"
+          },
+          "zip": {
+            "maxLength": 20,
+            "minLength": 1,
+            "title": "Zip",
+            "type": "string"
+          }
+        },
+        "required": [
+          "applicant_id",
+          "candidate_id",
+          "client_id",
+          "zip"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/search-locations",
+      "summary": "Search Medstop Locations"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
       "operation_id": "send_all_pev_requests",
       "parameters_json_schema": {
         "properties": {
@@ -21924,6 +22720,66 @@
     },
     {
       "agent_domains": [
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "start_inventory_fetch",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "notify_on_complete": {
+            "default": false,
+            "title": "Notify On Complete",
+            "type": "boolean"
+          },
+          "permit_type": {
+            "default": "kentucky",
+            "enum": [
+              "oregon",
+              "new_mexico",
+              "new_york",
+              "kentucky",
+              "california_ctc",
+              "lease_agreement",
+              "irp"
+            ],
+            "title": "PermitType",
+            "type": "string",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch",
+      "summary": "Start Inventory Fetch"
+    },
+    {
+      "agent_domains": [
         "compliance"
       ],
       "method": "POST",
@@ -22035,6 +22891,11 @@
             ],
             "title": "Reason"
           },
+          "send_driver_email": {
+            "default": false,
+            "title": "Send Driver Email",
+            "type": "boolean"
+          },
           "send_insurance_email": {
             "default": false,
             "title": "Send Insurance Email",
@@ -22055,6 +22916,71 @@
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/terminate",
       "summary": "Terminate Driver"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "test_medstop_login",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/login",
+      "summary": "Test Medstop Login"
     },
     {
       "agent_domains": [
@@ -24873,6 +25799,18 @@
             ],
             "title": "Name"
           },
+          "phone": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone"
+          },
           "state": {
             "anyOf": [
               {
@@ -25893,204 +26831,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/stakeholders/{stakeholder_id}",
       "summary": "Update Claim Stakeholder"
-    },
-    {
-      "agent_domains": [
-        "compliance"
-      ],
-      "method": "PATCH",
-      "operation_id": "update_credential",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "credential_id": {
-            "title": "Credential Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "last_rotated_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Last Rotated At"
-          },
-          "mfa_backup_codes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Mfa Backup Codes"
-          },
-          "notes": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Notes"
-          },
-          "password": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Password"
-          },
-          "portal_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Portal Name"
-          },
-          "portal_url": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Portal Url"
-          },
-          "status": {
-            "anyOf": [
-              {
-                "enum": [
-                  "missing",
-                  "submitted",
-                  "verified",
-                  "rejected"
-                ],
-                "title": "CredentialStatus",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "submitted_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Submitted At"
-          },
-          "submitted_by": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Submitted By"
-          },
-          "totp_secret": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Totp Secret"
-          },
-          "username": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Username"
-          },
-          "verified_at": {
-            "anyOf": [
-              {
-                "format": "date-time",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Verified At"
-          },
-          "verified_by": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Verified By"
-          }
-        },
-        "required": [
-          "client_id",
-          "credential_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/credentials/{credential_id}",
-      "summary": "Update Credential"
     },
     {
       "agent_domains": [
@@ -28620,131 +29360,6 @@
     },
     {
       "agent_domains": [
-        "safety"
-      ],
-      "method": "PATCH",
-      "operation_id": "update_integration",
-      "parameters_json_schema": {
-        "properties": {
-          "api_token": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Api Token"
-          },
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "company_name": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Company Name"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "integration_id": {
-            "title": "Integration Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "quickmanage_client_id": {
-            "anyOf": [
-              {
-                "maxLength": 100,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Quickmanage Client Id"
-          },
-          "region": {
-            "anyOf": [
-              {
-                "enum": [
-                  "us",
-                  "eu"
-                ],
-                "title": "IntegrationRegion",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "status": {
-            "anyOf": [
-              {
-                "enum": [
-                  "active",
-                  "inactive",
-                  "error"
-                ],
-                "title": "IntegrationStatus",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "sync_interval_minutes": {
-            "anyOf": [
-              {
-                "maximum": 1440.0,
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Sync Interval Minutes"
-          }
-        },
-        "required": [
-          "client_id",
-          "integration_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}",
-      "summary": "Update Integration"
-    },
-    {
-      "agent_domains": [
         "compliance"
       ],
       "method": "PATCH",
@@ -28923,74 +29538,57 @@
         "settings"
       ],
       "method": "PATCH",
-      "operation_id": "update_payment_card",
+      "operation_id": "update_notification_automation",
       "parameters_json_schema": {
         "properties": {
-          "billing_email": {
+          "active": {
             "anyOf": [
               {
-                "format": "email",
-                "type": "string"
+                "type": "boolean"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Billing Email"
+            "title": "Active"
           },
-          "billing_phone": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Billing Phone"
-          },
-          "billing_zip": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Billing Zip"
-          },
-          "card_holder_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Card Holder Name"
-          },
-          "card_id": {
-            "title": "Card Id",
+          "automation_id": {
+            "title": "Automation Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "card_label": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Card Label"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "emails": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "email",
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emails"
           },
           "env": {
             "anyOf": [
@@ -29010,37 +29608,59 @@
             "title": "Env",
             "x-param-in": "query"
           },
-          "is_active": {
+          "event_names": {
             "anyOf": [
               {
-                "type": "boolean"
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Is Active"
+            "title": "Event Names"
           },
-          "is_default_backup": {
+          "name": {
             "anyOf": [
               {
-                "type": "boolean"
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Is Default Backup"
+            "title": "Name"
+          },
+          "telegram_chat_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 50,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Telegram Chat Ids"
           }
         },
         "required": [
-          "card_id",
+          "automation_id",
           "client_id"
         ],
         "type": "object"
       },
-      "path": "/api/v1/carriers/{client_id}/payment-cards/{card_id}",
-      "summary": "Update Payment Card"
+      "path": "/api/v1/carriers/{client_id}/notification-automations/{automation_id}",
+      "summary": "Update Notification Automation"
     },
     {
       "agent_domains": [
@@ -30815,7 +31435,7 @@
             "type": "string"
           },
           "use_ai": {
-            "default": true,
+            "default": false,
             "title": "Use Ai",
             "type": "boolean"
           }
@@ -31020,16 +31640,46 @@
     },
     {
       "agent_domains": [
-        "safety"
+        "hiring"
       ],
       "method": "POST",
-      "operation_id": "validate_integration",
+      "operation_id": "validate_medstop_zip",
       "parameters_json_schema": {
         "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "country": {
+            "default": "US",
+            "maxLength": 2,
+            "title": "Country",
+            "type": "string"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -31049,20 +31699,22 @@
             "title": "Env",
             "x-param-in": "query"
           },
-          "integration_id": {
-            "title": "Integration Id",
-            "type": "integer",
-            "x-param-in": "path"
+          "zip": {
+            "maxLength": 20,
+            "minLength": 1,
+            "title": "Zip",
+            "type": "string"
           }
         },
         "required": [
+          "candidate_id",
           "client_id",
-          "integration_id"
+          "zip"
         ],
         "type": "object"
       },
-      "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/validate",
-      "summary": "Validate Integration"
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/validate-zip",
+      "summary": "Validate Medstop Zip"
     },
     {
       "agent_domains": [

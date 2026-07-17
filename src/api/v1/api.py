@@ -81,18 +81,13 @@ from src.deps.feature_flags import (
 
 api_router = APIRouter()
 
-# Agent tags (additive to existing domain tags) classify routes for the
-# Telegram bot's per-domain sub-agents in fleetmule-agent-tgbot. Routes can
-# carry multiple agent:* tags when their tools are useful to more than one
-# sub-agent (e.g. drivers is used by both hiring and driver_ops). The bot's
-# startup smoke test asserts every enabled MCP tool has at least one agent:* tag.
-#
-# MCP exposure rule (A1 change): an endpoint is exposed to the MCP server
-# and the Tier-2 agent tool manifest IF AND ONLY IF it carries at least one
-# tag with the "agent:" prefix (e.g. agent:hiring, agent:fleet).  Routes
-# without any agent:* tag are excluded automatically — the old "mcp_exclude"
-# denylist tag is no longer used.  The TagFilter in src/main.py is wired
-# with an agent:-prefix allowlist that enforces this rule.
+# ``agent:*`` tags classify routes for the Telegram bot's per-domain
+# sub-agents; a route can carry more than one when its tool is useful to
+# multiple domains (e.g. drivers spans hiring + driver_ops). A route is
+# exposed as an MCP tool iff it carries at least one ``agent:*`` tag —
+# ``TagFilter`` in ``src/main.py`` enforces this. To keep a specific
+# handler off the agent surface, drop the router-level ``agent:*`` tag
+# and re-add it at the route decorator only where safe.
 
 # Auth & Users — no agent:* tag → excluded from MCP/Tier-2 automatically
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
@@ -115,7 +110,7 @@ api_router.include_router(
 api_router.include_router(
     billing.router,
     prefix="/users/me/billing",
-    tags=["billing", "mcp_exclude"],
+    tags=["billing"],
 )
 # Carrier-owner monthly platform subscription + owner usage analytics. Same
 # owner-keyed surface as the balance; hidden from the MCP surface (payment).
@@ -124,7 +119,7 @@ api_router.include_router(
 api_router.include_router(
     subscription.router,
     prefix="/users/me/billing",
-    tags=["billing", "mcp_exclude"],
+    tags=["billing"],
     dependencies=[Depends(require_subscription_enabled)],
 )
 # Owner permit-card pool + per-carrier assignment (raw cards for permit portals).
@@ -132,7 +127,7 @@ api_router.include_router(
 api_router.include_router(
     permit_cards.router,
     prefix="/users/me/permit-cards",
-    tags=["permit-cards", "mcp_exclude"],
+    tags=["permit-cards"],
 )
 api_router.include_router(admin.router, prefix="/admin", tags=["admin"])
 api_router.include_router(
@@ -153,18 +148,18 @@ api_router.include_router(
 api_router.include_router(
     admin_delinquency.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 api_router.include_router(
     admin_subscription_tiers.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
     dependencies=[Depends(require_subscription_enabled)],
 )
 api_router.include_router(
     admin_subscriptions.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
     dependencies=[Depends(require_subscription_enabled)],
 )
 api_router.include_router(
@@ -177,22 +172,21 @@ api_router.include_router(
     prefix="/admin",
     tags=["admin"],
 )
-# Issue #308 — MCP usage tracking read API.  Absence of any ``agent:*`` tag
-# is what hides these routes from the MCP server under the ``allow_tag_prefixes``
-# allowlist; ``mcp_exclude`` documents that self-referential exposure of usage
-# stats via MCP would be a privacy issue.
+# MCP usage tracking read API. Exposing usage stats to the very surface
+# they measure would be a privacy leak, so this router carries no
+# ``agent:*`` tag and stays off the MCP tool list.
 api_router.include_router(
     admin_mcp_usage.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 # Admin stats — users↔carriers hierarchy + carrier-activity. Surfaces
-# billing-sensitive balance data, so mcp_exclude is load-bearing (precedent:
-# admin_delinquency).
+# billing-sensitive balance data, so it's kept off the agent:* surface
+# (precedent: admin_delinquency).
 api_router.include_router(
     admin_stats.router,
     prefix="/admin",
-    tags=["admin", "mcp_exclude"],
+    tags=["admin"],
 )
 
 # Core Entities
@@ -203,7 +197,7 @@ api_router.include_router(
 api_router.include_router(
     carriers.router,
     prefix="/carriers",
-    tags=["carriers", "agent:settings"],
+    tags=["carriers"],
 )
 
 # Nested under Carrier
@@ -237,7 +231,7 @@ api_router.include_router(
 api_router.include_router(
     carrier_billing.router,
     prefix="/carriers/{client_id}/billing",
-    tags=["billing", "mcp_exclude"],
+    tags=["billing"],
 )
 # documents: docs_esign owns workflow; driver_ops attaches/lists CDLs, MVRs
 api_router.include_router(
@@ -312,7 +306,7 @@ api_router.include_router(
 api_router.include_router(
     credentials.router,
     prefix="/carriers/{client_id}/credentials",
-    tags=["credentials", "agent:compliance"],
+    tags=["credentials"],
 )
 # permits: fleet manages vehicle permits
 api_router.include_router(
@@ -330,7 +324,7 @@ api_router.include_router(
 api_router.include_router(
     integrations.router,
     prefix="/carriers/{client_id}/integrations",
-    tags=["integrations", "agent:safety"],
+    tags=["integrations"],
 )
 # Safety events (from telematics providers)
 api_router.include_router(
@@ -348,7 +342,7 @@ api_router.include_router(
 api_router.include_router(
     client_users.router,
     prefix="/carriers/{client_id}/users",
-    tags=["client-users", "agent:settings"],
+    tags=["client-users"],
 )
 api_router.include_router(
     bot_groups.router,
@@ -363,7 +357,7 @@ api_router.include_router(
 api_router.include_router(
     telegram.router,
     prefix="/carriers/{client_id}/telegram",
-    tags=["telegram", "agent:settings"],
+    tags=["telegram"],
 )
 # scheduled_tasks: self-evident
 api_router.include_router(
@@ -448,7 +442,7 @@ api_router.include_router(
 api_router.include_router(
     announcements.router,
     prefix="/announcements",
-    tags=["announcements", "mcp_exclude"],
+    tags=["announcements"],
 )
 
 # Notification preferences (user-scoped, personal settings)

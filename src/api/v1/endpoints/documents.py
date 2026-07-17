@@ -321,7 +321,6 @@ async def list_unlinked_documents(
     response_model=PresignedUrlResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
-    tags=["mcp_exclude"],
     operation_id="generate_presigned_url",
 )
 async def generate_presigned_url(
@@ -441,7 +440,6 @@ async def create_document(
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
-    tags=["mcp_exclude"],
     operation_id="upload_document",
 )
 async def upload_document(
@@ -1154,7 +1152,6 @@ async def delete_document(
     "/{document_id}/link",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
-    tags=["mcp_exclude"],
     operation_id="link_document",
 )
 async def link_document(
@@ -1296,7 +1293,6 @@ def _validate_telegram_config(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
-    tags=["mcp_exclude"],
     operation_id="send_documents_to_telegram",
 )
 async def send_documents_to_telegram(
@@ -1359,7 +1355,6 @@ async def send_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
-    tags=["mcp_exclude"],
     operation_id="send_driver_documents_to_telegram",
 )
 async def send_driver_documents_to_telegram(
@@ -1432,7 +1427,6 @@ async def send_driver_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
-    tags=["mcp_exclude"],
     operation_id="send_vehicle_documents_to_telegram",
 )
 async def send_vehicle_documents_to_telegram(
@@ -1503,7 +1497,6 @@ async def send_vehicle_documents_to_telegram(
     response_model=BulkIntakeResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.bulk_intake"))],
-    tags=["mcp_exclude"],
     operation_id="bulk_document_intake",
 )
 async def bulk_document_intake(

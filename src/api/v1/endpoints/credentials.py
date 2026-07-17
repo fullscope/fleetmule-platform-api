@@ -49,6 +49,7 @@ def _sanitize_base32_secret(secret: str | None) -> str | None:
     "/medstop-status",
     response_model=MedStopCredentialsStatusResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:compliance"],
     operation_id="get_medstop_credentials_status",
 )
 async def get_medstop_credentials_status(
@@ -68,6 +69,7 @@ async def get_medstop_credentials_status(
     "/",
     response_model=FleetPage[ClientCredentialRead],
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    tags=["agent:compliance"],
     operation_id="list_credentials",
 )
 async def list_credentials(
