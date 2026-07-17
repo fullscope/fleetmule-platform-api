@@ -332,13 +332,27 @@ async def _fetch_full_inventory(
                 db, fetch, "Credential not found", portal_label
             )
 
-        # 2. Instantiate the portal client. Prefer the HTTP client; fall back to
-        #    the browser automation for portals wired only for browser access
-        #    (e.g. New York OSCAR, whose automation implements list_vehicles +
-        #    get_permit_document and self-manages its own browser session).
-        portal_client = _get_portal_client(
-            permit_type, credential, config
-        ) or _get_browser_automation(permit_type, credential, config)
+        # 2. Instantiate the portal client. New Mexico's full-inventory fetch
+        #    runs through browser automation — the FAST-SPA VERLAST chain over
+        #    HTTP is too brittle for a bulk listing — so build its automation
+        #    directly (it implements list_vehicles + get_permit_document and
+        #    self-manages its browser session, like New York OSCAR). Every other
+        #    portal prefers the HTTP client and falls back to browser automation.
+        if permit_type == "new_mexico":
+            from fleetmule_core.integrations.permits.new_mexico import (
+                NewMexicoPermitAutomation,
+            )
+
+            portal_client = NewMexicoPermitAutomation(
+                portal_url=(config.config_data or {}).get("portal_url") or None,
+                username=credential.username,
+                password=credential.password,
+                totp_secret=credential.totp_secret,
+            )
+        else:
+            portal_client = _get_portal_client(
+                permit_type, credential, config
+            ) or _get_browser_automation(permit_type, credential, config)
         if portal_client is None or not hasattr(portal_client, "list_vehicles"):
             return await _finalize_failed(
                 db,
