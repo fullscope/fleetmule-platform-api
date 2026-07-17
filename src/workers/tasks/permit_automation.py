@@ -619,6 +619,11 @@ async def _get_document_browser(
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
 
+    from src.services.permit_document_service import (
+        supersede_existing_permit_documents,
+    )
+    from src.services.permit_document_types import canonical_permit_document_type
+
     # ------------------------------------------------------------------
     # Phase 1: Read all DB data we need, then close the session.
     # Nothing in this block sleeps or does browser I/O.
@@ -1870,19 +1875,12 @@ async def _get_document_browser(
     except Exception:
         portal_name = permit_type.replace("_", " ").title()
 
-    # Map permit_type to the exact requirement name from
-    # fleetmule_core.constants.required_documents so that the
-    # saved document is matched to the vehicle's compliance
-    # checklist in the "Main" documents tab.
-    _PERMIT_DOC_TYPE_MAP = {
-        "oregon": "Oregon weight-mile tax permit",
-        "kentucky": "Kentucky weight-distance tax permit",
-        "new_mexico": "New Mexico weight-distance tax permit",
-        "new_york": "New York highway use tax permit",
-        "connecticut": "Connecticut carrier tax permit",
-        "california_ctc": "California carrier transport certificate",
-    }
-    doc_type = _PERMIT_DOC_TYPE_MAP.get(permit_type, f"{portal_name} Permit")
+    # Map permit_type to the exact canonical document_type (see
+    # src/services/permit_document_types.py — single source of truth, also
+    # used by permit_document_service.attach_permit_document and
+    # vehicles.py) so that the saved document is matched to the vehicle's
+    # compliance checklist in the "Main" documents tab.
+    doc_type = canonical_permit_document_type(permit_type)
 
     # Build doc notes before opening the DB session
     if is_proof_only:
@@ -1901,10 +1899,10 @@ async def _get_document_browser(
     # Open a fresh session for the write path — short-lived, no sleeps.
     try:
         async with get_async_db() as db:
-            # Dedup: if an EntityDocument for this vehicle + doc_type already
-            # exists from today, skip creating a duplicate and return the
-            # existing record.  Oregon (and other) retries can otherwise produce
-            # multiple identical rows when the Celery task is retried.
+            # Same-run dedup: if an EntityDocument for this vehicle + doc_type
+            # was already created moments ago in this exact task invocation
+            # (Celery retry re-entering this block), skip creating a second
+            # duplicate and return the existing record.
             today_start = datetime(*date.today().timetuple()[:3], tzinfo=UTC)
             existing_stmt = select(EntityDocument).where(
                 EntityDocument.client_id == carrier_id,
@@ -1931,6 +1929,20 @@ async def _get_document_browser(
                     "filename": filename,
                     "dedup": True,
                 }
+
+            # Cross-run dedup: mark any earlier permit document(s) of this
+            # type on this vehicle (canonical or legacy doc_type form) as
+            # superseded before creating the new one, so re-running "Get
+            # Permit" on a later day no longer accumulates duplicate
+            # pending_review rows for the same portal (see
+            # supersede_existing_permit_documents docstring for the status
+            # choice rationale).
+            await supersede_existing_permit_documents(
+                db,
+                client_id=carrier_id,
+                vehicle_id=vehicle_id,
+                permit_type=permit_type,
+            )
 
             # Create EntityDocument record
             document = EntityDocument(
