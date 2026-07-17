@@ -23,6 +23,7 @@ from src.schemas.vehicle import (
     VehicleRead,
     VehicleUpdate,
 )
+from src.services.permit_document_types import permit_doc_types_for
 
 router = APIRouter()
 
@@ -40,28 +41,12 @@ class UnassignDriver(BaseModel):
     notes: str | None = None
 
 
-# Canonical permit document_type names by permit_type — mirrors the frontend
-# VehiclePermitsTab.PERMIT_DOC_TYPE_BY_PERMIT and the get-document flow. A
-# vehicle "has" a portal's permit when it carries an EntityDocument whose type
-# matches the canonical name OR the legacy "{permit_type} Permit" form. A
-# "{portal} permit attempt" proof intentionally does NOT match.
-_PERMIT_CANONICAL_DOC_TYPE: dict[str, str] = {
-    "oregon": "Oregon weight-mile tax permit",
-    "kentucky": "Kentucky weight-distance tax permit",
-    "new_mexico": "New Mexico weight-distance tax permit",
-    "new_york": "New York highway use tax permit",
-    "connecticut": "Connecticut carrier tax permit",
-    "california_ctc": "California carrier transport certificate",
-}
-
-
-def _permit_doc_types_for(permit_type: str) -> set[str]:
-    """Lowercased document_type strings that count as a real permit doc."""
-    forms = {f"{permit_type.lower()} permit"}
-    canonical = _PERMIT_CANONICAL_DOC_TYPE.get(permit_type)
-    if canonical:
-        forms.add(canonical.lower())
-    return forms
+# Canonical permit document_type names by permit_type — see
+# src/services/permit_document_types.py (single source of truth, also used
+# by the permit automation / document-attach services). A vehicle "has" a
+# portal's permit when it carries an EntityDocument whose type matches the
+# canonical name OR the legacy "{permit_type} Permit" form. A "{portal}
+# permit attempt" proof intentionally does NOT match.
 
 
 async def _active_permit_types(db: AsyncSessionDep, client_id: int) -> list[str]:
@@ -82,7 +67,7 @@ def _permit_doctype_map(active_types: list[str]) -> dict[str, str]:
     """Map each acceptable lowercased permit document_type back to its portal."""
     mapping: dict[str, str] = {}
     for permit_type in active_types:
-        for form in _permit_doc_types_for(permit_type):
+        for form in permit_doc_types_for(permit_type):
             mapping[form] = permit_type
     return mapping
 
