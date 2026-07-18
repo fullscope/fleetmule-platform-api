@@ -1,7 +1,7 @@
 import asyncio
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
@@ -38,14 +38,17 @@ from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
+    BasicCsaTrend,
     BasicPredictionAssumptions,
     BasicPredictionMonth,
     BasicPredictionResponse,
     BasicsByVinResponse,
+    BasicTrendWindow,
     CarrierProfileRead,
     CarrierSafetyOverview,
     ComplianceBasicsResponse,
     CrashRead,
+    CsaTrendResponse,
     InspectionDriverAssign,
     InspectionRead,
     InspectionUpdate,
@@ -1203,6 +1206,129 @@ async def get_violations(
 
     result = await db.exec(stmt)
     return result.all()
+
+
+# ---------- #9 — CSA score prediction / time-weighted trend ----------
+
+_TREND_WINDOW_MONTHS = (6, 9, 12)
+
+
+def _compute_basic_trend(
+    entries: list[tuple[FmcsaViolation, date]],
+    window_months: int,
+    today: date,
+) -> BasicTrendWindow:
+    """Time-weighted trend for one BASIC category over a look-back window.
+
+    See ``BasicTrendWindow`` docstring in ``src/schemas/compliance.py`` for
+    the algorithm spec.
+    """
+    window_days = window_months * 30
+    half_window_days = window_days / 2
+
+    raw_count = 0
+    oos_count = 0
+    first_half_sum = 0.0
+    second_half_sum = 0.0
+
+    for violation, inspection_date in entries:
+        days_ago = (today - inspection_date).days
+        if days_ago < 0 or days_ago > window_days:
+            continue
+
+        raw_count += 1
+        if violation.oos_status:
+            oos_count += 1
+
+        effective_severity = (violation.severity or 1) + (
+            2 if violation.oos_status else 0
+        )
+        weight = max(0.01, 1.0 - days_ago / window_days)
+        contribution = effective_severity * weight
+
+        if days_ago > half_window_days:
+            first_half_sum += contribution
+        else:
+            second_half_sum += contribution
+
+    weighted_score = (first_half_sum + second_half_sum) / window_months
+
+    if first_half_sum == 0 and second_half_sum == 0:
+        trend: str = "stable"
+    elif first_half_sum == 0:
+        trend = "worsening"
+    else:
+        ratio = second_half_sum / first_half_sum
+        if ratio >= 1.10:
+            trend = "worsening"
+        elif ratio <= 0.90:
+            trend = "improving"
+        else:
+            trend = "stable"
+
+    slope = (second_half_sum - first_half_sum) / (window_months / 2)
+    projected_score = weighted_score + slope * (window_months / 2)
+
+    return BasicTrendWindow(
+        window_months=window_months,
+        weighted_score=round(weighted_score, 2),
+        raw_violation_count=raw_count,
+        oos_count=oos_count,
+        trend=trend,  # type: ignore[arg-type]
+        projected_score=round(projected_score, 2),
+    )
+
+
+@router.get(
+    "/csa-trend",
+    response_model=CsaTrendResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_csa_trend",
+)
+async def get_csa_trend(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Per-BASIC time-weighted CSA trend across 6/9/12-month windows.
+
+    Computed on-the-fly from stored violations; returns an empty ``basics``
+    list (200) when the carrier has no violations in range, rather than 404.
+    """
+    today = datetime.now(UTC).date()
+    cutoff = today - timedelta(days=max(_TREND_WINDOW_MONTHS) * 30)
+
+    stmt = (
+        select(FmcsaViolation, FmcsaInspection.inspection_date)
+        .join(FmcsaInspection, FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .where(
+            FmcsaInspection.client_id == client.id,
+            FmcsaInspection.inspection_date >= cutoff,
+            FmcsaViolation.basic_category.is_not(None),
+        )
+    )
+    result = await db.exec(stmt)
+
+    by_category: dict[str, list[tuple[FmcsaViolation, date]]] = {}
+    for violation, inspection_date in result.all():
+        by_category.setdefault(violation.basic_category, []).append(
+            (violation, inspection_date)
+        )
+
+    basics: list[BasicCsaTrend] = []
+    for category in sorted(by_category):
+        windows = [
+            _compute_basic_trend(by_category[category], months, today)
+            for months in _TREND_WINDOW_MONTHS
+        ]
+        if any(w.raw_violation_count > 0 for w in windows):
+            basics.append(BasicCsaTrend(basic_category=category, windows=windows))
+
+    return CsaTrendResponse(
+        carrier_id=client.id,
+        computed_at=datetime.now(UTC),
+        basics=basics,
+    )
 
 
 @router.get(
