@@ -162,7 +162,11 @@ jobs:
           fi
 
       - name: Push manifest to fleetmule-agents
-        if: env.MANIFEST_CHANGED == 'true'
+        # Always run: this step independently diffs against fleetmule-agents'
+        # own copy and only commits when that copy is stale. It must NOT be
+        # gated on MANIFEST_CHANGED (which only reflects whether THIS repo's
+        # committed manifest changed) — otherwise fleetmule-agents drifts out
+        # of sync whenever the api-repo copy is already up-to-date.
         env:
           GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
         run: |
