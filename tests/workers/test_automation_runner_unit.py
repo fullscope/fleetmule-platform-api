@@ -176,14 +176,17 @@ class TestExecuteAutomation:
         assert getattr(execute_automation, "reject_on_worker_lost", False) is True
 
     def test_execute_automation_soft_time_limit(self):
+        """1800s per-task override — document_ai_backfill runs take ~1030-1290s
+        in production, well past the global 240s default."""
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert getattr(execute_automation, "soft_time_limit", None) == 240
+        assert getattr(execute_automation, "soft_time_limit", None) == 1800
 
     def test_execute_automation_time_limit(self):
+        """2100s per-task override — headroom above the 1800s soft limit."""
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert getattr(execute_automation, "time_limit", None) == 300
+        assert getattr(execute_automation, "time_limit", None) == 2100
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +244,7 @@ class TestExecuteAutomationAsync:
         from fleetmule_core.models.scheduled_task import RunStatus
 
         mock_task = _make_task()
-        # Simulate a run that started only 10 seconds ago (well within the 360s threshold)
+        # Simulate a run that started only 10 seconds ago (well within the 2400s threshold)
         recent_start = datetime.now(UTC) - timedelta(seconds=10)
         mock_run = _make_run(status=RunStatus.running, started_at=recent_start)
 
@@ -716,8 +719,8 @@ class TestZombieRunReclaim:
         from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
 
         mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
-        # Run started 400 seconds ago — well beyond the 360s zombie threshold
-        old_start = datetime.now(UTC) - timedelta(seconds=400)
+        # Run started 2500 seconds ago — well beyond the 2400s zombie threshold
+        old_start = datetime.now(UTC) - timedelta(seconds=2500)
         mock_run = _make_run(status=RunStatus.running, started_at=old_start)
 
         mock_db = AsyncMock()
@@ -1414,8 +1417,148 @@ class TestWeeklyKpiReport:
 
 
 # ---------------------------------------------------------------------------
-# TestMissingDocumentsCheck
+# TestPersistBackfillExtractionError — Bug 1 fix: error-blob persistence
 # ---------------------------------------------------------------------------
+
+
+class TestPersistBackfillExtractionError:
+    """Unit tests for _persist_backfill_extraction_error(), the helper added
+    to fix the production bug where a failed extraction (e.g. document_id=287,
+    a deleted S3 object) never wrote its {"error": ...} blob, so it was
+    re-attempted on every subsequent daily run, and the follow-on
+    PendingRollbackError that could kill the whole carrier run.
+
+    Full end-to-end coverage (real DB, the query actually excluding the
+    document on a second run) lives in
+    tests/integration/test_automation_document_ai_backfill.py.
+    """
+
+    async def test_rolls_back_before_refetching_the_document(self):
+        """rollback() must happen before EntityDocument.find() — asyncpg
+        rejects any further query on a broken transaction until an explicit
+        ROLLBACK."""
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock()
+
+        call_order: list[str] = []
+
+        async def _rollback():
+            call_order.append("rollback")
+
+        async def _find(session, document_id):
+            call_order.append("find")
+            return mock_doc
+
+        mock_db.rollback = AsyncMock(side_effect=_rollback)
+
+        with patch.object(EntityDocument, "find", AsyncMock(side_effect=_find)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            await _persist_backfill_extraction_error(
+                mock_db, document_id=42, error_message="boom", client_id=10
+            )
+
+        assert call_order == ["rollback", "find"]
+        mock_doc.save.assert_awaited_once_with(mock_db)
+
+    async def test_sets_error_blob_on_the_document(self):
+        """extracted_data must be set to {"error": <message>} so the next
+        run's `extracted_data IS NULL` filter excludes this document."""
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock()
+
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=mock_doc)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            await _persist_backfill_extraction_error(
+                mock_db,
+                document_id=42,
+                error_message="Failed to download file from S3 (NoSuchKey)",
+                client_id=10,
+            )
+
+        assert mock_doc.extracted_data == {
+            "error": "Failed to download file from S3 (NoSuchKey)"
+        }
+
+    async def test_noop_when_document_no_longer_exists(self):
+        """If the document vanished (e.g. deleted mid-run), do nothing —
+        must not raise."""
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=None)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            await _persist_backfill_extraction_error(
+                mock_db, document_id=42, error_message="boom", client_id=10
+            )
+
+        mock_db.rollback.assert_awaited_once()
+
+    async def test_soft_time_limit_exceeded_propagates_without_second_rollback(self):
+        """SoftTimeLimitExceeded raised while persisting the error blob must
+        propagate — not be treated as a generic secondary failure."""
+        from celery.exceptions import SoftTimeLimitExceeded
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock(side_effect=SoftTimeLimitExceeded())
+
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=mock_doc)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            with pytest.raises(SoftTimeLimitExceeded):
+                await _persist_backfill_extraction_error(
+                    mock_db, document_id=42, error_message="boom", client_id=10
+                )
+
+        # Only the initial rollback (before the re-fetch) — the secondary
+        # "swallow and roll back again" path must not run for a timeout.
+        assert mock_db.rollback.await_count == 1
+
+    async def test_secondary_failure_is_swallowed_and_rolled_back_again(self):
+        """If persisting the error blob itself fails (e.g. a dropped
+        connection), the exception must be swallowed — not propagated — and
+        the session rolled back again so the caller's per-document loop can
+        continue to the next document instead of aborting the whole run."""
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock(side_effect=RuntimeError("connection lost"))
+
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=mock_doc)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            # Must NOT raise
+            await _persist_backfill_extraction_error(
+                mock_db, document_id=42, error_message="boom", client_id=10
+            )
+
+        assert mock_db.rollback.await_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1714,7 +1857,7 @@ class TestMarkRunTimeout:
 
         assert mock_run.status == RunStatus.timeout
         assert mock_run.finished_at is not None
-        assert "240s" in mock_run.error_message
+        assert "1800s" in mock_run.error_message
         mock_db.commit.assert_called_once()
 
     async def test_mark_run_timeout_skips_non_running_run(self):

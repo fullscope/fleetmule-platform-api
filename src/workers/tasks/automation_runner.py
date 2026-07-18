@@ -12,8 +12,12 @@ from src.workers.celery_app import app
 logger = structlog.get_logger()
 
 # A run in "running" status older than this many seconds is considered a zombie
-# (worker was killed mid-execution). Must be greater than task time_limit (300s).
-_ZOMBIE_THRESHOLD_SECONDS = 360
+# (worker was killed mid-execution). Must be greater than task time_limit (2100s —
+# see execute_automation's per-task override below, needed for the ~1030-1290s
+# document_ai_backfill runs). 2400s keeps a 300s buffer so the reap-zombie-
+# automation-runs beat job (every 300s) doesn't race a run that just finished
+# at the hard limit.
+_ZOMBIE_THRESHOLD_SECONDS = 2400
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -23,8 +27,12 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 @app.task(
     name="src.workers.tasks.automation_runner.execute_automation",
-    soft_time_limit=240,
-    time_limit=300,
+    # Per-task override — well above the global 240s/300s defaults in
+    # celery_app.py. document_ai_backfill runs (50-document batch cap) have
+    # been observed taking ~1030-1290s (17-21 min) in production; 1800s/2100s
+    # gives headroom without changing limits for every other Celery task.
+    soft_time_limit=1800,
+    time_limit=2100,
     # Only retry on SoftTimeLimitExceeded — hard kills (SIGKILL) are handled
     # by the zombie-run reclaim path in the idempotency guard on re-dispatch.
     # Exception is NOT listed here because a generic retry with the same run_id
@@ -188,6 +196,13 @@ async def _execute_automation_async(task_id: int, run_id: int):
             run.output_text = result.get("output_text", "")
             run.output_data = result.get("output_data")
 
+        except SoftTimeLimitExceeded:
+            # Let the Celery soft-timeout propagate to the sync wrapper
+            # (execute_automation), which marks the run as ``timeout`` via
+            # _mark_run_timeout. Catching it in the broad handler below would
+            # record the run as ``failed`` with an empty error message
+            # (str(SoftTimeLimitExceeded()) == "").
+            raise
         except Exception as exc:
             logger.error(
                 "automation_runner_error",
@@ -319,7 +334,7 @@ async def _mark_run_timeout(run_id: int) -> None:
             if run and run.status == RunStatus.running:
                 run.status = RunStatus.timeout
                 run.finished_at = datetime.now(UTC)
-                run.error_message = "Timed out: exceeded 240s soft limit"
+                run.error_message = "Timed out: exceeded 1800s soft limit"
                 if run.started_at:
                     run.duration_ms = int(
                         (run.finished_at - _ensure_utc(run.started_at)).total_seconds()
@@ -732,6 +747,47 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
 BACKFILL_BATCH_LIMIT = 50
 
 
+async def _persist_backfill_extraction_error(
+    db, document_id: int, error_message: str, client_id: int
+) -> None:
+    """Persist an ``{"error": ...}`` blob after a failed extraction so the
+    ``extracted_data IS NULL`` backfill query excludes this document on the
+    next daily run — otherwise a permanently broken document (e.g. one that
+    points at a deleted S3 object) is re-attempted forever.
+
+    Must be called immediately after catching an exception from
+    ``extract_document_data``. asyncpg leaves the session's transaction in a
+    state that rejects any further query until an explicit ``ROLLBACK`` —
+    without it, the very next ORM access (even a simple attribute read) can
+    raise ``sqlalchemy.exc.PendingRollbackError``, which — left uncaught —
+    aborts the whole per-carrier run instead of just this one document. We
+    roll back first, then re-fetch a clean copy of the document to write the
+    error blob on.
+    """
+    from fleetmule_core.models.document import EntityDocument
+
+    await db.rollback()
+    try:
+        doc = await EntityDocument.find(db, document_id)
+        if doc is None:
+            return
+        doc.extracted_data = {"error": error_message}
+        await doc.save(db)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        logger.error(
+            "document_ai_backfill_error_persist_failed",
+            client_id=client_id,
+            document_id=document_id,
+            exc_info=True,
+        )
+        # Clear the transaction again so the caller's loop can move on to
+        # the next document instead of cascading into every subsequent
+        # query for the rest of the batch.
+        await db.rollback()
+
+
 async def _handle_document_ai_backfill(db, task, _run):
     """System task: run AI extraction on documents that have never been processed.
 
@@ -739,10 +795,10 @@ async def _handle_document_ai_backfill(db, task, _run):
     oldest first — where ``extracted_data IS NULL``, excluding rejected
     documents and documents with no attached files. A failed extraction
     writes an ``{"error": ...}`` blob to ``extracted_data`` (see
-    ``process_document`` in ``fleetmule_core.services.docs.documents``), so
-    broken documents are not re-attempted on every subsequent daily run.
-    Stops early once the carrier's monthly Document AI credit limit is
-    exhausted.
+    ``_persist_backfill_extraction_error`` below), so broken documents are
+    not re-attempted on every subsequent daily run. A single failing
+    document cannot abort the rest of the batch. Stops early once the
+    carrier's monthly Document AI credit limit is exhausted.
     """
     import sqlalchemy as sa
     from fleetmule_core.models.document import (
@@ -760,6 +816,13 @@ async def _handle_document_ai_backfill(db, task, _run):
         record_usage,
     )
     from sqlmodel import select
+
+    # Capture as a plain int up front. `task` is an ORM object; a rollback
+    # triggered later in the loop (see _persist_backfill_extraction_error)
+    # expires ALL in-session objects, and re-reading an expired attribute
+    # (e.g. task.client_id) in an async context can raise MissingGreenlet /
+    # PendingRollbackError. Using a local variable sidesteps that entirely.
+    client_id = task.client_id
 
     has_file_exists = (
         select(EntityDocumentFile.id)
@@ -781,7 +844,7 @@ async def _handle_document_ai_backfill(db, task, _run):
     stmt = (
         select(EntityDocument)
         .where(
-            EntityDocument.client_id == task.client_id,
+            EntityDocument.client_id == client_id,
             not_yet_extracted,
             EntityDocument.status != DocumentStatus.rejected,
             has_file_exists,
@@ -792,39 +855,75 @@ async def _handle_document_ai_backfill(db, task, _run):
     result = await db.exec(stmt)
     docs = list(result.all())
     scanned = len(docs)
+    # Capture IDs only — a rollback triggered mid-batch (after a failed
+    # document) expires every ORM object loaded in this session, including
+    # the rest of this list. Re-fetching by ID each iteration guarantees a
+    # non-expired object regardless of what happened on a prior iteration.
+    doc_ids = [d.id for d in docs]
+    del docs
 
     extracted = 0
     expiry_captured = 0
     failed = 0
     credit_blocked = 0
+    # True once any per-document rollback happens (see
+    # _persist_backfill_extraction_error). A rollback expires every in-session
+    # ORM object, including `task` and `_run` — both owned by the caller
+    # (_execute_automation_async), which reads attributes off them (e.g.
+    # `task.run_count`, `run.started_at`) after this handler returns. Without
+    # refreshing them below, those reads would raise MissingGreenlet /
+    # PendingRollbackError in the caller, turning a single bad document into
+    # a run-ending crash even though the batch itself completed fine.
+    any_rollback = False
 
-    for i, doc in enumerate(docs):
+    for i, doc_id in enumerate(doc_ids):
         allowed, used, limit = await check_credit_limit(
-            db, task.client_id, CATEGORY_DOCUMENT_AI
+            db, client_id, CATEGORY_DOCUMENT_AI
         )
         if not allowed:
             credit_blocked = scanned - i
             logger.info(
                 "document_ai_backfill_credit_exhausted",
-                client_id=task.client_id,
+                client_id=client_id,
                 used=used,
                 limit=limit,
                 remaining=credit_blocked,
             )
             break
 
+        doc = await EntityDocument.find(db, doc_id)
+        if doc is None:
+            # Deleted mid-run — nothing to extract or persist an error onto.
+            logger.warning(
+                "document_ai_backfill_document_missing",
+                client_id=client_id,
+                document_id=doc_id,
+            )
+            continue
+
         expiry_before = doc.expiry_date
         usage_out: list[tuple[int, int]] = []
         try:
             await extract_document_data(db, doc.id, usage_out=usage_out)
+        except SoftTimeLimitExceeded:
+            # Never swallow a Celery soft-timeout here — let it propagate so
+            # the outer run is marked as timed-out (automation_runner_run_
+            # timed_out / _mark_run_timeout) instead of silently continuing
+            # to burn through the rest of the batch past the hard limit.
+            raise
         except Exception as exc:
             failed += 1
+            error_message = str(exc)
             logger.warning(
                 "document_ai_backfill_extraction_failed",
-                client_id=task.client_id,
-                document_id=doc.id,
-                error=str(exc),
+                client_id=client_id,
+                document_id=doc_id,
+                error=error_message,
             )
+            await _persist_backfill_extraction_error(
+                db, doc_id, error_message, client_id
+            )
+            any_rollback = True
         else:
             extracted += 1
             if expiry_before is None and doc.expiry_date is not None:
@@ -840,24 +939,43 @@ async def _handle_document_ai_backfill(db, task, _run):
                 try:
                     await record_usage(
                         db=db,
-                        carrier_id=task.client_id,
+                        carrier_id=client_id,
                         user_id=None,
                         category=CATEGORY_DOCUMENT_AI,
                         source=SOURCE_DOC_EXTRACTION,
                         input_tokens=total_input,
                         output_tokens=total_output,
                         metadata={
-                            "document_id": doc.id,
+                            "document_id": doc_id,
                             "trigger": "document_ai_backfill",
                         },
                     )
+                except SoftTimeLimitExceeded:
+                    raise
                 except Exception:
                     logger.warning(
                         "document_ai_backfill_usage_record_failed",
-                        client_id=task.client_id,
-                        document_id=doc.id,
+                        client_id=client_id,
+                        document_id=doc_id,
                         exc_info=True,
                     )
+
+    if any_rollback:
+        # Restore `task` (and `_run`, if given) to a fully-loaded state
+        # before returning control to the caller — see the `any_rollback`
+        # comment above for why this is required.
+        try:
+            await db.refresh(task)
+            if _run is not None:
+                await db.refresh(_run)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            logger.warning(
+                "document_ai_backfill_post_run_refresh_failed",
+                client_id=client_id,
+                exc_info=True,
+            )
 
     output_data = {
         "scanned": scanned,
