@@ -1189,6 +1189,7 @@ def _build_streaming_response(
                         result=result,
                         client_id=client_id,
                         user_id=user_id,
+                        platform_deps=run.platform_deps,
                     )
                 except Exception:
                     logger.warning(

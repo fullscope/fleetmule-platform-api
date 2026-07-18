@@ -1183,3 +1183,65 @@ class TestFileCardCallbackWiring:
             await _drain(response)
 
         persisted.save.assert_not_awaited()
+
+
+class TestCostBucketPassthrough:
+    """Regression pin for the ``platform_deps=run.platform_deps`` kwarg on the
+    ``persist_result`` call in ``_on_complete``. Web chat's live USD cost is
+    recorded inside ``ChatService.persist_result`` by reading the
+    ``RunCostBucket`` off ``PlatformDeps.metadata``; if this kwarg is dropped,
+    every assistant row silently lands with ``cost_usd=NULL`` even though the
+    shields capability priced the run correctly.
+    """
+
+    async def test_persist_result_receives_same_platform_deps_instance(
+        self,
+    ) -> None:
+        db = MagicMock()
+        service = MagicMock()
+
+        persisted = MagicMock()
+        persisted.attachments = None
+        persisted.save = AsyncMock()
+        service.persist_result = AsyncMock(return_value=persisted)
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        on_complete_holder: dict[str, Any] = {}
+
+        def _capture_transform(_native_stream, on_complete=None):
+            on_complete_holder["cb"] = on_complete
+            return _native_stream
+
+        async def _record_chunks(*_a, **_kw):
+            yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+            await on_complete_holder["cb"](MagicMock())
+
+        event_stream = MagicMock()
+        event_stream.transform_stream = MagicMock(side_effect=_capture_transform)
+        event_stream.encode_stream = _record_chunks
+
+        adapter_instance = MagicMock()
+        adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+        adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+        adapter_cls = MagicMock(return_value=adapter_instance)
+
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        service.persist_result.assert_awaited_once()
+        # ``is`` — not ``==`` — because the identity of the deps object is what
+        # ties the pre-run bucket (attached by ``prepare_run``) to the post-run
+        # read (done inside ``persist_result``).  A copy would carry a fresh
+        # empty bucket and NULL the cost silently.
+        assert (
+            service.persist_result.await_args.kwargs["platform_deps"]
+            is run.platform_deps
+        )
