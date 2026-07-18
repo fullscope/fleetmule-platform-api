@@ -287,18 +287,11 @@ async def _fetch_full_inventory(
     from fleetmule_core.integrations.permits.http_base import BaseHTTPPermitClient
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from fleetmule_core.models.credential import ClientCredential
-    from fleetmule_core.models.driver import Vehicle
     from fleetmule_core.models.permit import (
         PermitFetchStatus,
         PermitInventoryFetch,
-        PermitPortalVehicle,
-        PermitStatus,
-        VehiclePermit,
     )
-    from sqlalchemy import delete
     from sqlmodel import select
-
-    from src.services.permit_document_service import attach_permit_document
 
     portal_label = _portal_label(permit_type)
 
@@ -419,180 +412,579 @@ async def _fetch_full_inventory(
                 portal_label,
             )
 
-        # De-duplicate the portal units before persisting so we never store the
-        # same vehicle twice or download its document twice (portals can return
-        # a unit more than once — e.g. a vehicle with multiple credentials).
+        # De-duplicate the portal units, then persist the snapshot + download
+        # each matched unit's permit PDF. The dedupe/clear/match/download/
+        # finalize logic is shared with the NY HUT CSV ingestion path
+        # (:func:`_ingest_hut_vehicle_list`).
         raw_vehicles = _dedupe_portal_vehicles(raw_vehicles)
+        return await _persist_portal_inventory(
+            db,
+            fetch,
+            config,
+            carrier_id,
+            permit_type,
+            raw_vehicles,
+            portal_client,
+            portal_label,
+        )
 
-        # Cancel arriving during list_vehicles: close now and DON'T wipe the
-        # previous snapshot (the delete below is destructive and irreversible).
+
+async def _persist_portal_inventory(
+    db,
+    fetch,
+    config,
+    carrier_id: int,
+    permit_type: str,
+    raw_vehicles: list[dict],
+    portal_client,
+    portal_label: str,
+) -> dict:
+    """Snapshot ``raw_vehicles`` for a fetch run and download matched docs.
+
+    Clears the previous snapshot for the (carrier, permit_type), writes one
+    ``PermitPortalVehicle`` per unit (matched *and* unmatched), upserts a
+    ``VehiclePermit`` + downloads the permit PDF for matched units, and
+    finalizes the ``PermitInventoryFetch`` (status/progress + config sync
+    status + notification). Cancellation is cooperative — the loop polls
+    ``cancel_requested`` between units. ``raw_vehicles`` is expected to be
+    de-duplicated already.
+
+    Shared by the synchronous ``list_vehicles()`` fetch and the asynchronous NY
+    HUT CSV ingestion, which differ only in where ``raw_vehicles`` comes from.
+    """
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.permit import (
+        PermitFetchStatus,
+        PermitPortalVehicle,
+        PermitStatus,
+        VehiclePermit,
+    )
+    from sqlalchemy import delete
+    from sqlmodel import select
+
+    from src.services.permit_document_service import attach_permit_document
+
+    fetch_id = fetch.id
+
+    # Cancel arriving before we persist: close now and DON'T wipe the previous
+    # snapshot (the delete below is destructive and irreversible).
+    if await _check_fetch_cancelled(fetch_id):
+        return await _finalize_cancelled(db, fetch, portal_label)
+
+    # 5. Clear the previous snapshot for this (carrier, permit_type)
+    await db.execute(
+        delete(PermitPortalVehicle).where(
+            PermitPortalVehicle.client_id == carrier_id,
+            PermitPortalVehicle.permit_type == permit_type,
+        )
+    )
+    await db.commit()
+
+    total = len(raw_vehicles)
+    fetch.total_count = total
+    await fetch.save(db)
+
+    # 6. Build local-vehicle lookups (VIN first, unit number as fallback)
+    v_result = await db.execute(select(Vehicle).where(Vehicle.client_id == carrier_id))
+    local_vehicles = v_result.scalars().all()
+    by_vin = {
+        v.vin.strip().upper(): v for v in local_vehicles if v.vin and v.vin.strip()
+    }
+    by_unit = {
+        v.unit_number.strip().upper(): v
+        for v in local_vehicles
+        if v.unit_number and v.unit_number.strip()
+    }
+
+    p_result = await db.execute(
+        select(VehiclePermit).where(
+            VehiclePermit.client_id == carrier_id,
+            VehiclePermit.permit_type == permit_type,
+        )
+    )
+    existing_permits = {p.vehicle_id: p for p in p_result.scalars().all()}
+
+    matched_count = 0
+    document_count = 0
+    processed = 0
+    cancelled = False
+
+    for raw in raw_vehicles:
+        # Cooperative cancel — a fresh read sees the endpoint's committed flag.
+        if await _check_fetch_cancelled(fetch_id):
+            cancelled = True
+            break
+
+        norm = _normalize_portal_vehicle(raw)
+        vin = norm["vin"]
+        unit = norm["unit_number"]
+        vehicle = None
+        if vin:
+            vehicle = by_vin.get(vin.strip().upper())
+        if vehicle is None and unit:
+            vehicle = by_unit.get(unit.strip().upper())
+
+        ppv = PermitPortalVehicle(
+            fetch_id=fetch_id,
+            client_id=carrier_id,
+            permit_type=permit_type,
+            vin=vin,
+            unit_number=unit,
+            plate_number=norm["plate_number"],
+            registered_state=norm["registered_state"],
+            model_year=norm["model_year"],
+            make=norm["make"],
+            portal_guid=norm["portal_guid"],
+            portal_data=raw,
+            matched_vehicle_id=vehicle.id if vehicle else None,
+            is_matched=vehicle is not None,
+        )
+
+        if vehicle is not None:
+            matched_count += 1
+            now = datetime.now(UTC)
+            permit = existing_permits.get(vehicle.id)
+            if permit:
+                permit.status = PermitStatus.synced
+                permit.portal_vehicle_guid = norm["portal_guid"]
+                permit.last_synced_at = now
+                permit.portal_data = raw
+            else:
+                permit = VehiclePermit(
+                    client_id=carrier_id,
+                    vehicle_id=vehicle.id,
+                    permit_type=permit_type,
+                    status=PermitStatus.synced,
+                    portal_vehicle_guid=norm["portal_guid"],
+                    last_synced_at=now,
+                    portal_data=raw,
+                )
+            await permit.save(db)
+            existing_permits[vehicle.id] = permit
+
+            # Download and store the permit PDF for this unit. Cancellable so a
+            # mid-download abort closes the browser and stops promptly.
+            try:
+                pdf_bytes = await _await_or_cancel(
+                    _download_permit_doc(portal_client, vin, unit), fetch_id
+                )
+            except _FetchCancelled:
+                cancelled = True
+                break
+            if pdf_bytes:
+                try:
+                    filename = _permit_doc_filename(permit_type, unit, vin, permit.id)
+                    doc = await attach_permit_document(
+                        db, permit, pdf_bytes, filename=filename
+                    )
+                    ppv.document_id = doc.id
+                    document_count += 1
+                except Exception as doc_exc:
+                    logger.warning(
+                        "permit_fetch_doc_attach_failed",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                        vin=vin,
+                        error=str(doc_exc)[:200],
+                    )
+
+        await ppv.save(db)
+        processed += 1
+
+        # Persist progress periodically so the UI can show a live count.
+        if processed % 5 == 0:
+            fetch.processed_count = processed
+            fetch.matched_count = matched_count
+            fetch.document_count = document_count
+            await fetch.save(db)
+
+    # 7. Finalize the job
+    fetch.processed_count = processed
+    fetch.matched_count = matched_count
+    fetch.document_count = document_count
+    fetch.completed_at = datetime.now(UTC)
+    fetch.status = (
+        PermitFetchStatus.cancelled if cancelled else PermitFetchStatus.completed
+    )
+    await fetch.save(db)
+
+    config.last_sync_at = datetime.now(UTC)
+    config.last_sync_status = "cancelled" if cancelled else "success"
+    config.last_sync_error = None
+    await config.save(db)
+
+    await _maybe_notify(db, fetch, portal_label)
+
+    logger.info(
+        "permit_fetch_persist_completed",
+        carrier_id=carrier_id,
+        permit_type=permit_type,
+        total=total,
+        matched=matched_count,
+        documents=document_count,
+        cancelled=cancelled,
+    )
+    return {
+        "success": not cancelled,
+        "status": fetch.status.value,
+        "total": total,
+        "matched": matched_count,
+        "documents": document_count,
+    }
+
+
+# ── New York HUT "Request Vehicle List" (two-phase, async via email) ───────────
+
+
+@app.task(
+    name="src.workers.tasks.permit_sync.request_hut_vehicle_list",
+    bind=True,
+    queue="permits",
+    max_retries=0,
+    soft_time_limit=420,
+    time_limit=480,
+)
+def request_hut_vehicle_list(
+    self,
+    fetch_id: int,
+    carrier_id: int,
+    user_id: int | None = None,
+) -> dict:
+    """Phase 1 of the NY fetch: submit OSCAR's "Request Vehicle List (HUT)" form.
+
+    OSCAR emails the ``HUTVehicleList.CSV`` to the carrier's tagged address; this
+    task leaves the fetch ``in_progress`` and returns. Phase 2
+    (:func:`ingest_hut_vehicle_list`) completes the job when the CSV arrives, or
+    the beat sweeper fails it after the timeout.
+    """
+    try:
+        return run_async(_request_hut_vehicle_list(fetch_id, carrier_id))
+    except Exception as exc:
+        logger.error(
+            "permit_hut_request_failed",
+            fetch_id=fetch_id,
+            carrier_id=carrier_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", str(exc)))
+        raise
+
+
+async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
+    """Log into OSCAR and submit the HUT request; leave the fetch in_progress."""
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.models.credential import ClientCredential
+    from fleetmule_core.models.permit import PermitFetchStatus, PermitInventoryFetch
+    from sqlmodel import select
+
+    from src.services.permit_hut_service import hut_reply_address
+
+    permit_type = "new_york"
+    portal_label = _portal_label(permit_type)
+
+    async with get_async_db() as db:
+        fetch = await db.get(PermitInventoryFetch, fetch_id)
+        if not fetch or fetch.client_id != carrier_id:
+            logger.warning("permit_hut_request_no_job_row", fetch_id=fetch_id)
+            return {"success": False, "error": "Fetch record not found"}
+
+        fetch.status = PermitFetchStatus.in_progress
+        fetch.started_at = datetime.now(UTC)
+        fetch.error_message = None
+        await fetch.save(db)
+
+        # Load config + credential.
+        stmt = select(CarrierPermitConfig).where(
+            CarrierPermitConfig.client_id == carrier_id,
+            CarrierPermitConfig.permit_type == permit_type,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+        config = (await db.execute(stmt)).scalars().first()
+        if not config or not config.credential_id:
+            return await _finalize_failed(
+                db, fetch, "No active permit config or credentials", portal_label
+            )
+        credential = await db.get(ClientCredential, config.credential_id)
+        if not credential:
+            return await _finalize_failed(
+                db, fetch, "Credential not found", portal_label
+            )
+
+        # Honor a cancel that arrived while the task sat in the queue.
         if await _check_fetch_cancelled(fetch_id):
             return await _finalize_cancelled(db, fetch, portal_label)
 
-        # 5. Clear the previous snapshot for this (carrier, permit_type)
-        await db.execute(
-            delete(PermitPortalVehicle).where(
-                PermitPortalVehicle.client_id == carrier_id,
-                PermitPortalVehicle.permit_type == permit_type,
+        automation = _get_browser_automation(permit_type, credential, config)
+        if automation is None or not hasattr(automation, "request_vehicle_list"):
+            return await _finalize_failed(
+                db,
+                fetch,
+                "HUT vehicle-list request is not supported for this portal.",
+                portal_label,
             )
-        )
-        await db.commit()
 
-        total = len(raw_vehicles)
-        fetch.total_count = total
+        # Routed back by carrier id (the fetch is one-per-carrier), not fetch id.
+        reply_email = hut_reply_address(carrier_id)
+        try:
+            result = await _await_or_cancel(
+                automation.request_vehicle_list(reply_email), fetch_id
+            )
+        except _FetchCancelled:
+            return await _finalize_cancelled(db, fetch, portal_label)
+        except Exception as exc:
+            return await _finalize_failed(
+                db,
+                fetch,
+                f"Failed to request HUT vehicle list: {str(exc)[:200]}",
+                portal_label,
+            )
+
+        if not result or not result.get("success"):
+            msg = (result or {}).get(
+                "message"
+            ) or "OSCAR rejected the vehicle-list request."
+            return await _finalize_failed(db, fetch, msg, portal_label)
+
+        # If the user cancelled while the OSCAR request was completing, honor it
+        # rather than resurrecting the job to ``in_progress`` (the request
+        # finishing first is a race with the cooperative cancel poll).
+        if await _check_fetch_cancelled(fetch_id):
+            return await _finalize_cancelled(db, fetch, portal_label)
+
+        # Leave the fetch ``in_progress`` — the CSV arrives by email (phase 2
+        # completes it, or the beat sweeper fails it after the timeout). Keep
+        # ``started_at`` as the request time so the timeout is measured from it.
+        fetch.status = PermitFetchStatus.in_progress
         await fetch.save(db)
-
-        # 6. Build local-vehicle lookups (VIN first, unit number as fallback)
-        v_result = await db.execute(
-            select(Vehicle).where(Vehicle.client_id == carrier_id)
-        )
-        local_vehicles = v_result.scalars().all()
-        by_vin = {
-            v.vin.strip().upper(): v for v in local_vehicles if v.vin and v.vin.strip()
-        }
-        by_unit = {
-            v.unit_number.strip().upper(): v
-            for v in local_vehicles
-            if v.unit_number and v.unit_number.strip()
-        }
-
-        p_result = await db.execute(
-            select(VehiclePermit).where(
-                VehiclePermit.client_id == carrier_id,
-                VehiclePermit.permit_type == permit_type,
-            )
-        )
-        existing_permits = {p.vehicle_id: p for p in p_result.scalars().all()}
-
-        matched_count = 0
-        document_count = 0
-        processed = 0
-        cancelled = False
-
-        for raw in raw_vehicles:
-            # Cooperative cancel — a fresh read sees the endpoint's committed flag.
-            if await _check_fetch_cancelled(fetch_id):
-                cancelled = True
-                break
-
-            norm = _normalize_portal_vehicle(raw)
-            vin = norm["vin"]
-            unit = norm["unit_number"]
-            vehicle = None
-            if vin:
-                vehicle = by_vin.get(vin.strip().upper())
-            if vehicle is None and unit:
-                vehicle = by_unit.get(unit.strip().upper())
-
-            ppv = PermitPortalVehicle(
-                fetch_id=fetch_id,
-                client_id=carrier_id,
-                permit_type=permit_type,
-                vin=vin,
-                unit_number=unit,
-                plate_number=norm["plate_number"],
-                registered_state=norm["registered_state"],
-                model_year=norm["model_year"],
-                make=norm["make"],
-                portal_guid=norm["portal_guid"],
-                portal_data=raw,
-                matched_vehicle_id=vehicle.id if vehicle else None,
-                is_matched=vehicle is not None,
-            )
-
-            if vehicle is not None:
-                matched_count += 1
-                now = datetime.now(UTC)
-                permit = existing_permits.get(vehicle.id)
-                if permit:
-                    permit.status = PermitStatus.synced
-                    permit.portal_vehicle_guid = norm["portal_guid"]
-                    permit.last_synced_at = now
-                    permit.portal_data = raw
-                else:
-                    permit = VehiclePermit(
-                        client_id=carrier_id,
-                        vehicle_id=vehicle.id,
-                        permit_type=permit_type,
-                        status=PermitStatus.synced,
-                        portal_vehicle_guid=norm["portal_guid"],
-                        last_synced_at=now,
-                        portal_data=raw,
-                    )
-                await permit.save(db)
-                existing_permits[vehicle.id] = permit
-
-                # Download and store the permit PDF for this unit. Cancellable
-                # so a mid-download abort closes the browser and stops promptly.
-                try:
-                    pdf_bytes = await _await_or_cancel(
-                        _download_permit_doc(portal_client, vin, unit), fetch_id
-                    )
-                except _FetchCancelled:
-                    cancelled = True
-                    break
-                if pdf_bytes:
-                    try:
-                        filename = _permit_doc_filename(
-                            permit_type, unit, vin, permit.id
-                        )
-                        doc = await attach_permit_document(
-                            db, permit, pdf_bytes, filename=filename
-                        )
-                        ppv.document_id = doc.id
-                        document_count += 1
-                    except Exception as doc_exc:
-                        logger.warning(
-                            "permit_fetch_doc_attach_failed",
-                            carrier_id=carrier_id,
-                            permit_type=permit_type,
-                            vin=vin,
-                            error=str(doc_exc)[:200],
-                        )
-
-            await ppv.save(db)
-            processed += 1
-
-            # Persist progress periodically so the UI can show a live count.
-            if processed % 5 == 0:
-                fetch.processed_count = processed
-                fetch.matched_count = matched_count
-                fetch.document_count = document_count
-                await fetch.save(db)
-
-        # 7. Finalize the job
-        fetch.processed_count = processed
-        fetch.matched_count = matched_count
-        fetch.document_count = document_count
-        fetch.completed_at = datetime.now(UTC)
-        fetch.status = (
-            PermitFetchStatus.cancelled if cancelled else PermitFetchStatus.completed
-        )
-        await fetch.save(db)
-
-        config.last_sync_at = datetime.now(UTC)
-        config.last_sync_status = "cancelled" if cancelled else "success"
-        config.last_sync_error = None
-        await config.save(db)
-
-        await _maybe_notify(db, fetch, portal_label)
-
         logger.info(
-            "permit_fetch_full_inventory_completed",
+            "permit_hut_request_submitted",
+            fetch_id=fetch_id,
             carrier_id=carrier_id,
-            permit_type=permit_type,
-            total=total,
-            matched=matched_count,
-            documents=document_count,
-            cancelled=cancelled,
+            series=result.get("series"),
         )
-        return {
-            "success": not cancelled,
-            "status": fetch.status.value,
-            "total": total,
-            "matched": matched_count,
-            "documents": document_count,
-        }
+        return {"success": True, "status": fetch.status.value}
+
+
+@app.task(
+    name="src.workers.tasks.permit_sync.ingest_hut_vehicle_list",
+    bind=True,
+    queue="permits",
+    max_retries=0,
+    soft_time_limit=900,
+    time_limit=960,
+)
+def ingest_hut_vehicle_list(
+    self,
+    carrier_id: int,
+    resend_email_id: str,
+    attachment_id: str,
+) -> dict:
+    """Phase 2 of the NY fetch: parse the emailed HUT CSV into the snapshot.
+
+    Triggered by the inbound-email router when OSCAR's ``HUTVehicleList.CSV``
+    lands at the carrier's tagged address. Resolves the carrier's single NY
+    fetch record, downloads the CSV, parses it, and reuses
+    :func:`_persist_portal_inventory` to snapshot the units, upsert matched
+    ``VehiclePermit`` rows, and download their permit PDFs.
+    """
+    try:
+        return run_async(
+            _ingest_hut_vehicle_list(carrier_id, resend_email_id, attachment_id)
+        )
+    except Exception as exc:
+        logger.error(
+            "permit_hut_ingest_failed",
+            carrier_id=carrier_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        raise
+
+
+async def _download_resend_attachment(
+    resend_email_id: str, attachment_id: str
+) -> bytes | None:
+    """Resolve a Resend inbound attachment's presigned URL and download it."""
+    import httpx
+
+    from src.services.unifiedchat_service.providers import get_resend_email_service
+
+    att = await asyncio.to_thread(
+        get_resend_email_service().get_received_attachment,
+        resend_email_id,
+        attachment_id,
+    )
+    url = getattr(att, "download_url", "") or ""
+    if not url:
+        return None
+    async with httpx.AsyncClient(timeout=30.0) as http:
+        resp = await http.get(url)
+        resp.raise_for_status()
+        return resp.content
+
+
+async def _ingest_hut_vehicle_list(
+    carrier_id: int, resend_email_id: str, attachment_id: str
+) -> dict:
+    """Download + parse the HUT CSV and persist it as the NY inventory snapshot."""
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.models.credential import ClientCredential
+    from fleetmule_core.models.permit import PermitFetchStatus, PermitInventoryFetch
+    from sqlmodel import select
+
+    from src.services.permit_hut_service import parse_hut_vehicle_list_csv
+
+    permit_type = "new_york"
+    portal_label = _portal_label(permit_type)
+
+    async with get_async_db() as db:
+        # The fetch is one-per-carrier; resolve the carrier's NY record.
+        fetch = (
+            (
+                await db.execute(
+                    select(PermitInventoryFetch)
+                    .where(
+                        PermitInventoryFetch.client_id == carrier_id,
+                        PermitInventoryFetch.permit_type == permit_type,
+                    )
+                    .order_by(PermitInventoryFetch.id.desc())
+                    .limit(1)
+                )
+            )
+            .scalars()
+            .first()
+        )
+        if not fetch:
+            logger.warning("permit_hut_ingest_no_fetch", carrier_id=carrier_id)
+            return {"success": False, "error": "Fetch not found"}
+        # Idempotency: only a fetch still waiting for its CSV (in_progress)
+        # accepts one. A resend/retry arriving after completion (or for a
+        # cancelled/failed/timed-out fetch) is dropped so we never re-run the
+        # download or clobber a finished snapshot.
+        if fetch.status != PermitFetchStatus.in_progress:
+            logger.info(
+                "permit_hut_ingest_skip_not_in_progress",
+                carrier_id=carrier_id,
+                fetch_id=fetch.id,
+                status=str(fetch.status),
+            )
+            return {"success": True, "skipped": True, "status": fetch.status.value}
+
+        # Download + parse the CSV.
+        try:
+            csv_bytes = await _download_resend_attachment(
+                resend_email_id, attachment_id
+            )
+        except Exception as exc:
+            return await _finalize_failed(
+                db, fetch, f"Failed to download HUT CSV: {str(exc)[:200]}", portal_label
+            )
+        if not csv_bytes:
+            return await _finalize_failed(
+                db, fetch, "HUT CSV attachment was empty or unavailable.", portal_label
+            )
+        try:
+            raw_vehicles = parse_hut_vehicle_list_csv(csv_bytes)
+        except Exception as exc:
+            return await _finalize_failed(
+                db, fetch, f"Failed to parse HUT CSV: {str(exc)[:200]}", portal_label
+            )
+
+        # Load config + credential (the NY automation downloads the permit PDFs).
+        stmt = select(CarrierPermitConfig).where(
+            CarrierPermitConfig.client_id == carrier_id,
+            CarrierPermitConfig.permit_type == permit_type,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+        config = (await db.execute(stmt)).scalars().first()
+        if not config or not config.credential_id:
+            return await _finalize_failed(
+                db, fetch, "No active permit config or credentials", portal_label
+            )
+        credential = await db.get(ClientCredential, config.credential_id)
+        if not credential:
+            return await _finalize_failed(
+                db, fetch, "Credential not found", portal_label
+            )
+
+        # The fetch is already ``in_progress`` (it has been since phase 1); the
+        # persist helper drives it through to ``completed``.
+        portal_client = _get_browser_automation(permit_type, credential, config)
+        raw_vehicles = _dedupe_portal_vehicles(raw_vehicles)
+        logger.info(
+            "permit_hut_ingest_persisting",
+            carrier_id=carrier_id,
+            fetch_id=fetch.id,
+            units=len(raw_vehicles),
+        )
+        return await _persist_portal_inventory(
+            db,
+            fetch,
+            config,
+            carrier_id,
+            permit_type,
+            raw_vehicles,
+            portal_client,
+            portal_label,
+        )
+
+
+@app.task(
+    name="src.workers.tasks.permit_sync.sweep_stale_hut_requests",
+    soft_time_limit=120,
+    time_limit=180,
+)
+def sweep_stale_hut_requests() -> dict:
+    """Beat task: fail NY fetches waiting for a CSV email past the timeout."""
+    return run_async(_sweep_stale_hut_requests())
+
+
+async def _sweep_stale_hut_requests() -> dict:
+    from datetime import timedelta
+
+    from fleetmule_core.models.permit import (
+        PermitFetchStatus,
+        PermitInventoryFetch,
+        PermitType,
+    )
+    from sqlmodel import select
+
+    from src.settings.settings import get_settings
+
+    timeout_hours = get_settings().permits.hut_email_timeout_hours
+    cutoff = datetime.now(UTC) - timedelta(hours=timeout_hours)
+    swept = 0
+
+    async with get_async_db() as db:
+        # NY parks its fetch in ``in_progress`` while it waits for OSCAR's CSV
+        # email (no worker is polling). A NY fetch still ``in_progress`` past the
+        # timeout means the email never arrived — fail it. Scoped to New York so
+        # a genuinely-running fetch on another portal is never touched.
+        result = await db.execute(
+            select(PermitInventoryFetch).where(
+                PermitInventoryFetch.permit_type == PermitType.new_york,
+                PermitInventoryFetch.status == PermitFetchStatus.in_progress,
+                PermitInventoryFetch.started_at.is_not(None),
+                PermitInventoryFetch.started_at < cutoff,
+            )
+        )
+        stale = result.scalars().all()
+        for fetch in stale:
+            await _finalize_failed(
+                db,
+                fetch,
+                (
+                    f"OSCAR did not return the HUT vehicle list within "
+                    f"{timeout_hours} hours. Please run Fetch Inventory again."
+                ),
+                _portal_label(str(fetch.permit_type)),
+            )
+            swept += 1
+
+    if swept:
+        logger.info("permit_hut_sweep_failed_stale", count=swept)
+    return {"swept": swept}
 
 
 # ── list_vehicles_browser ─────────────────────────────────────────────────────
@@ -1385,6 +1777,9 @@ async def _finalize_cancelled(db, fetch, portal_label: str) -> dict:
     from fleetmule_core.models.permit import PermitFetchStatus
 
     fetch.status = PermitFetchStatus.cancelled
+    # A cancel supersedes any error from an earlier run on this (reused) row —
+    # don't leave a stale/misleading message behind.
+    fetch.error_message = None
     fetch.completed_at = datetime.now(UTC)
     await fetch.save(db)
     await _update_config_sync_status(

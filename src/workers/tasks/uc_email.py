@@ -241,6 +241,16 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
 
     logger.info("email_task_started", to_address=to_address)
 
+    # OSCAR "Request Vehicle List (HUT)" replies are addressed to a per-carrier
+    # ``+hut-<carrierId>-<sig>`` tag and carry the vehicle-list CSV. Route those
+    # to permit ingestion and stop here — they are system emails, not carrier
+    # conversations, and the tagged address won't match any UnifiedChat inbox.
+    from src.services.permit_hut_service import maybe_route_hut_email
+
+    if maybe_route_hut_email(payload):
+        logger.info("email_task_routed_to_permit_hut", to_address=to_address)
+        return
+
     # Fetch body from body_url when inline body is missing
     if (
         not payload["body_text"]

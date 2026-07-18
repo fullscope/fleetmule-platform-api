@@ -7,6 +7,8 @@ interactions only.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from math import ceil
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -58,6 +60,11 @@ from src.schemas.permit import (
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
+
+# Minimum spacing between "Fetch Inventory" runs for the same carrier + portal.
+# Guards against rapid re-clicks — each run hits the external portal (and New
+# York fires a fresh OSCAR email per request), so we throttle to once per window.
+_INVENTORY_FETCH_COOLDOWN = timedelta(minutes=10)
 
 # Required vehicle fields per portal type (beyond VIN which is checked separately).
 # Mirror of PORTAL_REQUIRED_FIELDS in fleetmule-web/src/lib/permit-validation.ts.
@@ -451,8 +458,10 @@ async def start_inventory_fetch(
     # Validate config + credential up front (fast 422 vs. a failing worker job).
     await _load_config_and_credential(db, client.id, permit_type)
 
-    # Reject a duplicate concurrent run for the same portal.
-    existing = await db.execute(
+    # Reject a duplicate concurrent run for the same portal. (New York parks in
+    # ``in_progress`` while it waits for OSCAR's CSV email, so this also blocks a
+    # second request while one is still outstanding.)
+    existing_result = await db.execute(
         select(PermitInventoryFetch)
         .where(
             PermitInventoryFetch.client_id == client.id,
@@ -463,26 +472,100 @@ async def start_inventory_fetch(
         )
         .order_by(PermitInventoryFetch.id.desc())
     )
-    if existing.scalars().first() is not None:
+    if existing_result.scalars().first() is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An inventory fetch is already in progress for this portal.",
         )
 
-    fetch = PermitInventoryFetch(
-        client_id=client.id,
-        permit_type=permit_type,
-        status=PermitFetchStatus.pending,
-        notify_on_complete=request_body.notify_on_complete,
-        requested_by=current_user.id,
+    # Throttle repeat triggers: at most one fetch per portal every 10 minutes,
+    # measured from the most recent run's start (falling back to when it was
+    # queued). The 409 above already covers a run that is still pending/
+    # in_progress; this additionally blocks rapid re-clicks after one finished.
+    recent_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
     )
+    recent = recent_result.scalars().first()
+    if recent is not None:
+        last_triggered = recent.started_at or recent.created_at
+        if last_triggered is not None:
+            if last_triggered.tzinfo is None:
+                last_triggered = last_triggered.replace(tzinfo=UTC)
+            elapsed = datetime.now(UTC) - last_triggered
+            if elapsed < _INVENTORY_FETCH_COOLDOWN:
+                retry_after = _INVENTORY_FETCH_COOLDOWN - elapsed
+                minutes = max(1, ceil(retry_after.total_seconds() / 60))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        "Too many requests. Inventory can only be fetched once "
+                        f"every 10 minutes — please try again in about {minutes} "
+                        f"minute{'s' if minutes != 1 else ''}."
+                    ),
+                    headers={"Retry-After": str(int(retry_after.total_seconds()))},
+                )
+
+    # New York's fetch is one record per carrier (routing keys off carrier id, not
+    # a per-run id), so re-running reuses the same row instead of piling up
+    # history — reset it in place. Every other portal keeps a row per run.
+    fetch = None
+    if permit_type == PermitType.new_york:
+        prior_result = await db.execute(
+            select(PermitInventoryFetch)
+            .where(
+                PermitInventoryFetch.client_id == client.id,
+                PermitInventoryFetch.permit_type == permit_type,
+            )
+            .order_by(PermitInventoryFetch.id.desc())
+            .limit(1)
+        )
+        fetch = prior_result.scalars().first()
+
+    if fetch is not None:
+        fetch.status = PermitFetchStatus.pending
+        fetch.notify_on_complete = request_body.notify_on_complete
+        fetch.requested_by = current_user.id
+        fetch.cancel_requested = False
+        fetch.error_message = None
+        fetch.started_at = None
+        fetch.completed_at = None
+        fetch.total_count = 0
+        fetch.processed_count = 0
+        fetch.matched_count = 0
+        fetch.document_count = 0
+        fetch.celery_task_id = None
+    else:
+        fetch = PermitInventoryFetch(
+            client_id=client.id,
+            permit_type=permit_type,
+            status=PermitFetchStatus.pending,
+            notify_on_complete=request_body.notify_on_complete,
+            requested_by=current_user.id,
+        )
     await fetch.save(db)
 
     from src.workers.celery_app import app as celery_app
 
+    # New York OSCAR returns its inventory asynchronously as an emailed CSV
+    # ("Request Vehicle List (HUT)"), so it runs a two-phase flow: phase 1 fires
+    # the request and leaves the job ``in_progress``; the inbound CSV (or the
+    # timeout sweeper) completes it. Every other portal lists synchronously.
+    if permit_type == PermitType.new_york:
+        task_name = "src.workers.tasks.permit_sync.request_hut_vehicle_list"
+    else:
+        task_name = "src.workers.tasks.permit_sync.fetch_full_inventory"
+
     task = celery_app.send_task(
-        "src.workers.tasks.permit_sync.fetch_full_inventory",
-        args=[fetch.id, client.id, permit_type.value, current_user.id],
+        task_name,
+        args=[fetch.id, client.id, permit_type.value, current_user.id]
+        if permit_type != PermitType.new_york
+        else [fetch.id, client.id, current_user.id],
         queue="permits",
     )
     task_id = task.id if task is not None else None
@@ -570,7 +653,18 @@ async def cancel_inventory_fetch(
             status_code=status.HTTP_404_NOT_FOUND, detail="Fetch not found"
         )
     if fetch.status in (PermitFetchStatus.pending, PermitFetchStatus.in_progress):
+        # New York sits ``in_progress`` while it waits for OSCAR's CSV email with
+        # no worker polling the cancel flag, so close it as cancelled directly.
+        # (Set the cooperative flag too, so if the brief ingest phase happens to
+        # be running, it also stops.) A CSV that lands afterwards is dropped by
+        # the ingest task's idempotency guard.
         fetch.cancel_requested = True
+        # A cancel supersedes any error from an earlier run on this (reused) row,
+        # so the UI never shows a stale/misleading message after cancelling.
+        fetch.error_message = None
+        if fetch.permit_type == PermitType.new_york:
+            fetch.status = PermitFetchStatus.cancelled
+            fetch.completed_at = datetime.now(UTC)
         await fetch.save(db)
         # Best-effort revoke so a still-queued task never starts.
         try:

@@ -58,6 +58,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_poll.poll_permit_sync",
         "schedule": 3600.0,  # every 60 minutes
     },
+    "sweep-stale-hut-requests": {
+        # Fail NY OSCAR fetches still waiting for the vehicle-list CSV email past
+        # the timeout (OSCAR never emailed it). 30 min is well below the default
+        # timeout, so a timed-out job flips to `failed` promptly.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_hut_requests",
+        "schedule": 1800.0,  # every 30 minutes
+    },
     "poll-safety-event-sync": {
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes

@@ -192,6 +192,31 @@ class FmcsaPspConfig(BaseModel):
 
 
 # ------------------------------------------------------------------
+# Permit portal config (nested model)
+# ------------------------------------------------------------------
+class PermitsConfig(BaseModel):
+    """Permit-portal automation config.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_PERMITS__HUT_REPLY_BASE          — base address OSCAR emails the HUT
+                                               vehicle-list CSV to. Per-carrier
+                                               plus-tags (``+hut-<carrierId>-<sig>``)
+                                               are derived from this; must be an
+                                               inbound-routed mailbox (defaults to
+                                               the shared molly@ inbox).
+        APP_PERMITS__HUT_EMAIL_TIMEOUT_HOURS — how long a NY fetch may wait for its
+                                               vehicle-list CSV email (sitting
+                                               ``in_progress``) before the beat
+                                               sweeper fails it. OSCAR's guidance is
+                                               "wait one business day", so the
+                                               default spans a weekend (72h).
+    """
+
+    hut_reply_base: str = "molly@fleetmule.com"
+    hut_email_timeout_hours: int = 72
+
+
+# ------------------------------------------------------------------
 # SMS provider config (nested models)
 # ------------------------------------------------------------------
 class AgentPhoneSmsConfig(BaseModel):
@@ -251,6 +276,9 @@ class ThirdPartySettings(BaseSettings):
     # Email providers
     resend: ResendConfig = Field(default_factory=ResendConfig)
     agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
+
+    # Permit portals (NY OSCAR HUT vehicle-list email routing + timeout)
+    permits: PermitsConfig = Field(default_factory=PermitsConfig)
 
     # Compliance — FMCSA
     FMCSA_WEBKEY: SecretStr = SecretStr("")

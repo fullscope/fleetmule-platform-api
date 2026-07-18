@@ -7,6 +7,8 @@ and permission gates.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -25,6 +27,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     auto_assign_carrier_owner,
 )
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
@@ -2244,13 +2247,16 @@ class TestStartInventoryFetchEndpoint:
         admin_token: str,
         monkeypatch,
     ):
-        """A prior completed run does not block a fresh fetch (no 409)."""
+        """A prior completed run older than the cooldown does not block a fresh
+        fetch (no 409, no 429)."""
         carrier = await _create_carrier(db, admin_user, "9930006")
         await _create_active_kentucky_config(db, carrier)
         done = PermitInventoryFetch(
             client_id=carrier.id,
             permit_type=PermitType.kentucky,
             status=PermitFetchStatus.completed,
+            # Started well outside the 10-minute cooldown window.
+            started_at=datetime.now(UTC) - timedelta(minutes=20),
         )
         await done.save(db)
         _patch_send_task(monkeypatch, [])
@@ -2262,6 +2268,42 @@ class TestStartInventoryFetchEndpoint:
             json={},
         )
         assert response.status_code == 202
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_within_cooldown_returns_429(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A completed run started less than 10 minutes ago throttles the next
+        fetch with 429 (too many requests) and a Retry-After header."""
+        carrier = await _create_carrier(db, admin_user, "9930008")
+        await _create_active_kentucky_config(db, carrier)
+        recent = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+            # Finished 2 minutes ago — still inside the cooldown window.
+            started_at=datetime.now(UTC) - timedelta(minutes=2),
+        )
+        await recent.save(db)
+        dispatched: list = []
+        _patch_send_task(monkeypatch, dispatched)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 429
+        assert "Too many requests" in response.json()["detail"]
+        assert "Retry-After" in response.headers
+        # Throttled before any worker task was dispatched.
+        assert dispatched == []
 
     @pytest.mark.asyncio
     async def test_start_fetch_requires_manage_permission(
@@ -2505,6 +2547,45 @@ class TestCancelInventoryFetchEndpoint:
         assert revoked == ["task-to-revoke"]
 
     @pytest.mark.asyncio
+    async def test_cancel_new_york_clears_stale_error_message(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Cancelling a NY fetch closes it as cancelled and drops any leftover
+        error_message from an earlier run on the reused row."""
+        carrier = await _create_carrier(db, admin_user, "9933005")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.new_york,
+            status=PermitFetchStatus.in_progress,
+            error_message="OSCAR rejected the request: stale message",
+        )
+        await fetch.save(db)
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app.control, "revoke", lambda task_id, **kw: None
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "cancelled"
+        assert body["error_message"] is None
+        await db.refresh(fetch)
+        assert fetch.status == PermitFetchStatus.cancelled
+        assert fetch.error_message is None
+
+    @pytest.mark.asyncio
     async def test_cancel_terminal_run_is_noop(
         self,
         client: AsyncClient,
@@ -2665,3 +2746,160 @@ class TestGetInventorySnapshotEndpoint:
             headers={"Authorization": f"Bearer {viewer_token}"},
         )
         assert response.status_code == 200
+
+
+async def _create_ny_config(db: AsyncSession, carrier_id: int) -> None:
+    """Active New York permit config + credential (required to start a fetch)."""
+    credential = ClientCredential(
+        client_id=carrier_id,
+        portal_name="new_york_oscar",
+        username="3452424",
+        password="pw",
+        secondary_identifier="1234567890",
+    )
+    await credential.save(db)
+    config = CarrierPermitConfig(
+        client_id=carrier_id,
+        permit_type=PermitType.new_york,
+        credential_id=credential.id,
+        is_active=True,
+        config_data={},
+    )
+    await config.save(db)
+
+
+class TestStartInventoryFetchNewYork:
+    """POST /portal/inventory/fetch routes NY through the two-phase HUT flow."""
+
+    @pytest.mark.asyncio
+    async def test_new_york_dispatches_request_hut_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9700001")
+        await _create_ny_config(db, carrier.id)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "hut-task-1"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=new_york",
+            json={"notify_on_complete": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 202
+        data = response.json()
+        assert data["status"] == "pending"
+
+        assert len(dispatched) == 1
+        assert dispatched[0]["name"].endswith("permit_sync.request_hut_vehicle_list")
+        # args = [fetch_id, carrier_id, user_id] (no permit_type — NY-specific task)
+        assert dispatched[0]["args"][0] == data["id"]
+        assert dispatched[0]["args"][1] == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_repeat_fetch_reuses_single_record(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """NY keeps one fetch record per carrier — re-running reuses the row."""
+        carrier = await _create_carrier(db, admin_user, "9700003")
+        await _create_ny_config(db, carrier.id)
+
+        class FakeTask:
+            id = "t"
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", lambda *a, **k: FakeTask())
+
+        url = (
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=new_york"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        first = await client.post(
+            url, json={"notify_on_complete": False}, headers=headers
+        )
+        assert first.status_code == 202
+        first_id = first.json()["id"]
+
+        # Simulate the first run finishing (and outside the 10-minute cooldown)
+        # so the second request isn't a 409 or a 429.
+        prior = await db.get(PermitInventoryFetch, first_id)
+        prior.status = PermitFetchStatus.completed
+        prior.started_at = datetime.now(UTC) - timedelta(minutes=20)
+        await prior.save(db)
+
+        second = await client.post(
+            url, json={"notify_on_complete": False}, headers=headers
+        )
+        assert second.status_code == 202
+        # Same row reused (no accumulating history rows for NY).
+        assert second.json()["id"] == first_id
+
+        rows = (
+            (
+                await db.execute(
+                    select(PermitInventoryFetch).where(
+                        PermitInventoryFetch.client_id == carrier.id,
+                        PermitInventoryFetch.permit_type == PermitType.new_york,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+
+    @pytest.mark.asyncio
+    async def test_second_request_while_in_progress_returns_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9700002")
+        await _create_ny_config(db, carrier.id)
+        # An earlier fetch is still in_progress, waiting for the OSCAR email.
+        existing = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.new_york,
+            status=PermitFetchStatus.in_progress,
+        )
+        await existing.save(db)
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", lambda *a, **k: None)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=new_york",
+            json={"notify_on_complete": False},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 409
