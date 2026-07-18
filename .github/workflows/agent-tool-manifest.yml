@@ -5,6 +5,8 @@ name: Agent Tool Manifest
 # On PRs:  validates the committed manifest matches the code (fails if stale).
 # On main: regenerates, commits locally, and pushes directly to fleetmule-agents
 #          main so Molly picks up new/changed tools on next deploy — no PR needed.
+#          When the manifest changed, also bumps fleetmule-agents' patch version
+#          (pyproject.toml + uv.lock via `uv version`) and pushes a vX.Y.Z tag.
 
 on:
   push:
@@ -189,17 +191,29 @@ jobs:
           else
             git config user.name "fleetmule-bot"
             git config user.email "bot@fleetmule.com"
+
+            # Bump patch version. `uv version` updates pyproject.toml AND
+            # regenerates uv.lock (required: Docker builds use `uv sync
+            # --frozen`, so a stale lock would pin the old version).
+            # --no-sync skips installing the environment; the re-lock resolves
+            # private git deps via the ~/.netrc auth configured above.
+            uv version --bump patch --no-sync
+            NEW_VERSION=$(uv version --short)
+
             ENTRY_COUNT=$(python3 -c "import json; print(len(json.load(open('${AGENTS_DEST}'))['tools']))")
             COMMIT_SHA="${GITHUB_SHA::8}"
+
+            git add "$AGENTS_DEST" pyproject.toml uv.lock
             git commit -m "$(cat <<EOF
-          🔧 chore: sync agent tool manifest (${ENTRY_COUNT} tools)
+          🔧 chore: sync agent tool manifest (${ENTRY_COUNT} tools) and release v${NEW_VERSION}
 
           Auto-synced from fleetmule-api@${COMMIT_SHA}.
           Trigger: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}
           EOF
             )"
-            git push
-            echo "✅ Manifest pushed to fleetmule-agents main (${ENTRY_COUNT} tools)."
+            git tag "v${NEW_VERSION}"
+            git push origin main "v${NEW_VERSION}"
+            echo "✅ Manifest pushed to fleetmule-agents main (${ENTRY_COUNT} tools), released v${NEW_VERSION}."
           fi
 
       - name: Upload manifest as artifact
