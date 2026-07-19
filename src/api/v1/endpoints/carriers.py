@@ -1055,8 +1055,7 @@ async def transfer_carrier_ownership(
 ) -> Any:
     """Transfer the carrier's single billing ownership to another member.
 
-    Only the sitting owner (``carrier.owner_id``) — or a system
-    ``super_admin``/``admin`` — may initiate a transfer; the
+    Only the sitting owner (``carrier.owner_id``) may initiate a transfer; the
     ``carriers.transfer_ownership`` permission gate above is necessary but not
     sufficient, since a custom role could in principle be granted that
     permission without actually holding ``carrier.owner_id``.
@@ -1068,15 +1067,11 @@ async def transfer_carrier_ownership(
     debt), so billing continuity is preserved.
 
     Returns 400 if the target user is not a carrier member, 403 if the actor
-    is not the sitting owner (or admin/super_admin), and 409 if the outgoing
-    owner's balance is shared across other carriers they own (settle it to zero
-    first — there is no per-carrier amount to move).
+    is not the sitting owner, and 409 if the outgoing owner's balance is
+    shared across other carriers they own (settle it to zero first — there is
+    no per-carrier amount to move).
     """
-    is_system_admin = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
-    if carrier.owner_id != current_user.id and not is_system_admin:
+    if carrier.owner_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the current carrier owner can transfer ownership.",
