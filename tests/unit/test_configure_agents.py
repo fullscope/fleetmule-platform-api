@@ -28,6 +28,7 @@ def _build_settings_stub(
     anthropic_api_key: str | None = None,
     deepseek_api_key: str | None = None,
     redis_url: str | None = "redis://localhost:6379/0",
+    api_base_url: str = "",
     env: str = "dev",
 ) -> MagicMock:
     """Return a minimal settings stub for _configure_agents()."""
@@ -36,6 +37,7 @@ def _build_settings_stub(
     s.BOT_API_KEY = SecretStr("x" * 32)
     s.ENV = env
     s.API_PORT = 8000
+    s.API_BASE_URL = api_base_url
     s.REDIS_URL = redis_url
     s.FRONTEND_BASE_URL = "https://app.fleetmule.com"
     s.AGENTS_CONFIG = agents_config
@@ -140,6 +142,33 @@ class TestAgentsConfigJson:
         assert kwargs is not None
         assert kwargs["api_base_url"] == "http://localhost:8000"
         assert kwargs["redis_url"] == "redis://host:6379/0"
+
+    def test_api_base_url_prefers_settings_over_localhost(self):
+        """APP_API_BASE_URL wins over the loopback default when set.
+
+        The Celery worker container has no local API listener, so the
+        externally-reachable base URL must be used for the agents' REST tools.
+        """
+        s = _build_settings_stub(
+            agents_config={"google_api_key": "test"},
+            api_base_url="https://api-sharp-elion.fleetmule.com",
+        )
+        kwargs = _run_configure(s)
+        assert kwargs is not None
+        assert kwargs["api_base_url"] == "https://api-sharp-elion.fleetmule.com"
+
+    def test_json_api_base_url_wins_over_settings(self):
+        """Explicit api_base_url in APP_AGENTS_CONFIG overrides everything."""
+        s = _build_settings_stub(
+            agents_config={
+                "google_api_key": "test",
+                "api_base_url": "https://custom:9000",
+            },
+            api_base_url="https://api-sharp-elion.fleetmule.com",
+        )
+        kwargs = _run_configure(s)
+        assert kwargs is not None
+        assert kwargs["api_base_url"] == "https://custom:9000"
 
     def test_json_overrides_computed_fields(self):
         """Explicit values in JSON override computed defaults."""

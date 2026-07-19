@@ -93,8 +93,15 @@ def configure_agents() -> bool:
                 if val:
                     config_dict[json_key] = val
 
-        # Auto-compute fields when not present in the JSON.
-        config_dict.setdefault("api_base_url", f"http://localhost:{s.API_PORT or 8000}")
+        # Auto-compute fields when not present in the JSON. Prefer the
+        # externally-reachable APP_API_BASE_URL: the Celery worker runs the
+        # Molly orchestrator too, and its container has no local API listener,
+        # so a localhost default would break the agents' Tier-2 REST tools
+        # there. Fall back to loopback only when API_BASE_URL is unset (dev).
+        config_dict.setdefault(
+            "api_base_url",
+            s.API_BASE_URL or f"http://localhost:{s.API_PORT or 8000}",
+        )
         config_dict.setdefault("frontend_base_url", s.FRONTEND_BASE_URL)
         config_dict.setdefault("redis_url", s.REDIS_URL or None)
 
