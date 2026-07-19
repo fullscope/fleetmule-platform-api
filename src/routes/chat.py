@@ -352,7 +352,7 @@ def _require_agents_configured() -> None:
     is pure CRUD against local tables and does not need the agents package.
     """
     # Lazy import to avoid a circular dependency between routes and main.
-    from src.main import is_agents_configured  # noqa: PLC0415
+    from src.agents_setup import is_agents_configured  # noqa: PLC0415
 
     if not is_agents_configured():
         raise HTTPException(

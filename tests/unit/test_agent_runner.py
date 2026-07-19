@@ -183,3 +183,50 @@ class TestRunAgentWithRetry:
     async def test_max_retries_constant_is_three(self):
         """_GEMINI_MAX_RETRIES must be 3 as specified in the task."""
         assert _GEMINI_MAX_RETRIES == 3
+
+    async def test_extra_run_kwargs_forwarded_to_agent_run(self):
+        """Arbitrary **run_kwargs (model, message_history, usage_limits) forward."""
+        expected = MagicMock()
+        agent = MagicMock()
+        agent.run = AsyncMock(return_value=expected)
+        deps = MagicMock()
+        model = MagicMock()
+        usage_limits = MagicMock()
+
+        result = await _run_agent_with_retry(
+            agent,
+            "prompt",
+            deps=deps,
+            model=model,
+            message_history=[],
+            usage_limits=usage_limits,
+        )
+
+        assert result is expected
+        agent.run.assert_awaited_once_with(
+            "prompt",
+            deps=deps,
+            model=model,
+            message_history=[],
+            usage_limits=usage_limits,
+        )
+
+    async def test_extra_run_kwargs_forwarded_on_retry(self):
+        """**run_kwargs are forwarded on every retry attempt, not just the first."""
+        expected = MagicMock()
+        agent = MagicMock()
+        agent.run = AsyncMock(side_effect=[_make_rate_limit_error(), expected])
+        deps = MagicMock()
+        model = MagicMock()
+
+        with patch(
+            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+        ):
+            result = await _run_agent_with_retry(
+                agent, "prompt", deps=deps, model=model
+            )
+
+        assert result is expected
+        assert agent.run.await_count == 2
+        for call_args in agent.run.await_args_list:
+            assert call_args.kwargs["model"] is model

@@ -80,10 +80,15 @@ class TestScheduledTasksCreate:
         assert data["client_id"] == carrier.id
 
     @pytest.mark.asyncio
-    async def test_create_cron_agent_with_prompt_and_tools_returns_201(
+    async def test_create_cron_agent_with_prompt_returns_201(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """POST /scheduled-tasks — create a cron_agent with prompt and tools."""
+        """POST /scheduled-tasks — create a cron_agent with just a prompt.
+
+        cron_agent no longer uses a per-task tool registry — it runs the
+        Molly orchestrator with full platform access. Only agent_prompt is
+        required.
+        """
         carrier = await _make_carrier(db, "1230002")
         await _add_membership(db, admin_user, carrier)
 
@@ -95,7 +100,6 @@ class TestScheduledTasksCreate:
                 "task_type": "cron_agent",
                 "interval_minutes": 1440,
                 "agent_prompt": "List all drivers and their CDL expiry status",
-                "agent_tools": ["list_drivers", "send_telegram_message"],
                 "delivery_channels": ["in_app"],
             },
         )
@@ -104,7 +108,36 @@ class TestScheduledTasksCreate:
         data = response.json()
         assert data["task_type"] == "cron_agent"
         assert data["agent_prompt"] == "List all drivers and their CDL expiry status"
-        assert data["agent_tools"] == ["list_drivers", "send_telegram_message"]
+        assert "agent_tools" not in data
+
+    @pytest.mark.asyncio
+    async def test_create_cron_agent_with_legacy_agent_tools_payload_succeeds(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """POST /scheduled-tasks — a payload still sending agent_tools (old
+        frontend build) must succeed and the field must be silently dropped
+        (extra="ignore") rather than persisted or echoed back.
+        """
+        carrier = await _make_carrier(db, "1230011")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Legacy Payload Agent",
+                "task_type": "cron_agent",
+                "interval_minutes": 1440,
+                "agent_prompt": "List all drivers and their CDL expiry status",
+                "agent_tools": ["list_drivers", "send_telegram_message"],
+                "delivery_channels": ["in_app"],
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["task_type"] == "cron_agent"
+        assert "agent_tools" not in data
 
     @pytest.mark.asyncio
     async def test_create_weekly_kpi_report_with_config_returns_201(
@@ -145,28 +178,6 @@ class TestScheduledTasksCreate:
                 "name": "Bad Agent",
                 "task_type": "cron_agent",
                 "interval_minutes": 1440,
-                "agent_tools": ["list_drivers"],
-            },
-        )
-
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_create_cron_agent_without_tools_returns_422(
-        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
-    ):
-        """POST /scheduled-tasks — cron_agent without agent_tools must be rejected."""
-        carrier = await _make_carrier(db, "1230005")
-        await _add_membership(db, admin_user, carrier)
-
-        response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
-            headers={"Authorization": f"Bearer {admin_token}"},
-            json={
-                "name": "Bad Agent No Tools",
-                "task_type": "cron_agent",
-                "interval_minutes": 1440,
-                "agent_prompt": "Do something",
             },
         )
 
@@ -188,7 +199,6 @@ class TestScheduledTasksCreate:
                 "task_type": "cron_agent",
                 "interval_minutes": 120,
                 "agent_prompt": "test prompt",
-                "agent_tools": ["list_drivers"],
             },
         )
 
@@ -210,7 +220,6 @@ class TestScheduledTasksCreate:
                 "task_type": "cron_agent",
                 "interval_minutes": 240,
                 "agent_prompt": "test prompt",
-                "agent_tools": ["list_drivers"],
             },
         )
 
@@ -228,7 +237,6 @@ class TestScheduledTasksCreate:
             "task_type": "cron_agent",
             "interval_minutes": 1440,
             "agent_prompt": "Summarise driver status",
-            "agent_tools": ["list_drivers"],
         }
 
         # Create 3 cron_agents — all should succeed
@@ -767,10 +775,13 @@ class TestScheduledTaskMetadata:
     """Test static metadata endpoints: available-tools and task-types."""
 
     @pytest.mark.asyncio
-    async def test_available_tools_returns_200_and_valid_structure(
+    async def test_available_tools_returns_200_and_empty_list(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """GET /available-tools — must return a list of tool dicts."""
+        """GET /available-tools — deprecated; cron_agent no longer uses a
+        per-task tool registry (runs the Molly orchestrator instead). Must
+        always return [] so older frontend builds auto-hide the tool picker.
+        """
         carrier = await _make_carrier(db, "1237001")
         await _add_membership(db, admin_user, carrier)
 
@@ -780,32 +791,7 @@ class TestScheduledTaskMetadata:
         )
 
         assert response.status_code == 200
-        data = response.json()
-        assert isinstance(data, list)
-        assert len(data) > 0
-        for tool in data:
-            assert "name" in tool
-            assert "description" in tool
-            assert "category" in tool
-
-    @pytest.mark.asyncio
-    async def test_available_tools_contains_expected_tools(
-        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
-    ):
-        """GET /available-tools — must include key tools."""
-        carrier = await _make_carrier(db, "1237002")
-        await _add_membership(db, admin_user, carrier)
-
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/available-tools",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-
-        data = response.json()
-        tool_names = {t["name"] for t in data}
-        assert "list_drivers" in tool_names
-        assert "send_telegram_message" in tool_names
-        assert "create_notification" in tool_names
+        assert response.json() == []
 
     @pytest.mark.asyncio
     async def test_task_types_returns_200_and_valid_structure(

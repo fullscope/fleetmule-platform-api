@@ -16,7 +16,6 @@ class ScheduledTaskCreate(SQLModel):
     email_recipients: list[str] | None = None
     config: dict | None = None
     agent_prompt: str | None = None
-    agent_tools: list[str] | None = None
 
 
 class ScheduledTaskUpdate(SQLModel):
@@ -31,7 +30,6 @@ class ScheduledTaskUpdate(SQLModel):
     email_recipients: list[str] | None = None
     config: dict | None = None
     agent_prompt: str | None = None
-    agent_tools: list[str] | None = None
 
 
 class ScheduledTaskRead(SQLModel):
@@ -48,7 +46,6 @@ class ScheduledTaskRead(SQLModel):
     email_recipients: list[str] | None
     config: dict | None
     agent_prompt: str | None
-    agent_tools: list[str] | None
     last_run_at: datetime | None
     next_run_at: datetime | None
     run_count: int
@@ -89,12 +86,6 @@ class ScheduledTaskRunRead(SQLModel):
                 "Task execution failed. Please try again or contact support."
             )
         return data
-
-
-class AvailableToolRead(SQLModel):
-    name: str
-    description: str
-    category: str
 
 
 class TaskTypeInfo(SQLModel):

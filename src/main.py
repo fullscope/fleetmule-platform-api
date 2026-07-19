@@ -16,6 +16,7 @@ from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from src.agents_setup import configure_agents, is_agents_configured
 from src.api.v1.api import api_router
 from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
@@ -26,6 +27,10 @@ from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
 
+# Re-exported for backward compatibility — `is_agents_configured` used to live
+# on this module.  New code should import directly from `src.agents_setup`.
+__all__ = ["app", "is_agents_configured"]
+
 # Read the canonical version from pyproject.toml so the API, OpenAPI docs, and
 # the root health endpoint all report the same value automatically.
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -34,116 +39,6 @@ try:
         _APP_VERSION: str = tomllib.load(_f)["project"]["version"]
 except (FileNotFoundError, KeyError):
     _APP_VERSION = "unknown"
-
-# Tracks whether fleetmule_agents was configured successfully at startup.
-# Chat endpoints must consult this flag and return 503 if it is False so that
-# the service does not appear healthy while serving a broken chat feature.
-_agents_configured: bool = False
-
-
-def is_agents_configured() -> bool:
-    """Return whether the fleetmule_agents package was configured at startup.
-
-    Chat endpoints use this to return 503 instead of raising RuntimeError
-    from ``_current_config()`` on every request.
-    """
-    return _agents_configured
-
-
-def _configure_agents() -> None:
-    """Configure the fleetmule_agents package from application settings.
-
-    Called once at lifespan startup.  No-op when APP_CHAT_ENABLED is False so
-    the package is never initialised (and its google_api_key requirement never
-    triggers) in deployments that don't use the chat feature.
-
-    Configuration is read from ``APP_AGENTS_CONFIG`` (a single JSON env var
-    whose keys map 1:1 to ``fleetmule_agents.AgentsConfig`` fields).  API keys
-    set as individual env vars (``APP_GOOGLE_API_KEY``, etc.) are merged in as
-    fallbacks when not present in the JSON.  Computed fields
-    (``api_base_url``, ``redis_url``) are auto-filled from other settings when
-    not specified in the JSON.
-    """
-    global _agents_configured
-
-    s = get_settings()
-    if not s.CHAT_ENABLED:
-        return
-
-    # Belt-and-suspenders guard: BOT_API_KEY must be non-empty when chat is
-    # enabled.  SecuritySettings.model_validator should have already caught
-    # this at startup, but if settings were loaded via an unusual path (e.g.
-    # in tests that bypass validation) we must not configure agents with a
-    # broken signing key.
-    if len(s.BOT_API_KEY.get_secret_value()) < 32:
-        logger.error(
-            "agents_configure_failed",
-            reason=(
-                "BOT_API_KEY must be at least 32 characters when CHAT_ENABLED=True. "
-                "Generate a secure key with: "
-                "python -c 'import secrets; print(secrets.token_urlsafe(48))'"
-            ),
-        )
-        return
-
-    try:
-        from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
-
-        config_dict: dict[str, Any] = dict(s.AGENTS_CONFIG) if s.AGENTS_CONFIG else {}
-
-        # Merge individual API key env vars as fallbacks (secrets managers
-        # often inject keys as separate env vars rather than in a JSON blob).
-        for json_key, attr in (
-            ("google_api_key", "GOOGLE_API_KEY"),
-            ("openai_api_key", "OPENAI_API_KEY"),
-            ("anthropic_api_key", "ANTHROPIC_API_KEY"),
-            ("deepseek_api_key", "DEEPSEEK_API_KEY"),
-            ("telegram_bot_token", "TELEGRAM_BOT_TOKEN"),
-        ):
-            if json_key not in config_dict:
-                secret_val = getattr(s, attr, None)
-                val = secret_val.get_secret_value() if secret_val is not None else None
-                if val:
-                    config_dict[json_key] = val
-
-        # Auto-compute fields when not present in the JSON.
-        config_dict.setdefault("api_base_url", f"http://localhost:{s.API_PORT or 8000}")
-        config_dict.setdefault("frontend_base_url", s.FRONTEND_BASE_URL)
-        config_dict.setdefault("redis_url", s.REDIS_URL or None)
-
-        # Coerce empty-string optional secrets to None so pydantic sees an
-        # absent secret rather than a truthy empty string at read time.
-        for k in (
-            "openai_api_key",
-            "anthropic_api_key",
-            "deepseek_api_key",
-            "telegram_bot_token",
-        ):
-            if not config_dict.get(k):
-                config_dict[k] = None
-
-        # Fail-fast: google_api_key is required.
-        if not config_dict.get("google_api_key"):
-            logger.error(
-                "agents_configure_failed",
-                reason=(
-                    "google_api_key is required when CHAT_ENABLED=True. "
-                    "Set it in APP_AGENTS_CONFIG or APP_GOOGLE_API_KEY."
-                ),
-            )
-            return
-
-        configure(AgentsConfig(**config_dict))
-        _agents_configured = True
-        logger.info(
-            "agents_configured",
-            chat_enabled=True,
-            env=s.ENV,
-            orchestrator_legs=config_dict.get("orchestrator_models"),
-            domain_legs=config_dict.get("domain_models"),
-        )
-    except Exception:
-        logger.error("agents_configure_failed", exc_info=True)
 
 
 async def _configure_unifiedchat(app: FastAPI) -> None:
@@ -217,9 +112,8 @@ logger = structlog.get_logger()
 logger.info("settings_loaded", env=settings.ENV)
 
 # Populated at module load time after `app` is created (see bottom of file).
-# _configure_agents() references this global — by the time it is *called*
-# (at server startup inside lifespan), the variable is already set to the
-# FastMCP server instance.
+# lifespan() references this global — by the time it is *called* (at server
+# startup), the variable is already set to the FastMCP server instance.
 _mcp_server: Any = None
 
 # Populated at module load time after `app` is created (see bottom of file).
@@ -242,11 +136,11 @@ async def lifespan(app: FastAPI):
     # definition time), which is why the sentinel pattern works here.
     async with _mcp_http_app.lifespan(app):
         logger.info("application_startup")
-        _configure_agents()
+        agents_ok = configure_agents()
 
         # Probe providers to seed the health tracker so build_model() ranks
         # unhealthy providers last in fallback chains (same pattern as tgbot).
-        if _agents_configured:
+        if agents_ok:
             try:
                 from fleetmule_agents.core.config import (  # noqa: PLC0415
                     _current_config,

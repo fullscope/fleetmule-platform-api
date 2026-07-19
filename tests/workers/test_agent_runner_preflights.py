@@ -1,0 +1,540 @@
+"""Unit tests for _execute_cron_agent_async(): preflights, Molly orchestrator
+wiring, and the one-shot output guard.
+
+Strategy mirrors tests/workers/test_automation_runner_unit.py — pure mock/patch
+testing against a mocked AsyncSession, no real DB/Redis/LLM calls.
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, MagicMock, patch
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_task(
+    task_id: int = 1,
+    client_id: int = 10,
+    created_by: int | None = 5,
+    agent_prompt: str = "Summarise driver status",
+    delivery_channels=None,
+):
+    task = MagicMock()
+    task.id = task_id
+    task.client_id = client_id
+    task.created_by = created_by
+    task.agent_prompt = agent_prompt
+    task.delivery_channels = (
+        delivery_channels if delivery_channels is not None else ["in_app"]
+    )
+    task.run_count = 0
+    task.last_run_at = None
+    return task
+
+
+def _make_run(run_id: int = 100, status=None, started_at=None):
+    from fleetmule_core.models.scheduled_task import RunStatus
+
+    run = MagicMock()
+    run.id = run_id
+    run.status = status or RunStatus.pending
+    run.started_at = started_at
+    run.finished_at = None
+    run.duration_ms = None
+    run.output_text = None
+    run.input_tokens = None
+    run.output_tokens = None
+    run.error_message = None
+    return run
+
+
+def _make_user(user_id: int = 5, is_active: bool = True):
+    user = MagicMock()
+    user.id = user_id
+    user.is_active = is_active
+    user.role = None
+    return user
+
+
+def _make_client(client_id: int = 10, name: str = "Acme Trucking"):
+    client = MagicMock()
+    client.id = client_id
+    client.name = name
+    return client
+
+
+def _make_agent_result(
+    output_text: str, input_tokens: int = 10, output_tokens: int = 20
+):
+    result = MagicMock()
+    result.output = output_text
+    usage = MagicMock()
+    usage.input_tokens = input_tokens
+    usage.output_tokens = output_tokens
+    result.usage.return_value = usage
+    result.all_messages.return_value = ["<prior turn messages>"]
+    return result
+
+
+def _async_db_ctx(mock_db):
+    @asynccontextmanager
+    async def _ctx():
+        yield mock_db
+
+    return _ctx()
+
+
+def _make_mock_db(
+    *,
+    task,
+    run,
+    client=None,
+    user=None,
+    idempotency_status=None,
+    membership_found: bool = True,
+):
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.scheduled_task import (
+        RunStatus,
+        ScheduledTask,
+        ScheduledTaskRun,
+    )
+    from fleetmule_core.models.user import User
+
+    if idempotency_status is None:
+        idempotency_status = RunStatus.pending
+
+    def _get_side_effect(model_class, obj_id):
+        if model_class is ScheduledTask:
+            return task
+        if model_class is ScheduledTaskRun:
+            return run
+        if model_class is Client:
+            return client
+        if model_class is User:
+            return user
+        return None
+
+    mock_db = AsyncMock()
+    mock_db.get = AsyncMock(side_effect=_get_side_effect)
+
+    mock_result = MagicMock()
+    mock_result.fetchone.return_value = (idempotency_status,)
+    mock_result.first.return_value = MagicMock() if membership_found else None
+    mock_db.execute = AsyncMock(return_value=mock_result)
+
+    mock_db.add = MagicMock()
+    mock_db.commit = AsyncMock()
+    mock_db.rollback = AsyncMock()
+    return mock_db
+
+
+# ---------------------------------------------------------------------------
+# Preflight: fleetmule_agents not configured
+# ---------------------------------------------------------------------------
+
+
+class TestPreflightAgentsNotConfigured:
+    async def test_agents_not_configured_fails_run_with_actionable_message(self):
+        """When configure_agents() returns False, the run fails with a clear
+        message and no LLM call is attempted."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task()
+        run = _make_run()
+        mock_db = _make_mock_db(task=task, run=run)
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.agents_setup.is_agents_configured", return_value=False),
+            patch("src.agents_setup.configure_agents", return_value=False),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.failed
+        assert "not configured" in run.error_message.lower()
+
+
+# ---------------------------------------------------------------------------
+# Preflight: run identity (task.created_by)
+# ---------------------------------------------------------------------------
+
+
+class TestPreflightIdentity:
+    async def test_missing_creator_fails_run(self):
+        """task.created_by is None — run fails with an actionable message."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task(created_by=None)
+        run = _make_run()
+        mock_db = _make_mock_db(task=task, run=run, user=None)
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.failed
+        assert "creator" in run.error_message.lower()
+
+    async def test_deactivated_creator_fails_run(self):
+        """The creator user exists but is_active=False — run fails."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task(created_by=5)
+        run = _make_run()
+        user = _make_user(user_id=5, is_active=False)
+        mock_db = _make_mock_db(task=task, run=run, user=user)
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.failed
+        assert (
+            "deactivated" in run.error_message.lower()
+            or "missing" in run.error_message.lower()
+        )
+
+    async def test_creator_without_carrier_membership_fails_run(self):
+        """The creator exists and is active but has no UserCarrierRole for
+        this carrier — run fails."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task(created_by=5, client_id=10)
+        run = _make_run()
+        user = _make_user(user_id=5, is_active=True)
+        mock_db = _make_mock_db(task=task, run=run, user=user, membership_found=False)
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.failed
+        assert "access" in run.error_message.lower()
+
+
+# ---------------------------------------------------------------------------
+# Preflight: monthly AI agent credit limit
+# ---------------------------------------------------------------------------
+
+
+class TestPreflightCreditLimit:
+    async def test_credit_limit_reached_fails_run(self):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task()
+        run = _make_run()
+        user = _make_user()
+        client = _make_client()
+        mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new_callable=AsyncMock,
+                return_value=(False, 500_000, 500_000),
+            ),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.failed
+        assert "credit limit" in run.error_message.lower()
+
+
+# ---------------------------------------------------------------------------
+# Success path — orchestrator wiring, delivery, usage recording
+# ---------------------------------------------------------------------------
+
+
+class TestSuccessPath:
+    async def test_success_calls_deliver_output_and_records_usage(self):
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task(client_id=10, agent_prompt="List expiring CDLs")
+        run = _make_run()
+        user = _make_user()
+        client = _make_client(client_id=10, name="Acme Trucking")
+        mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
+
+        mock_orchestrator = MagicMock()
+        clean_result = _make_agent_result(
+            "Driver report: all CDLs current, no expirations found this period."
+        )
+        mock_orchestrator.run = AsyncMock(return_value=clean_result)
+
+        mock_deliver = AsyncMock()
+        mock_record_usage = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new_callable=AsyncMock,
+                return_value=(True, 0, 500_000),
+            ),
+            patch(
+                "fleetmule_agents.orchestrator.build_orchestrator",
+                return_value=(mock_orchestrator, {}),
+            ) as mock_build_orchestrator,
+            patch(
+                "src.workers.tasks.agent_runner._build_cron_run_model",
+                return_value=MagicMock(name="run_model"),
+            ) as mock_build_run_model,
+            patch(
+                "fleetmule_agents.core.limits.default_usage_limits",
+                return_value=MagicMock(name="usage_limits"),
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                mock_deliver,
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                mock_record_usage,
+            ),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.success
+        assert (
+            run.output_text
+            == "Driver report: all CDLs current, no expirations found this period."
+        )
+        assert run.input_tokens == 10
+        assert run.output_tokens == 20
+
+        # build_orchestrator receives the cron prefix (not the web chat one).
+        _, build_kwargs = mock_build_orchestrator.call_args
+        prefix = build_kwargs["system_prompt_prefix"]
+        assert "UNATTENDED" in prefix
+        assert "Acme Trucking" in prefix
+        assert "client_id=10" in prefix
+        assert build_kwargs["surface"] == "web"
+        assert build_kwargs["user_id"] is None
+
+        # orchestrator.run() receives the model= override built for this run.
+        _, run_kwargs = mock_orchestrator.run.call_args
+        assert run_kwargs["model"] is mock_build_run_model.return_value
+        assert run_kwargs["message_history"] == []
+
+        # Tenant isolation: the PlatformDeps handed to the orchestrator must
+        # scope the run to the task's carrier, the creator's identity, and the
+        # worker DB session — this is what the delegation hard-guard and every
+        # direct-DB sub-agent tool key off.
+        run_deps = run_kwargs["deps"]
+        assert run_deps.client_id == task.client_id
+        assert run_deps.db is mock_db
+        assert run_deps.external_user_id == str(user.id)
+        assert run_deps.user is user
+        assert run_deps.surface == "web"
+        assert run_deps.progress_callback is None
+        assert run_deps.metadata["scheduled_task_id"] == task.id
+        assert run_deps.metadata["run_id"] == run.id
+
+        mock_deliver.assert_awaited_once()
+        deliver_args = mock_deliver.await_args.args
+        assert deliver_args[1] is task
+        assert deliver_args[2] is run
+
+        mock_record_usage.assert_awaited_once()
+        _, record_kwargs = mock_record_usage.call_args
+        assert record_kwargs["source"] == "cron_agent"
+        assert record_kwargs["carrier_id"] == 10
+        assert record_kwargs["input_tokens"] == 10
+        assert record_kwargs["output_tokens"] == 20
+
+
+# ---------------------------------------------------------------------------
+# One-shot output guard
+# ---------------------------------------------------------------------------
+
+
+class TestOutputGuard:
+    async def test_interactive_first_turn_triggers_one_corrective_turn(self):
+        """An interactive first turn triggers exactly one corrective turn with
+        message_history continuation, then succeeds with the clean output."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        from src.workers.tasks.agent_runner import _CORRECTIVE_MESSAGE
+
+        task = _make_task()
+        run = _make_run()
+        user = _make_user()
+        client = _make_client()
+        mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
+
+        mock_orchestrator = MagicMock()
+        interactive_result = _make_agent_result(
+            "Would you like me to include archived drivers too?",
+            input_tokens=5,
+            output_tokens=8,
+        )
+        clean_result = _make_agent_result(
+            "Final report: 3 drivers need attention this week, see details above.",
+            input_tokens=7,
+            output_tokens=15,
+        )
+        mock_orchestrator.run = AsyncMock(
+            side_effect=[interactive_result, clean_result]
+        )
+
+        mock_deliver = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new_callable=AsyncMock,
+                return_value=(True, 0, 500_000),
+            ),
+            patch(
+                "fleetmule_agents.orchestrator.build_orchestrator",
+                return_value=(mock_orchestrator, {}),
+            ),
+            patch(
+                "src.workers.tasks.agent_runner._build_cron_run_model",
+                return_value=MagicMock(name="run_model"),
+            ),
+            patch(
+                "fleetmule_agents.core.limits.default_usage_limits",
+                return_value=MagicMock(name="usage_limits"),
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                mock_deliver,
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert mock_orchestrator.run.await_count == 2
+        # Second (corrective) call continues message_history from the first result.
+        second_call_kwargs = mock_orchestrator.run.await_args_list[1].kwargs
+        first_call_args = mock_orchestrator.run.await_args_list[1].args
+        assert first_call_args[0] == _CORRECTIVE_MESSAGE
+        assert second_call_kwargs["message_history"] == ["<prior turn messages>"]
+
+        assert run.status == RunStatus.success
+        assert (
+            run.output_text
+            == "Final report: 3 drivers need attention this week, see details above."
+        )
+        # Tokens summed across both turns.
+        assert run.input_tokens == 5 + 7
+        assert run.output_tokens == 8 + 15
+        mock_deliver.assert_awaited_once()
+
+    async def test_still_interactive_after_corrective_turn_fails_run_and_skips_delivery(
+        self,
+    ):
+        """If the corrective turn STILL looks interactive, the run fails and
+        deliver_output is never called — no junk is sent to any channel."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task()
+        run = _make_run()
+        user = _make_user()
+        client = _make_client()
+        mock_db = _make_mock_db(task=task, run=run, user=user, client=client)
+
+        mock_orchestrator = MagicMock()
+        interactive_result_1 = _make_agent_result("Which company should I check?")
+        interactive_result_2 = _make_agent_result("Please confirm before I proceed.")
+        mock_orchestrator.run = AsyncMock(
+            side_effect=[interactive_result_1, interactive_result_2]
+        )
+
+        mock_deliver = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new_callable=AsyncMock,
+                return_value=(True, 0, 500_000),
+            ),
+            patch(
+                "fleetmule_agents.orchestrator.build_orchestrator",
+                return_value=(mock_orchestrator, {}),
+            ),
+            patch(
+                "src.workers.tasks.agent_runner._build_cron_run_model",
+                return_value=MagicMock(name="run_model"),
+            ),
+            patch(
+                "fleetmule_agents.core.limits.default_usage_limits",
+                return_value=MagicMock(name="usage_limits"),
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                mock_deliver,
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new_callable=AsyncMock,
+            ) as mock_record_usage,
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert mock_orchestrator.run.await_count == 2
+        assert run.status == RunStatus.failed
+        assert "report" in run.error_message.lower()
+        mock_deliver.assert_not_called()
+        mock_record_usage.assert_not_called()
