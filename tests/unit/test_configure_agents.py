@@ -1,4 +1,4 @@
-"""Unit tests for _configure_agents() in src/main.py.
+"""Unit tests for configure_agents() in src/agents_setup.py.
 
 Verifies that the APP_AGENTS_CONFIG JSON env var and individual API key
 fallbacks are forwarded correctly to AgentsConfig when the agents package
@@ -47,7 +47,7 @@ def _build_settings_stub(
 
 
 def _run_configure(settings_stub: MagicMock) -> dict | None:
-    """Run _configure_agents() and return the kwargs passed to AgentsConfig.
+    """Run configure_agents() and return the kwargs passed to AgentsConfig.
 
     Returns None if AgentsConfig was never constructed (e.g. early exit).
     """
@@ -68,10 +68,11 @@ def _run_configure(settings_stub: MagicMock) -> dict | None:
     sys.modules["fleetmule_agents"] = fake_agents_module
 
     try:
-        with patch("src.main.get_settings", return_value=settings_stub):
-            from src.main import _configure_agents
+        with patch("src.agents_setup.get_settings", return_value=settings_stub):
+            import src.agents_setup as agents_setup
 
-            _configure_agents()
+            agents_setup._agents_configured = False
+            agents_setup.configure_agents()
     finally:
         if original is not None:
             sys.modules["fleetmule_agents"] = original

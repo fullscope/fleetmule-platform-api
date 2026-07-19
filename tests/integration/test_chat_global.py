@@ -42,9 +42,9 @@ def _chat_enabled_settings(base_settings):
     ]
     base_settings.CHAT_DEFAULT_MODEL = "anthropic:claude-sonnet-4-5"
 
-    import src.main  # noqa: PLC0415
+    import src.agents_setup  # noqa: PLC0415
 
-    src.main._agents_configured = True
+    src.agents_setup._agents_configured = True
     return base_settings
 
 

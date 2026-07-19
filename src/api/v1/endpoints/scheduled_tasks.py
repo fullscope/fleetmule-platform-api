@@ -20,7 +20,6 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.scheduled_task import (
-    AvailableToolRead,
     ScheduledTaskCreate,
     ScheduledTaskRead,
     ScheduledTaskRunRead,
@@ -31,104 +30,6 @@ from src.schemas.scheduled_task import (
 router = APIRouter()
 
 logger = structlog.get_logger(__name__)
-
-AVAILABLE_TOOLS = [
-    {
-        "name": "list_drivers",
-        "description": "List all drivers with ID, contact info, status, CDL details, and screening statuses",
-        "category": "data",
-    },
-    {
-        "name": "list_vehicles",
-        "description": "List all vehicles with ID, unit number, VIN, make/model/year, plate, odometer, and expiry dates",
-        "category": "data",
-    },
-    {
-        "name": "get_driver_details",
-        "description": "Get detailed info for a specific driver",
-        "category": "data",
-    },
-    {
-        "name": "get_expiring_documents",
-        "description": "Find documents expiring within N days",
-        "category": "data",
-    },
-    {
-        "name": "get_active_alerts",
-        "description": "Get current compliance alerts",
-        "category": "data",
-    },
-    {
-        "name": "get_candidates_by_stage",
-        "description": "Get hiring pipeline summary by lifecycle stage",
-        "category": "data",
-    },
-    {
-        "name": "get_inactive_candidates",
-        "description": "Find candidates with no recent activity",
-        "category": "data",
-    },
-    {
-        "name": "get_hiring_kpis",
-        "description": "Get hiring KPI metrics for a time period",
-        "category": "data",
-    },
-    {
-        "name": "get_vehicle_maintenance_due",
-        "description": "Find overdue preventive maintenance schedules",
-        "category": "data",
-    },
-    {
-        "name": "get_open_work_orders",
-        "description": "List open maintenance work orders",
-        "category": "data",
-    },
-    {
-        "name": "get_dvir_reports",
-        "description": "Get recent DVIR inspection reports with condition, status, and defect counts",
-        "category": "data",
-    },
-    {
-        "name": "get_dvir_open_defects",
-        "description": "Get open/unresolved DVIR defects with severity, category, and repair status",
-        "category": "data",
-    },
-    {
-        "name": "get_fmcsa_inspections",
-        "description": "Get FMCSA/DOT inspection records with violation counts and out-of-service status",
-        "category": "data",
-    },
-    {
-        "name": "get_fmcsa_violations",
-        "description": "Get FMCSA violation details with codes, BASIC categories, and OOS status",
-        "category": "data",
-    },
-    {
-        "name": "send_telegram_message",
-        "description": "Send a text message to the configured Telegram chat",
-        "category": "output",
-    },
-    {
-        "name": "create_notification",
-        "description": "Create an in-app notification for client users",
-        "category": "output",
-    },
-    {
-        "name": "send_email_report",
-        "description": "Send an email report to configured recipients",
-        "category": "output",
-    },
-    {
-        "name": "read_document_content",
-        "description": "Read AI-extracted content from documents (CDL fields, medical card details, etc)",
-        "category": "data",
-    },
-    {
-        "name": "extract_document",
-        "description": "Run AI extraction on a specific document to get structured field data",
-        "category": "data",
-    },
-]
 
 TASK_TYPES = [
     {
@@ -161,7 +62,10 @@ TASK_TYPES = [
     {
         "type": "cron_agent",
         "name": "AI Agent",
-        "description": "Custom AI-powered agent with your own prompt and selected data tools",
+        "description": (
+            "Molly AI agent runs your custom prompt on a schedule with full "
+            "platform access (drivers, fleet, compliance, hiring, documents)"
+        ),
         "config_schema": None,
     },
     {
@@ -175,7 +79,7 @@ TASK_TYPES = [
 
 @router.get(
     "/available-tools",
-    response_model=list[AvailableToolRead],
+    response_model=list[dict],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_available_tools",
 )
@@ -183,8 +87,14 @@ async def list_available_tools(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """List available cron agent tools."""
-    return AVAILABLE_TOOLS
+    """Deprecated — cron_agent tasks no longer use a per-task tool registry.
+
+    They run the Molly orchestrator (all platform sub-agents) instead of a
+    hand-picked tool list. Always returns ``[]``. Kept for one release so
+    older frontend builds — which auto-hide the tool picker when this is
+    empty — keep working against a newer API. Slated for removal.
+    """
+    return []
 
 
 @router.get(
@@ -248,11 +158,6 @@ async def create_scheduled_task(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="agent_prompt is required for cron_agent task type",
-            )
-        if not data.get("agent_tools"):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="agent_tools is required for cron_agent task type",
             )
         if data.get("agent_prompt") and len(data["agent_prompt"]) > 2000:
             raise HTTPException(
