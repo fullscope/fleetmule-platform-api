@@ -6587,6 +6587,7 @@
                 "type": "null"
               }
             ],
+            "description": "Required when task_type=cron_agent; ignored for all other task types. Instructions for the Molly AI agent run on each schedule (max 2000 characters). The agent has full platform access (drivers, fleet, compliance, hiring, documents) via the Molly orchestrator — it is not restricted to a hand-picked tool list.",
             "title": "Agent Prompt"
           },
           "client_id": {
@@ -6604,12 +6605,14 @@
                 "type": "null"
               }
             ],
+            "description": "Per-task-type configuration object. Only consumed by inactive_candidate_followup ({'inactive_hours': int, 'archive_after_hours': int}, defaults 24/72) and weekly_kpi_report ({'days': int}, default 7). Unused for cron_agent (use agent_prompt instead) and for compliance_scan, fmcsa_auto_sync, document_ai_backfill. Call list_task_types for the authoritative config_schema per type.",
             "title": "Config"
           },
           "delivery_channels": {
             "default": [
               "in_app"
             ],
+            "description": "Channels to deliver each run's output to. Valid values: 'in_app' (default; posts an in-app notification), 'telegram' (requires telegram_chat_ids to be set, otherwise delivery is silently skipped), 'email' (requires email_recipients to be set, otherwise delivery is silently skipped). Multiple channels may be combined.",
             "items": {
               "type": "string"
             },
@@ -6625,6 +6628,7 @@
                 "type": "null"
               }
             ],
+            "description": "Optional human-readable notes about this task.",
             "title": "Description"
           },
           "email_recipients": {
@@ -6639,6 +6643,7 @@
                 "type": "null"
               }
             ],
+            "description": "Email addresses to send run output to. Only used when 'email' is included in delivery_channels; ignored (and delivery skipped with a warning) otherwise.",
             "title": "Email Recipients"
           },
           "env": {
@@ -6660,15 +6665,26 @@
             "x-param-in": "query"
           },
           "interval_minutes": {
+            "description": "Minutes between automated runs. Must be a positive integer. Minimum 720 (12 hours) when task_type=cron_agent — smaller values are rejected with a 422. No enforced minimum for other task types.",
             "title": "Interval Minutes",
             "type": "integer"
           },
           "name": {
+            "description": "Display name for the scheduled task (max 255 chars).",
             "title": "Name",
             "type": "string"
           },
           "task_type": {
-            "title": "Task Type",
+            "description": "Type of automation to run. Valid values: compliance_scan (scan drivers/vehicles for compliance issues and generate alerts), fmcsa_auto_sync (sync inspection/violation/crash/carrier data from FMCSA), inactive_candidate_followup (track and follow up on candidates with no recent activity; optional config: inactive_hours, archive_after_hours), weekly_kpi_report (generate hiring/operations KPI summary; optional config: days), cron_agent (run the Molly AI agent on a schedule with a custom agent_prompt and full platform access), document_ai_backfill (run AI extraction on documents not yet processed). All six are user-creatable. Call list_task_types for the live, authoritative list with descriptions and config schemas.",
+            "enum": [
+              "compliance_scan",
+              "fmcsa_auto_sync",
+              "inactive_candidate_followup",
+              "weekly_kpi_report",
+              "cron_agent",
+              "document_ai_backfill"
+            ],
+            "title": "ScheduledTaskType",
             "type": "string"
           },
           "telegram_chat_ids": {
@@ -6683,6 +6699,7 @@
                 "type": "null"
               }
             ],
+            "description": "Telegram chat IDs to send run output to. Only used when 'telegram' is included in delivery_channels; ignored (and delivery skipped with a warning) otherwise.",
             "title": "Telegram Chat Ids"
           }
         },
@@ -6695,7 +6712,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/",
-      "summary": "Create Scheduled Task"
+      "summary": "Create a scheduled task (automation) for a carrier"
     },
     {
       "agent_domains": [
@@ -8811,7 +8828,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
-      "summary": "Delete Scheduled Task"
+      "summary": "Delete a scheduled task"
     },
     {
       "agent_domains": [
@@ -12910,7 +12927,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
-      "summary": "Get Scheduled Task"
+      "summary": "Get a single scheduled task by ID"
     },
     {
       "agent_domains": [
@@ -14047,7 +14064,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/available-tools",
-      "summary": "List Available Tools"
+      "summary": "[Deprecated] List available cron_agent tools (always empty)"
     },
     {
       "agent_domains": [
@@ -17739,7 +17756,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/runs",
-      "summary": "List Scheduled Task Runs"
+      "summary": "List recent execution runs for a scheduled task"
     },
     {
       "agent_domains": [
@@ -17819,7 +17836,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/",
-      "summary": "List Scheduled Tasks"
+      "summary": "List scheduled tasks (automations) for a carrier"
     },
     {
       "agent_domains": [
@@ -17945,7 +17962,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/task-types",
-      "summary": "List Task Types"
+      "summary": "List available scheduled task types and their config schemas"
     },
     {
       "agent_domains": [
@@ -23208,7 +23225,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/trigger",
-      "summary": "Trigger Scheduled Task"
+      "summary": "Manually trigger an immediate run of a scheduled task"
     },
     {
       "agent_domains": [
@@ -30278,6 +30295,7 @@
                 "type": "null"
               }
             ],
+            "description": "Required when task_type=cron_agent; ignored for all other task types. Instructions for the Molly AI agent run on each schedule (max 2000 characters). The agent has full platform access (drivers, fleet, compliance, hiring, documents) via the Molly orchestrator — it is not restricted to a hand-picked tool list.",
             "title": "Agent Prompt"
           },
           "client_id": {
@@ -30295,6 +30313,7 @@
                 "type": "null"
               }
             ],
+            "description": "Per-task-type configuration object. Only consumed by inactive_candidate_followup ({'inactive_hours': int, 'archive_after_hours': int}, defaults 24/72) and weekly_kpi_report ({'days': int}, default 7). Unused for cron_agent (use agent_prompt instead) and for compliance_scan, fmcsa_auto_sync, document_ai_backfill. Call list_task_types for the authoritative config_schema per type.",
             "title": "Config"
           },
           "delivery_channels": {
@@ -30309,6 +30328,7 @@
                 "type": "null"
               }
             ],
+            "description": "Channels to deliver each run's output to. Valid values: 'in_app' (default; posts an in-app notification), 'telegram' (requires telegram_chat_ids to be set, otherwise delivery is silently skipped), 'email' (requires email_recipients to be set, otherwise delivery is silently skipped). Multiple channels may be combined.",
             "title": "Delivery Channels"
           },
           "description": {
@@ -30320,6 +30340,7 @@
                 "type": "null"
               }
             ],
+            "description": "Optional human-readable notes about this task.",
             "title": "Description"
           },
           "email_recipients": {
@@ -30334,6 +30355,7 @@
                 "type": "null"
               }
             ],
+            "description": "Email addresses to send run output to. Only used when 'email' is included in delivery_channels; ignored (and delivery skipped with a warning) otherwise.",
             "title": "Email Recipients"
           },
           "env": {
@@ -30363,6 +30385,7 @@
                 "type": "null"
               }
             ],
+            "description": "Minutes between automated runs. Must be a positive integer. Minimum 720 (12 hours) when task_type=cron_agent — smaller values are rejected with a 422. No enforced minimum for other task types.",
             "title": "Interval Minutes"
           },
           "name": {
@@ -30374,6 +30397,7 @@
                 "type": "null"
               }
             ],
+            "description": "Display name for the scheduled task (max 255 chars).",
             "title": "Name"
           },
           "scheduled_task_id": {
@@ -30390,6 +30414,7 @@
                 "type": "null"
               }
             ],
+            "description": "Lifecycle status. Valid values: active, paused, disabled. Use 'paused' to temporarily stop runs without deleting the task. System-managed tasks (is_system=true) can ONLY have this field updated — all other fields are rejected with a 403.",
             "title": "Status"
           },
           "telegram_chat_ids": {
@@ -30404,6 +30429,7 @@
                 "type": "null"
               }
             ],
+            "description": "Telegram chat IDs to send run output to. Only used when 'telegram' is included in delivery_channels; ignored (and delivery skipped with a warning) otherwise.",
             "title": "Telegram Chat Ids"
           }
         },
@@ -30414,7 +30440,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
-      "summary": "Update Scheduled Task"
+      "summary": "Update a scheduled task (partial update)"
     },
     {
       "agent_domains": [

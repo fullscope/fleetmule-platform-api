@@ -82,6 +82,13 @@ TASK_TYPES = [
     response_model=list[dict],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_available_tools",
+    summary="[Deprecated] List available cron_agent tools (always empty)",
+    description=(
+        "Deprecated — cron_agent tasks no longer use a per-task tool "
+        "registry; they run the full Molly orchestrator instead. Always "
+        "returns an empty list. Do not call this before create_scheduled_task "
+        "— it is not required and provides no useful data."
+    ),
 )
 async def list_available_tools(
     current_user: CurrentUser,
@@ -102,6 +109,15 @@ async def list_available_tools(
     response_model=list[TaskTypeInfo],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_task_types",
+    summary="List available scheduled task types and their config schemas",
+    description=(
+        "Returns the authoritative, live list of valid task_type values "
+        "accepted by create_scheduled_task, each with a human-readable name, "
+        "description, and (where applicable) a config_schema describing the "
+        "shape of the optional `config` field for that type. Call this "
+        "before create_scheduled_task if unsure which task_type or config "
+        "keys to use."
+    ),
 )
 async def list_task_types(
     current_user: CurrentUser,
@@ -116,6 +132,12 @@ async def list_task_types(
     response_model=FleetPage[ScheduledTaskRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_scheduled_tasks",
+    summary="List scheduled tasks (automations) for a carrier",
+    description=(
+        "Returns a paginated list of scheduled tasks configured for this "
+        "carrier, including both user-created automations and system-managed "
+        "ones (is_system=true). Sortable by created_at."
+    ),
 )
 async def list_scheduled_tasks(
     db: AsyncSessionDep,
@@ -142,6 +164,16 @@ async def list_scheduled_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="create_scheduled_task",
+    summary="Create a scheduled task (automation) for a carrier",
+    description=(
+        "Creates a new scheduled task that runs on an interval. See the "
+        "task_type field description (or call list_task_types) for the full "
+        "list of valid types. Special rules for task_type=cron_agent: "
+        "agent_prompt is required (max 2000 chars), interval_minutes must be "
+        "at least 720 (12 hours), and a carrier may have at most 3 cron_agent "
+        "tasks — violating any of these returns 422. The response includes "
+        "the computed next_run_at."
+    ),
 )
 async def create_scheduled_task(
     db: AsyncSessionDep,
@@ -212,6 +244,8 @@ async def create_scheduled_task(
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="get_scheduled_task",
+    summary="Get a single scheduled task by ID",
+    description="Returns full details for one scheduled task, or 404 if it does not belong to this carrier.",
 )
 async def get_scheduled_task(
     db: AsyncSessionDep,
@@ -234,6 +268,15 @@ async def get_scheduled_task(
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="update_scheduled_task",
+    summary="Update a scheduled task (partial update)",
+    description=(
+        "Partial update — only send the fields you want to change; "
+        "task_type cannot be changed after creation (delete and recreate "
+        "instead). Changing interval_minutes recalculates next_run_at "
+        "immediately. If the task is system-managed (is_system=true), only "
+        "the status field may be updated (pause/resume) — any other field "
+        "returns 403."
+    ),
 )
 async def update_scheduled_task(
     db: AsyncSessionDep,
@@ -277,6 +320,8 @@ async def update_scheduled_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="delete_scheduled_task",
+    summary="Delete a scheduled task",
+    description="Permanently deletes a scheduled task. System-managed tasks (is_system=true) cannot be deleted — returns 403.",
 )
 async def delete_scheduled_task(
     db: AsyncSessionDep,
@@ -305,6 +350,13 @@ async def delete_scheduled_task(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="trigger_scheduled_task",
+    summary="Manually trigger an immediate run of a scheduled task",
+    description=(
+        "Creates a new run record and dispatches it to the Celery worker "
+        "immediately, outside its normal interval schedule. Returns the "
+        "created run (initially status=pending); poll list_scheduled_task_runs "
+        "or get_scheduled_task to see final status/output."
+    ),
 )
 async def trigger_scheduled_task(
     db: AsyncSessionDep,
@@ -356,6 +408,8 @@ async def trigger_scheduled_task(
     response_model=list[ScheduledTaskRunRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
     operation_id="list_scheduled_task_runs",
+    summary="List recent execution runs for a scheduled task",
+    description="Returns up to the 10 most recent runs (scheduled and manually triggered) for a task, newest first.",
 )
 async def list_scheduled_task_runs(
     db: AsyncSessionDep,
