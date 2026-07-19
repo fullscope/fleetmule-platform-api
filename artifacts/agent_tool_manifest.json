@@ -1,5 +1,5 @@
 {
-  "entry_count": 388,
+  "entry_count": 389,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -6589,20 +6589,6 @@
             ],
             "title": "Agent Prompt"
           },
-          "agent_tools": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Agent Tools"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -10879,6 +10865,46 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/crashes",
       "summary": "Get Crashes"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_csa_trend",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/csa-trend",
+      "summary": "Get Csa Trend"
     },
     {
       "agent_domains": [
@@ -30253,20 +30279,6 @@
               }
             ],
             "title": "Agent Prompt"
-          },
-          "agent_tools": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Agent Tools"
           },
           "client_id": {
             "title": "Client Id",
