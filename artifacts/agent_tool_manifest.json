@@ -1,5 +1,5 @@
 {
-  "entry_count": 389,
+  "entry_count": 390,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -5744,6 +5744,259 @@
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/maintenance-records",
       "summary": "Create Maintenance Record"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "POST",
+      "operation_id": "create_manual_inspection",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "hazmat": {
+            "default": false,
+            "title": "Hazmat",
+            "type": "boolean"
+          },
+          "inspection_date": {
+            "format": "date",
+            "title": "Inspection Date",
+            "type": "string"
+          },
+          "level": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Level"
+          },
+          "level_description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Level Description"
+          },
+          "notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Notes"
+          },
+          "oos_driver": {
+            "default": false,
+            "title": "Oos Driver",
+            "type": "boolean"
+          },
+          "oos_vehicle": {
+            "default": false,
+            "title": "Oos Vehicle",
+            "type": "boolean"
+          },
+          "report_number": {
+            "title": "Report Number",
+            "type": "string"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          },
+          "vehicle_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Id"
+          },
+          "vehicle_make": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Make"
+          },
+          "vehicle_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Type"
+          },
+          "vin": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vin"
+          },
+          "violations": {
+            "default": [],
+            "items": {
+              "description": "A single violation to include with a manually-entered inspection.",
+              "properties": {
+                "basic_category": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Basic Category"
+                },
+                "citation_number": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Citation Number"
+                },
+                "oos_status": {
+                  "default": false,
+                  "title": "Oos Status",
+                  "type": "boolean"
+                },
+                "severity": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Severity"
+                },
+                "unit_number": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Unit Number"
+                },
+                "violation_code": {
+                  "title": "Violation Code",
+                  "type": "string"
+                },
+                "violation_description": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Violation Description"
+                },
+                "violation_type": {
+                  "default": "vehicle",
+                  "enum": [
+                    "driver",
+                    "vehicle"
+                  ],
+                  "title": "Violation Type",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "violation_code"
+              ],
+              "title": "ManualViolationCreate",
+              "type": "object"
+            },
+            "title": "Violations",
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "inspection_date",
+          "report_number"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/inspections",
+      "summary": "Create Manual Inspection"
     },
     {
       "agent_domains": [
