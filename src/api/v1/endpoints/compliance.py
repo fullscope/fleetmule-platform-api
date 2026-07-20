@@ -23,6 +23,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaInspection,
     FmcsaInsurance,
     FmcsaViolation,
+    ViolationType,
 )
 from fleetmule_core.services.compliance_service import generate_client_alerts
 from sqlmodel import func, select
@@ -55,6 +56,7 @@ from src.schemas.compliance import (
     InspectionVehicleAssign,
     InsuranceRecordRead,
     LinkingResultRead,
+    ManualInspectionCreate,
     SyncResponse,
     SyncStatusRead,
     VinBasicImpactItem,
@@ -708,6 +710,153 @@ async def get_inspections(
         )
 
     return enriched
+
+
+@router.post(
+    "/inspections",
+    response_model=InspectionRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="create_manual_inspection",
+)
+async def create_manual_inspection(
+    body: ManualInspectionCreate,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Create a manually-entered (non-FMCSA-synced) inspection record.
+
+    ``report_number`` is the de-dup key: if an inspection with the same
+    report_number already exists for this carrier (including one created by an
+    FMCSA sync), returns 409 Conflict instead of creating a duplicate.
+    """
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    # De-dup on report_number (scoped to this carrier).
+    existing_result = await db.exec(
+        select(FmcsaInspection).where(
+            FmcsaInspection.client_id == client.id,
+            FmcsaInspection.report_number == body.report_number,
+        )
+    )
+    if existing_result.one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"An inspection with report number {body.report_number} "
+                "already exists for this carrier"
+            ),
+        )
+
+    # Validate any linked driver/vehicle belongs to this carrier (tenant guard).
+    driver: Driver | None = None
+    if body.driver_id is not None:
+        driver_result = await db.exec(
+            select(Driver).where(
+                Driver.id == body.driver_id,
+                Driver.client_id == client.id,
+            )
+        )
+        driver = driver_result.one_or_none()
+        if not driver:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
+            )
+
+    vehicle: Vehicle | None = None
+    if body.vehicle_id is not None:
+        vehicle_result = await db.exec(
+            select(Vehicle).where(
+                Vehicle.id == body.vehicle_id,
+                Vehicle.client_id == client.id,
+            )
+        )
+        vehicle = vehicle_result.one_or_none()
+        if not vehicle:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+            )
+
+    # Derive violation counts from the supplied violations.
+    driver_count = sum(1 for v in body.violations if v.violation_type == "driver")
+    vehicle_count = sum(1 for v in body.violations if v.violation_type == "vehicle")
+    oos_total = sum(1 for v in body.violations if v.oos_status)
+
+    linked = body.driver_id is not None or body.vehicle_id is not None
+    inspection = FmcsaInspection(
+        client_id=client.id,
+        carrier_usdot=client.usdot_number,
+        report_number=body.report_number,
+        inspection_date=body.inspection_date,
+        state=body.state,
+        level=body.level,
+        level_description=body.level_description,
+        vin=body.vin,
+        vehicle_make=body.vehicle_make,
+        vehicle_type=body.vehicle_type,
+        oos_vehicle=body.oos_vehicle,
+        oos_driver=body.oos_driver,
+        hazmat=body.hazmat,
+        total_violations_count=len(body.violations),
+        vehicle_violations_count=vehicle_count,
+        driver_violations_count=driver_count,
+        oos_total=oos_total,
+        notes=body.notes,
+        driver_id=body.driver_id,
+        vehicle_id=body.vehicle_id,
+        link_method="manual" if linked else None,
+        linked_by_user_id=current_user.id if linked else None,
+        linked_at=datetime.now(UTC) if linked else None,
+        # Marks the record as manually entered so de-dup and CSA-impact can
+        # distinguish it from FMCSA-synced inspections.
+        raw_payload={"source": "manual"},
+    )
+    await inspection.save(db)
+
+    # Persist any violations supplied with the inspection. ``sequence_no`` is
+    # the enumerate index so the (inspection_id, violation_code, unit_code,
+    # sequence_no) natural key stays unique even for repeated codes.
+    for idx, v in enumerate(body.violations):
+        violation = FmcsaViolation(
+            inspection_id=inspection.id,
+            violation_code=v.violation_code,
+            violation_description=v.violation_description,
+            violation_type=ViolationType(v.violation_type),
+            oos_status=v.oos_status,
+            basic_category=v.basic_category,
+            severity=v.severity,
+            citation_number=v.citation_number,
+            unit_number=v.unit_number,
+            sequence_no=idx,
+        )
+        await violation.save(db)
+
+    # Opportunistic composite score recompute when linked to a driver on
+    # creation, mirroring link_driver_to_inspection.
+    if body.driver_id is not None:
+        try:
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            recompute_driver_score.delay(body.driver_id)
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed_after_manual_inspection",
+                driver_id=body.driver_id,
+                inspection_id=inspection.id,
+                exc_info=True,
+            )
+
+    return _enrich_inspection(
+        inspection,
+        first_name=driver.first_name if driver else None,
+        last_name=driver.last_name if driver else None,
+        unit_number=vehicle.unit_number if vehicle else None,
+    )
 
 
 @router.get(
