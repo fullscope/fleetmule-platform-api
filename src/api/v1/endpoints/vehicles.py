@@ -23,6 +23,7 @@ from src.schemas.vehicle import (
     VehicleRead,
     VehicleUpdate,
 )
+from src.services.permit_document_types import permit_doc_types_for
 
 router = APIRouter()
 
@@ -40,10 +41,123 @@ class UnassignDriver(BaseModel):
     notes: str | None = None
 
 
+# Canonical permit document_type names by permit_type — see
+# src/services/permit_document_types.py (single source of truth, also used
+# by the permit automation / document-attach services). A vehicle "has" a
+# portal's permit when it carries an EntityDocument whose type matches the
+# canonical name OR the legacy "{permit_type} Permit" form. A "{portal}
+# permit attempt" proof intentionally does NOT match.
+
+
+async def _active_permit_types(db: AsyncSessionDep, client_id: int) -> list[str]:
+    """The carrier's active permit portal types (the permits-count denominator)."""
+    from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from sqlmodel import select
+
+    rows = await db.execute(
+        select(CarrierPermitConfig.permit_type).where(
+            CarrierPermitConfig.client_id == client_id,
+            CarrierPermitConfig.is_active == True,  # noqa: E712
+        )
+    )
+    return [str(t) for t in rows.scalars().all()]
+
+
+def _permit_doctype_map(active_types: list[str]) -> dict[str, str]:
+    """Map each acceptable lowercased permit document_type back to its portal."""
+    mapping: dict[str, str] = {}
+    for permit_type in active_types:
+        for form in permit_doc_types_for(permit_type):
+            mapping[form] = permit_type
+    return mapping
+
+
+def _permit_count_expr(client_id: int, doctype_to_permit: dict[str, str]):
+    """Correlated scalar subquery = distinct active portals with a real permit
+    document per vehicle (matches the displayed ``permits_ready``). Used as the
+    ORDER BY expression so the Permits column is server-sortable.
+    """
+    from fleetmule_core.models.document import EntityDocument, EntityType
+    from fleetmule_core.models.driver import Vehicle
+    from sqlalchemy import case, distinct, func
+    from sqlmodel import select
+
+    permit_case = case(
+        *[
+            (func.lower(EntityDocument.document_type) == form, permit_type)
+            for form, permit_type in doctype_to_permit.items()
+        ],
+        else_=None,
+    )
+    return (
+        select(func.count(distinct(permit_case)))
+        .where(
+            EntityDocument.entity_type == EntityType.vehicle,
+            EntityDocument.entity_id == Vehicle.id,
+            EntityDocument.client_id == client_id,
+            func.lower(EntityDocument.document_type).in_(list(doctype_to_permit)),
+        )
+        .correlate(Vehicle)
+        .scalar_subquery()
+    )
+
+
+async def _attach_permit_counts(
+    db: AsyncSessionDep,
+    client_id: int,
+    items: list[VehicleListItem],
+    doctype_to_permit: dict[str, str],
+    total: int,
+) -> None:
+    """Populate ``permits_ready`` / ``permits_total`` on a page of list items.
+
+    ``permits_ready`` = number of configured permit portals for which the
+    vehicle already has a real permit document on file (0 if none);
+    ``permits_total`` = active permit portals configured for the carrier. This
+    counts the same ``EntityDocument`` rows the vehicle's Permits tab treats as
+    "has a permit" (canonical or ``{permit_type} Permit`` document_type,
+    excluding ``permit attempt`` proofs) — not ``VehiclePermit.document_id``,
+    which only newer fetch/acquire flows populate.
+
+    As long as the carrier has at least one active permit portal, EVERY vehicle
+    gets a count (a vehicle with no permit shows "0 / N"). Both stay ``None``
+    only when the carrier has no permit portals configured, so the UI renders
+    nothing.
+    """
+    from fleetmule_core.models.document import EntityDocument, EntityType
+    from sqlalchemy import func
+    from sqlmodel import select
+
+    ids = [it.id for it in items]
+    if not ids or not total:
+        return
+
+    matched_by_vehicle: dict[int, set[str]] = {}
+    if doctype_to_permit:
+        doc_rows = await db.execute(
+            select(EntityDocument.entity_id, EntityDocument.document_type).where(
+                EntityDocument.client_id == client_id,
+                EntityDocument.entity_type == EntityType.vehicle,
+                EntityDocument.entity_id.in_(ids),
+                func.lower(EntityDocument.document_type).in_(list(doctype_to_permit)),
+            )
+        )
+        for vehicle_id, doc_type in doc_rows.all():
+            permit_type = doctype_to_permit.get((doc_type or "").lower())
+            if permit_type is None or vehicle_id is None:
+                continue
+            matched_by_vehicle.setdefault(vehicle_id, set()).add(permit_type)
+
+    for it in items:
+        it.permits_ready = len(matched_by_vehicle.get(it.id, set()))
+        it.permits_total = total
+
+
 @router.get(
     "/",
     response_model=FleetPage[VehicleListItem],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="list_vehicles",
 )
 async def list_vehicles(
     client: ClientDep,
@@ -64,15 +178,29 @@ async def list_vehicles(
         search=search,
         archived_only=archived_only,
     )
+
+    # Permit-count plumbing (denominator + document_type map), computed once and
+    # reused for both the sortable ORDER BY expression and the per-row counts.
+    active_permit_types = await _active_permit_types(db, client.id)
+    permit_doctype_map = _permit_doctype_map(active_permit_types)
+    permit_total = len(active_permit_types)
+
+    allowed_columns = {
+        "created_at": Vehicle.created_at,
+        "unit_number": Vehicle.unit_number,
+        "type": Vehicle.type,
+        "status": Vehicle.status,
+        "vin": Vehicle.vin,
+        "odometer_miles": Vehicle.odometer_miles,
+        "archived_at": Vehicle.archived_at,
+    }
+    if permit_doctype_map:
+        allowed_columns["permits"] = _permit_count_expr(client.id, permit_doctype_map)
+
     stmt = apply_sorting(
         stmt,
         sort,
-        allowed_columns={
-            "created_at": Vehicle.created_at,
-            "unit_number": Vehicle.unit_number,
-            "type": Vehicle.type,
-            "status": Vehicle.status,
-        },
+        allowed_columns=allowed_columns,
         default_column=Vehicle.created_at,
     )
 
@@ -80,7 +208,11 @@ async def list_vehicles(
         enriched = await fleet_service.enrich_vehicles_with_current_driver_brief(
             db, items
         )
-        return [VehicleListItem.model_validate(item) for item in enriched]
+        result = [VehicleListItem.model_validate(item) for item in enriched]
+        await _attach_permit_counts(
+            db, client.id, result, permit_doctype_map, permit_total
+        )
+        return result
 
     return await paginate(db, stmt, transformer=transform)
 
@@ -89,6 +221,7 @@ async def list_vehicles(
     "/",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="create_vehicle",
 )
 async def create_vehicle(
     client: ClientDep,
@@ -112,6 +245,7 @@ async def create_vehicle(
     "/{vehicle_id}",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="get_vehicle",
 )
 async def get_vehicle_detail(
     vehicle: VehicleDep,
@@ -126,6 +260,7 @@ async def get_vehicle_detail(
     "/{vehicle_id}",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="update_vehicle",
 )
 async def update_vehicle(
     vehicle: VehicleDep,
@@ -159,6 +294,7 @@ async def update_vehicle(
     "/{vehicle_id}/archive",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="archive_vehicle",
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
@@ -179,6 +315,7 @@ async def archive_vehicle(
     "/{vehicle_id}/restore",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="restore_vehicle",
 )
 async def restore_vehicle(
     client: ClientDep,
@@ -202,6 +339,7 @@ async def restore_vehicle(
     "/{vehicle_id}/odometer",
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="update_vehicle_odometer",
 )
 async def update_odometer(
     vehicle: VehicleDep,
@@ -228,6 +366,7 @@ async def update_odometer(
     "/{vehicle_id}/assignments",
     response_model=list[VehicleAssignmentRead],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="list_vehicle_assignments",
 )
 async def list_assignments(
     vehicle: VehicleDep,
@@ -242,6 +381,7 @@ async def list_assignments(
     "/{vehicle_id}/assign",
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
+    operation_id="assign_driver_to_vehicle",
 )
 async def assign_driver(
     vehicle: VehicleDep,
@@ -269,6 +409,7 @@ async def assign_driver(
     "/{vehicle_id}/unassign",
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
+    operation_id="unassign_driver_from_vehicle",
 )
 async def unassign_driver(
     vehicle: VehicleDep,

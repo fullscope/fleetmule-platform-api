@@ -1,0 +1,180 @@
+"""Driver-mapping endpoints for a carrier integration (Samsara ↔ FleetMule)."""
+
+from datetime import UTC, datetime
+from typing import Any
+
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
+from fleetmule_core.models.driver import Driver
+from fleetmule_core.models.telematics_driver_mapping import TelematicsDriverMapping
+from fleetmule_core.services import safety_event_service
+from sqlalchemy.exc import IntegrityError
+from sqlmodel import and_, select
+
+from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.api.v1.endpoints.integrations import _get_integration
+from src.deps.rbac import require_carrier_permission
+from src.schemas.safety_event import (
+    AutoMatchResult,
+    DriverMappingCreate,
+    DriverMappingRead,
+)
+
+router = APIRouter()
+logger = structlog.get_logger(__name__)
+
+
+@router.get(
+    "/",
+    response_model=list[DriverMappingRead],
+    dependencies=[Depends(require_carrier_permission("integrations.view"))],
+    operation_id="list_driver_mappings",
+)
+async def list_driver_mappings(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    integration_id: int,
+) -> Any:
+    """List all driver mappings for this integration."""
+    await _get_integration(db, client, integration_id)
+
+    result = await db.exec(
+        select(TelematicsDriverMapping).where(
+            TelematicsDriverMapping.integration_id == integration_id
+        )
+    )
+    return list(result.all())
+
+
+@router.post(
+    "/",
+    response_model=DriverMappingRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    operation_id="create_driver_mapping",
+)
+async def create_driver_mapping(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    integration_id: int,
+    mapping_in: DriverMappingCreate,
+) -> Any:
+    """Create a manual driver mapping."""
+    await _get_integration(db, client, integration_id)
+
+    # Validate driver belongs to this carrier (tenant isolation).
+    driver_result = await db.exec(
+        select(Driver).where(
+            Driver.id == mapping_in.driver_id,
+            Driver.client_id == client.id,
+        )
+    )
+    if driver_result.first() is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Driver not found",
+        )
+
+    mapping = TelematicsDriverMapping(
+        integration_id=integration_id,
+        driver_id=mapping_in.driver_id,
+        external_driver_id=mapping_in.external_driver_id,
+        external_driver_name=mapping_in.external_driver_name,
+        match_method="manual",
+        matched_at=datetime.now(UTC),
+        matched_by_user_id=current_user.id,
+    )
+    try:
+        await mapping.save(db)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Mapping for external driver '{mapping_in.external_driver_id}' already exists",
+        ) from None
+    logger.info(
+        "driver_mapping_created",
+        mapping_id=mapping.id,
+        integration_id=integration_id,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
+    return mapping
+
+
+@router.delete(
+    "/{mapping_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    operation_id="delete_driver_mapping",
+)
+async def delete_driver_mapping(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    integration_id: int,
+    mapping_id: int,
+) -> None:
+    """Delete a driver mapping."""
+    await _get_integration(db, client, integration_id)
+
+    result = await db.exec(
+        select(TelematicsDriverMapping).where(
+            and_(
+                TelematicsDriverMapping.id == mapping_id,
+                TelematicsDriverMapping.integration_id == integration_id,
+            )
+        )
+    )
+    mapping = result.first()
+    if mapping is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Driver mapping not found",
+        )
+    await mapping.delete(db)
+    logger.info(
+        "driver_mapping_deleted",
+        mapping_id=mapping_id,
+        integration_id=integration_id,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
+
+
+@router.post(
+    "/auto-match",
+    response_model=AutoMatchResult,
+    dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    operation_id="auto_match_drivers",
+)
+async def auto_match_drivers(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    integration_id: int,
+) -> Any:
+    """Auto-match Samsara drivers to FleetMule drivers by license number."""
+    integration = await _get_integration(db, client, integration_id)
+    samsara_svc = get_samsara_service()
+    encryption_svc = get_encryption_service()
+
+    result = await safety_event_service.auto_match_drivers(
+        db,
+        integration,
+        samsara_svc,
+        encryption_svc,
+    )
+    logger.info(
+        "driver_auto_match_triggered",
+        integration_id=integration_id,
+        client_id=client.id,
+        user_id=current_user.id,
+        matched=result["matched"],
+        unmatched=result["unmatched"],
+    )
+    return result

@@ -209,6 +209,190 @@ class TestNormalizePayload:
 
 
 # ---------------------------------------------------------------------------
+# TestNormalizeResendPayload
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeResendPayload:
+    def test_maps_data_envelope_fields(self):
+        from src.workers.tasks.uc_email import _normalize_resend_payload
+
+        raw = {
+            "type": "email.received",
+            "data": {
+                "id": "re_inbound_1",
+                "from": "Jane Doe <jane@example.com>",
+                "to": ["uc@fleetmule.com"],
+                "cc": ["cc@example.com"],
+                "subject": "Hello",
+                "html": "<p>Hi</p>",
+                "text": "Hi",
+                "message_id": "<m1@example.com>",
+            },
+        }
+        result = _normalize_resend_payload(raw)
+        assert result["provider"] == "resend"
+        assert result["from_address"] == "jane@example.com"
+        assert result["to_addresses"] == ["uc@fleetmule.com"]
+        assert result["cc_addresses"] == ["cc@example.com"]
+        assert result["subject"] == "Hello"
+        assert result["body_html"] == "<p>Hi</p>"
+        assert result["body_text"] == "Hi"
+        assert result["resend_email_id"] == "re_inbound_1"
+        assert result["inbox_id"] == ""
+
+    def test_prefers_rfc_message_id_then_falls_back_to_resend_id(self):
+        from src.workers.tasks.uc_email import _normalize_resend_payload
+
+        with_header = _normalize_resend_payload(
+            {"data": {"id": "re_1", "message_id": "<hdr@x>"}}
+        )
+        assert with_header["message_id"] == "<hdr@x>"
+
+        no_header = _normalize_resend_payload({"data": {"id": "re_2"}})
+        assert no_header["message_id"] == "re_2"
+
+    def test_in_reply_to_resolved_from_headers(self):
+        from src.workers.tasks.uc_email import _normalize_resend_payload
+
+        result = _normalize_resend_payload(
+            {"data": {"headers": {"In-Reply-To": "<orig@x>"}}}
+        )
+        assert result["in_reply_to"] == "<orig@x>"
+
+    def test_string_recipient_normalized_to_list(self):
+        from src.workers.tasks.uc_email import _normalize_resend_payload
+
+        result = _normalize_resend_payload({"data": {"to": "Solo <solo@example.com>"}})
+        assert result["to_addresses"] == ["solo@example.com"]
+
+    def test_email_id_field_preferred_for_resend_email_id(self):
+        from src.workers.tasks.uc_email import _normalize_resend_payload
+
+        result = _normalize_resend_payload(
+            {"data": {"email_id": "re_evt", "id": "re_legacy"}}
+        )
+        assert result["resend_email_id"] == "re_evt"
+
+    def test_inline_attachments_renamed_to_attachment_id(self):
+        from src.workers.tasks.uc_email import _normalize_resend_payload
+
+        result = _normalize_resend_payload(
+            {"data": {"attachments": [{"id": "att_9", "filename": "x.pdf"}]}}
+        )
+        assert result["attachments"][0]["attachment_id"] == "att_9"
+        assert result["attachments"][0]["filename"] == "x.pdf"
+
+
+class TestNormalizeResendAttachments:
+    def test_maps_id_to_attachment_id(self):
+        from src.workers.tasks.uc_email import _normalize_resend_attachments
+
+        out = _normalize_resend_attachments(
+            [
+                {
+                    "id": "att_1",
+                    "filename": "cdl.pdf",
+                    "content_type": "application/pdf",
+                    "size": 1234,
+                }
+            ]
+        )
+        assert out == [
+            {
+                "attachment_id": "att_1",
+                "filename": "cdl.pdf",
+                "content_type": "application/pdf",
+                "size": 1234,
+                "content_disposition": None,
+                "content_id": None,
+            }
+        ]
+
+    def test_handles_none_and_non_dict_items(self):
+        from src.workers.tasks.uc_email import _normalize_resend_attachments
+
+        assert _normalize_resend_attachments(None) == []
+        assert _normalize_resend_attachments(["junk", 5]) == []
+
+
+class TestEnrichResendPayload:
+    _PROVIDERS = "src.services.unifiedchat_service.providers"
+
+    def _base_payload(self, **overrides):
+        payload = {
+            "resend_email_id": "re_1",
+            "from_address": "",
+            "to_addresses": [],
+            "cc_addresses": [],
+            "subject": "",
+            "body_text": "",
+            "body_html": "",
+            "in_reply_to": None,
+            "message_id": "re_1",
+            "attachments": [],
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_no_op_without_email_id(self):
+        from src.workers.tasks.uc_email import _enrich_resend_payload
+
+        payload = self._base_payload(resend_email_id="")
+        with patch(f"{self._PROVIDERS}.get_resend_email_service") as get_svc:
+            _enrich_resend_payload(payload)
+            get_svc.assert_not_called()
+
+    def test_no_op_when_fetch_returns_none(self):
+        from src.workers.tasks.uc_email import _enrich_resend_payload
+
+        svc = MagicMock()
+        svc.fetch_received_email.return_value = None
+        payload = self._base_payload()
+        with patch(f"{self._PROVIDERS}.get_resend_email_service", return_value=svc):
+            _enrich_resend_payload(payload)
+        assert payload["body_text"] == ""
+        assert payload["attachments"] == []
+
+    def test_fills_body_attachments_and_threading(self):
+        from src.workers.tasks.uc_email import _enrich_resend_payload
+
+        svc = MagicMock()
+        svc.fetch_received_email.return_value = {
+            "from": "Jane <jane@example.com>",
+            "to": ["uc@fleetmule.com"],
+            "cc": ["cc@example.com"],
+            "subject": "Hello",
+            "text": "Hi",
+            "html": "<p>Hi</p>",
+            "message_id": "<rfc@example.com>",
+            "headers": {"In-Reply-To": "<orig@example.com>"},
+            "attachments": [{"id": "att_1", "filename": "cdl.pdf"}],
+        }
+        payload = self._base_payload()
+        with patch(f"{self._PROVIDERS}.get_resend_email_service", return_value=svc):
+            _enrich_resend_payload(payload)
+        assert payload["body_text"] == "Hi"
+        assert payload["body_html"] == "<p>Hi</p>"
+        assert payload["from_address"] == "jane@example.com"
+        assert payload["to_addresses"] == ["uc@fleetmule.com"]
+        assert payload["subject"] == "Hello"
+        assert payload["message_id"] == "<rfc@example.com>"
+        assert payload["in_reply_to"] == "<orig@example.com>"
+        assert payload["attachments"][0]["attachment_id"] == "att_1"
+
+    def test_does_not_overwrite_inline_body(self):
+        from src.workers.tasks.uc_email import _enrich_resend_payload
+
+        svc = MagicMock()
+        svc.fetch_received_email.return_value = {"text": "fetched", "html": ""}
+        payload = self._base_payload(body_text="inline")
+        with patch(f"{self._PROVIDERS}.get_resend_email_service", return_value=svc):
+            _enrich_resend_payload(payload)
+        assert payload["body_text"] == "inline"
+
+
+# ---------------------------------------------------------------------------
 # TestCeleryTaskMetadata
 # ---------------------------------------------------------------------------
 

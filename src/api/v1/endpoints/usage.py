@@ -4,6 +4,7 @@ Routes:
   GET /api/v1/carriers/{client_id}/usage/summary
   GET /api/v1/carriers/{client_id}/usage/daily
   GET /api/v1/carriers/{client_id}/usage/members
+  GET /api/v1/carriers/{client_id}/usage/counts-mom
 """
 
 from datetime import UTC, date, datetime
@@ -18,11 +19,13 @@ from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.usage import (
     CategoryUsage,
+    CountsMoMResponse,
     DailyUsageItem,
     DailyUsageResponse,
     EntityCountsUsage,
     MemberUsageItem,
     MemberUsageResponse,
+    MetricMoM,
     StorageUsage,
     TeamMembersUsage,
     UsageSummaryResponse,
@@ -60,6 +63,7 @@ _CATEGORY_DISPLAY_NAMES: dict[str, str] = {
     "uc_call_outgoing": "Call Minutes (Outgoing)",
     "uc_call_transcription": "Transcription Minutes",
     "uc_call_summary": "AI Call Summary",
+    "uc_conversation_analysis": "AI Conversation Analysis",
 }
 
 # Categories that report row-count usage (one row per event).
@@ -78,8 +82,11 @@ _UC_MINUTE_CATEGORIES: tuple[str, ...] = (
     "uc_call_transcription",
 )
 
-# Categories whose credits are token-weighted (existing semantics).
-_UC_CREDIT_CATEGORIES: tuple[str, ...] = ("uc_call_summary",)
+# Categories whose credits are token-weighted, mapped to their limit column.
+_UC_CREDIT_LIMIT_KEYS: dict[str, str] = {
+    "uc_call_summary": "uc_call_summary_credits_limit",
+    "uc_conversation_analysis": "uc_conversation_analysis_credits_limit",
+}
 
 
 def _resolve_category_source(category: str) -> tuple[str, str | None]:
@@ -111,7 +118,9 @@ def _parse_month(month_str: str | None) -> date:
     return today.replace(day=1)
 
 
-@router.get("/summary", response_model=UsageSummaryResponse)
+@router.get(
+    "/summary", response_model=UsageSummaryResponse, operation_id="get_usage_summary"
+)
 async def get_usage_summary(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -260,10 +269,10 @@ async def get_usage_summary(
             )
         )
 
-    for cat_key in _UC_CREDIT_CATEGORIES:
+    for cat_key, limit_key in _UC_CREDIT_LIMIT_KEYS.items():
         cat_data = categories_raw.get(cat_key, {"credits": 0, "count": 0})
         used_credits = cat_data["credits"]
-        credit_limit = limits.get("uc_call_summary_credits_limit")
+        credit_limit = limits.get(limit_key)
         pct = (
             round((used_credits / credit_limit) * 100, 2)
             if credit_limit and credit_limit > 0
@@ -377,7 +386,7 @@ async def get_usage_summary(
     )
 
 
-@router.get("/daily", response_model=DailyUsageResponse)
+@router.get("/daily", response_model=DailyUsageResponse, operation_id="get_usage_daily")
 async def get_usage_daily(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -434,7 +443,9 @@ async def get_usage_daily(
     )
 
 
-@router.get("/members", response_model=MemberUsageResponse)
+@router.get(
+    "/members", response_model=MemberUsageResponse, operation_id="get_usage_members"
+)
 async def get_usage_members(
     db: AsyncSessionDep,
     client: ClientDep,
@@ -542,4 +553,154 @@ async def get_usage_members(
         category=category,
         month=month_start.strftime("%Y-%m"),
         members=list(members_map.values()),
+    )
+
+
+def _prev_month(d: date) -> date:
+    """Return the first day of the month preceding *d*."""
+    if d.month == 1:
+        return date(d.year - 1, 12, 1)
+    return date(d.year, d.month - 1, 1)
+
+
+def _month_boundary(d: date) -> date:
+    """Return the first day of the month after *d* (exclusive upper bound)."""
+    if d.month == 12:
+        return date(d.year + 1, 1, 1)
+    return date(d.year, d.month + 1, 1)
+
+
+def _build_metric(current: int, previous: int) -> MetricMoM:
+    delta = current - previous
+    delta_pct: float | None = None
+    if previous > 0:
+        delta_pct = round((delta / previous) * 100, 2)
+    return MetricMoM(
+        current=current,
+        previous=previous,
+        delta=delta,
+        delta_pct=delta_pct,
+    )
+
+
+@router.get(
+    "/counts-mom", response_model=CountsMoMResponse, operation_id="get_counts_mom"
+)
+async def get_counts_mom(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Return active driver and active tractor-unit counts with MoM delta.
+
+    **Current cycle** — live snapshot: drivers/vehicles that are currently
+    active and not archived.
+
+    **Previous cycle** — point-in-time snapshot at the end of the previous
+    calendar month: entities that had moved to active status before the start
+    of the current month AND were either not yet archived OR were archived on
+    or after the start of the current month.
+
+    Response shape::
+
+        {
+          "carrier_id": 42,
+          "current_billing_month": "2026-06",
+          "previous_billing_month": "2026-05",
+          "active_drivers": {
+            "current": 18,
+            "previous": 15,
+            "delta": 3,
+            "delta_pct": 20.0
+          },
+          "active_units": {
+            "current": 12,
+            "previous": 10,
+            "delta": 2,
+            "delta_pct": 20.0
+          }
+        }
+    """
+    from fleetmule_core.models.driver import (  # noqa: PLC0415
+        Driver,
+        DriverStatus,
+        Vehicle,
+        VehicleStatus,
+        VehicleType,
+    )
+
+    today = datetime.now(UTC).date()
+    current_month_start = today.replace(day=1)
+    prev_month_start = _prev_month(current_month_start)
+    # prev_month_end == current_month_start (exclusive upper bound)
+    current_month_start_dt = datetime(
+        current_month_start.year, current_month_start.month, 1, tzinfo=UTC
+    )
+
+    # ── Current cycle: live snapshot ─────────────────────────────────────────
+    cur_driver_stmt = select(func.count(Driver.id)).where(
+        Driver.client_id == client.id,
+        Driver.status == DriverStatus.active,
+        Driver.archived_at.is_(None),  # type: ignore[union-attr]
+    )
+    cur_driver_result = await db.exec(cur_driver_stmt)
+    current_drivers = int(cur_driver_result.one() or 0)
+
+    cur_unit_stmt = select(func.count(Vehicle.id)).where(
+        Vehicle.client_id == client.id,
+        Vehicle.type == VehicleType.tractor,
+        Vehicle.status == VehicleStatus.active,
+        Vehicle.archived_at.is_(None),  # type: ignore[union-attr]
+    )
+    cur_unit_result = await db.exec(cur_unit_stmt)
+    current_units = int(cur_unit_result.one() or 0)
+
+    # ── Previous cycle: active at end of previous month ──────────────────────
+    # "Active at end of prev month" = moved_to_active_at before current month
+    # AND (not yet archived OR archived on/after current month start).
+    prev_driver_stmt = select(func.count(Driver.id)).where(
+        Driver.client_id == client.id,
+        Driver.status.in_(
+            [DriverStatus.active, DriverStatus.inactive, DriverStatus.terminated]
+        ),  # type: ignore[union-attr]
+        Driver.moved_to_active_at.is_not(None),  # type: ignore[union-attr]
+        Driver.moved_to_active_at < current_month_start_dt,  # type: ignore[union-attr]
+        (
+            Driver.archived_at.is_(None)  # type: ignore[union-attr]
+            | (Driver.archived_at >= current_month_start_dt)  # type: ignore[union-attr]
+        ),
+    )
+    prev_driver_result = await db.exec(prev_driver_stmt)
+    previous_drivers = int(prev_driver_result.one() or 0)
+
+    prev_unit_stmt = select(func.count(Vehicle.id)).where(
+        Vehicle.client_id == client.id,
+        Vehicle.type == VehicleType.tractor,
+        Vehicle.moved_to_active_at.is_not(None),  # type: ignore[union-attr]
+        Vehicle.moved_to_active_at < current_month_start_dt,  # type: ignore[union-attr]
+        (
+            Vehicle.archived_at.is_(None)  # type: ignore[union-attr]
+            | (Vehicle.archived_at >= current_month_start_dt)  # type: ignore[union-attr]
+        ),
+    )
+    prev_unit_result = await db.exec(prev_unit_stmt)
+    previous_units = int(prev_unit_result.one() or 0)
+
+    logger.info(
+        "usage_counts_mom_fetched",
+        carrier_id=client.id,
+        user_id=current_user.id,
+        current_month=current_month_start.strftime("%Y-%m"),
+        current_drivers=current_drivers,
+        current_units=current_units,
+        previous_drivers=previous_drivers,
+        previous_units=previous_units,
+    )
+
+    return CountsMoMResponse(
+        carrier_id=client.id,
+        current_billing_month=current_month_start.strftime("%Y-%m"),
+        previous_billing_month=prev_month_start.strftime("%Y-%m"),
+        active_drivers=_build_metric(current_drivers, previous_drivers),
+        active_units=_build_metric(current_units, previous_units),
     )

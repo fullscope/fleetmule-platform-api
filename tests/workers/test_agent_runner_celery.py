@@ -1,7 +1,7 @@
-"""Unit tests for agent_runner.py: _build_system_prompt and Celery task metadata.
+"""Unit tests for agent_runner.py: prompt prefix builder and Celery metadata.
 
 The _run_agent_with_retry function is tested in tests/unit/test_agent_runner.py.
-These tests cover the system prompt builder and Celery task configuration.
+These tests cover the cron prompt prefix builder and Celery task configuration.
 """
 
 from __future__ import annotations
@@ -9,79 +9,111 @@ from __future__ import annotations
 from unittest.mock import patch
 
 # ---------------------------------------------------------------------------
-# TestBuildSystemPrompt
+# TestBuildCronPromptPrefix
 # ---------------------------------------------------------------------------
 
 
-class TestBuildSystemPrompt:
-    def test_includes_client_name(self):
-        from src.workers.tasks.agent_runner import _build_system_prompt
+class TestBuildCronPromptPrefix:
+    def test_includes_client_name_and_id(self):
+        from src.workers.tasks.agent_runner import _build_cron_prompt_prefix
 
-        prompt = _build_system_prompt("Acme Trucking", [])
-        assert "Acme Trucking" in prompt
+        prefix = _build_cron_prompt_prefix("Acme Trucking", 42)
+        assert "Acme Trucking" in prefix
+        assert "client_id=42" in prefix
 
-    def test_includes_today_date(self):
-        from datetime import UTC, datetime
+    def test_includes_unattended_and_no_questions_rules(self):
+        from src.workers.tasks.agent_runner import _build_cron_prompt_prefix
 
-        from src.workers.tasks.agent_runner import _build_system_prompt
+        prefix = _build_cron_prompt_prefix("TestCorp", 1)
+        assert "UNATTENDED" in prefix
+        assert "NEVER ask a question" in prefix
 
-        prompt = _build_system_prompt("TestCorp", [])
-        today = datetime.now(UTC).strftime("%A, %B %d, %Y")
-        assert today in prompt
+    def test_forbids_messaging_tools(self):
+        from src.workers.tasks.agent_runner import _build_cron_prompt_prefix
 
-    def test_includes_domain_context(self):
-        from src.workers.tasks.agent_runner import _build_system_prompt
+        prefix = _build_cron_prompt_prefix("TestCorp", 1)
+        assert "Do NOT use messaging/delivery tools" in prefix
 
-        prompt = _build_system_prompt("TestCorp", [])
-        assert "DOT/FMCSA" in prompt
-        assert "CDL" in prompt
-        assert "trucking" in prompt
+    def test_includes_urgency_conventions(self):
+        from src.workers.tasks.agent_runner import _build_cron_prompt_prefix
 
-    def test_includes_read_only_rule(self):
-        from src.workers.tasks.agent_runner import _build_system_prompt
+        prefix = _build_cron_prompt_prefix("TestCorp", 1)
+        assert "CRITICAL" in prefix
+        assert "WARNING" in prefix
+        assert "INFO" in prefix
 
-        prompt = _build_system_prompt("TestCorp", [])
-        assert "READ-ONLY" in prompt
+    def test_ends_with_newline_separator(self):
+        """Prefix must end with a blank line before the shared common prompt."""
+        from src.workers.tasks.agent_runner import _build_cron_prompt_prefix
 
-    def test_includes_urgency_labels(self):
-        from src.workers.tasks.agent_runner import _build_system_prompt
+        prefix = _build_cron_prompt_prefix("TestCorp", 1)
+        assert prefix.endswith("\n\n")
 
-        prompt = _build_system_prompt("TestCorp", [])
-        assert "CRITICAL" in prompt
-        assert "WARNING" in prompt
-        assert "INFO" in prompt
 
-    def test_categorizes_known_tools(self):
-        """When tool_names reference registered tools, they appear categorized."""
-        from fleetmule_core.services.agents.cron_agent.tool_registry import (
-            TOOL_REGISTRY,
+# ---------------------------------------------------------------------------
+# TestLooksInteractive
+# ---------------------------------------------------------------------------
+
+
+class TestLooksInteractive:
+    def test_empty_string_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        assert _looks_interactive("") is True
+
+    def test_very_short_output_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        assert _looks_interactive("OK") is True
+
+    def test_question_mark_ending_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        text = "Which carrier would you like me to check for CDL expirations"
+        assert _looks_interactive(text + "?") is True
+
+    def test_would_you_like_phrase_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        text = (
+            "I found several expiring documents. Would you like me to list "
+            "them all or just the critical ones for this report?"
         )
+        assert _looks_interactive(text) is True
 
-        from src.workers.tasks.agent_runner import _build_system_prompt
+    def test_please_confirm_phrase_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
 
-        # Use all registered tool names so the prompt includes them
-        known_names = list(TOOL_REGISTRY.keys())
-        if not known_names:
-            # No tools registered in test env — skip category check
-            return
+        text = (
+            "I am about to archive 5 vehicles that appear unused. Please "
+            "confirm before I proceed with this destructive action."
+        )
+        assert _looks_interactive(text) is True
 
-        prompt = _build_system_prompt("TestCorp", known_names)
-        # At least one tool name should appear in the prompt
-        assert any(name in prompt for name in known_names)
+    def test_delegation_sentinel_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
 
-    def test_unknown_tool_names_are_silently_skipped(self):
-        from src.workers.tasks.agent_runner import _build_system_prompt
+        text = "[SUB_AGENT_NO_CLIENT:hiring] Cannot delegate without a client_id."
+        assert _looks_interactive(text) is True
 
-        # Non-existent tool names should not crash
-        prompt = _build_system_prompt("TestCorp", ["nonexistent_tool_abc"])
-        assert "nonexistent_tool_abc" not in prompt
+    def test_quota_sentinel_is_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
 
-    def test_empty_tool_list_produces_valid_prompt(self):
-        from src.workers.tasks.agent_runner import _build_system_prompt
+        text = "[SUB_AGENT_QUOTA:fleet] The Fleet agent hit its usage limit."
+        assert _looks_interactive(text) is True
 
-        prompt = _build_system_prompt("TestCorp", [])
-        assert "AVAILABLE TOOLS" in prompt
-        assert len(prompt) > 100  # Should still be substantial
+    def test_clean_report_is_not_interactive(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        text = (
+            "Driver Status Report for Acme Trucking\n\n"
+            "Summary: 12 drivers total, 2 critical issues found.\n\n"
+            "🔴 CRITICAL — John Smith (ID 42): CDL expired Jan 10, 2026.\n"
+            "🔴 CRITICAL — Jane Doe (ID 17): Medical card expired Jan 5, 2026.\n"
+            "⚠️ WARNING — 3 drivers have CDLs expiring within 14 days.\n\n"
+            "No further action items at this time."
+        )
+        assert _looks_interactive(text) is False
 
 
 # ---------------------------------------------------------------------------
@@ -90,37 +122,49 @@ class TestBuildSystemPrompt:
 
 
 class TestCronAgentCeleryMetadata:
-    def test_execute_cron_agent_has_autoretry(self):
-        from src.workers.tasks.agent_runner import execute_cron_agent
+    def test_execute_cron_agent_has_no_autoretry_for_generic_exception(self):
+        """execute_cron_agent must NOT autoretry on generic exceptions.
 
-        assert Exception in getattr(execute_cron_agent, "autoretry_for", ())
-
-    def test_execute_cron_agent_max_retries(self):
-        from src.workers.tasks.agent_runner import execute_cron_agent
-
-        assert getattr(execute_cron_agent, "max_retries", None) == 3
-
-    def test_execute_cron_agent_soft_time_limit(self):
-        from src.workers.tasks.agent_runner import execute_cron_agent
-
-        assert getattr(execute_cron_agent, "soft_time_limit", None) == 240
-
-    def test_execute_cron_agent_time_limit(self):
-        from src.workers.tasks.agent_runner import execute_cron_agent
-
-        assert getattr(execute_cron_agent, "time_limit", None) == 300
-
-    def test_execute_cron_agent_does_not_retry_system_exit(self):
+        A retry with the same run_id hits the idempotency guard (status=running)
+        and silently skips, leaving the run stuck forever.  Failures are written
+        to the run record; the scheduler creates a fresh run on the next poll.
+        """
         from src.workers.tasks.agent_runner import execute_cron_agent
 
         dont_retry = getattr(execute_cron_agent, "dont_autoretry_for", ())
-        assert SystemExit in dont_retry
-        assert KeyboardInterrupt in dont_retry
+        assert Exception in dont_retry
 
-    def test_execute_cron_agent_has_retry_backoff(self):
+    def test_execute_cron_agent_max_retries_0(self):
+        """max_retries must be 0 — retries are deliberately disabled."""
         from src.workers.tasks.agent_runner import execute_cron_agent
 
-        assert getattr(execute_cron_agent, "retry_backoff", False) is True
+        assert getattr(execute_cron_agent, "max_retries", None) == 0
+
+    def test_execute_cron_agent_acks_late(self):
+        """acks_late=True so the message is not acked until the task completes."""
+        from src.workers.tasks.agent_runner import execute_cron_agent
+
+        assert getattr(execute_cron_agent, "acks_late", False) is True
+
+    def test_execute_cron_agent_reject_on_worker_lost(self):
+        """reject_on_worker_lost=True so SIGKILL'd tasks are requeued by the broker."""
+        from src.workers.tasks.agent_runner import execute_cron_agent
+
+        assert getattr(execute_cron_agent, "reject_on_worker_lost", False) is True
+
+    def test_execute_cron_agent_soft_time_limit(self):
+        """soft_time_limit must be 1500s — Molly orchestrator runs need more
+        headroom than the old bespoke-tool-registry agent."""
+        from src.workers.tasks.agent_runner import execute_cron_agent
+
+        assert getattr(execute_cron_agent, "soft_time_limit", None) == 1500
+
+    def test_execute_cron_agent_time_limit(self):
+        """time_limit must be 1800s (must exceed _ZOMBIE_THRESHOLD_SECONDS's
+        source task's own hard limit expectations)."""
+        from src.workers.tasks.agent_runner import execute_cron_agent
+
+        assert getattr(execute_cron_agent, "time_limit", None) == 1800
 
     def test_entry_point_delegates_to_run_async(self):
         def _close_coro(coro):
@@ -135,6 +179,24 @@ class TestCronAgentCeleryMetadata:
             execute_cron_agent(task_id=1, run_id=100)
 
         mock_run_async.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# TestZombieThresholdSharedWithAutomationRunner
+# ---------------------------------------------------------------------------
+
+
+class TestZombieThresholdSharedWithAutomationRunner:
+    def test_agent_runner_imports_shared_zombie_threshold(self):
+        """agent_runner must use automation_runner's shared zombie threshold,
+        not a local constant — it must exceed the 1800s hard time limit."""
+        from src.workers.tasks.agent_runner import _ZOMBIE_THRESHOLD_SECONDS
+        from src.workers.tasks.automation_runner import (
+            _ZOMBIE_THRESHOLD_SECONDS as shared_threshold,
+        )
+
+        assert _ZOMBIE_THRESHOLD_SECONDS is shared_threshold
+        assert _ZOMBIE_THRESHOLD_SECONDS > 1800
 
 
 # ---------------------------------------------------------------------------

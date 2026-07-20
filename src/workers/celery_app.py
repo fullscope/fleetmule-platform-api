@@ -2,7 +2,10 @@ import ssl
 
 from celery import Celery
 from celery.schedules import crontab
-from celery.signals import worker_process_init  # noqa: F401 — used by decorator
+from celery.signals import (  # noqa: F401 — used by decorators
+    setup_logging,
+    worker_process_init,
+)
 
 from src.settings import settings
 
@@ -19,6 +22,9 @@ app.conf.update(
     task_time_limit=300,
     task_soft_time_limit=240,
     worker_max_tasks_per_child=100,
+    # Store task args/kwargs in the result backend so the API can verify
+    # that a task belongs to the requesting carrier (see get_permit_task_status).
+    result_extended=True,
 )
 
 if settings.REDIS_URL and settings.REDIS_URL.startswith("rediss://"):
@@ -33,13 +39,16 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.scheduler.poll_due_tasks",
         "schedule": 60.0,
     },
+    "reap-zombie-automation-runs": {
+        # Reset runs stuck in `running` longer than the hard time_limit.
+        # Handles the case where a worker was SIGKILL'd before it could write
+        # status=failed (e.g. ECS rolling deploy or OOM kill).
+        "task": "src.workers.tasks.automation_runner.reap_zombie_runs",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "process-pev-retries": {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
-    },
-    "poll-clearinghouse-consents": {
-        "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
-        "schedule": 900.0,  # every 15 minutes
     },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
@@ -49,7 +58,62 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_poll.poll_permit_sync",
         "schedule": 3600.0,  # every 60 minutes
     },
+    "sweep-stale-hut-requests": {
+        # Fail NY OSCAR fetches still waiting for the vehicle-list CSV email past
+        # the timeout (OSCAR never emailed it). 30 min is well below the default
+        # timeout, so a timed-out job flips to `failed` promptly.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_hut_requests",
+        "schedule": 1800.0,  # every 30 minutes
+    },
+    "poll-safety-event-sync": {
+        "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
+        "schedule": 1800.0,  # every 30 minutes
+    },
+    "poll-imap-inboxes": {
+        # Read incoming email for custom inboxes straight from their IMAP
+        # server. 2 min keeps inbound mail near-real-time without hammering
+        # provider login rate limits.
+        "task": "src.workers.tasks.uc_imap_poll.poll_imap_inboxes",
+        "schedule": 120.0,
+    },
+    "renew-ringcentral-subscriptions": {
+        "task": "src.workers.tasks.uc_ringcentral_subscriptions.renew_ringcentral_subscriptions",
+        # Every 6 hours — RC subscriptions max at 7 days and we renew
+        # anything with <24h left, so 4 chances to recover from a failure
+        # before any inbox goes silent.
+        "schedule": 6 * 60 * 60.0,
+    },
+    "poll-datatruck-sync": {
+        "task": "src.workers.tasks.datatruck_poll.poll_datatruck_sync",
+        "schedule": 1800.0,  # every 30 minutes
+    },
+    "poll-quickmanage-sync": {
+        "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
+        "schedule": 1800.0,  # every 30 minutes
+    },
+    "nightly-driver-score-recompute": {
+        "task": "src.workers.tasks.driver_scoring_sync.nightly_recompute_driver_scores",
+        "schedule": crontab(hour=2, minute=0),  # Run daily at 2:00 AM UTC
+    },
+    "scan-delinquency-daily": {
+        "task": "src.workers.tasks.delinquency_scan.scan_delinquency",
+        "schedule": crontab(hour=7, minute=0),  # Run daily at 7:00 AM UTC
+    },
+    "scan-subscriptions-daily": {
+        "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
+        "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
+    },
 }
+
+# The Clearinghouse consent poll drives a Login.gov browser login every run.
+# It is gated OFF by default (see CLEARINGHOUSE_CONSENT_POLL_ENABLED): repeated
+# failed logins from the datacenter IP (reCAPTCHA-blocked) put the Login.gov
+# account into a multi-week lockout. Only schedule it when explicitly enabled.
+if settings.CLEARINGHOUSE_CONSENT_POLL_ENABLED:
+    app.conf.beat_schedule["poll-clearinghouse-consents"] = {
+        "task": "src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
+        "schedule": 480.0,  # every 8 minutes
+    }
 
 app.conf.include = [
     "src.workers.tasks.scheduler",
@@ -57,7 +121,6 @@ app.conf.include = [
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
-    "src.workers.tasks.clearinghouse_screenshot",
     "src.workers.tasks.clearinghouse_browser",
     "src.workers.tasks.permit_automation",
     "src.workers.tasks.irp_extraction",
@@ -66,7 +129,10 @@ app.conf.include = [
     "src.workers.tasks.permit_poll",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
+    "src.workers.tasks.uc_conversations",
     "src.workers.tasks.uc_email",
+    "src.workers.tasks.uc_imap_poll",
+    "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
     # Notification dispatch (email, Telegram, automation rules)
@@ -75,11 +141,29 @@ app.conf.include = [
     "src.workers.tasks.driver_post_save",
     # AI screening review (CDL, MVR, PSP, Clearinghouse)
     "src.workers.tasks.screening_ai_review",
+    # Telematics safety event sync
+    "src.workers.tasks.safety_event_sync",
+    "src.workers.tasks.safety_event_poll",
+    # Safety event video delivery (separate task — slow network-bound downloads)
+    "src.workers.tasks.safety_event_video_dispatch",
+    # Datatruck TMS fleet sync (trucks, trailers, drivers)
+    "src.workers.tasks.datatruck_sync",
+    "src.workers.tasks.datatruck_poll",
+    # QuickManage TMS fleet sync (trucks, trailers, drivers)
+    "src.workers.tasks.quickmanage_sync",
+    "src.workers.tasks.quickmanage_poll",
+    # Driver composite score recompute (nightly batch + on-demand single-driver)
+    "src.workers.tasks.driver_scoring_sync",
+    # Billing — topup receipt PDF generation + email
+    "src.workers.tasks.topup_receipt",
+    # Billing — daily delinquency-flow scan
+    "src.workers.tasks.delinquency_scan",
+    # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
+    "src.workers.tasks.subscription_scan",
 ]
 
 app.conf.task_routes = {
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
-    "src.workers.tasks.clearinghouse_screenshot.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},
     "src.workers.tasks.irp_extraction.*": {"queue": "permits"},
@@ -89,10 +173,46 @@ app.conf.task_routes = {
 }
 
 
+@setup_logging.connect
+def configure_celery_logging(**_kwargs):
+    """Own logging config in the worker, taking it away from Celery.
+
+    Connecting *any* receiver to ``setup_logging`` disables Celery's built-in
+    logging setup, which otherwise hijacks the root logger (``worker_hijack_
+    root_logger`` defaults to True) and clobbers our handlers — so structlog
+    records, now routed through stdlib via ``setup_global_logging``, would land
+    on Celery's handler and silently vanish.
+
+    This also fixes the locals leak: the worker never ran ``setup_global_logging``
+    before (only the API does, via the FastAPI lifespan), so structlog fell back
+    to its default config — a ``PrintLogger`` plus a rich traceback formatter
+    with ``show_locals=True``. That printed straight to stdout (so logs showed)
+    but dumped every frame's locals on ``logger.exception()``, leaking the full
+    LLM prompt/transcript, message bodies, and PII. Our config uses a plain,
+    locals-free traceback renderer.
+
+    Runs once in the main worker process before forking; children inherit it.
+    """
+    from src.utils.logging import setup_global_logging
+
+    setup_global_logging()
+
+
 @worker_process_init.connect
 def init_worker_logging(**_kwargs):
-    """Silence httpx/httpcore loggers in Celery workers to prevent bot token leakage."""
+    """Re-apply logging in each worker process and silence noisy loggers.
+
+    Re-running ``setup_global_logging`` covers the ``spawn`` pool (which does not
+    inherit the parent's config); it is a harmless no-op-equivalent under
+    ``fork``.
+    """
     import logging
 
+    from src.utils.logging import setup_global_logging
+
+    setup_global_logging()
+
+    # Extra hardening (kept even when setup_global_logging's DEBUG-only silencing
+    # is off): never let httpx/httpcore log request URLs that carry bot tokens.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)

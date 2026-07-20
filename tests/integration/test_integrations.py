@@ -1,0 +1,977 @@
+"""
+Integration tests for Carrier Integration CRUD endpoints.
+
+Routes: /api/v1/carriers/{client_id}/integrations/
+"""
+
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fleetmule_core.integrations.samsara.samsara_service import SamsaraService
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    IntegrationRegion,
+    IntegrationStatus,
+    TelematicsProvider,
+)
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def _make_carrier(
+    db: AsyncSession, user: User, *, usdot: str = "1000001"
+) -> Client:
+    """Create a carrier and give the user carrier_owner access."""
+    carrier = Client(
+        name="Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+    )
+    await carrier.save(db)
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+    return carrier
+
+
+async def _make_integration(
+    db: AsyncSession,
+    carrier: Client,
+    *,
+    provider: TelematicsProvider = TelematicsProvider.samsara,
+    encrypted_token: str = "test-encrypted-token",
+) -> CarrierIntegration:
+    """Create a CarrierIntegration for the given carrier."""
+    integration = CarrierIntegration(
+        client_id=carrier.id,
+        provider=provider,
+        api_token_encrypted=encrypted_token,
+        region=IntegrationRegion.us,
+        status=IntegrationStatus.active,
+        sync_interval_minutes=60,
+    )
+    await integration.save(db)
+    return integration
+
+
+def _make_valid_encrypted_token() -> str:
+    """Return a token encrypted with the test Fernet key from conftest.py.
+
+    The test encryption key is ``VuJ6W_LBvpPNDEKMirRiq2hjvj4bHsYEbToS-wIOOO4=``
+    (set via APP_ENCRYPTION_KEY in test_settings). Endpoints that call
+    ``encryption_svc.decrypt()`` will succeed for integrations created with
+    this value, allowing the mocked provider call to be reached.
+    """
+    from cryptography.fernet import Fernet
+
+    _TEST_KEY = b"VuJ6W_LBvpPNDEKMirRiq2hjvj4bHsYEbToS-wIOOO4="
+    return Fernet(_TEST_KEY).encrypt(b"test-api-token").decode()
+
+
+class TestIntegrationsListEndpoint:
+    """Test GET /api/v1/carriers/{client_id}/integrations/"""
+
+    @pytest.mark.asyncio
+    async def test_list_integrations_as_carrier_owner_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier owner can list integrations for their carrier."""
+        carrier = await _make_carrier(db, admin_user, usdot="1100001")
+        await _make_integration(db, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert isinstance(data, list)
+        assert len(data) == 1
+        assert data[0]["client_id"] == carrier.id
+        assert data[0]["provider"] == TelematicsProvider.samsara.value
+
+    @pytest.mark.asyncio
+    async def test_list_integrations_unauthenticated_returns_401(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unauthenticated request returns 401."""
+        carrier = await _make_carrier(db, admin_user, usdot="1100002")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+        )
+
+        assert response.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_list_integrations_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without carrier membership cannot list integrations (403 or 404)."""
+        # Carrier is owned by admin_user; test_user has no membership.
+        carrier = await _make_carrier(db, admin_user, usdot="1100003")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
+
+
+class TestIntegrationsCreateEndpoint:
+    """Test POST /api/v1/carriers/{client_id}/integrations/"""
+
+    @pytest.mark.asyncio
+    async def test_create_integration_returns_201(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier owner can create a new integration."""
+        carrier = await _make_carrier(db, admin_user, usdot="1200001")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "provider": "samsara",
+                "api_token": "plain-text-token-abc123",
+                "region": "us",
+                "sync_interval_minutes": 60,
+            },
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["client_id"] == carrier.id
+        assert data["provider"] == "samsara"
+        assert data["region"] == "us"
+        assert data["sync_interval_minutes"] == 60
+        assert "id" in data
+        # Token must never be returned in plain text.
+        assert "api_token" not in data
+        assert "api_token_encrypted" not in data
+
+    @pytest.mark.asyncio
+    async def test_create_duplicate_integration_returns_409(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Creating a second integration for the same carrier + provider returns 409."""
+        carrier = await _make_carrier(db, admin_user, usdot="1200002")
+        # Pre-create one integration directly in DB.
+        await _make_integration(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "provider": "samsara",
+                "api_token": "another-token",
+            },
+        )
+
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_create_integration_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without carrier membership cannot create integrations."""
+        carrier = await _make_carrier(db, admin_user, usdot="1200003")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "provider": "samsara",
+                "api_token": "some-token",
+            },
+        )
+
+        assert response.status_code in (403, 404)
+
+    @pytest.mark.asyncio
+    async def test_create_integration_invalid_data_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Payload missing required fields returns 422."""
+        carrier = await _make_carrier(db, admin_user, usdot="1200004")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                # Missing required 'provider' and 'api_token'
+                "sync_interval_minutes": 60,
+            },
+        )
+
+        assert response.status_code == 422
+
+
+class TestIntegrationsGetEndpoint:
+    """Test GET /api/v1/carriers/{client_id}/integrations/{integration_id}"""
+
+    @pytest.mark.asyncio
+    async def test_get_integration_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier owner can fetch a single integration by id."""
+        carrier = await _make_carrier(db, admin_user, usdot="1300001")
+        integration = await _make_integration(db, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == integration.id
+        assert data["client_id"] == carrier.id
+        assert data["provider"] == TelematicsProvider.samsara.value
+
+    @pytest.mark.asyncio
+    async def test_get_integration_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-existent integration id returns 404."""
+        carrier = await _make_carrier(db, admin_user, usdot="1300002")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_integration_wrong_carrier_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Integration belonging to a different carrier returns 404 (tenant isolation)."""
+        carrier_a = await _make_carrier(db, admin_user, usdot="1300003")
+        carrier_b = await _make_carrier(db, admin_user, usdot="1300004")
+        # Integration is under carrier_b.
+        integration = await _make_integration(db, carrier_b)
+
+        # Request uses carrier_a's id — must not expose carrier_b's data.
+        response = await client.get(
+            f"/api/v1/carriers/{carrier_a.id}/integrations/{integration.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestIntegrationsUpdateEndpoint:
+    """Test PATCH /api/v1/carriers/{client_id}/integrations/{integration_id}"""
+
+    @pytest.mark.asyncio
+    async def test_update_integration_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier owner can partially update an integration."""
+        carrier = await _make_carrier(db, admin_user, usdot="1400001")
+        integration = await _make_integration(db, carrier)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "sync_interval_minutes": 120,
+                "region": "eu",
+            },
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["sync_interval_minutes"] == 120
+        assert data["region"] == "eu"
+        assert data["id"] == integration.id
+
+
+class TestIntegrationsDeleteEndpoint:
+    """Test DELETE /api/v1/carriers/{client_id}/integrations/{integration_id}"""
+
+    @pytest.mark.asyncio
+    async def test_delete_integration_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier owner can delete an integration; subsequent GET returns 404."""
+        carrier = await _make_carrier(db, admin_user, usdot="1500001")
+        integration = await _make_integration(db, carrier)
+        integration_id = integration.id
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 204
+
+        # Verify it is gone.
+        verify_response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert verify_response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_integration_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Deleting a non-existent integration returns 404."""
+        carrier = await _make_carrier(db, admin_user, usdot="1500002")
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/integrations/99999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestIntegrationsValidateEndpoint:
+    """Test POST /api/v1/carriers/{client_id}/integrations/{integration_id}/validate"""
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Validate on a non-existent integration returns 404 before touching Samsara."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600001")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/99999/validate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_samsara_success_returns_200_valid_true(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful Samsara token validation returns 200 with valid=True."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600002")
+        # Use a properly-encrypted token so decryption succeeds and the
+        # mocked validate_token call is actually reached.
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            # spec=SamsaraService (the actually-installed, pinned core class,
+            # which predates check_scopes) so hasattr(svc, "check_scopes")
+            # is False and the endpoint exercises the legacy fallback path.
+            mock_svc = MagicMock(spec=SamsaraService)
+            mock_svc.validate_token = AsyncMock(return_value=True)
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data.get("scopes") is None
+        assert data.get("missing_scopes") is None
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_samsara_invalid_token_returns_200_valid_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Failed Samsara token validation returns 200 with valid=False (not a 500)."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600003")
+        integration = await _make_integration(db, carrier)
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock(spec=SamsaraService)
+            mock_svc.validate_token = AsyncMock(return_value=False)
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_samsara_provider_error_returns_200_valid_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Samsara provider exception is caught and returns 200 valid=False — never a 500.
+
+        This is the CORS bug scenario: an unhandled 500 response bypasses
+        CORSMiddleware headers; this test confirms exceptions are absorbed.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1600004")
+        # Use a properly-encrypted token so decryption succeeds and the
+        # mocked validate_token (which raises) is actually invoked.
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock(spec=SamsaraService)
+            mock_svc.validate_token = AsyncMock(
+                side_effect=RuntimeError("Connection refused")
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        # Must NOT be 500 — that would strip CORS headers.
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert "Connection refused" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_decrypt_error_returns_200_valid_false(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Decrypt failure (e.g. corrupt token) is caught and returns 200 valid=False.
+
+        The decrypt call was previously OUTSIDE the try/except block, so a
+        corrupt api_token_encrypted would produce an unhandled 500 that strips
+        CORS headers. This test confirms the fix: the entire operation including
+        decryption is now guarded.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1600005")
+        integration = await _make_integration(
+            db, carrier, encrypted_token="not-a-valid-fernet-token"
+        )
+
+        # No mock needed — decrypt will raise with an invalid token.
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        # Must NOT be 500 — that would strip CORS headers.
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data.get("error") is not None
+
+    @pytest.mark.asyncio
+    async def test_validate_integration_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without carrier membership cannot validate integrations."""
+        carrier = await _make_carrier(db, admin_user, usdot="1600006")
+        integration = await _make_integration(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
+
+
+class TestIntegrationsValidateSamsaraScopesEndpoint:
+    """Scope-aware Samsara validation: POST .../{integration_id}/validate.
+
+    Exercises the check_scopes() branch (mocked directly on the samsara
+    service, since the pinned fleetmule-core version doesn't have the
+    method yet — see the fallback test at the bottom of this class).
+
+    NOTE: the fallback test (and the `hasattr(samsara_svc, "check_scopes")`
+    guard in src/api/v1/endpoints/integrations.py) should be removed and
+    these tests revisited once the fleetmule-core pin in pyproject.toml is
+    bumped past v0.26.1 to a tag containing check_scopes().
+    """
+
+    @pytest.mark.asyncio
+    async def test_all_scopes_valid_returns_valid_true_empty_missing_scopes(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1610001")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": True,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data["missing_scopes"] == []
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_safety_events_scope_missing_returns_valid_false_with_scope_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1610002")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": False,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data["missing_scopes"] == ["Read Safety Events & Scores"]
+        assert "Read Safety Events & Scores" in data["error"]
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_all_scopes_fail_returns_invalid_token_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="1610003")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": False,
+                    "drivers": False,
+                    "safety_events": False,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert set(data["missing_scopes"]) == {
+            "Read Vehicles",
+            "Read Drivers",
+            "Read Safety Events & Scores",
+        }
+        assert "Invalid API token or wrong region" in data["error"]
+
+    @pytest.mark.asyncio
+    async def test_one_scope_indeterminate_returns_valid_false_temporary_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A None probe result (404/429/5xx or network error — not a
+        confirmed 401/403 scope failure) must NOT be reported as a missing
+        scope. It should surface as a distinct "try again later" error with
+        an empty missing_scopes list."""
+        carrier = await _make_carrier(db, admin_user, usdot="1610005")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": None,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data["missing_scopes"] == []
+        assert "temporary" in data["error"].lower()
+        assert "try again" in data["error"].lower()
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_core_without_check_scopes_falls_back_to_validate_token(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When the pinned fleetmule-core service lacks check_scopes(), the
+        endpoint must fall back to the legacy validate_token() behavior and
+        leave scopes/missing_scopes unset.
+
+        NOTE: remove this fallback branch (and this test) once the
+        fleetmule-core pin in pyproject.toml is bumped past v0.26.1 to a tag
+        that includes check_scopes().
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1610004")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            # spec=SamsaraService restricts the mock to attributes that
+            # actually exist on the installed (pinned) class, so
+            # hasattr(mock_svc, "check_scopes") is False.
+            mock_svc = MagicMock(spec=SamsaraService)
+            mock_svc.validate_token = AsyncMock(return_value=True)
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data.get("scopes") is None
+        assert data.get("missing_scopes") is None
+        mock_svc.validate_token.assert_awaited_once()
+
+
+class TestIntegrationsSyncEndpoint:
+    """Test POST /api/v1/carriers/{client_id}/integrations/{integration_id}/sync"""
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Trigger sync on a non-existent integration returns 404 before calling Samsara."""
+        carrier = await _make_carrier(db, admin_user, usdot="1700001")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/99999/sync",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_samsara_success_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful Samsara sync returns 200 with fetched/created/updated counts."""
+        carrier = await _make_carrier(db, admin_user, usdot="1700002")
+        integration = await _make_integration(db, carrier)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.integrations.safety_event_service"
+            ) as mock_svc_mod,
+            patch(
+                "src.api.v1.endpoints.integrations.get_samsara_service"
+            ) as mock_factory,
+        ):
+            mock_factory.return_value = MagicMock()
+            mock_svc_mod.sync_safety_events = AsyncMock(
+                return_value={
+                    "fetched": 5,
+                    "created": 3,
+                    "updated": 2,
+                    "new_events": [],
+                }
+            )
+            mock_svc_mod.auto_match_drivers = AsyncMock(
+                return_value={"matched": 0, "unmatched": 0, "unmatched_names": []}
+            )
+            mock_svc_mod.sync_driver_safety_scores = AsyncMock(
+                return_value={"updated": 0, "failed": 0}
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["fetched"] == 5
+        assert data["created"] == 3
+        assert data["updated"] == 2
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_samsara_provider_error_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Samsara provider exception becomes a 502 response — never an unhandled 500.
+
+        This is the core CORS bug: an unhandled 500 bypasses CORSMiddleware
+        and the browser reports "No Access-Control-Allow-Origin header". With
+        the fix, the exception is caught and converted to an HTTPException(502)
+        which FastAPI serialises through the normal middleware stack.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1700003")
+        integration = await _make_integration(db, carrier)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.integrations.safety_event_service"
+            ) as mock_svc_mod,
+            patch(
+                "src.api.v1.endpoints.integrations.get_samsara_service"
+            ) as mock_factory,
+        ):
+            mock_factory.return_value = MagicMock()
+            mock_svc_mod.sync_safety_events = AsyncMock(
+                side_effect=RuntimeError("Samsara API unreachable")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        # Must be 502 (structured error), NOT 500 (unhandled exception).
+        assert response.status_code == 502
+        data = response.json()
+        assert "detail" in data
+        assert "Samsara API unreachable" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_datatruck_missing_company_name_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Datatruck sync raising ValueError (missing company_name) becomes a 502.
+
+        datatruck_sync_service.sync_fleet raises ValueError when company_name
+        is absent from integration.settings. Without the outer try/except this
+        produced an unhandled 500.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1700004")
+        integration = await _make_integration(
+            db, carrier, provider=TelematicsProvider.datatruck
+        )
+        # settings has no company_name, so sync_fleet will raise
+
+        with patch(
+            "src.api.v1.endpoints.integrations.datatruck_sync_service"
+        ) as mock_svc_mod:
+            mock_svc_mod.sync_fleet = AsyncMock(
+                side_effect=ValueError("company_name missing from integration.settings")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+        data = response.json()
+        assert "detail" in data
+        assert "company_name" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_sync_integration_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """User without carrier membership cannot trigger sync."""
+        carrier = await _make_carrier(db, admin_user, usdot="1700005")
+        integration = await _make_integration(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/sync",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)

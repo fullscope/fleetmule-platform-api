@@ -28,6 +28,9 @@ class TestUsersGetMeEndpoint:
         assert data["id"] == test_user.id
         assert data["email"] == test_user.email
         assert data["first_name"] == test_user.first_name
+        # App-wide feature flags are surfaced so the web client can hide disabled
+        # feature surfaces. The test env force-enables the subscription feature.
+        assert data["feature_flags"] == {"subscription_enabled": True}
 
     @pytest.mark.asyncio
     async def test_get_current_user_no_auth(self, client: AsyncClient):

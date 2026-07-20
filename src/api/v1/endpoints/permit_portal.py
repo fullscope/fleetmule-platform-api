@@ -7,6 +7,8 @@ interactions only.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from math import ceil
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -14,6 +16,7 @@ import structlog
 if TYPE_CHECKING:
     from sqlmodel.ext.asyncio.session import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi.responses import JSONResponse
 from fleetmule_core.integrations.permits.registry import (
     PORTAL_REGISTRY,
     PortalCapability,
@@ -21,7 +24,12 @@ from fleetmule_core.integrations.permits.registry import (
     has_capability,
 )
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-from fleetmule_core.models.permit import PermitType
+from fleetmule_core.models.permit import (
+    PermitFetchStatus,
+    PermitInventoryFetch,
+    PermitPortalVehicle,
+    PermitType,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
@@ -34,18 +42,39 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.document import EntityDocumentRead
 from src.schemas.permit import (
     AddVehicleToPortalRequest,
+    AssignedPermitCardRead,
     CarrierPermitConfigCreate,
     CarrierPermitConfigRead,
     CarrierPermitConfigUpdate,
     GetPermitDocumentRequest,
+    PermitInventoryFetchRead,
+    PermitInventorySnapshotRead,
+    PermitPortalVehicleRead,
+    PermitTaskStatusResponse,
     PortalInfoRead,
     PortalVehicleRead,
     RemoveVehicleFromPortalRequest,
+    StartInventoryFetchRequest,
     SyncResultRead,
 )
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
+
+# Minimum spacing between "Fetch Inventory" runs for the same carrier + portal.
+# Guards against rapid re-clicks — each run hits the external portal (and New
+# York fires a fresh OSCAR email per request), so we throttle to once per window.
+_INVENTORY_FETCH_COOLDOWN = timedelta(minutes=10)
+
+# Required vehicle fields per portal type (beyond VIN which is checked separately).
+# Mirror of PORTAL_REQUIRED_FIELDS in fleetmule-web/src/lib/permit-validation.ts.
+# When adding a new portal, update BOTH.
+_PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
+    "oregon": ["year", "make"],
+    "kentucky": ["year", "make", "license_plate", "license_plate_state"],
+    "new_york": ["year", "make", "license_plate"],
+    "new_mexico": ["year", "make", "model"],
+}
 
 
 # ── Portal metadata (no Celery, no DB) ────────────────────────────────────────
@@ -55,6 +84,7 @@ logger = structlog.get_logger(__name__)
     "/portals",
     response_model=list[PortalInfoRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_portals",
 )
 async def list_portals(current_user: CurrentUser) -> Any:
     """List all portals with their capabilities from the registry."""
@@ -76,6 +106,7 @@ async def list_portals(current_user: CurrentUser) -> Any:
     "/portals/{permit_type}/capabilities",
     response_model=PortalInfoRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_portal_capabilities",
 )
 async def get_portal_capabilities(
     permit_type: PermitType,
@@ -107,6 +138,7 @@ async def get_portal_capabilities(
     "/config",
     response_model=list[CarrierPermitConfigRead],
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="list_permit_configs",
 )
 async def list_permit_configs(
     db: AsyncSessionDep,
@@ -119,11 +151,43 @@ async def list_permit_configs(
     return list(result.scalars().all())
 
 
+@router.get(
+    "/assigned-card",
+    response_model=AssignedPermitCardRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_assigned_permit_card",
+)
+async def get_assigned_permit_card(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> AssignedPermitCardRead:
+    """The permit card this carrier will be charged with (masked summary).
+
+    Resolves the carrier's explicit assignment, falling back to the owner's
+    first permit card. The owner manages these under Settings → Permit Cards.
+    """
+    from fleetmule_core.services.billing import card_service  # noqa: PLC0415
+
+    card = await card_service.assigned_permit_card_for_carrier(db, client.id)
+    if card is None:
+        return AssignedPermitCardRead()
+    assignment = await card_service.get_assignment(db, client.id)
+    is_explicit = bool(assignment and assignment.card_id == card.id)
+    return AssignedPermitCardRead(
+        card_id=card.id,
+        card_label=card.card_label,
+        card_last_four=card.card_last_four,
+        is_fallback=not is_explicit,
+    )
+
+
 @router.post(
     "/config",
     response_model=CarrierPermitConfigRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="create_permit_config",
 )
 async def create_permit_config(
     db: AsyncSessionDep,
@@ -165,6 +229,7 @@ async def create_permit_config(
     "/config/{config_id}",
     response_model=CarrierPermitConfigRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="update_permit_config",
 )
 async def update_permit_config(
     config_id: int,
@@ -193,8 +258,17 @@ async def update_permit_config(
                 detail="Credential not found or does not belong to this carrier.",
             )
 
+    # Changing the linked credential invalidates any prior verification — the
+    # new (or removed) credential has not been proven against the portal yet.
+    credential_reset = (
+        "credential_id" in update_data
+        and update_data["credential_id"] != config.credential_id
+    )
+
     for field, value in update_data.items():
         setattr(config, field, value)
+    if credential_reset:
+        config.credential_verified = False
     await config.save(db)
     logger.info(
         "carrier_permit_config_updated",
@@ -202,6 +276,7 @@ async def update_permit_config(
         client_id=client.id,
         user_id=current_user.id,
         fields_updated=list(update_data.keys()),
+        credential_verified_reset=credential_reset,
     )
     return config
 
@@ -214,6 +289,7 @@ async def update_permit_config(
     response_model=SyncResultRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="trigger_sync",
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -258,7 +334,9 @@ async def trigger_sync(
 @router.get(
     "/portal/inventory",
     response_model=list[PortalVehicleRead],
+    responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_portal_inventory",
 )
 async def get_portal_inventory(
     db: AsyncSessionDep,
@@ -268,9 +346,12 @@ async def get_portal_inventory(
 ) -> Any:
     """Fetch the live vehicle list from the portal.
 
-    This is a synchronous call — it connects to the portal and returns its
-    current vehicle inventory.  For portals that require browser login, this
-    will be slow (or fail without valid credentials).
+    For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200
+    with the vehicle list.
+
+    For browser portals (e.g. Oregon, NM, NY): dispatches a Celery task and
+    returns 202 immediately.  Poll the task status via
+    GET /portal/task/{task_id} — the result will contain the vehicle list.
 
     Returns HTTP 404 if the portal does not support LIST_VEHICLES.
     """
@@ -281,7 +362,39 @@ async def get_portal_inventory(
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
-    # Load config + credential
+    portal_info = get_portal(permit_type)
+
+    if portal_info.access_mode in ("browser", "hybrid"):
+        # Validate config + credential up-front so callers get a fast 422
+        # rather than a 202 followed by an immediately-failing worker task.
+        await _load_config_and_credential(db, client.id, permit_type)
+
+        # Browser/hybrid portals: dispatch to Celery (needs Playwright + Chromium)
+        from src.workers.celery_app import app as celery_app
+
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_sync.list_vehicles_browser",
+            args=[client.id, permit_type.value, current_user.id],
+            queue="permits",
+        )
+        task_id = task.id if task is not None else "mock"
+        logger.info(
+            "permit_list_vehicles_dispatched",
+            client_id=client.id,
+            permit_type=permit_type,
+            task_id=task_id,
+            user_id=current_user.id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "task_id": task_id,
+                "status": "dispatched",
+                "message": f"Vehicle inventory fetch started for {portal_info.name}",
+            },
+        )
+
+    # HTTP-only portals: run synchronously (fast, no browser needed)
     config, credential = await _load_config_and_credential(db, client.id, permit_type)
     portal_client = _instantiate_portal_client(permit_type, credential, config)
 
@@ -311,9 +424,321 @@ async def get_portal_inventory(
     ]
 
 
+# ── Inventory fetch (full portal pull + saved snapshot) ────────────────────────
+
+
+@router.post(
+    "/portal/inventory/fetch",
+    response_model=PermitInventoryFetchRead,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="start_inventory_fetch",
+)
+async def start_inventory_fetch(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: StartInventoryFetchRequest,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Start a full portal inventory fetch (all units + permit documents).
+
+    Creates a ``PermitInventoryFetch`` job row and dispatches the Celery worker,
+    returning HTTP 202 with the job so the UI can immediately show progress and
+    survive a page reload.  404 if the portal cannot list vehicles; 409 if a
+    fetch is already running for this portal.
+    """
+    if not has_capability(permit_type, PortalCapability.LIST_VEHICLES):
+        info = get_portal(permit_type)
+        detail = f"{info.name} does not support inventory fetch"
+        if not info.investigated:
+            detail += " (portal not yet investigated)"
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    # Validate config + credential up front (fast 422 vs. a failing worker job).
+    await _load_config_and_credential(db, client.id, permit_type)
+
+    # Reject a duplicate concurrent run for the same portal. (New York parks in
+    # ``in_progress`` while it waits for OSCAR's CSV email, so this also blocks a
+    # second request while one is still outstanding.)
+    existing_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+            PermitInventoryFetch.status.in_(
+                [PermitFetchStatus.pending, PermitFetchStatus.in_progress]
+            ),
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+    )
+    if existing_result.scalars().first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An inventory fetch is already in progress for this portal.",
+        )
+
+    # Throttle repeat triggers: at most one fetch per portal every 10 minutes,
+    # measured from the most recent run's start (falling back to when it was
+    # queued). The 409 above already covers a run that is still pending/
+    # in_progress; this additionally blocks rapid re-clicks after one finished.
+    recent_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
+    )
+    recent = recent_result.scalars().first()
+    if recent is not None:
+        last_triggered = recent.started_at or recent.created_at
+        if last_triggered is not None:
+            if last_triggered.tzinfo is None:
+                last_triggered = last_triggered.replace(tzinfo=UTC)
+            elapsed = datetime.now(UTC) - last_triggered
+            if elapsed < _INVENTORY_FETCH_COOLDOWN:
+                retry_after = _INVENTORY_FETCH_COOLDOWN - elapsed
+                minutes = max(1, ceil(retry_after.total_seconds() / 60))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail=(
+                        "Too many requests. Inventory can only be fetched once "
+                        f"every 10 minutes — please try again in about {minutes} "
+                        f"minute{'s' if minutes != 1 else ''}."
+                    ),
+                    headers={"Retry-After": str(int(retry_after.total_seconds()))},
+                )
+
+    # New York's fetch is one record per carrier (routing keys off carrier id, not
+    # a per-run id), so re-running reuses the same row instead of piling up
+    # history — reset it in place. Every other portal keeps a row per run.
+    fetch = None
+    if permit_type == PermitType.new_york:
+        prior_result = await db.execute(
+            select(PermitInventoryFetch)
+            .where(
+                PermitInventoryFetch.client_id == client.id,
+                PermitInventoryFetch.permit_type == permit_type,
+            )
+            .order_by(PermitInventoryFetch.id.desc())
+            .limit(1)
+        )
+        fetch = prior_result.scalars().first()
+
+    if fetch is not None:
+        fetch.status = PermitFetchStatus.pending
+        fetch.notify_on_complete = request_body.notify_on_complete
+        fetch.requested_by = current_user.id
+        fetch.cancel_requested = False
+        fetch.error_message = None
+        fetch.started_at = None
+        fetch.completed_at = None
+        fetch.total_count = 0
+        fetch.processed_count = 0
+        fetch.matched_count = 0
+        fetch.document_count = 0
+        fetch.celery_task_id = None
+    else:
+        fetch = PermitInventoryFetch(
+            client_id=client.id,
+            permit_type=permit_type,
+            status=PermitFetchStatus.pending,
+            notify_on_complete=request_body.notify_on_complete,
+            requested_by=current_user.id,
+        )
+    await fetch.save(db)
+
+    from src.workers.celery_app import app as celery_app
+
+    # New York OSCAR returns its inventory asynchronously as an emailed CSV
+    # ("Request Vehicle List (HUT)"), so it runs a two-phase flow: phase 1 fires
+    # the request and leaves the job ``in_progress``; the inbound CSV (or the
+    # timeout sweeper) completes it. Every other portal lists synchronously.
+    if permit_type == PermitType.new_york:
+        task_name = "src.workers.tasks.permit_sync.request_hut_vehicle_list"
+    else:
+        task_name = "src.workers.tasks.permit_sync.fetch_full_inventory"
+
+    task = celery_app.send_task(
+        task_name,
+        args=[fetch.id, client.id, permit_type.value, current_user.id]
+        if permit_type != PermitType.new_york
+        else [fetch.id, client.id, current_user.id],
+        queue="permits",
+    )
+    task_id = task.id if task is not None else None
+    if task_id:
+        fetch.celery_task_id = task_id
+        await fetch.save(db)
+
+    logger.info(
+        "permit_inventory_fetch_started",
+        client_id=client.id,
+        permit_type=permit_type,
+        fetch_id=fetch.id,
+        task_id=task_id,
+        notify=request_body.notify_on_complete,
+    )
+    return fetch
+
+
+@router.get(
+    "/portal/inventory/fetch/latest",
+    response_model=PermitInventoryFetchRead | None,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_latest_inventory_fetch",
+)
+async def get_latest_inventory_fetch(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Return the most recent fetch run for this portal (for page-load status)."""
+    result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
+    )
+    return result.scalars().first()
+
+
+@router.get(
+    "/portal/inventory/fetch/{fetch_id}",
+    response_model=PermitInventoryFetchRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_inventory_fetch",
+)
+async def get_inventory_fetch(
+    fetch_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Poll a specific fetch run's status/progress."""
+    fetch = await db.get(PermitInventoryFetch, fetch_id)
+    if not fetch or fetch.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Fetch not found"
+        )
+    return fetch
+
+
+@router.post(
+    "/portal/inventory/fetch/{fetch_id}/cancel",
+    response_model=PermitInventoryFetchRead,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="cancel_inventory_fetch",
+)
+async def cancel_inventory_fetch(
+    fetch_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Request cancellation of an in-progress fetch.
+
+    Sets the cooperative ``cancel_requested`` flag the worker polls between
+    units (the ``--pool=solo`` browser worker can't be hard-revoked mid-unit).
+    """
+    fetch = await db.get(PermitInventoryFetch, fetch_id)
+    if not fetch or fetch.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Fetch not found"
+        )
+    if fetch.status in (PermitFetchStatus.pending, PermitFetchStatus.in_progress):
+        # New York sits ``in_progress`` while it waits for OSCAR's CSV email with
+        # no worker polling the cancel flag, so close it as cancelled directly.
+        # (Set the cooperative flag too, so if the brief ingest phase happens to
+        # be running, it also stops.) A CSV that lands afterwards is dropped by
+        # the ingest task's idempotency guard.
+        fetch.cancel_requested = True
+        # A cancel supersedes any error from an earlier run on this (reused) row,
+        # so the UI never shows a stale/misleading message after cancelling.
+        fetch.error_message = None
+        if fetch.permit_type == PermitType.new_york:
+            fetch.status = PermitFetchStatus.cancelled
+            fetch.completed_at = datetime.now(UTC)
+        await fetch.save(db)
+        # Best-effort revoke so a still-queued task never starts.
+        try:
+            from src.workers.celery_app import app as celery_app
+
+            if fetch.celery_task_id:
+                celery_app.control.revoke(fetch.celery_task_id, terminate=False)
+        except Exception as exc:
+            logger.warning(
+                "permit_inventory_fetch_revoke_failed",
+                fetch_id=fetch_id,
+                error=str(exc)[:200],
+            )
+    return fetch
+
+
+@router.get(
+    "/portal/inventory/vehicles",
+    response_model=PermitInventorySnapshotRead,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_inventory_snapshot",
+)
+async def get_inventory_snapshot(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    permit_type: PermitType = PermitType.kentucky,
+) -> Any:
+    """Return the saved portal inventory snapshot + latest run status.
+
+    ``vehicles`` are the units from the most recent fetch (matched *and*
+    unmatched), unmatched first so missing units are easy to spot.
+    """
+    latest_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client.id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
+    )
+    latest = latest_result.scalars().first()
+
+    v_result = await db.execute(
+        select(PermitPortalVehicle)
+        .where(
+            PermitPortalVehicle.client_id == client.id,
+            PermitPortalVehicle.permit_type == permit_type,
+        )
+        .order_by(
+            PermitPortalVehicle.is_matched,
+            PermitPortalVehicle.unit_number,
+        )
+    )
+    vehicles = v_result.scalars().all()
+
+    return PermitInventorySnapshotRead(
+        fetch=(
+            PermitInventoryFetchRead.model_validate(latest, from_attributes=True)
+            if latest is not None
+            else None
+        ),
+        vehicles=[
+            PermitPortalVehicleRead.model_validate(v, from_attributes=True)
+            for v in vehicles
+        ],
+    )
+
+
 @router.post(
     "/portal/add-vehicle",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="add_vehicle_to_portal",
 )
 async def add_vehicle_to_portal(
     db: AsyncSessionDep,
@@ -436,6 +861,7 @@ async def add_vehicle_to_portal(
     response_model=SyncResultRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="remove_vehicle_from_portal",
 )
 async def remove_vehicle_from_portal(
     db: AsyncSessionDep,
@@ -488,6 +914,7 @@ async def remove_vehicle_from_portal(
 @router.get(
     "/portal/export/csv",
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="export_portal_csv",
 )
 async def export_portal_csv(
     db: AsyncSessionDep,
@@ -533,6 +960,7 @@ async def export_portal_csv(
 @router.get(
     "/portal/export/pdf",
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="export_portal_pdf",
 )
 async def export_portal_pdf(
     db: AsyncSessionDep,
@@ -578,7 +1006,9 @@ async def export_portal_pdf(
 @router.post(
     "/portal/get-document",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
-    response_model=EntityDocumentRead,
+    response_model=EntityDocumentRead | None,
+    responses={202: {"model": SyncResultRead}},
+    operation_id="get_permit_document",
 )
 async def get_permit_document(
     db: AsyncSessionDep,
@@ -589,9 +1019,9 @@ async def get_permit_document(
 ) -> Any:
     """Fetch a permit document PDF from the portal and save it as a vehicle document.
 
-    Calls the portal's get_permit_document() method using the vehicle's VIN,
-    uploads the resulting PDF to S3, and creates EntityDocument + EntityDocumentFile
-    records in the database.
+    All portals with browser or hybrid access_mode (KY, OR, NM, NY) dispatch a
+    Celery task to the browser-worker and return 202 immediately.
+    Poll the task status via GET /portal/task/{task_id}.
 
     Returns HTTP 404 if the portal does not support GET_DOCUMENT.
     Returns HTTP 422 if the vehicle is not found, does not belong to this carrier,
@@ -603,6 +1033,69 @@ async def get_permit_document(
         if not info.investigated:
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    portal_info = get_portal(permit_type)
+
+    if portal_info.access_mode in ("browser", "hybrid"):
+        # Validate vehicle before dispatching Celery task (same checks as the
+        # sync HTTP path below) so we fail fast with a clear 404/422 instead
+        # of returning a misleading 202 for a task that will immediately fail.
+        from fleetmule_core.models.driver import Vehicle
+
+        vehicle = await db.get(Vehicle, request_body.vehicle_id)
+        if not vehicle or vehicle.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Vehicle not found",
+            )
+        if not vehicle.vin:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Vehicle does not have a VIN — cannot fetch permit document",
+            )
+
+        # Validate portal-specific required fields before dispatching.
+        required = _PORTAL_REQUIRED_FIELDS.get(permit_type.value, [])
+        missing = [f for f in required if not getattr(vehicle, f, None)]
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Vehicle is missing required fields for "
+                    f"{portal_info.name}: {', '.join(missing)}"
+                ),
+            )
+
+        # Dispatch async Celery task for browser/hybrid portals (KY, OR, NM, NY)
+        from src.workers.celery_app import app as celery_app
+
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_automation.get_permit_document_browser",
+            args=[
+                client.id,
+                permit_type.value,
+                request_body.vehicle_id,
+                current_user.id,
+            ],
+            queue="permits",
+        )
+        task_id = task.id if task is not None else "mock"
+
+        logger.info(
+            "permit_document_browser_dispatched",
+            client_id=client.id,
+            permit_type=permit_type,
+            vehicle_id=request_body.vehicle_id,
+            task_id=task_id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "task_id": task_id,
+                "status": "dispatched",
+                "message": f"Permit document retrieval started for {portal_info.name}",
+            },
+        )
 
     from datetime import date
 
@@ -648,7 +1141,6 @@ async def get_permit_document(
     pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
 
     # Build S3 key and upload
-    portal_info = get_portal(permit_type)
     doc_type = f"{portal_info.name} Permit"
     filename = f"{permit_type.value}_permit_{date.today().isoformat()}.pdf"
     s3_key = f"clients/{client.id}/vehicle/{request_body.vehicle_id}/Permit/{filename}"
@@ -707,7 +1199,10 @@ async def get_permit_document(
 
 @router.post(
     "/portal/credentials/verify",
+    response_model=SyncResultRead,
+    responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="verify_portal_credentials",
 )
 async def verify_portal_credentials(
     db: AsyncSessionDep,
@@ -718,9 +1213,10 @@ async def verify_portal_credentials(
 ) -> Any:
     """Test portal credentials.
 
-    For HTTP-only portals (e.g. Oregon): runs synchronously, returns 200.
-    For browser/hybrid portals (e.g. Kentucky): dispatches Celery task, returns 202.
+    For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200.
+    For browser portals (e.g. Oregon, NM, NY): dispatches Celery task, returns 202.
     Returns HTTP 404 if the portal does not support AUTHENTICATE.
+    Returns HTTP 422 if no active permit config or credential is found.
     """
     if not has_capability(permit_type, PortalCapability.AUTHENTICATE):
         info = get_portal(permit_type)
@@ -744,6 +1240,9 @@ async def verify_portal_credentials(
                 carrier_id=client.id,
                 portal_name=permit_type.value,
             )
+            if not config.credential_verified:
+                config.credential_verified = True
+                await config.save(db)
             logger.info(
                 "permit_credential_verify_success",
                 client_id=client.id,
@@ -771,6 +1270,11 @@ async def verify_portal_credentials(
             if cache and hasattr(cache, "_redis"):
                 await cache._redis.aclose()
 
+    # Browser/hybrid portals: validate config + credential up-front so callers
+    # get a fast 422 rather than a 202 followed by an immediately-failing worker
+    # task when no active config or credential is configured.
+    await _load_config_and_credential(db, client.id, permit_type)
+
     # Browser/hybrid portals: dispatch to Celery (slow, needs Playwright)
     from src.workers.celery_app import app as celery_app
 
@@ -787,12 +1291,134 @@ async def verify_portal_credentials(
         task_id=task_id,
         user_id=current_user.id,
     )
-    response.status_code = status.HTTP_202_ACCEPTED
-    return SyncResultRead(
-        task_id=task_id,
-        status="dispatched",
-        message="Credential verification started",
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "task_id": task_id,
+            "status": "dispatched",
+            "message": "Credential verification started",
+        },
     )
+
+
+@router.post(
+    "/portal/pay-past-due-fee",
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    responses={202: {"model": SyncResultRead}},
+    operation_id="pay_past_due_fee",
+)
+async def pay_past_due_fee(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: GetPermitDocumentRequest,
+    permit_type: PermitType = PermitType.california_ctc,
+) -> Any:
+    """Pay a vehicle's past-due California CTC compliance fee.
+
+    Triggered by the "Proceed payment" action shown when a CTC get-document
+    returns ``non_compliant`` with ``can_proceed_payment=True``.  Dispatches a
+    Celery task to the browser-worker (which logs in, pays the fee on the
+    SnapPay hosted checkout, then re-fetches the certificate) and returns 202.
+    Poll the task status via GET /portal/task/{task_id}.
+
+    Returns HTTP 404 if the portal is not California CTC.
+    Returns HTTP 422 if the vehicle is not found, not this carrier's, or has no
+    VIN.
+    """
+    if permit_type != PermitType.california_ctc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Past-due fee payment is only supported for California CTC",
+        )
+
+    from fleetmule_core.models.driver import Vehicle
+
+    vehicle = await db.get(Vehicle, request_body.vehicle_id)
+    if not vehicle or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vehicle not found",
+        )
+    if not vehicle.vin:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Vehicle does not have a VIN — cannot pay a CTC fee",
+        )
+
+    from src.workers.celery_app import app as celery_app
+
+    task = celery_app.send_task(
+        "src.workers.tasks.permit_automation.pay_ctc_past_due_fee",
+        args=[client.id, request_body.vehicle_id, current_user.id],
+        queue="permits",
+    )
+    task_id = task.id if task is not None else "mock"
+    logger.info(
+        "permit_pay_ctc_fee_dispatched",
+        client_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        task_id=task_id,
+        user_id=current_user.id,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "task_id": task_id,
+            "status": "dispatched",
+            "message": "California CTC past-due fee payment started",
+        },
+    )
+
+
+@router.get(
+    "/portal/task/{task_id}",
+    response_model=PermitTaskStatusResponse,
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_permit_task_status",
+)
+async def get_permit_task_status(
+    task_id: str,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get the status of an async permit portal task.
+
+    Returns the Celery task state (PENDING, STARTED, SUCCESS, FAILURE, RETRY)
+    and the result once the task has completed.
+
+    The task must have been dispatched for this carrier — returns 404 if the
+    task_id is unknown or belongs to a different carrier.
+    """
+    from src.workers.celery_app import app as celery_app
+
+    result = celery_app.AsyncResult(task_id)
+
+    # Best-effort carrier ownership check: if Celery stored the task args
+    # (requires result_extended=True), verify args[0] matches the requesting
+    # carrier.  If args aren't available (task still queued, or dispatched
+    # before result_extended was enabled), fall through — task UUIDs are
+    # cryptographically random and not guessable.
+    task_args = result.args  # tuple or None (requires result_extended=True)
+    if task_args and len(task_args) >= 1:
+        task_carrier_id = task_args[0]
+        if task_carrier_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Task not found",
+            )
+
+    response = {
+        "task_id": task_id,
+        "status": result.status,
+        "result": None,
+    }
+    if result.ready():
+        if result.successful():
+            response["result"] = result.result
+        else:
+            response["result"] = {"error": str(result.result)}
+    return response
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────
@@ -862,10 +1488,17 @@ def _instantiate_portal_client(permit_type: PermitType, credential, config):
     from fleetmule_core.integrations.permits.kentucky import KentuckyKYUClient
 
     if permit_type == PermitType.kentucky:
+        from src.settings import get_settings
+
+        settings = get_settings()
+        capsolver_key = settings.CAPSOLVER_API_KEY.get_secret_value()
+        ky_config_data = {**(config.config_data or {})}
+        if capsolver_key:
+            ky_config_data["capsolver_api_key"] = capsolver_key
         return KentuckyKYUClient(
             username=credential.username,
             password=credential.password,
-            config_data=config.config_data or {},
+            config_data=ky_config_data,
         )
 
     from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient

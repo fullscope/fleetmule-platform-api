@@ -18,6 +18,84 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
+# ---------------------------------------------------------------------------
+# Error sanitization
+#
+# Raw errors surfaced by the Playwright-driven Clearinghouse integration can
+# contain implementation details (CSS selectors, timeouts, call logs, portal
+# URLs) as well as sensitive portal data (other carriers' employer names,
+# the portal account's remaining query balance). None of that is safe to
+# persist to user-visible records (``CandidateActivity``,
+# ``driver.clearinghouse_error_message``) or return via the API. The raw
+# text is still logged via structlog for operators — only the persisted /
+# API-facing copy is sanitized.
+# ---------------------------------------------------------------------------
+
+_GENERIC_TECHNICAL_ERROR = (
+    "The automated check could not complete due to a technical issue with "
+    "the Clearinghouse portal. Please retry or run the query manually."
+)
+
+_LOGIN_FAILURE_ERROR = "Automated login to the Clearinghouse portal failed."
+
+_NO_QUERY_TOKENS_ERROR = (
+    "The Clearinghouse account has no remaining query tokens. Purchase "
+    "more queries in the FMCSA portal."
+)
+
+# Legitimate business outcomes that are already safe to surface verbatim.
+_WHITELISTED_ERROR_SUBSTRINGS = (
+    "does not match any entries in the clearinghouse",
+    "query cancelled on the portal",
+)
+
+_EMPLOYER_NOT_FOUND_RE = re.compile(
+    r"employer with usdot#\s*(?P<usdot>\S+)\s+not found in dropdown",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_clearinghouse_error(raw: str | None) -> str:
+    """Map a raw Clearinghouse automation error to a safe, user-facing message.
+
+    Legitimate business outcomes (driver-not-matched, user-cancelled) are
+    whitelisted and passed through unchanged. Everything else is mapped to a
+    generic, safe message — unrecognized errors default to the generic
+    technical-issue message (fail closed; raw automation text is never
+    passed through).
+    """
+    if not raw:
+        return _GENERIC_TECHNICAL_ERROR
+
+    text = raw.strip()
+    lowered = text.lower()
+
+    for allowed in _WHITELISTED_ERROR_SUBSTRINGS:
+        if allowed in lowered:
+            return text
+
+    match = _EMPLOYER_NOT_FOUND_RE.search(text)
+    if match:
+        return (
+            f"The carrier's employer account (USDOT# {match.group('usdot')}) "
+            "was not found in the Clearinghouse portal for this login."
+        )
+
+    if "query token" in lowered or "query balance" in lowered:
+        return _NO_QUERY_TOKENS_ERROR
+
+    if "license state" in lowered:
+        return _GENERIC_TECHNICAL_ERROR
+
+    if "2fa" in lowered or "login" in lowered:
+        return _LOGIN_FAILURE_ERROR
+
+    # Anything else (Playwright/browser-automation internals — selectors,
+    # timeouts, call logs, URLs — or otherwise unrecognized) fails closed to
+    # the generic technical-issue message.
+    return _GENERIC_TECHNICAL_ERROR
+
+
 @app.task(
     name="src.workers.tasks.clearinghouse_browser.run_clearinghouse_check",
     bind=True,
@@ -43,8 +121,30 @@ def run_clearinghouse_check(
     in-place by the async handler. Returns None only on the Celery retry
     path where self.retry() raises internally — callers never observe None.
     """
+    from fleetmule_core.integrations.clearinghouse import (
+        ClearinghouseSecurityCheckError,
+    )
+
     try:
         return run_async(_run_check(driver_id, query_type, user_id, employer_usdot))
+    except ClearinghouseSecurityCheckError as exc:
+        # Login.gov no longer recognises the device — NON-retryable. Retrying
+        # would only burn attempts against the same block (and could re-submit a
+        # real FMCSA query). Flag distinctly for the operator and mark the
+        # driver as error so it isn't left stuck on "dispatched".
+        logger.error(
+            "clearinghouse_security_check_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            error=str(exc),
+            non_retryable=True,
+        )
+        run_async(_mark_driver_error(driver_id, query_type, str(exc)))
+        return {
+            "success": False,
+            "error": str(exc),
+            "security_check_failed": True,
+        }
     except Exception as exc:
         logger.error(
             "clearinghouse_browser_check_failed",
@@ -119,20 +219,77 @@ async def _run_check(
             state=(driver.license_state or "").strip(),
         )
 
+        # Resolve the employer's display name for the dropdown name-fallback:
+        # the FMCSA portal renders some employer options WITHOUT a
+        # "(USDOT# ...)" suffix, so the USDOT anchor alone cannot match them.
+        employer_name: str | None = None
+        if employer_usdot:
+            from fleetmule_core.models.carrier import Carrier
+            from sqlmodel import select
+
+            employer = (
+                await db.exec(
+                    select(Carrier).where(Carrier.usdot_number == employer_usdot)
+                )
+            ).first()
+            if employer and employer.name:
+                employer_name = employer.name.strip() or None
+
+        async def _should_cancel() -> bool:
+            """Cooperative cancel signal.
+
+            The clearinghouse worker runs ``--pool=solo`` so Celery's
+            ``revoke(terminate=True)`` cannot interrupt a running task. The
+            cancel endpoint instead resets the driver's submission status off
+            ``dispatched``; a fresh read that no longer sees ``dispatched``
+            means the user cancelled, so the browser flow should abort.
+            """
+            async with get_async_db() as cancel_db:
+                current = await Driver.find(cancel_db, driver_id)
+                if current is None:
+                    return True
+                if qt == ClearinghouseQueryType.limited:
+                    return (
+                        current.clearinghouse_limited_submission_status
+                        != ClearinghouseSubmissionStatus.dispatched
+                    )
+                return (
+                    current.clearinghouse_submission_status
+                    != ClearinghouseSubmissionStatus.dispatched
+                )
+
         result = await service.run_check(
-            driver_info, query_type=qt, employer_usdot=employer_usdot
+            driver_info,
+            query_type=qt,
+            employer_usdot=employer_usdot,
+            employer_name=employer_name,
+            should_cancel=_should_cancel,
         )
 
         now = datetime.now(UTC)
 
+        if getattr(result, "cancelled", False):
+            # User cancelled mid-run. The cancel endpoint already reset the
+            # driver's status to a clean slate and logged the activity, so leave
+            # the record untouched and just stop.
+            logger.info(
+                "clearinghouse_check_cancelled_by_user",
+                driver_id=driver_id,
+                query_type=query_type,
+            )
+            return {"success": False, "cancelled": True, "message": result.message}
+
         if not result.success:
             error_msg = result.error or "Clearinghouse check failed."
+            # RAW error text — logged for operators only, never persisted or
+            # returned to the user (see _sanitize_clearinghouse_error below).
             logger.error(
                 "clearinghouse_driver_data_mismatch",
                 driver_id=driver_id,
                 error=error_msg,
                 non_retryable=True,
             )
+            safe_error_msg = _sanitize_clearinghouse_error(error_msg)
             driver.clearinghouse_queried_at = now
             if qt == ClearinghouseQueryType.limited:
                 driver.clearinghouse_limited_submission_status = (
@@ -144,25 +301,28 @@ async def _run_check(
                     ClearinghouseSubmissionStatus.error
                 )
                 driver.clearinghouse_status = ClearinghouseStatus.error
-            driver.clearinghouse_error_message = error_msg[:500] if error_msg else None
+            driver.clearinghouse_error_message = safe_error_msg[:500]
             await driver.save(db)
 
             activity = CandidateActivity(
                 driver_id=driver.id,
                 type="clearinghouse_query_failed",
                 description=(
-                    f"FMCSA Clearinghouse {query_type} check failed: {error_msg}"
+                    f"FMCSA Clearinghouse {query_type} check failed: {safe_error_msg}"
                 ),
                 metadata_={
                     "query_type": query_type,
                     "method": "clearinghouse_check",
-                    "error": error_msg,
+                    "error": safe_error_msg,
                 },
                 actor_id=user_id,
             )
             await activity.save(db)
 
-            return {"success": False, "error": error_msg}
+            if qt == ClearinghouseQueryType.limited:
+                await _refund_limited_ch_if_charged(db, driver)
+
+            return {"success": False, "error": safe_error_msg}
 
         _result_to_status = {
             ClearinghouseResult.not_prohibited.value: ClearinghouseStatus.not_prohibited,
@@ -232,6 +392,26 @@ async def _run_check(
                     error=str(exc),
                 )
 
+        # Upload PDF of detail page if available (completed queries only)
+        if result.pdf_bytes:
+            try:
+                from fleetmule_core.integrations.clearinghouse.screenshot import (
+                    upload_clearinghouse_pdf,
+                )
+
+                await upload_clearinghouse_pdf(
+                    db=db,
+                    driver=driver,
+                    pdf_bytes=result.pdf_bytes,
+                    uploaded_by_id=user_id,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "clearinghouse_pdf_upload_failed",
+                    driver_id=driver.id,
+                    error=str(exc),
+                )
+
         # Log activity
         activity = CandidateActivity(
             driver_id=driver.id,
@@ -247,6 +427,23 @@ async def _run_check(
         )
         await activity.save(db)
 
+        # Auto-advance stage after clearinghouse result
+        if result.submission_status == "completed":
+            try:
+                from fleetmule_core.services import hiring_service
+
+                await hiring_service.maybe_auto_advance(
+                    db,
+                    candidate=driver,
+                    trigger_step="clearinghouse",
+                )
+            except Exception:
+                logger.warning(
+                    "auto_advance_failed_after_clearinghouse",
+                    driver_id=driver.id,
+                    exc_info=True,
+                )
+
         return {
             "success": result.success,
             "message": result.message,
@@ -254,6 +451,157 @@ async def _run_check(
             "result": result.result,
             "query_id": result.query_id,
         }
+
+
+@app.task(
+    name="src.workers.tasks.clearinghouse_browser.cancel_clearinghouse_query",
+    bind=True,
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    soft_time_limit=300,
+    time_limit=360,
+    queue="clearinghouse",
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def cancel_clearinghouse_query(
+    self,
+    driver_id: int,
+    query_type: str,
+    query_id: str,
+    user_id: str | None = None,
+) -> dict | None:
+    """Cancel a submitted query directly on the FMCSA Clearinghouse portal.
+
+    Best-effort: the driver record is already reset to a clean slate by the
+    cancel endpoint before this runs. This task only unwinds the query at FMCSA
+    so it no longer counts against the employer or awaits driver consent.
+    """
+    from fleetmule_core.integrations.clearinghouse import (
+        ClearinghouseSecurityCheckError,
+    )
+
+    try:
+        return run_async(_cancel_query(driver_id, query_type, query_id, user_id))
+    except ClearinghouseSecurityCheckError as exc:
+        # Device trust lost — NON-retryable. The portal cancel is best-effort;
+        # retrying would just fail the same way until the bootstrap is re-run.
+        logger.error(
+            "clearinghouse_security_check_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            query_id=query_id,
+            error=str(exc),
+            non_retryable=True,
+        )
+        return {
+            "success": False,
+            "error": str(exc),
+            "query_id": query_id,
+            "security_check_failed": True,
+        }
+    except Exception as exc:
+        logger.error(
+            "clearinghouse_query_cancel_failed",
+            driver_id=driver_id,
+            query_type=query_type,
+            query_id=query_id,
+            error=str(exc),
+            exc_info=True,
+        )
+        self.retry(exc=exc)
+
+
+async def _cancel_query(
+    driver_id: int,
+    query_type: str,
+    query_id: str,
+    user_id: str | None,
+) -> dict:
+    from fleetmule_core.integrations.clearinghouse import get_clearinghouse_check
+    from fleetmule_core.models.candidate import CandidateActivity
+    from fleetmule_core.models.driver import (
+        ClearinghouseQueryType,
+        ClearinghouseStatus,
+        ClearinghouseSubmissionStatus,
+        Driver,
+    )
+    from fleetmule_core.services.hiring_service import (
+        reset_clearinghouse_query_state,
+    )
+
+    from src.workers.async_bridge import get_async_db
+
+    service = get_clearinghouse_check()
+    if not service.is_configured():
+        return {"success": False, "error": "Clearinghouse check not configured"}
+
+    result = await service.cancel_query(query_id)
+    qt = ClearinghouseQueryType(query_type)
+
+    async with get_async_db() as db:
+        driver = await Driver.find(db, driver_id)
+        if driver is not None:
+            if result.success:
+                # "Cancel Query" was submitted on the portal (or the query was
+                # already gone) — now clear the local state to a clean slate so
+                # the run buttons reappear.
+                reset_clearinghouse_query_state(driver, qt)
+                driver.clearinghouse_celery_task_id = None
+                driver.clearinghouse_error_message = None
+            else:
+                # Portal cancel failed — the query is still pending at FMCSA.
+                # Restore the prior in-flight state so it shows as pending (with
+                # a Cancel button to retry) instead of being stuck on cancelling.
+                if qt == ClearinghouseQueryType.full:
+                    driver.clearinghouse_submission_status = (
+                        ClearinghouseSubmissionStatus.consent_requested
+                    )
+                    driver.clearinghouse_status = ClearinghouseStatus.consent_requested
+                else:
+                    driver.clearinghouse_limited_submission_status = (
+                        ClearinghouseSubmissionStatus.limited_query_submitted
+                    )
+                    driver.clearinghouse_limited_status = (
+                        ClearinghouseStatus.limited_query_submitted
+                    )
+                driver.clearinghouse_error_message = (
+                    "Failed to cancel the query on the FMCSA Clearinghouse portal."
+                )
+            await driver.save(db)
+
+            activity = CandidateActivity(
+                driver_id=driver.id,
+                type="clearinghouse_query_cancelled",
+                description=(
+                    f"FMCSA Clearinghouse {query_type} query cancelled on the portal"
+                    if result.success
+                    else f"Failed to cancel FMCSA Clearinghouse {query_type} query "
+                    "on the portal"
+                ),
+                metadata_={
+                    "query_type": query_type,
+                    "query_id": query_id,
+                    "method": "clearinghouse_cancel_query",
+                    "success": result.success,
+                    "already_gone": result.already_gone,
+                    "error": (
+                        _sanitize_clearinghouse_error(result.error)
+                        if result.error
+                        else None
+                    ),
+                },
+                actor_id=user_id,
+            )
+            await activity.save(db)
+
+    return {
+        "success": result.success,
+        "message": result.message,
+        "query_id": query_id,
+        "already_gone": result.already_gone,
+    }
 
 
 async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) -> None:
@@ -281,11 +629,45 @@ async def _mark_driver_error(driver_id: int, query_type: str, error_msg: str) ->
         else:
             driver.clearinghouse_submission_status = ClearinghouseSubmissionStatus.error
             driver.clearinghouse_status = ClearinghouseStatus.error
-        driver.clearinghouse_error_message = error_msg[:500] if error_msg else None
+        driver.clearinghouse_error_message = (
+            _sanitize_clearinghouse_error(error_msg)[:500] if error_msg else None
+        )
         await driver.save(db)
+        # RAW error text — logged for operators only, never persisted or
+        # returned to the user (see _sanitize_clearinghouse_error above).
         logger.warning(
             "clearinghouse_check_marked_error",
             driver_id=driver_id,
             query_type=query_type,
             error=error_msg,
+        )
+        if qt == ClearinghouseQueryType.limited:
+            await _refund_limited_ch_if_charged(db, driver)
+
+
+async def _refund_limited_ch_if_charged(db, driver) -> None:
+    """Idempotently credit back a charged limited Clearinghouse query that failed.
+
+    Only limited queries are billed, and the debit's ledger reference is the
+    driver's stored celery task id.  ``refund_screening`` no-ops when the query
+    was never charged (full queries, price 0, no owner) or was already refunded,
+    so this is safe to call from every terminal-error path and on re-runs.
+    """
+    reference = driver.clearinghouse_celery_task_id
+    if not reference:
+        return
+
+    from fleetmule_core.models.billing import LedgerEntryType
+    from fleetmule_core.services.billing import balance_service
+
+    try:
+        await balance_service.refund_screening(
+            db,
+            entry_type=LedgerEntryType.clearinghouse,
+            reference=reference,
+            description="Clearinghouse limited query failed — automatic refund",
+        )
+    except Exception:
+        logger.warning(
+            "clearinghouse_refund_failed", driver_id=driver.id, exc_info=True
         )

@@ -286,6 +286,132 @@ class TestMemberManagement:
         assert revoke_resp.status_code == 204
 
     @pytest.mark.asyncio
+    async def test_revoke_last_role_cleans_up_legacy_membership(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Revoking a member's last carrier role must delete the legacy
+        UserClientMembership row.
+
+        Regression guard for the ghost-carrier bug: without this cleanup,
+        stale membership rows cause /me to re-include a carrier the user
+        was removed from.
+        """
+        owner = await _make_user(
+            db, email="owner_cleanup@example.com", role=SystemRoleEnum.user
+        )
+        member = await _make_user(
+            db, email="member_cleanup@example.com", role=SystemRoleEnum.user
+        )
+        carrier = await _make_carrier(db, name="Cleanup Test Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await _give_membership(db, member, carrier)
+        await db.commit()
+        token = _token_for(owner)
+
+        # Assign the member a role so they are a proper carrier member.
+        assign_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles",
+            json={"carrier_role_name": "viewer"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert assign_resp.status_code == 200
+
+        # Verify the membership row exists before revocation.
+        from sqlmodel import select as sql_select
+
+        pre_check = (
+            await db.exec(
+                sql_select(UserClientMembership).where(
+                    UserClientMembership.user_id == member.id,
+                    UserClientMembership.client_id == carrier.id,
+                )
+            )
+        ).one_or_none()
+        assert pre_check is not None, "UserClientMembership must exist before revoke"
+
+        # Revoke the member's only role.
+        revoke_resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles/viewer",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert revoke_resp.status_code == 204
+
+        # The legacy membership row must be gone now that no roles remain.
+        await db.reset()  # expire cached objects so we read fresh state
+        post_check = (
+            await db.exec(
+                sql_select(UserClientMembership).where(
+                    UserClientMembership.user_id == member.id,
+                    UserClientMembership.client_id == carrier.id,
+                )
+            )
+        ).one_or_none()
+        assert post_check is None, (
+            "UserClientMembership must be deleted after the last carrier role is revoked"
+        )
+
+    @pytest.mark.asyncio
+    async def test_revoke_one_of_several_roles_keeps_legacy_membership(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Revoking one of several roles must NOT delete the legacy
+        UserClientMembership row — the member still belongs to the carrier
+        via their remaining role(s).
+
+        Guards the other branch of the cleanup logic: the membership is only
+        removed when the user's LAST carrier role is revoked.
+        """
+        owner = await _make_user(
+            db, email="owner_multirole@example.com", role=SystemRoleEnum.user
+        )
+        member = await _make_user(
+            db, email="member_multirole@example.com", role=SystemRoleEnum.user
+        )
+        carrier = await _make_carrier(db, name="Multirole Test Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await _give_membership(db, member, carrier)
+        await db.commit()
+        token = _token_for(owner)
+
+        # Assign the member two roles.
+        for role_name in ("viewer", "fleet_manager"):
+            assign_resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles",
+                json={"carrier_role_name": role_name},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert assign_resp.status_code == 200
+
+        # Revoke only one of the two roles.
+        revoke_resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles/viewer",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert revoke_resp.status_code == 204
+
+        # The membership row must still exist — a role (fleet_manager) remains.
+        from sqlmodel import select as sql_select
+
+        await db.reset()  # expire cached objects so we read fresh state
+        post_check = (
+            await db.exec(
+                sql_select(UserClientMembership).where(
+                    UserClientMembership.user_id == member.id,
+                    UserClientMembership.client_id == carrier.id,
+                )
+            )
+        ).one_or_none()
+        assert post_check is not None, (
+            "UserClientMembership must survive while the member still has a role"
+        )
+
+    @pytest.mark.asyncio
     async def test_revoke_last_owner_returns_409(
         self,
         client: AsyncClient,
@@ -719,3 +845,112 @@ class TestUpdateCarrierPermission:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Class: carrier `phone` field (ENG-345)
+# ---------------------------------------------------------------------------
+
+
+class TestCarrierPhoneField:
+    """ENG-345: carrier `phone` is settable on create/update and round-trips
+    on read schemas (CarrierRead / ClientRead)."""
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_with_phone_returns_phone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """POST /carriers with a phone persists and returns it."""
+        user = await _make_user(db, email="phone_creator@example.com")
+        await db.commit()
+        token = _token_for(user)
+
+        import uuid
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={
+                "name": "Phone Carrier",
+                "usdot_number": uuid.uuid4().hex[:7],
+                "phone": "+15551234567",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        assert response.json()["phone"] == "+15551234567"
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_without_phone_returns_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """phone is optional; omitting it returns null (no DB constraint)."""
+        user = await _make_user(db, email="phone_creator_none@example.com")
+        await db.commit()
+        token = _token_for(user)
+
+        import uuid
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={"name": "No Phone Carrier", "usdot_number": uuid.uuid4().hex[:7]},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        assert response.json()["phone"] is None
+
+    @pytest.mark.asyncio
+    async def test_patch_carrier_phone_persists_and_reads_back(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """PATCH /carriers/{id} with phone persists; GET reflects the new value."""
+        owner = await _make_user(db, email="phone_patch_owner@example.com")
+        carrier = await _make_carrier(db, name="Phone Patch Carrier")
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        await _give_membership(db, owner, carrier)
+        await db.commit()
+
+        token = _token_for(owner)
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={"phone": "+15559876543"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert patch_resp.status_code == 200
+        assert patch_resp.json()["phone"] == "+15559876543"
+
+        get_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert get_resp.status_code == 200
+        assert get_resp.json()["phone"] == "+15559876543"
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_with_overlong_phone_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """phone longer than 32 chars is rejected with a schema-level 422."""
+        user = await _make_user(db, email="phone_creator_overlong@example.com")
+        await db.commit()
+        token = _token_for(user)
+
+        import uuid
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={
+                "name": "Overlong Phone Carrier",
+                "usdot_number": uuid.uuid4().hex[:7],
+                "phone": "1" * 33,
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 422

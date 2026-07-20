@@ -44,12 +44,67 @@ CHANNEL_PHONE = "phone"
 # encrypted value rather than overwriting it with the mask.
 SECRET_MASK = "********"
 
+# Phone provider discriminator stored on the phone channel config.
+# ``"twilio"`` (default) preserves all pre-existing behaviour; ``"ringcentral"``
+# switches send/incoming/voice-token routing to the RingCentral adapter.
+PHONE_PROVIDER_TWILIO = "twilio"
+PHONE_PROVIDER_RINGCENTRAL = "ringcentral"
+PHONE_PROVIDERS: tuple[str, ...] = (PHONE_PROVIDER_TWILIO, PHONE_PROVIDER_RINGCENTRAL)
+
 # Sensitive sub-keys per channel (without the ``_encrypted`` suffix).
+# Phone holds both Twilio and RingCentral secrets so a single mask/encrypt
+# pass covers either provider — only the fields the operator filled in are
+# ever non-empty for a given inbox.
 _SECRET_FIELDS: dict[str, tuple[str, ...]] = {
     CHANNEL_EMAIL: ("smtp_password",),
     CHANNEL_TELEGRAM: ("bot_token", "secret_key"),
-    CHANNEL_PHONE: ("twilio_auth_token", "twilio_api_key_secret"),
+    CHANNEL_PHONE: (
+        "twilio_auth_token",
+        "twilio_api_key_secret",
+        "ringcentral_client_secret",
+        "ringcentral_jwt",
+        "ringcentral_webhook_verification_token",
+    ),
 }
+
+# Known IMAP/SMTP endpoints keyed by the email channel's ``server_type``.
+# When the operator picks Gmail or Outlook we resolve the hosts/ports from
+# here so they never have to type them; ``custom`` falls back to the
+# explicit ``imap_host``/``imap_port``/``host``/``port`` they entered.
+EMAIL_SERVER_PRESETS: dict[str, dict[str, Any]] = {
+    "gmail": {
+        "imap_host": "imap.gmail.com",
+        "imap_port": 993,
+        "smtp_host": "smtp.gmail.com",
+        "smtp_port": 465,
+    },
+    "outlook": {
+        "imap_host": "outlook.office365.com",
+        "imap_port": 993,
+        "smtp_host": "smtp.office365.com",
+        "smtp_port": 587,
+    },
+}
+
+
+def resolve_email_endpoints(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Resolve effective IMAP/SMTP host+port for an email channel config.
+
+    Returns ``{"imap_host", "imap_port", "smtp_host", "smtp_port"}``.  For a
+    known ``server_type`` (gmail/outlook) the values come from
+    :data:`EMAIL_SERVER_PRESETS`; otherwise they come from the operator's
+    custom fields (SMTP is stored under the legacy ``host``/``port`` keys).
+    """
+    server_type = (cfg.get("server_type") or "custom").lower()
+    preset = EMAIL_SERVER_PRESETS.get(server_type)
+    if preset:
+        return dict(preset)
+    return {
+        "imap_host": cfg.get("imap_host"),
+        "imap_port": cfg.get("imap_port"),
+        "smtp_host": cfg.get("host") or cfg.get("smtp_host"),
+        "smtp_port": cfg.get("port") or cfg.get("smtp_port"),
+    }
 
 
 def _encryption_service() -> EncryptionService:
@@ -225,12 +280,10 @@ def set_channel_config(
 ) -> dict[str, Any]:
     """Write ``incoming`` for ``channel`` onto the inbox row.
 
-    For the ``email`` channel, ensures a stable ``carrier_uid`` exists,
-    keeps ``forwarding_address`` derived from it in
-    ``additional_attributes``, and mirrors the carrier's source mailbox
-    (``forwarded_from_address``) into ``UcInbox.email`` — that's the
-    column inbound-email matching uses to resolve which inbox a forwarded
-    message belongs to.
+    For the ``email`` channel the IMAP (incoming) and SMTP (outgoing)
+    servers share one username/password.  ``UcInbox.email`` mirrors that
+    username — the carrier's own mailbox address — so outbound send and
+    contact resolution can identify the sender.
 
     Returns the masked view of the channel that was written.
     """
@@ -239,26 +292,11 @@ def set_channel_config(
     new_cfg = _apply_secrets(channel, existing, incoming)
 
     if channel == CHANNEL_EMAIL:
-        # Carrier-derived UID — deterministic from inbox.carrier_id so the
-        # forwarding address is reproducible.  Fall back to whatever was
-        # previously stored when the row has no carrier_id (legacy primary
-        # inbox); without a carrier_id we cannot derive a fresh UID.
-        if inbox.carrier_id is not None:
-            carrier_uid = generate_carrier_uid(inbox.carrier_id)
-        else:
-            carrier_uid = (
-                existing.get("carrier_uid") or new_cfg.get("carrier_uid") or ""
-            )
-        if carrier_uid:
-            new_cfg["carrier_uid"] = carrier_uid
-            new_cfg["forwarding_address"] = build_forwarding_address(carrier_uid)
-
-        # ``inbox.email`` is the carrier's source mailbox (the address the
-        # carrier forwards FROM).  The +tagged forwarding address lives in
-        # ``additional_attributes`` and is used as a fallback identifier.
-        carrier_email = (new_cfg.get("forwarded_from_address") or "").strip() or None
-        new_cfg["forwarded_from_address"] = carrier_email
-        inbox.email = carrier_email
+        # The configured username is the carrier's mailbox address; mirror it
+        # onto the canonical column so outbound send / contact matching work.
+        carrier_email = (new_cfg.get("username") or "").strip() or None
+        if carrier_email:
+            inbox.email = carrier_email
 
     channels[channel] = new_cfg
     _set_channels(inbox, channels)
@@ -292,6 +330,79 @@ def get_phone_credentials(inbox: UcInbox) -> dict[str, str]:
     }
 
 
+def get_phone_provider(inbox: UcInbox) -> str:
+    """Return the phone provider configured on this inbox.
+
+    The discriminator lives at ``additional_attributes.channels.phone.provider``.
+    Defaults to ``"twilio"`` so existing inboxes with no explicit provider
+    keep using the Twilio code paths.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_PHONE)
+    provider = (cfg.get("provider") or PHONE_PROVIDER_TWILIO).lower()
+    if provider not in PHONE_PROVIDERS:
+        return PHONE_PROVIDER_TWILIO
+    return provider
+
+
+def get_ringcentral_credentials(inbox: UcInbox) -> dict[str, str]:
+    """Return the inbox's decrypted RingCentral credentials.
+
+    The keys mirror :func:`get_phone_credentials` but cover the RC-side
+    fields. Empty strings indicate the operator hasn't configured that
+    value yet.
+
+    Returns a dict with:
+      - ``ringcentral_server_url``
+      - ``ringcentral_client_id``
+      - ``ringcentral_client_secret``  (decrypted)
+      - ``ringcentral_jwt``             (decrypted)
+      - ``ringcentral_phone_number``
+      - ``ringcentral_extension``       — usually "~" for primary extension
+      - ``ringcentral_webhook_verification_token`` (decrypted)
+      - ``ringcentral_subscription_id`` — populated after first auto-subscribe
+    """
+    cfg = get_channel_config(inbox, CHANNEL_PHONE)
+    return {
+        "ringcentral_server_url": cfg.get("ringcentral_server_url") or "",
+        "ringcentral_client_id": cfg.get("ringcentral_client_id") or "",
+        "ringcentral_client_secret": decrypt_secret(
+            cfg.get("ringcentral_client_secret_encrypted")
+        ),
+        "ringcentral_jwt": decrypt_secret(cfg.get("ringcentral_jwt_encrypted")),
+        "ringcentral_phone_number": cfg.get("ringcentral_phone_number") or "",
+        "ringcentral_extension": cfg.get("ringcentral_extension") or "~",
+        "ringcentral_webhook_verification_token": decrypt_secret(
+            cfg.get("ringcentral_webhook_verification_token_encrypted")
+        ),
+        "ringcentral_subscription_id": cfg.get("ringcentral_subscription_id") or "",
+        "ringcentral_subscription_expires_at": (
+            cfg.get("ringcentral_subscription_expires_at") or ""
+        ),
+    }
+
+
+def update_ringcentral_subscription_id(
+    inbox: UcInbox,
+    subscription_id: str,
+    expires_at: str | None = None,
+) -> None:
+    """Persist the RingCentral subscription id (and optional expiry) on the inbox.
+
+    Called after auto-subscribe / renewal so the renewal job can find the
+    same subscription later. ``expires_at`` is the ISO 8601 string RC
+    returns in the ``expirationTime`` field; storing it lets the renewal
+    job target only inboxes whose subscriptions are nearing the 7-day cap.
+    Both values are non-sensitive plaintext.
+    """
+    channels = _channels(inbox)
+    phone_cfg = dict(channels.get(CHANNEL_PHONE) or {})
+    phone_cfg["ringcentral_subscription_id"] = subscription_id or ""
+    if expires_at is not None:
+        phone_cfg["ringcentral_subscription_expires_at"] = expires_at or ""
+    channels[CHANNEL_PHONE] = phone_cfg
+    _set_channels(inbox, channels)
+
+
 def ensure_email_carrier_uid(inbox: UcInbox) -> str:
     """Ensure the inbox has an email carrier UID and return it.
 
@@ -319,11 +430,56 @@ def ensure_email_carrier_uid(inbox: UcInbox) -> str:
     return uid
 
 
+# ---------------------------------------------------------------------------
+# IMAP incoming helpers
+# ---------------------------------------------------------------------------
+
+
+def get_email_password(inbox: UcInbox) -> str:
+    """Decrypt the inbox's shared IMAP/SMTP password (empty when unset)."""
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    return decrypt_secret(cfg.get("smtp_password_encrypted"))
+
+
+def get_email_imap_uid(inbox: UcInbox) -> int:
+    """Return the highest IMAP UID already ingested for this inbox.
+
+    ``0`` means the inbox has never been polled — the first poll uses this
+    to set a watermark at the newest message rather than ingesting the
+    carrier's entire mailbox history.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    try:
+        return int(cfg.get("imap_last_uid") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_email_imap_uid(inbox: UcInbox, uid: int) -> None:
+    """Persist the IMAP watermark (highest ingested UID) on the inbox.
+
+    Non-secret plaintext stored alongside the rest of the email channel
+    config; written directly so it doesn't disturb the encrypted password.
+    """
+    channels = _channels(inbox)
+    email_cfg = dict(channels.get(CHANNEL_EMAIL) or {})
+    try:
+        email_cfg["imap_last_uid"] = int(uid)
+    except (TypeError, ValueError):
+        return
+    channels[CHANNEL_EMAIL] = email_cfg
+    _set_channels(inbox, channels)
+
+
 __all__ = [
     "CHANNEL_EMAIL",
     "CHANNEL_PHONE",
     "CHANNEL_TELEGRAM",
     "CHANNELS_KEY",
+    "EMAIL_SERVER_PRESETS",
+    "PHONE_PROVIDER_RINGCENTRAL",
+    "PHONE_PROVIDER_TWILIO",
+    "PHONE_PROVIDERS",
     "SECRET_MASK",
     "build_forwarding_address",
     "decrypt_secret",
@@ -332,7 +488,14 @@ __all__ = [
     "generate_carrier_uid",
     "get_channel_config",
     "get_channels_view",
+    "get_email_imap_uid",
+    "get_email_password",
     "get_phone_credentials",
+    "get_phone_provider",
+    "get_ringcentral_credentials",
     "parse_carrier_uid_from_address",
+    "resolve_email_endpoints",
     "set_channel_config",
+    "set_email_imap_uid",
+    "update_ringcentral_subscription_id",
 ]

@@ -18,13 +18,20 @@ from src.api.v1.endpoints import uc_attachments
 
 _MODULE = "src.api.v1.endpoints.uc_attachments"
 _SETTINGS_PATCH = f"{_MODULE}.get_settings"
-_REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request_with_optional_token"
+_REQUIRE_AUTH_PATCH = f"{_MODULE}.authenticate_request"
 _HTTPX_PATCH = f"{_MODULE}.httpx.AsyncClient"
 # get_agentmail_email_service is a lazy import inside the function body —
 # patch the canonical location in the providers package.
 _AGENTMAIL_PATCH = (
     "src.services.unifiedchat_service.providers.get_agentmail_email_service"
 )
+_S3_PATCH = "fleetmule_core.integrations.s3.s3_service.get_s3_service"
+
+
+def _mock_s3(download_return: bytes | None = b"s3-bytes") -> MagicMock:
+    s3 = MagicMock()
+    s3.download_object = AsyncMock(return_value=download_return)
+    return s3
 
 
 # ---------------------------------------------------------------------------
@@ -95,14 +102,14 @@ def _build_app(db: AsyncMock) -> FastAPI:
 
 
 def _auth_raises_401():
-    async def _side_effect(request, token):
+    async def _side_effect(request):
         raise HTTPException(status_code=401)
 
     return patch(_REQUIRE_AUTH_PATCH, side_effect=_side_effect)
 
 
 def _auth_ok():
-    async def _side_effect(request, token):
+    async def _side_effect(request):
         user = MagicMock()
         user.role = SystemRoleEnum.super_admin
         return user
@@ -406,12 +413,13 @@ class TestProxyTelegramFile:
         assert resp.status_code == 200
         assert resp.headers["content-disposition"] == "inline"
 
-    def test_token_query_param_passed_to_require_auth(self):
-        """The token query param is forwarded to _require_auth."""
+    def test_authenticates_via_bearer_header(self):
+        """The endpoint authenticates the request via the Authorization header
+        (no query-string token)."""
         captured = {}
 
-        async def _capture(request, token):
-            captured["token"] = token
+        async def _capture(request):
+            captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
         db = _mock_db_no_message()
@@ -419,9 +427,12 @@ class TestProxyTelegramFile:
         client = TestClient(app, raise_server_exceptions=False)
 
         with patch(_REQUIRE_AUTH_PATCH, side_effect=_capture):
-            client.get("/attachments/telegram/abc123?token=mytoken123")
+            client.get(
+                "/attachments/telegram/abc123",
+                headers={"Authorization": "Bearer mytoken123"},
+            )
 
-        assert captured["token"] == "mytoken123"
+        assert captured["auth"] == "Bearer mytoken123"
 
     def test_returns_502_when_download_request_fails_with_exception(self):
         """Returns 502 when file download raises httpx.RequestError."""
@@ -823,12 +834,13 @@ class TestProxyEmailAttachment:
         assert resp.status_code == 200
         assert "max-age=86400" in resp.headers["cache-control"]
 
-    def test_token_query_param_passed_to_require_auth(self):
-        """The token query param is forwarded to _require_auth."""
+    def test_authenticates_via_bearer_header(self):
+        """The endpoint authenticates the request via the Authorization header
+        (no query-string token)."""
         captured = {}
 
-        async def _capture(request, token):
-            captured["token"] = token
+        async def _capture(request):
+            captured["auth"] = request.headers.get("Authorization")
             raise HTTPException(status_code=401)
 
         db = _mock_db_no_message()
@@ -836,9 +848,12 @@ class TestProxyEmailAttachment:
         client = TestClient(app, raise_server_exceptions=False)
 
         with patch(_REQUIRE_AUTH_PATCH, side_effect=_capture):
-            client.get("/attachments/email/att-999?token=myemailtoken")
+            client.get(
+                "/attachments/email/att-999",
+                headers={"Authorization": "Bearer myemailtoken"},
+            )
 
-        assert captured["token"] == "myemailtoken"
+        assert captured["auth"] == "Bearer myemailtoken"
 
     def test_returns_502_when_download_request_raises_exception(self):
         """Returns 502 when httpx.RequestError is raised during download."""
@@ -915,3 +930,91 @@ class TestProxyEmailAttachment:
 
         assert resp.status_code == 200
         assert resp.headers["content-type"] == "application/octet-stream"
+
+
+# ===========================================================================
+# TestProxySmsAttachment
+# ===========================================================================
+
+
+class TestProxySmsAttachment:
+    def _sms_message(self) -> MagicMock:
+        # carrier_id=None so the super_admin auth path applies deterministically.
+        msg = _make_uc_message(
+            {
+                "attachments": [
+                    {
+                        "attachment_id": "sms-att-1",
+                        "s3_key": "clients/platform/unifiedchat/inbox/1/"
+                        "received/sms-att-1/mms_0.jpg",
+                        "content_type": "image/jpeg",
+                        "filename": "mms_0.jpg",
+                    }
+                ]
+            }
+        )
+        msg.carrier_id = None
+        return msg
+
+    def test_returns_401_when_not_authenticated(self):
+        db = _mock_db_no_message()
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with _auth_raises_401():
+            resp = client.get("/attachments/sms/sms-att-1")
+
+        assert resp.status_code == 401
+
+    def test_returns_404_when_no_message_contains_attachment_id(self):
+        db = _mock_db_no_message()
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with _auth_ok():
+            resp = client.get("/attachments/sms/missing")
+
+        assert resp.status_code == 404
+
+    def test_returns_404_when_attachment_has_no_s3_key(self):
+        msg = _make_uc_message({"attachments": [{"attachment_id": "sms-att-2"}]})
+        msg.carrier_id = None
+        db = _mock_db_with_message(msg)
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with _auth_ok():
+            resp = client.get("/attachments/sms/sms-att-2")
+
+        assert resp.status_code == 404
+
+    def test_serves_stored_object_from_s3(self):
+        db = _mock_db_with_message(self._sms_message())
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            _auth_ok(),
+            patch(_S3_PATCH, return_value=_mock_s3(b"jpeg-bytes")),
+        ):
+            resp = client.get("/attachments/sms/sms-att-1")
+
+        assert resp.status_code == 200
+        assert resp.content == b"jpeg-bytes"
+        assert resp.headers["content-type"] == "image/jpeg"
+        assert resp.headers["content-disposition"].startswith("inline")
+        assert "mms_0.jpg" in resp.headers["content-disposition"]
+        assert "max-age=86400" in resp.headers["cache-control"]
+
+    def test_returns_502_when_s3_download_fails(self):
+        db = _mock_db_with_message(self._sms_message())
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        with (
+            _auth_ok(),
+            patch(_S3_PATCH, return_value=_mock_s3(None)),
+        ):
+            resp = client.get("/attachments/sms/sms-att-1")
+
+        assert resp.status_code == 502

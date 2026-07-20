@@ -1,34 +1,149 @@
+import calendar
 from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fleetmule_core.models.notification import UserNotification
+from fleetmule_core.models.notification import NotificationType, UserNotification
 from sqlalchemy import update
 from sqlmodel import func, select
 
-from src.api.deps import AsyncSessionDep, CurrentUser
+from src.api.deps import AsyncSessionDep, CarrierScope, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.notification import (
     BulkReadResponse,
+    NotificationCalendarDay,
+    NotificationCategoryCount,
     NotificationRead,
     UnreadCountResponse,
 )
 
 router = APIRouter()
 
+# ---------------------------------------------------------------------------
+# Category → NotificationType mapping
+# ---------------------------------------------------------------------------
 
-@router.get("/", response_model=FleetPage[NotificationRead])
+NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
+    "compliance": [
+        NotificationType.document_expiring_soon,
+        NotificationType.clearinghouse_completed,
+        NotificationType.mvr_completed,
+        NotificationType.psp_completed,
+        NotificationType.pev_completed,
+        NotificationType.background_check_completed,
+    ],
+    "monitoring": [
+        NotificationType.vehicle_inspection_found,
+        NotificationType.vehicle_pm_due,
+        NotificationType.work_order_created,
+    ],
+    "system": [
+        NotificationType.system_announcement,
+        NotificationType.system,
+    ],
+    "hiring": [
+        NotificationType.candidate_application_submitted,
+        NotificationType.candidate_consents_completed,
+        NotificationType.candidate_agreement_signed,
+        NotificationType.candidate_stage_changed,
+        NotificationType.application_completed,
+        NotificationType.screening_complete,
+        NotificationType.candidate_flagged,
+    ],
+    "documents": [
+        NotificationType.document_uploaded,
+        NotificationType.esign_agreement_signed,
+        NotificationType.esign_agreement_viewed,
+        NotificationType.contract_signed,
+    ],
+    "tasks": [
+        NotificationType.task_assigned,
+        NotificationType.task_completed,
+        NotificationType.task_due_soon,
+    ],
+    "safety": [
+        NotificationType.safety_event_created,
+    ],
+}
+
+# Allowed category values (for query param validation)
+_VALID_CATEGORIES = set(NOTIFICATION_CATEGORY_MAP.keys())
+
+
+def _visible_notifications_filter(carrier_ids: list[int]) -> "sa.ColumnElement[bool]":
+    """Build the carrier-access predicate shared by all notification endpoints.
+
+    A ``UserNotification`` row is visible only when either:
+      - ``client_id IS NULL`` (platform/global notifications), or
+      - ``client_id`` is in the caller's current accessible carrier-id set,
+        resolved from explicit ``user_carrier_roles`` membership
+        (``get_carrier_ids`` / ``CarrierScope`` — the same canonical
+        membership query used by every other carrier-scoped dependency).
+
+    There is no admin bypass here: a notification for a carrier the caller
+    no longer belongs to must never be returned, since its ``action_url``
+    would route to a carrier page the caller cannot open.
+    """
+    if carrier_ids:
+        return sa.or_(
+            UserNotification.client_id.is_(None),
+            UserNotification.client_id.in_(carrier_ids),
+        )
+    return UserNotification.client_id.is_(None)
+
+
+@router.get(
+    "/", response_model=FleetPage[NotificationRead], operation_id="list_notifications"
+)
 async def list_notifications(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_ids: CarrierScope,
     sort: SortParams = Depends(),
     is_read: bool | None = Query(default=None),
+    category: str | None = Query(default=None, description="Filter by category"),
+    date_from: datetime | None = Query(
+        default=None, description="Filter notifications from this datetime (ISO 8601)"
+    ),
+    date_to: datetime | None = Query(
+        default=None, description="Filter notifications up to this datetime (ISO 8601)"
+    ),
 ) -> Any:
-    """List notifications for the current user."""
-    stmt = select(UserNotification).where(UserNotification.user_id == current_user.id)
+    """List notifications for the current user.
+
+    Optional filters:
+    - ``is_read``: filter by read/unread status
+    - ``category``: one of compliance, monitoring, system, hiring, documents, tasks, safety
+    - ``date_from`` / ``date_to``: ISO 8601 datetime range
+
+    Only notifications the caller can currently access are returned: global
+    (``client_id IS NULL``) notifications plus notifications scoped to a
+    carrier the caller currently holds ``user_carrier_roles`` membership in.
+    """
+    stmt = (
+        select(UserNotification)
+        .where(UserNotification.user_id == current_user.id)
+        .where(_visible_notifications_filter(carrier_ids))
+    )
 
     if is_read is not None:
         stmt = stmt.where(UserNotification.is_read == is_read)
+
+    if category is not None:
+        if category not in _VALID_CATEGORIES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid category '{category}'. Valid values: {sorted(_VALID_CATEGORIES)}",
+            )
+        category_types = NOTIFICATION_CATEGORY_MAP[category]
+        stmt = stmt.where(UserNotification.type.in_(category_types))
+
+    if date_from is not None:
+        stmt = stmt.where(UserNotification.created_at >= date_from)
+
+    if date_to is not None:
+        stmt = stmt.where(UserNotification.created_at <= date_to)
 
     stmt = apply_sorting(
         stmt,
@@ -40,23 +155,177 @@ async def list_notifications(
     return await paginate(db, stmt)
 
 
-@router.get("/unread-count", response_model=UnreadCountResponse)
+@router.get(
+    "/unread-count", response_model=UnreadCountResponse, operation_id="get_unread_count"
+)
 async def get_unread_count(
     db: AsyncSessionDep,
     current_user: CurrentUser,
+    carrier_ids: CarrierScope,
 ) -> Any:
-    """Get unread notification count for the current user."""
+    """Get unread notification count for the current user.
+
+    Scoped to accessible notifications only (see ``_visible_notifications_filter``)
+    so the badge count matches the list the user can actually see.
+    """
     result = await db.execute(
         select(func.count(UserNotification.id)).where(
             UserNotification.user_id == current_user.id,
             UserNotification.is_read == False,  # noqa: E712
+            _visible_notifications_filter(carrier_ids),
         )
     )
     count = result.scalar_one()
     return {"count": count}
 
 
-@router.post("/{notification_id}/read", response_model=NotificationRead)
+@router.get(
+    "/calendar",
+    response_model=list[NotificationCalendarDay],
+    operation_id="get_notification_calendar",
+)
+async def get_notification_calendar(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_ids: CarrierScope,
+    month: str = Query(
+        ...,
+        description="Month to aggregate in YYYY-MM format, e.g. 2026-06",
+        pattern=r"^\d{4}-\d{2}$",
+    ),
+) -> Any:
+    """Aggregate notifications by day for a given month.
+
+    Returns one entry per day that has at least one notification, with a count
+    and whether any are unread. Scoped to accessible notifications only (see
+    ``_visible_notifications_filter``).
+    """
+    try:
+        year, month_num = int(month[:4]), int(month[5:7])
+    except (ValueError, IndexError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="month must be in YYYY-MM format",
+        ) from exc
+
+    _, days_in_month = calendar.monthrange(year, month_num)
+    # Build range boundaries in UTC
+    range_start = datetime(year, month_num, 1, tzinfo=UTC)
+    range_end = datetime(year, month_num, days_in_month, 23, 59, 59, 999999, tzinfo=UTC)
+
+    result = await db.execute(
+        select(
+            UserNotification.created_at,
+            UserNotification.type,
+            UserNotification.is_read,
+        ).where(
+            UserNotification.user_id == current_user.id,
+            UserNotification.created_at >= range_start,
+            UserNotification.created_at <= range_end,
+            _visible_notifications_filter(carrier_ids),
+        )
+    )
+    rows = result.all()
+
+    # Build a reverse map: NotificationType → category name (for per-day breakdown)
+    _type_to_category: dict[NotificationType, str] = {
+        t: cat for cat, types in NOTIFICATION_CATEGORY_MAP.items() for t in types
+    }
+
+    # Group by date using only the lightweight column projection
+    day_map: dict[str, dict] = {}
+    for created_at, notif_type, is_read in rows:
+        if created_at is None:
+            continue
+        # Normalise timezone — created_at may be tz-aware or naive depending on
+        # the DB driver, but is always stored in UTC.
+        ts = created_at
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=UTC)
+        day_str = ts.date().isoformat()
+        if day_str not in day_map:
+            day_map[day_str] = {"count": 0, "has_unread": False, "categories": {}}
+        day_map[day_str]["count"] += 1
+        if not is_read:
+            day_map[day_str]["has_unread"] = True
+        cat = _type_to_category.get(notif_type)
+        if cat is not None:
+            day_map[day_str]["categories"][cat] = (
+                day_map[day_str]["categories"].get(cat, 0) + 1
+            )
+
+    return [
+        NotificationCalendarDay(
+            date=day,
+            count=data["count"],
+            has_unread=data["has_unread"],
+            categories=data["categories"],
+        )
+        for day, data in sorted(day_map.items())
+    ]
+
+
+@router.get(
+    "/category-counts",
+    response_model=list[NotificationCategoryCount],
+    operation_id="get_category_counts",
+)
+async def get_category_counts(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_ids: CarrierScope,
+) -> Any:
+    """Return total and unread notification counts per category.
+
+    Uses a SQL GROUP BY aggregate over (type, is_read) to avoid loading all
+    notification rows into Python memory. Scoped to accessible notifications
+    only (see ``_visible_notifications_filter``).
+    """
+    # Build a reverse map: NotificationType → category name
+    type_to_category: dict[NotificationType, str] = {
+        t: cat for cat, types in NOTIFICATION_CATEGORY_MAP.items() for t in types
+    }
+
+    # Aggregate at the DB level: one row per (type, is_read) combination
+    agg_result = await db.execute(
+        select(
+            UserNotification.type,
+            UserNotification.is_read,
+            func.count(UserNotification.id),
+        )
+        .where(
+            UserNotification.user_id == current_user.id,
+            _visible_notifications_filter(carrier_ids),
+        )
+        .group_by(UserNotification.type, UserNotification.is_read)
+    )
+    agg_rows = agg_result.all()
+
+    # Accumulate into per-category buckets
+    counts: dict[str, dict] = {
+        cat: {"total": 0, "unread": 0} for cat in NOTIFICATION_CATEGORY_MAP
+    }
+    for notif_type, is_read, row_count in agg_rows:
+        cat = type_to_category.get(notif_type)
+        if cat is None:
+            continue
+        counts[cat]["total"] += row_count
+        if not is_read:
+            counts[cat]["unread"] += row_count
+
+    return [
+        NotificationCategoryCount(
+            category=cat, total=data["total"], unread=data["unread"]
+        )
+        for cat, data in counts.items()
+    ]
+
+
+@router.post(
+    "/{notification_id}/read",
+    response_model=NotificationRead,
+    operation_id="mark_as_read",
+)
 async def mark_as_read(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -72,7 +341,10 @@ async def mark_as_read(
 
 
 @router.post(
-    "/read-all", response_model=BulkReadResponse, status_code=status.HTTP_200_OK
+    "/read-all",
+    response_model=BulkReadResponse,
+    status_code=status.HTTP_200_OK,
+    operation_id="mark_all_as_read",
 )
 async def mark_all_as_read(
     db: AsyncSessionDep,
@@ -97,7 +369,11 @@ async def mark_all_as_read(
     return {"updated": result.rowcount}
 
 
-@router.delete("/{notification_id}", status_code=status.HTTP_204_NO_CONTENT)
+@router.delete(
+    "/{notification_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    operation_id="delete_notification",
+)
 async def delete_notification(
     db: AsyncSessionDep,
     current_user: CurrentUser,

@@ -27,6 +27,7 @@ from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     decrypt_secret,
     get_channel_config,
+    resolve_email_endpoints,
 )
 
 logger = structlog.get_logger(__name__)
@@ -47,9 +48,10 @@ class SmtpSendResult:
 def has_smtp_config(inbox: UcInbox) -> bool:
     """Return True when the inbox has the minimum SMTP fields to send."""
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    endpoints = resolve_email_endpoints(cfg)
     return bool(
-        cfg.get("host")
-        and cfg.get("port")
+        endpoints.get("smtp_host")
+        and endpoints.get("smtp_port")
         and cfg.get("username")
         and cfg.get("smtp_password_encrypted")
     )
@@ -57,8 +59,9 @@ def has_smtp_config(inbox: UcInbox) -> bool:
 
 def _resolve_smtp_config(inbox: UcInbox) -> dict[str, Any]:
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
-    host = cfg.get("host")
-    port = cfg.get("port")
+    endpoints = resolve_email_endpoints(cfg)
+    host = endpoints.get("smtp_host")
+    port = endpoints.get("smtp_port")
     username = cfg.get("username")
     password = decrypt_secret(cfg.get("smtp_password_encrypted"))
     if not (host and port and username and password):

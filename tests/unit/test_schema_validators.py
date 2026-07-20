@@ -6,7 +6,11 @@ import pytest
 from pydantic import ValidationError
 
 from src.schemas.client import HiringPipelineSettings, RequiredDocumentsSettings
-from src.schemas.uc_message import MessageRead
+from src.schemas.uc_message import (
+    _SIGNATURE_FIELD_MAX_LEN,
+    MessageCreate,
+    MessageRead,
+)
 from src.schemas.user import UserUpdate
 
 # ---------------------------------------------------------------------------
@@ -242,3 +246,35 @@ class TestMessageReadUnifiedFields:
     def test_content_none_body_falls_back_to_none(self):
         msg = _make_msg(content=None, content_attributes={})
         assert msg.body is None
+
+
+# ---------------------------------------------------------------------------
+# MessageCreate._cap_signature_fields validator
+# ---------------------------------------------------------------------------
+
+
+class TestMessageCreateSignatureFields:
+    def test_sender_name_stripped(self):
+        msg = MessageCreate(sender_name="  Alice  ")
+        assert msg.sender_name == "Alice"
+
+    def test_sender_role_stripped(self):
+        msg = MessageCreate(sender_role="  Recruiter  ")
+        assert msg.sender_role == "Recruiter"
+
+    def test_none_passes_through(self):
+        msg = MessageCreate(sender_name=None, sender_role=None)
+        assert msg.sender_name is None
+        assert msg.sender_role is None
+
+    def test_long_sender_name_truncated_not_rejected(self):
+        msg = MessageCreate(sender_name="x" * (_SIGNATURE_FIELD_MAX_LEN + 100))
+        assert len(msg.sender_name) == _SIGNATURE_FIELD_MAX_LEN
+
+    def test_long_sender_role_truncated_not_rejected(self):
+        msg = MessageCreate(sender_role="y" * (_SIGNATURE_FIELD_MAX_LEN + 100))
+        assert len(msg.sender_role) == _SIGNATURE_FIELD_MAX_LEN
+
+    def test_whitespace_only_becomes_empty(self):
+        msg = MessageCreate(sender_name="    ")
+        assert msg.sender_name == ""

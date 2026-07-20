@@ -8,17 +8,27 @@ import pytest
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    IntegrationStatus,
+    TelematicsProvider,
+)
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.driver_application import (
     DriverApplication,
     EmploymentHistory,
 )
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
+
+from src.core.security import get_password_hash
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -246,7 +256,9 @@ class TestAdvanceCandidateStage:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data["lifecycle_stage"] == "active"
+        assert data["driver"]["lifecycle_stage"] == "active"
+        # No Datatruck integration → no push attempted.
+        assert data["datatruck"] is None
 
         # Verify document entity_type was migrated in the DB
         result = await db.exec(
@@ -367,6 +379,165 @@ class TestAdvanceCandidateStage:
             select(EntityDocument).where(EntityDocument.id == doc_b.id)
         )
         assert result_b.one().entity_type == EntityType.candidate
+
+
+async def _make_datatruck_integration(
+    db: AsyncSession, client_id: int
+) -> CarrierIntegration:
+    ci = CarrierIntegration(
+        client_id=client_id,
+        provider=TelematicsProvider.datatruck,
+        status=IntegrationStatus.active,
+        api_token_encrypted="enc-token",
+        settings={"company_name": "acme"},
+    )
+    await ci.save(db)
+    return ci
+
+
+class TestAdvanceCandidateDatatruck:
+    """DataTruck driver creation on hire (POST .../advance with
+    create_in_datatruck=true)."""
+
+    @pytest.mark.asyncio
+    async def test_hire_with_datatruck_creates_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0001")
+        c.mc_number = "MC-654321"
+        await c.save(db)
+        await _make_datatruck_integration(db, c.id)
+        candidate = await _make_candidate(db, c.id, first_name="Dana", last_name="Rio")
+
+        push = AsyncMock(
+            return_value={
+                "attempted": True,
+                "created": True,
+                "datatruck_id": 9001,
+                "error": None,
+            }
+        )
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["datatruck"]["created"] is True
+        assert data["datatruck"]["datatruck_id"] == 9001
+        # Push was invoked with the parsed integer MC number.
+        push.assert_awaited_once()
+        assert push.await_args.kwargs["mc_number"] == 654321
+
+    @pytest.mark.asyncio
+    async def test_hire_with_datatruck_missing_mc_blocks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0002")
+        # No mc_number set on the carrier.
+        await _make_datatruck_integration(db, c.id)
+        candidate = await _make_candidate(db, c.id, first_name="No", last_name="Mc")
+
+        push = AsyncMock()
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        assert resp.status_code == 400
+        assert "MC number" in resp.json()["detail"]
+        push.assert_not_awaited()
+        # The hire must NOT have happened.
+        result = await db.exec(select(Driver).where(Driver.id == candidate.id))
+        assert result.one().lifecycle_stage != LifecycleStage.active
+
+    @pytest.mark.asyncio
+    async def test_hire_with_datatruck_api_failure_is_non_blocking(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0003")
+        c.mc_number = "654321"
+        await c.save(db)
+        await _make_datatruck_integration(db, c.id)
+        candidate = await _make_candidate(db, c.id, first_name="Soft", last_name="Fail")
+
+        push = AsyncMock(
+            return_value={
+                "attempted": True,
+                "created": False,
+                "datatruck_id": None,
+                "error": "boom",
+            }
+        )
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        # Hire still succeeds; the datatruck failure is reported, not raised.
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["driver"]["lifecycle_stage"] == "active"
+        assert data["datatruck"]["created"] is False
+        assert data["datatruck"]["error"] == "boom"
+
+    @pytest.mark.asyncio
+    async def test_hire_without_integration_skips_datatruck(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="CADT0004")
+        c.mc_number = "654321"
+        await c.save(db)
+        # No DataTruck integration created.
+        candidate = await _make_candidate(db, c.id, first_name="No", last_name="Integ")
+
+        push = AsyncMock()
+        with patch(
+            "fleetmule_core.services.datatruck_sync_service.push_driver_to_datatruck",
+            push,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/advance",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"stage": "active", "create_in_datatruck": True},
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["datatruck"] is None
+        push.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------
@@ -892,6 +1063,7 @@ async def _make_clearinghouse_candidate(
     license_number: str | None = "CDL123456",
     license_state: str | None = "TX",
     date_of_birth: str | None = "1985-06-15",
+    with_consent: bool = True,
 ) -> Driver:
     from datetime import date
 
@@ -906,6 +1078,12 @@ async def _make_clearinghouse_candidate(
         date_of_birth=dob,
     )
     await driver.save(db)
+    if with_consent:
+        app = DriverApplication(
+            driver_id=driver.id,
+            clearinghouse_consent=True,
+        )
+        await app.save(db)
     return driver
 
 
@@ -1038,22 +1216,21 @@ class TestClearinghouseCheckEndpoints:
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
         # Mock settings so is_configured check passes (endpoint reads settings
-        # directly — no playwright/pyotp import needed on the API side)
+        # directly — no playwright/pyotp import needed on the API side).
+        # Dispatch now goes through core's enqueue helper (celery send_task by
+        # name), so mock that boundary rather than the task's .delay().
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="test-task-uuid-123",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "test-task-uuid-123"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
@@ -1170,7 +1347,10 @@ class TestClearinghouseCheckEndpoints:
         admin_user: User,
         admin_token: str,
     ):
-        """FAILURE Celery task state maps to status='failed' with error detail."""
+        """FAILURE Celery task state maps to status='failed' with a sanitized
+        error detail — the raw exception text (which can contain Playwright
+        internals, selectors, or portal URLs) must never reach the API
+        response verbatim."""
         from unittest.mock import MagicMock
 
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK200003")
@@ -1180,7 +1360,10 @@ class TestClearinghouseCheckEndpoints:
         with patch("celery.result.AsyncResult") as mock_async_result:
             mock_result = MagicMock()
             mock_result.state = "FAILURE"
-            mock_result.result = Exception("Playwright crashed")
+            mock_result.result = Exception(
+                "Locator.select_option: Timeout 30000ms exceeded.\n"
+                'Call log:\n  - waiting for locator("#EmployerId")'
+            )
             mock_async_result.return_value = mock_result
 
             resp = await client.get(
@@ -1193,7 +1376,14 @@ class TestClearinghouseCheckEndpoints:
         assert data["task_id"] == task_id
         assert data["status"] == "failed"
         assert data["error"] is not None
-        assert "Playwright crashed" in data["error"]
+        assert "Locator" not in data["error"]
+        assert "Call log" not in data["error"]
+        assert "#EmployerId" not in data["error"]
+        assert data["error"] == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
 
     @pytest.mark.asyncio
     async def test_clearinghouse_check_status_success(
@@ -1238,13 +1428,24 @@ class TestClearinghouseCheckEndpoints:
         admin_token: str,
     ):
         """409 when driver is not in a retryable state (e.g. never checked)."""
+        from unittest.mock import MagicMock
+
         c = await _make_clearinghouse_client(db, admin_user, usdot="CHK300001")
         candidate = await _make_clearinghouse_candidate(db, c.id)
 
-        resp = await client.post(
-            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        # Configure credentials so the 503 config guard passes and we reach the
+        # retryable-state check (which raises 409 from core).
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
 
         assert resp.status_code == 409
         assert "cannot be retried" in resp.json()["detail"].lower()
@@ -1329,18 +1530,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="retry-task-uuid-001",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "retry-task-uuid-001"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1381,18 +1579,15 @@ class TestClearinghouseCheckEndpoints:
         with (
             patch("src.settings.settings.get_settings") as mock_settings,
             patch(
-                "src.workers.tasks.clearinghouse_browser.run_clearinghouse_check"
-            ) as mock_task,
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="retry-stale-uuid-002",
+            ),
         ):
             mock_ch_cfg = MagicMock()
             mock_ch_cfg.email = "test@test.com"
             mock_ch_cfg.password = "pass"
             mock_ch_cfg.totp_secret = "TOTP"
             mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
-
-            mock_result = MagicMock()
-            mock_result.id = "retry-stale-uuid-002"
-            mock_task.delay.return_value = mock_result
 
             resp = await client.post(
                 f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
@@ -1419,6 +1614,112 @@ class TestClearinghouseCheckEndpoints:
         )
 
         assert resp.status_code == 401
+
+    # -----------------------------------------------------------------------
+    # D. Consent checks — limited query requires clearinghouse_consent
+    # -----------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_limited_query_without_consent_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Limited query without clearinghouse_consent on the application returns 400."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK400001")
+        candidate = await _make_clearinghouse_candidate(db, c.id, with_consent=False)
+
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"query_type": "limited"},
+            )
+
+        assert resp.status_code == 400
+        assert "consent" in resp.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_full_query_without_consent_proceeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Full query does NOT require clearinghouse_consent — should not 400 for consent."""
+        from unittest.mock import MagicMock
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK400002")
+        candidate = await _make_clearinghouse_candidate(db, c.id, with_consent=False)
+
+        with (
+            patch("src.settings.settings.get_settings") as mock_settings,
+            patch(
+                "fleetmule_core.workers.dispatch.enqueue_clearinghouse_check",
+                return_value="full-task-no-consent-001",
+            ),
+        ):
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/run-clearinghouse-check",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"query_type": "full"},
+            )
+
+        # Full query should proceed without consent — expect 202 (dispatched)
+        assert resp.status_code == 202
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_retry_limited_without_consent_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Retry of a limited query without clearinghouse_consent returns 400."""
+        from unittest.mock import MagicMock
+
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
+
+        c = await _make_clearinghouse_client(db, admin_user, usdot="CHK400003")
+        candidate = await _make_clearinghouse_candidate(db, c.id, with_consent=False)
+        candidate.clearinghouse_limited_submission_status = (
+            ClearinghouseSubmissionStatus.error
+        )
+        await candidate.save(db)
+
+        with patch("src.settings.settings.get_settings") as mock_settings:
+            mock_ch_cfg = MagicMock()
+            mock_ch_cfg.email = "test@test.com"
+            mock_ch_cfg.password = "pass"
+            mock_ch_cfg.totp_secret = "TOTP"
+            mock_settings.return_value.fmcsa_clearinghouse = mock_ch_cfg
+
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/clearinghouse-retry",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"query_type": "limited"},
+            )
+
+        assert resp.status_code == 400
+        assert "consent" in resp.json()["detail"].lower()
 
 
 # ---------------------------------------------------------------------------
@@ -1492,3 +1793,670 @@ class TestGetCandidateApplicationSsnLastFour:
         data = resp.json()
         assert data["ssn_last_four"] is None
         assert "ssn" not in data
+
+
+# ---------------------------------------------------------------------------
+# Recruiter assignment + filtering
+# ---------------------------------------------------------------------------
+
+
+async def _make_member_user(
+    db: AsyncSession,
+    actor: User,
+    carrier: Client,
+    email: str,
+    *,
+    first_name: str = "Member",
+    last_name: str = "User",
+    role: str = "recruiter",
+) -> User:
+    """Create a user, give them carrier membership, and assign a carrier role."""
+    user = User(
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        hashed_password=get_password_hash("password123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    membership = UserClientMembership(
+        user_id=user.id, client_id=carrier.id, access_scope="full"
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
+    )
+    return user
+
+
+class TestCandidateRecruiterAssignment:
+    """POST/PATCH validate recruiter_user_id and denormalize the name."""
+
+    @pytest.mark.asyncio
+    async def test_create_with_recruiter_user_id_denormalizes_name(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10001")
+        recruiter = await _make_member_user(
+            db,
+            admin_user,
+            carrier,
+            "recr1@example.com",
+            first_name="Sarah",
+            last_name="Johnson",
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "Cand",
+                "last_name": "One",
+                "recruiter_user_id": recruiter.id,
+            },
+        )
+
+        assert resp.status_code == 201, resp.text
+        data = resp.json()
+        assert data["recruiter_user_id"] == recruiter.id
+        assert data["recruiter_assigned"] == "Sarah Johnson"
+
+    @pytest.mark.asyncio
+    async def test_create_with_non_member_recruiter_returns_400(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10002")
+
+        # Outsider: a user with no membership on this carrier.
+        outsider = User(
+            email="outsider@example.com",
+            first_name="Out",
+            last_name="Sider",
+            hashed_password=get_password_hash("password123"),
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await outsider.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "first_name": "Cand",
+                "last_name": "Two",
+                "recruiter_user_id": outsider.id,
+            },
+        )
+
+        assert resp.status_code == 400
+        assert "recruiter_user_id" in resp.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_clears_recruiter_when_set_to_null(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10003")
+        recruiter = await _make_member_user(
+            db,
+            admin_user,
+            carrier,
+            "recr3@example.com",
+            first_name="Alex",
+            last_name="Smith",
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Cand",
+            last_name="Three",
+            lifecycle_stage=LifecycleStage.lead,
+            recruiter_user_id=recruiter.id,
+            recruiter_assigned="Alex Smith",
+        )
+        await candidate.save(db)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"recruiter_user_id": None},
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["recruiter_user_id"] is None
+        assert data["recruiter_assigned"] is None
+
+    @pytest.mark.asyncio
+    async def test_update_without_recruiter_field_preserves_existing(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Partial PATCH that omits recruiter_user_id leaves both fields alone —
+        protects legacy free-text recruiter_assigned values from being wiped
+        out when the user edits something else on the candidate."""
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC10004")
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Cand",
+            last_name="Four",
+            lifecycle_stage=LifecycleStage.lead,
+            recruiter_assigned="Legacy Free-Text Name",
+        )
+        await candidate.save(db)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "edited"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["recruiter_assigned"] == "Legacy Free-Text Name"
+        assert data["recruiter_user_id"] is None
+
+
+class TestCandidateRecruiterFilter:
+    """GET /candidates supports recruiter_user_id filter."""
+
+    @pytest.mark.asyncio
+    async def test_list_filters_by_recruiter_user_id(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_client_with_membership(db, admin_user, usdot="REC20001")
+        recruiter_a = await _make_member_user(
+            db, admin_user, carrier, "rA@example.com", first_name="Rec", last_name="A"
+        )
+        recruiter_b = await _make_member_user(
+            db, admin_user, carrier, "rB@example.com", first_name="Rec", last_name="B"
+        )
+
+        for name, rid in [
+            ("Alpha", recruiter_a.id),
+            ("Beta", recruiter_a.id),
+            ("Gamma", recruiter_b.id),
+            ("Delta", None),
+        ]:
+            d = Driver(
+                client_id=carrier.id,
+                first_name=name,
+                last_name="Test",
+                lifecycle_stage=LifecycleStage.lead,
+                recruiter_user_id=rid,
+            )
+            await d.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/?recruiter_user_id={recruiter_a.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        names = sorted(c["first_name"] for c in items)
+        assert names == ["Alpha", "Beta"]
+
+
+# ---------------------------------------------------------------------------
+# Auto-advance engine (unit-style integration tests on hiring_service directly)
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier_with_settings(
+    db: AsyncSession,
+    *,
+    usdot: str,
+    settings: dict | None = None,
+) -> "Client":
+    """Create a minimal carrier with optional settings dict."""
+    from fleetmule_core.models.carrier import Carrier as Client
+
+    carrier = Client(
+        name="Auto Advance Test Carrier",
+        usdot_number=usdot,
+        driver_count=0,
+        vehicle_count=0,
+        settings=settings or {},
+    )
+    await carrier.save(db)
+    return carrier
+
+
+class TestMaybeAutoAdvance:
+    """Direct unit tests for hiring_service.maybe_auto_advance."""
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_fires_on_step_completion_and_moves_stage(
+        self,
+        db: AsyncSession,
+    ):
+        """maybe_auto_advance advances the stage when a step completes."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100001",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Auto",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        # Satisfy the drug_test step so enforce_order doesn't block
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result == LifecycleStage.onboarding
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_writes_activity_with_auto_metadata(
+        self,
+        db: AsyncSession,
+    ):
+        """After auto-advance, a CandidateActivity with metadata.auto==True exists."""
+        from fleetmule_core.models.candidate import CandidateActivity
+        from fleetmule_core.services import hiring_service
+        from sqlmodel import select
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100002",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Meta",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        stmt = (
+            select(CandidateActivity)
+            .where(CandidateActivity.driver_id == candidate.id)
+            .where(CandidateActivity.type == "stage_change")
+        )
+        result = await db.exec(stmt)
+        activities = list(result.all())
+        assert activities, "Expected at least one stage_change activity"
+        auto_activities = [
+            a for a in activities if a.metadata_ and a.metadata_.get("auto") is True
+        ]
+        assert auto_activities, (
+            "Expected a stage_change activity with metadata.auto==True"
+        )
+        assert auto_activities[0].metadata_["trigger_step"] == "drug_test"
+        # HIGH 4: auto-advance must NOT be attributed to a random super_admin;
+        # actor_id must be None (system action).
+        assert auto_activities[0].actor_id is None, (
+            "Auto-advance stage-change activity must have actor_id=None (system action), "
+            f"got: {auto_activities[0].actor_id!r}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_disabled_returns_none(
+        self,
+        db: AsyncSession,
+    ):
+        """maybe_auto_advance returns None when auto_advance.enabled is False."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100003",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": False},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Disabled",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        old_stage = candidate.lifecycle_stage
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == old_stage
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_default_on_when_config_absent(
+        self,
+        db: AsyncSession,
+    ):
+        """When no auto_advance block is configured, the default is enabled (True)."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100004",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    # No auto_advance key — defaults to enabled
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="DefaultOn",
+            last_name="Test",
+            lifecycle_stage=LifecycleStage.offer,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        # Should advance to onboarding by default rule
+        assert result == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_blocked_when_active_stage(
+        self,
+        db: AsyncSession,
+    ):
+        """maybe_auto_advance is a no-op when candidate is already active."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100005",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Already",
+            last_name="Active",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.active
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_blocked_by_enforce_order(
+        self,
+        db: AsyncSession,
+    ):
+        """When enforce_order=True, an incomplete PRIOR step blocks; a later incomplete step does NOT.
+
+        Pipeline: mvr (pos 0) → drug_test (pos 1) → background (pos 2).
+        Trigger step: drug_test (pos 1).
+        mvr (pos 0, prior) is NOT complete → blocked.
+        background (pos 2, later) is also NOT complete → must NOT block.
+        """
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100006",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "mvr", "enabled": True, "position": 0},
+                        {"id": "drug_test", "enabled": True, "position": 1},
+                        {"id": "background", "enabled": True, "position": 2},
+                    ],
+                    "enforce_order": True,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Blocked",
+            last_name="ByOrder",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+        # drug_test (trigger, pos 1) is complete; mvr (pos 0, prior) is NOT;
+        # background (pos 2, later) is also NOT complete.
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        # Should be blocked because mvr (prior step) is incomplete
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.screening
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_fires_when_only_prior_steps_complete_later_incomplete(
+        self,
+        db: AsyncSession,
+    ):
+        """Enforce-order only checks PRIOR steps: later incomplete steps do NOT block.
+
+        Pipeline: mvr (pos 0) → drug_test (pos 1) → background (pos 2).
+        Trigger step: drug_test (pos 1).
+        mvr (pos 0, prior) IS complete; background (pos 2, later) is NOT.
+        Auto-advance should FIRE because only prior steps must be complete.
+        """
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100006B",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "mvr", "enabled": True, "position": 0},
+                        {"id": "drug_test", "enabled": True, "position": 1},
+                        {"id": "background", "enabled": True, "position": 2},
+                    ],
+                    "enforce_order": True,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="PriorOnly",
+            last_name="Complete",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+        # mvr (pos 0, prior) complete; drug_test (trigger) complete;
+        # background (pos 2, later) NOT complete — must not block.
+        candidate.mvr_status = "clear"
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        # Should advance because only prior steps (mvr) are checked and mvr is complete
+        assert result == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_passes_with_enforce_order_all_prior_complete(
+        self,
+        db: AsyncSession,
+    ):
+        """When enforce_order=True and all prior steps complete, auto-advance fires."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100007",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "mvr", "enabled": True, "position": 0},
+                        {"id": "drug_test", "enabled": True, "position": 1},
+                    ],
+                    "enforce_order": True,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="AllPrior",
+            last_name="Complete",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await candidate.save(db)
+        # Both steps complete
+        candidate.mvr_status = "clear"
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_no_op_when_already_at_or_past_target(
+        self,
+        db: AsyncSession,
+    ):
+        """Auto-advance is a no-op when candidate is already at or past the target stage."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100008",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {"enabled": True},
+                }
+            },
+        )
+        # Candidate is already in onboarding (target for drug_test)
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Already",
+            last_name="There",
+            lifecycle_stage=LifecycleStage.onboarding,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result is None
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.onboarding
+
+    @pytest.mark.asyncio
+    async def test_auto_advance_uses_custom_rules(
+        self,
+        db: AsyncSession,
+    ):
+        """Custom rules in auto_advance.rules override the default map."""
+        from fleetmule_core.services import hiring_service
+
+        carrier = await _make_carrier_with_settings(
+            db,
+            usdot="AA100009",
+            settings={
+                "hiring_pipeline": {
+                    "steps": [
+                        {"id": "drug_test", "enabled": True, "position": 0},
+                    ],
+                    "enforce_order": False,
+                    "auto_advance": {
+                        "enabled": True,
+                        "rules": {
+                            "drug_test": "active"
+                        },  # override default onboarding->active
+                    },
+                }
+            },
+        )
+        candidate = Driver(
+            client_id=carrier.id,
+            first_name="Custom",
+            last_name="Rules",
+            lifecycle_stage=LifecycleStage.onboarding,
+        )
+        await candidate.save(db)
+        candidate.drug_test_status = "passed"
+        await candidate.save(db)
+
+        result = await hiring_service.maybe_auto_advance(
+            db, candidate=candidate, trigger_step="drug_test"
+        )
+
+        assert result == LifecycleStage.active

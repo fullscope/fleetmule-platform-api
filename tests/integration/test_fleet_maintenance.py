@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import (
     DVIRDefect,
     DVIRDefectCategory,
@@ -72,6 +72,22 @@ async def _make_vehicle(
     )
     await v.save(db)
     return v
+
+
+async def _make_driver(
+    db: AsyncSession,
+    client_id: int,
+    first_name: str = "Jane",
+    last_name: str = "Doe",
+) -> Driver:
+    d = Driver(
+        client_id=client_id,
+        first_name=first_name,
+        last_name=last_name,
+        status="active",
+    )
+    await d.save(db)
+    return d
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +442,48 @@ class TestWorkOrders:
         assert data["vehicle_id"] == vehicle.id
         assert data["client_id"] == tc.id
         assert data["work_order_number"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_work_order_different_carriers_both_get_wo_000001(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Work order numbers are scoped per-carrier, not globally unique.
+
+        Regression test for ENG-302: two different carriers each creating
+        their first work order must both succeed and both be assigned
+        WO-000001 -- previously this collided on a global unique constraint
+        and 500'd for the second carrier.
+        """
+        tc_a = await _make_client(db, "WO900001", "WO Carrier A")
+        tc_b = await _make_client(db, "WO900002", "WO Carrier B")
+        await _add_membership(db, admin_user, tc_a)
+        await _add_membership(db, admin_user, tc_b)
+        vehicle_a = await _make_vehicle(db, tc_a.id, "WO-A001")
+        vehicle_b = await _make_vehicle(db, tc_b.id, "WO-B001")
+
+        response_a = await client.post(
+            f"/api/v1/carriers/{tc_a.id}/vehicles/{vehicle_a.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Carrier A first work order", "priority": "medium"},
+        )
+        response_b = await client.post(
+            f"/api/v1/carriers/{tc_b.id}/vehicles/{vehicle_b.id}/work-orders",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Carrier B first work order", "priority": "medium"},
+        )
+
+        assert response_a.status_code == 200
+        assert response_b.status_code == 200
+        data_a = response_a.json()
+        data_b = response_b.json()
+        assert data_a["work_order_number"] == "WO-000001"
+        assert data_b["work_order_number"] == "WO-000001"
+        assert data_a["client_id"] == tc_a.id
+        assert data_b["client_id"] == tc_b.id
 
     @pytest.mark.asyncio
     async def test_list_work_orders_empty(
@@ -1424,6 +1482,113 @@ class TestDVIRReports:
         assert len(data) >= 1
         for report in data:
             assert report["vehicle_id"] == vehicle.id
+
+    @pytest.mark.asyncio
+    async def test_create_dvir_with_driver_id_shows_driver_name_in_list_and_detail(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DVIR created with a driver_id returns driver_name in both list and detail."""
+        tc = await _make_client(db, "DV950001", "DVIR Driver Name")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "DV-V009")
+        driver = await _make_driver(db, tc.id, first_name="Alice", last_name="Smith")
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "inspection_type": "pre_trip",
+                "driver_id": driver.id,
+                "notes": "Driver name enrichment test",
+            },
+        )
+        assert create_resp.status_code == 200
+        dvir_id = create_resp.json()["id"]
+
+        # List endpoint must include driver_name
+        list_resp = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_resp.status_code == 200
+        items = list_resp.json()["items"]
+        matching = [r for r in items if r["id"] == dvir_id]
+        assert len(matching) == 1
+        assert matching[0]["driver_name"] == "Alice Smith"
+
+        # Detail endpoint must include driver_name
+        detail_resp = await client.get(
+            f"/api/v1/carriers/{tc.id}/dvir/{dvir_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail_resp.status_code == 200
+        assert detail_resp.json()["driver_name"] == "Alice Smith"
+
+    @pytest.mark.asyncio
+    async def test_cross_tenant_driver_id_resolves_driver_name_to_none(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A driver_id from another carrier must resolve to driver_name=None (not leak the name).
+
+        Because create_dvir_report now validates driver ownership, we insert the
+        DVIR record directly in the DB (bypassing the service) to test the read-path
+        scoping independently of the write-path guard.
+        """
+        from fleetmule_core.models.fleet_maintenance import (
+            DVIROverallCondition,
+            DVIRStatus,
+        )
+
+        tc_a = await _make_client(db, "DV960001", "DVIR Cross-Tenant A")
+        tc_b = await _make_client(db, "DV960002", "DVIR Cross-Tenant B")
+        await _add_membership(db, admin_user, tc_a)
+        await _add_membership(db, admin_user, tc_b)
+
+        vehicle_a = await _make_vehicle(db, tc_a.id, "DV-CT-VA")
+        # Driver belongs to carrier B — must NOT be visible when reading under carrier A.
+        driver_b = await _make_driver(db, tc_b.id, first_name="Bob", last_name="Leak")
+
+        from fleetmule_core.models.fleet_maintenance import DVIRReport
+
+        # Insert the DVIR directly to bypass the write-path ownership guard
+        # so we can test read-path scoping in isolation.
+        dvir = DVIRReport(
+            vehicle_id=vehicle_a.id,
+            client_id=tc_a.id,
+            driver_id=driver_b.id,  # cross-tenant FK
+            inspection_type="pre_trip",
+            overall_condition=DVIROverallCondition.ok,
+            status=DVIRStatus.satisfactory,
+        )
+        db.add(dvir)
+        await db.flush()
+
+        # List endpoint must NOT leak driver_b's name
+        list_resp = await client.get(
+            f"/api/v1/carriers/{tc_a.id}/dvir",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert list_resp.status_code == 200
+        items = list_resp.json()["items"]
+        matching = [r for r in items if r["id"] == dvir.id]
+        assert len(matching) == 1
+        assert matching[0]["driver_name"] is None
+
+        # Detail endpoint must NOT leak driver_b's name
+        detail_resp = await client.get(
+            f"/api/v1/carriers/{tc_a.id}/dvir/{dvir.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail_resp.status_code == 200
+        assert detail_resp.json()["driver_name"] is None
 
 
 # ---------------------------------------------------------------------------

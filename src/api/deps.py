@@ -1,7 +1,8 @@
+import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 import jwt
 import structlog
@@ -16,8 +17,8 @@ from fleetmule_core.models.document_template import DocumentTemplate
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
 from fleetmule_core.models.insurance_contact import InsuranceContact
-from fleetmule_core.models.payment_card import ClientPaymentCard
 from fleetmule_core.models.permit import VehiclePermit
+from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -166,6 +167,13 @@ async def get_current_user(
 
             payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
 
+            # Reject tokens that are not access tokens (e.g. MFA step-up tokens
+            # with type="mfa").  Without this check an MFA token — which proves
+            # only that the password step passed — could be submitted as a full
+            # bearer token, bypassing the second authentication factor entirely.
+            if payload.get("type") != "access":
+                raise credentials_exception
+
             user_id: str = payload.get("sub")
             if user_id is None:
                 raise credentials_exception
@@ -198,7 +206,11 @@ async def get_current_user(
             pass
 
     if effective_user_id and x_bot_api_key:
-        if x_bot_api_key != settings.BOT_API_KEY.get_secret_value():
+        # Use constant-time comparison to prevent timing attacks when
+        # checking the shared bot API key.
+        if not hmac.compare_digest(
+            x_bot_api_key, settings.BOT_API_KEY.get_secret_value()
+        ):
             logger.warning("bot_auth_invalid_key")
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -218,6 +230,19 @@ async def get_current_user(
         # default to "tgbot_legacy".
         surface = x_fleetmule_surface or "tgbot_legacy"
 
+        # Defense in depth: validate surface against the allowlist before
+        # passing caller-controlled input to _resolve_user_by_surface.
+        if surface not in ALLOWED_SURFACES:
+            logger.warning(
+                "agents_rest_auth.invalid_surface",
+                surface=surface,
+                sub=effective_user_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Invalid surface",
+            )
+
         user = await _resolve_user_by_surface(db, effective_user_id, surface)
         if not user:
             raise HTTPException(
@@ -232,6 +257,15 @@ async def get_current_user(
         structlog.contextvars.bind_contextvars(
             user_id=user.id,
             surface=surface,
+            auth_method="agents_rest",  # Tier-2 stateless REST call via bot headers
+        )
+        # Structured log so operators can monitor agent-acted-as-user REST calls
+        # separately from MCP calls (auth_method="mcp_bot_jwt").
+        logger.info(
+            "agents_rest_auth_resolved",
+            user_id=user.id,
+            surface=surface,
+            external_user_id=effective_user_id,
         )
         return user
 
@@ -300,14 +334,14 @@ async def _resolve_user_by_surface(
     """Resolve a User from an external user-id string based on the calling surface.
 
     Surface routing:
-    - ``tgbot`` / ``tgbot_legacy``: look up by ``users.telegram_chat_id``.
+    - ``telegram`` / ``tgbot`` / ``tgbot_legacy``: look up by ``users.telegram_chat_id``.
     - All other surfaces (e.g. ``web_chat``): look up by ``users.id`` (integer PK).
 
     The legacy ``isdigit()`` numeric-fallback that silently crossed identity
     domains is intentionally absent.  A numeric telegram id that collides with
     a web user.id will NOT resolve to the wrong user.
     """
-    if surface in ("tgbot", "tgbot_legacy"):
+    if surface in ("tgbot", "tgbot_legacy", "telegram"):
         return await user_service.find_by_telegram_id(db, user_id_str)
 
     # All other surfaces: user_id_str must be an integer PK.
@@ -366,24 +400,23 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 
 
-async def authenticate_request_with_optional_token(
-    request: Request, token: str | None
-) -> User:
-    """Authenticate a request whose JWT may live in the ``Authorization``
-    header *or* a ``token`` query parameter.
+async def authenticate_request(request: Request) -> User:
+    """Authenticate a request from its ``Authorization: Bearer`` header.
 
-    The query-param fallback is required for browser tags that cannot send
-    custom headers — ``<img src>``, ``<audio src>``, ``<video src>``.
-    Endpoints accept ``token: str | None = Query(default=None)`` and call
-    this helper directly rather than wiring it as a ``Depends``, since the
-    dual-source resolution doesn't fit the standard FastAPI security flow.
+    Used by the UnifiedChat media-proxy endpoints (attachments, call
+    recordings).  Browser media tags (``<img>``/``<audio>``/``<video>``) can't
+    set an Authorization header, so the SPA fetches the bytes via ``fetch()``
+    (which can) and renders them from an object URL — this keeps the credential
+    in the header and out of the URL, where it would otherwise leak into access
+    logs, browser history and Referer.  Called directly rather than wired as a
+    ``Depends`` because it manages its own DB session.
     """
+    settings_obj = get_settings()
     auth_header = request.headers.get("Authorization", "")
-    resolved_token = auth_header.removeprefix("Bearer ").strip() or token or None
+    resolved_token = auth_header.removeprefix("Bearer ").strip() or None
     if not resolved_token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED)
 
-    settings_obj = get_settings()
     db_gen = get_db()
     db = await db_gen.__anext__()
     try:
@@ -427,6 +460,19 @@ async def get_admin_user(current_user: CurrentUser, db: AsyncSessionDep) -> User
 
 
 AdminUser = Annotated[User, Depends(get_admin_user)]
+
+
+async def get_super_admin_user(current_user: CurrentUser) -> User:
+    """Dependency that ensures the user is a super_admin."""
+    if current_user.role != SystemRoleEnum.super_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Super admin access required",
+        )
+    return current_user
+
+
+SuperAdminUser = Annotated[User, Depends(get_super_admin_user)]
 
 
 def require_signed_bot_token(surface: str) -> Callable:
@@ -638,6 +684,23 @@ async def get_task_attachment(
 TaskAttachmentDep = Annotated[TaskAttachment, Depends(get_task_attachment)]
 
 
+async def get_subtask(
+    task: TaskDep,
+    db: AsyncSessionDep,
+    subtask_id: int,
+) -> Subtask:
+    """Dependency for ensuring subtask exists and belongs to the task."""
+    subtask = await Subtask.find(db, subtask_id)
+    if subtask is None or subtask.task_id != task.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Subtask not found"
+        )
+    return subtask
+
+
+SubtaskDep = Annotated[Subtask, Depends(get_subtask)]
+
+
 async def get_credential(
     client: ClientDep,
     db: AsyncSessionDep,
@@ -760,28 +823,6 @@ PermitDep = Annotated[VehiclePermit, Depends(get_permit)]
 
 
 # ──────────────────────────────────────────────
-# Payment Card dependency
-# ──────────────────────────────────────────────
-
-
-async def get_payment_card(
-    card_id: int,
-    db: AsyncSessionDep,
-    client: ClientDep,
-) -> ClientPaymentCard:
-    """Dependency for ensuring payment card exists and belongs to client."""
-    card = await ClientPaymentCard.find(db, card_id)
-    if not card or card.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Payment card not found"
-        )
-    return card
-
-
-PaymentCardDep = Annotated[ClientPaymentCard, Depends(get_payment_card)]
-
-
-# ──────────────────────────────────────────────
 # Document Template dependency
 # ──────────────────────────────────────────────
 
@@ -813,18 +854,21 @@ DocumentTemplateDep = Annotated[DocumentTemplate, Depends(get_document_template)
 
 
 async def get_uc_dispatcher(request: Request):
-    """Return the UnifiedChat event dispatcher stored on app state."""
-    return request.app.state.unifiedchat_dispatcher
+    """Return the UnifiedChat event dispatcher stored on app state, or None when disabled."""
+    return getattr(request.app.state, "unifiedchat_dispatcher", None)
 
 
 async def get_uc_redis(request: Request):
-    """Return the UnifiedChat Redis client stored on app state."""
-    return request.app.state.unifiedchat_redis
+    """Return the UnifiedChat Redis client stored on app state, or None when disabled."""
+    return getattr(request.app.state, "unifiedchat_redis", None)
 
 
 async def get_uc_db(request: Request) -> AsyncSession:
     """Yield a DB session from the host's session factory stored on app state."""
-    session_factory = request.app.state.unifiedchat_db_session
+    session_factory = getattr(request.app.state, "unifiedchat_db_session", None)
+    if session_factory is None:
+        yield None  # type: ignore[arg-type]
+        return
     async with session_factory() as session:
         yield session
 
@@ -856,40 +900,75 @@ async def get_carrier_ids(
 CarrierScope = Annotated[list[int], Depends(get_carrier_ids)]
 
 
+class UcScope(NamedTuple):
+    """UnifiedChat carrier scope.
+
+    - ``carrier_ids``: carriers the caller holds an explicit
+      ``user_carrier_roles`` membership in.  Every user — including
+      ``super_admin``/``admin`` — needs an explicit row to see a given
+      carrier's UC rows; there is no implicit bypass for non-NULL carriers.
+
+    - ``include_null``: whether the caller may also see UC rows whose
+      ``carrier_id IS NULL`` (the platform primary inbox: contacts,
+      conversations, inboxes, messages, attachments not yet attached to a
+      carrier).  Only ``super_admin`` / ``admin`` get this.
+    """
+
+    carrier_ids: list[int]
+    include_null: bool
+
+
 async def get_uc_carrier_scope(
     current_user: CurrentUser,
     db: AsyncSessionDep,
-) -> list[int] | None:
-    """UnifiedChat-only scope: None for system roles, else membership list.
-
-    Why: rest of the API treats carrier access as membership-only (see
-    get_carrier_ids), but UC endpoints need system-role users (super_admin,
-    admin) to see conversations across all carriers — this is also how they
-    reach the platform's primary inbox (carrier_id IS NULL).  Keeping this
-    wrapper scoped to UC avoids reopening the admin-bypass elsewhere.
-    """
-    # TODO: Remove admin bypass — the admin-sees-all-carriers policy was removed.
-    #  All users should go through get_carrier_ids (membership-only). This is the
-    #  last remaining admin bypass and it leaks cross-tenant UC data to any admin.
-    if current_user.role in (
+) -> UcScope:
+    """Resolve the UnifiedChat scope for the current user."""
+    carrier_ids = await get_carrier_ids(current_user, db)
+    include_null = current_user.role in (
         SystemRoleEnum.super_admin,
         SystemRoleEnum.admin,
-    ):
-        return None
-    return await get_carrier_ids(current_user, db)
+    )
+    return UcScope(carrier_ids=carrier_ids, include_null=include_null)
 
 
-UcCarrierScope = Annotated[list[int] | None, Depends(get_uc_carrier_scope)]
+UcCarrierScope = Annotated[UcScope, Depends(get_uc_carrier_scope)]
 
 
-def assert_in_uc_scope(carrier_scope: list[int] | None, carrier_id: int | None) -> None:
-    """Raise 403 if the carrier_id is outside the user's UC carrier scope.
+def assert_in_uc_scope(scope: UcScope, carrier_id: int | None) -> None:
+    """Raise 403 if ``carrier_id`` is outside the caller's UC scope.
 
-    A `None` scope means unrestricted (super_admin/admin) — see
-    `get_uc_carrier_scope`.
+    ``carrier_id IS NULL`` is allowed when ``scope.include_null`` is True
+    (i.e. for ``super_admin``/``admin``).
     """
-    if carrier_scope is not None and carrier_id not in carrier_scope:
+    if carrier_id is None:
+        if not scope.include_null:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied",
+            )
+        return
+    if carrier_id not in scope.carrier_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied",
         )
+
+
+def uc_scope_filter(column, scope: UcScope):
+    """Build a SQLAlchemy WHERE clause that restricts ``column`` to the
+    caller's UC scope.  Returns ``None`` when the scope grants no access
+    (no memberships and no NULL access) so the caller can short-circuit
+    to an empty result.
+    """
+    import sqlalchemy as sa
+
+    clauses = []
+    if scope.carrier_ids:
+        clauses.append(column.in_(scope.carrier_ids))
+    if scope.include_null:
+        clauses.append(column.is_(None))
+    if not clauses:
+        return None
+    if len(clauses) == 1:
+        return clauses[0]
+    return sa.or_(*clauses)

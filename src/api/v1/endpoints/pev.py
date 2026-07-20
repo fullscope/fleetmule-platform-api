@@ -3,8 +3,11 @@
 Nested under /carriers/{client_id}/candidates/{driver_id}/pev.
 """
 
+import asyncio
+import re
+import uuid as _uuid_mod
 from collections import defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -40,6 +43,7 @@ from src.schemas.pev import (
     PevAttemptRead,
     PevBulkSendResponse,
     PevCallLogCreateRequest,
+    PevCreateRequest,
     PevRequestDetailRead,
     PevRequestRead,
     PevScheduleCreateRequest,
@@ -231,6 +235,12 @@ async def _sync_pev_with_employment(
     Lazily creates missing PevRequests so the list endpoint always reflects
     the current state of the driver's employment history.  Errors are caught
     and logged so they never break the list endpoint.
+
+    IMPORTANT: newly-created rows are committed immediately so that subsequent
+    requests (e.g. POST /{pev_id}/send) can look them up in a fresh session.
+    Without the commit the rows are only flushed — visible inside the current
+    session but rolled back when the session closes at the end of the GET
+    request, causing every mutation endpoint to return 404.
     """
     try:
         result = await db.exec(
@@ -259,6 +269,7 @@ async def _sync_pev_with_employment(
             if r.employment_history_id is not None
         }
 
+        created_any = False
         for entry in application.employment_history:
             existing = pev_by_entry_id.get(entry.id)
             if existing is None:
@@ -276,6 +287,7 @@ async def _sync_pev_with_employment(
                         db.add(pev_request)
                         await db.flush()
                     await db.refresh(pev_request)
+                    created_any = True
                 except IntegrityError:
                     logger.debug(
                         "pev_sync_race_duplicate",
@@ -290,62 +302,13 @@ async def _sync_pev_with_employment(
                     driver_id=driver_id,
                     client_id=client_id,
                 )
-            elif existing.status == PevRequestStatus.pending:
-                # Row exists but may have drifted — repair employer fields
-                changed = False
-                if existing.employer_name != entry.employer_name:
-                    existing.employer_name = entry.employer_name
-                    changed = True
-                if existing.employer_email != entry.employer_email:
-                    existing.employer_email = entry.employer_email
-                    changed = True
-                if changed:
-                    try:
-                        async with db.begin_nested():
-                            db.add(existing)
-                            await db.flush()
-                    except Exception:
-                        logger.exception(
-                            "pev_sync_repair_failed",
-                            pev_request_id=existing.id,
-                            employment_history_id=entry.id,
-                            driver_id=driver_id,
-                        )
-                        continue
-                    logger.info(
-                        "pev_sync_repaired",
-                        pev_request_id=existing.id,
-                        employment_history_id=entry.id,
-                        driver_id=driver_id,
-                        client_id=client_id,
-                    )
 
-        # Prune orphaned pending PevRequests (employment_history_id is NULL and
-        # status is pending).  These arise when an employment entry was deleted
-        # before this code ran (pre-existing bad data / race windows).
-        # Sent/completed/voided orphans are intentionally left alone.
-        for pev_req in existing_pev_requests:
-            if (
-                pev_req.employment_history_id is None
-                and pev_req.status == PevRequestStatus.pending
-            ):
-                try:
-                    orphan_id = pev_req.id
-                    async with db.begin_nested():
-                        await db.delete(pev_req)
-                        await db.flush()
-                    logger.info(
-                        "pev_sync_pruned_orphan",
-                        pev_request_id=orphan_id,
-                        driver_id=driver_id,
-                        client_id=client_id,
-                    )
-                except Exception:
-                    logger.exception(
-                        "pev_sync_prune_failed",
-                        pev_request_id=pev_req.id,
-                        driver_id=driver_id,
-                    )
+        # Commit so the new rows survive beyond this request's session.
+        # flush() alone makes rows visible within the current session but
+        # they are rolled back when the session closes without a commit.
+        if created_any:
+            await db.commit()
+
     except Exception:
         await db.rollback()
         logger.exception(
@@ -360,10 +323,62 @@ async def _sync_pev_with_employment(
 # ---------------------------------------------------------------------------
 
 
+@router.post(
+    "/",
+    response_model=PevRequestRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_pev_request",
+)
+async def create_pev_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    body: PevCreateRequest,
+) -> Any:
+    """Create a standalone PEV request not linked to an employment history entry.
+
+    Allows users to initiate a previous-employment verification for any
+    employer, even when no corresponding application entry exists.
+
+    Note: creating a PEV request does NOT auto-send an email to the employer.
+    Use ``POST /{pev_id}/send`` to dispatch the verification email after creation.
+    """
+    client_id_val: int = client.id  # type: ignore[assignment]
+
+    # Verify driver belongs to this client
+    driver = await Driver.find(db, driver_id)
+    if not driver or driver.client_id != client_id_val:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    pev_request = PevRequest(
+        employment_history_id=None,
+        driver_id=driver_id,
+        client_id=client_id_val,
+        employer_name=body.employer_name,
+        employer_email=str(body.employer_email) if body.employer_email else None,
+        status=PevRequestStatus.pending,
+    )
+    await pev_request.save(db)
+
+    logger.info(
+        "pev_request_created_standalone",
+        pev_request_id=pev_request.id,
+        driver_id=driver_id,
+        client_id=client_id_val,
+        employer_name=body.employer_name,
+        created_by=current_user.id,
+    )
+
+    return await _enrich_pev_request(db, pev_request)
+
+
 @router.get(
     "/",
     response_model=list[PevRequestRead],
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="list_pev_requests",
 )
 async def list_pev_requests(
     db: AsyncSessionDep,
@@ -449,6 +464,7 @@ async def list_pev_requests(
     "/{pev_id}",
     response_model=PevRequestDetailRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_pev_request",
 )
 async def get_pev_request(
     db: AsyncSessionDep,
@@ -497,6 +513,7 @@ async def get_pev_request(
     "/{pev_id}/send",
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_pev_request",
 )
 async def send_pev_request(
     db: AsyncSessionDep,
@@ -513,20 +530,10 @@ async def send_pev_request(
     """
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
-    # Update email if provided in request body (also sync to EmploymentHistory)
+    # Update email if provided in request body
     if body and body.employer_email:
         pev_req.employer_email = body.employer_email
         await pev_req.save(db)
-        if pev_req.employment_history_id:
-            result = await db.exec(
-                select(EmploymentHistory).where(
-                    EmploymentHistory.id == pev_req.employment_history_id
-                )
-            )
-            employment = result.first()
-            if employment:
-                employment.employer_email = body.employer_email
-                await employment.save(db)
 
     # If already linked to a completed/voided agreement use void_and_resend
     if pev_req.esign_agreement_id:
@@ -554,6 +561,7 @@ async def send_pev_request(
     "/{pev_id}",
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_pev_request",
 )
 async def update_pev_request(
     db: AsyncSessionDep,
@@ -565,8 +573,10 @@ async def update_pev_request(
 ) -> Any:
     """Update employer email and/or retry interval on a PEV request.
 
-    Also syncs the email back to the linked EmploymentHistory record so
-    the application data stays consistent.
+    PEV records are independent of the Driver Application — changes here
+    do NOT sync back to the linked EmploymentHistory record.  When the
+    retry interval is updated and the PEV has been sent, ``next_retry_at``
+    is recalculated relative to the last successful attempt.
     """
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
@@ -585,17 +595,41 @@ async def update_pev_request(
     if needs_save:
         await pev_req.save(db)
 
-    # Sync email to EmploymentHistory if it was updated
-    if "employer_email" in updated_fields and pev_req.employment_history_id:
-        result = await db.exec(
-            select(EmploymentHistory).where(
-                EmploymentHistory.id == pev_req.employment_history_id
+    # Recalculate next_retry_at when retry_interval_days is changed and the
+    # request is in "sent" status with an active retry schedule.
+    if (
+        "retry_interval_days" in updated_fields
+        and pev_req.status == PevRequestStatus.sent
+        and pev_req.next_retry_at is not None
+    ):
+        last_attempt_result = await db.exec(
+            select(PevAttempt)
+            .where(
+                PevAttempt.pev_request_id == pev_req.id,
+                PevAttempt.success == True,  # noqa: E712
             )
+            .order_by(PevAttempt.sent_at.desc())
+            .limit(1)
         )
-        employment = result.first()
-        if employment:
-            employment.employer_email = updated_fields["employer_email"]
-            await employment.save(db)
+        last_attempt = last_attempt_result.first()
+        if last_attempt:
+            if pev_req.retry_interval_days and pev_req.retry_interval_days > 0:
+                pev_req.next_retry_at = last_attempt.sent_at + timedelta(
+                    days=pev_req.retry_interval_days
+                )
+            else:
+                # Reverted to default — use pev_service singleton's RETRY_SCHEDULE_DAYS
+                delay = pev_service.RETRY_SCHEDULE_DAYS.get(pev_req.auto_attempts_sent)
+                pev_req.next_retry_at = (
+                    last_attempt.sent_at + timedelta(days=delay) if delay else None
+                )
+            await pev_req.save(db)
+            logger.info(
+                "pev_next_retry_recalculated",
+                pev_request_id=pev_req.id,
+                next_retry_at=pev_req.next_retry_at,
+                retry_interval_days=pev_req.retry_interval_days,
+            )
 
     logger.info(
         "pev_request_updated",
@@ -612,6 +646,7 @@ async def update_pev_request(
     "/{pev_id}/schedules",
     response_model=PevScheduledSendRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_pev_schedule",
 )
 async def create_pev_schedule(
     db: AsyncSessionDep,
@@ -664,6 +699,7 @@ async def create_pev_schedule(
     "/{pev_id}/schedules/{schedule_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_pev_schedule",
 )
 async def cancel_pev_schedule(
     db: AsyncSessionDep,
@@ -699,6 +735,7 @@ async def cancel_pev_schedule(
     "/{pev_id}/call-logs",
     response_model=PevAttemptRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_pev_call_log",
 )
 async def create_pev_call_log(
     db: AsyncSessionDep,
@@ -744,6 +781,7 @@ async def create_pev_call_log(
     "/send-all",
     response_model=PevBulkSendResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_all_pev_requests",
 )
 async def send_all_pev_requests(
     db: AsyncSessionDep,
@@ -814,6 +852,7 @@ async def send_all_pev_requests(
     "/{pev_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="delete_pev_request",
 )
 async def delete_pev_request(
     db: AsyncSessionDep,
@@ -830,7 +869,7 @@ async def delete_pev_request(
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
     await db.delete(pev_req)
-    await db.flush()
+    await db.commit()
 
     logger.info(
         "pev_request_manually_deleted",
@@ -846,6 +885,7 @@ async def delete_pev_request(
     "/{pev_id}/download",
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="download_pev_pdf",
 )
 async def download_pev_pdf(
     db: AsyncSessionDep,
@@ -916,6 +956,190 @@ async def download_pev_pdf(
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Could not generate download URL for document",
+        )
+
+    return {"url": url}
+
+
+@router.post(
+    "/report",
+    response_model=DownloadUrlResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="generate_pev_report",
+)
+async def generate_pev_report(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+) -> Any:
+    """Generate a PDF log report of all PEV attempts for a candidate.
+
+    Fetches all PEV requests and their attempts (excluding ``scheduled``
+    method attempts), generates a PDF, uploads it to S3, creates an
+    EntityDocument record, and returns a presigned download URL.
+    """
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityDocumentFile,
+        EntityType,
+    )
+    from fleetmule_core.services.docs.pdf import pdf_service
+
+    client_id_val: int = client.id  # type: ignore[assignment]
+
+    # Verify driver belongs to this client
+    driver = await Driver.find(db, driver_id)
+    if not driver or driver.client_id != client_id_val:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    # Fetch all PEV requests for this driver
+    pev_result = await db.exec(
+        select(PevRequest)
+        .where(
+            PevRequest.driver_id == driver_id,
+            PevRequest.client_id == client_id_val,
+        )
+        .order_by(PevRequest.created_at.asc())
+    )
+    pev_requests = list(pev_result.all())
+
+    if not pev_requests:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No PEV requests found for this driver",
+        )
+
+    pev_ids = [p.id for p in pev_requests]
+
+    # Bulk-fetch all attempts, filtering out "scheduled" method entries
+    all_attempts_result = await db.exec(
+        select(PevAttempt)
+        .where(
+            PevAttempt.pev_request_id.in_(pev_ids),
+            PevAttempt.method != PevAttemptMethod.scheduled,
+        )
+        .order_by(PevAttempt.sent_at.asc())
+    )
+    all_attempts = list(all_attempts_result.all())
+
+    # Group attempts by PEV request id
+    attempts_by_pev: dict[int, list[PevAttempt]] = defaultdict(list)
+    for attempt in all_attempts:
+        attempts_by_pev[attempt.pev_request_id].append(attempt)
+
+    # Load carrier name for the report header
+    carrier = await Client.find(db, client_id_val)
+    carrier_name = carrier.name if carrier else f"Carrier #{client_id_val}"
+    driver_name = f"{driver.first_name} {driver.last_name}".strip()
+    generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+    # Build the data structure expected by generate_pev_log_report_pdf
+    pev_request_dicts = []
+    for pev_req in pev_requests:
+        attempt_dicts = [
+            {
+                "sent_at": a.sent_at,
+                "method": getattr(a.method, "value", str(a.method)),
+                "success": a.success,
+                "email_sent_to": a.email_sent_to,
+                "phone_number": a.phone_number,
+                "note": a.note,
+                "error_message": a.error_message,
+            }
+            for a in attempts_by_pev.get(pev_req.id, [])
+        ]
+        pev_request_dicts.append(
+            {
+                "employer_name": pev_req.employer_name or "Unknown Employer",
+                "employer_email": pev_req.employer_email,
+                "status": getattr(pev_req.status, "value", str(pev_req.status)),
+                "created_at": pev_req.created_at,
+                "completed_at": pev_req.completed_at,
+                "attempts": attempt_dicts,
+            }
+        )
+
+    # Generate PDF in a thread to avoid blocking the event loop
+    pdf_bytes = await asyncio.to_thread(
+        pdf_service.generate_pev_log_report_pdf,
+        driver_name=driver_name,
+        carrier_name=carrier_name,
+        pev_requests=pev_request_dicts,
+        generated_at=generated_at,
+    )
+
+    # Upload to S3
+    report_uuid = str(_uuid_mod.uuid4())
+    s3_key = (
+        f"clients/{client_id_val}/candidate/{driver_id}/PEV Report/{report_uuid}.pdf"
+    )
+    safe_driver_name = re.sub(r"[^\w\-.]", "_", driver_name)
+    filename = f"PEV_Report_{safe_driver_name}_{generated_at[:10]}.pdf"
+
+    s3_service = get_s3_service()
+    success = s3_service.upload_file(
+        file_content=pdf_bytes,
+        object_name=s3_key,
+        content_type="application/pdf",
+    )
+    if not success:
+        logger.error(
+            "pev_report_s3_upload_failed",
+            driver_id=driver_id,
+            client_id=client_id_val,
+            s3_key=s3_key,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to upload PEV report to storage",
+        )
+
+    # Create EntityDocument + EntityDocumentFile records
+    entity_doc = EntityDocument(
+        client_id=client_id_val,
+        entity_type=EntityType.candidate,
+        entity_id=driver_id,
+        document_type="PEV Report",
+        status=DocumentStatus.valid,
+        notes=f"Generated: {generated_at}",
+    )
+    await entity_doc.save(db)
+
+    doc_file = EntityDocumentFile(
+        document_id=entity_doc.id,
+        s3_key=s3_key,
+        filename=filename,
+        mime_type="application/pdf",
+        size_bytes=len(pdf_bytes),
+        is_primary=True,
+        uploaded_by_id=str(current_user.id),
+    )
+    await doc_file.save(db)
+
+    logger.info(
+        "pev_report_generated",
+        driver_id=driver_id,
+        client_id=client_id_val,
+        document_id=entity_doc.id,
+        s3_key=s3_key,
+        generated_by=current_user.id,
+    )
+
+    # Generate presigned download URL
+    url = s3_service.get_presigned_download_url(
+        object_name=s3_key,
+        expiration=3600,
+        filename=filename,
+    )
+
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate download URL for PEV report",
         )
 
     return {"url": url}

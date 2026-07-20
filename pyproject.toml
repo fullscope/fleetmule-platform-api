@@ -1,6 +1,6 @@
 [project]
 name = "fleetmule-api"
-version = "2.7.11"
+version = "2.10.0"
 description = "FastAPI backend for the Fleetmule trucking safety and compliance platform"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -25,12 +25,14 @@ dependencies = [
     "pyjwt>=2.12.0",
     "mammoth>=1.8.0",
     "openpyxl>=3.1.0",
+    "pypdfium2>=4.30.0",
     "pypdf>=5.0.0",
     "reportlab>=4.4.10",
     "weasyprint>=65.1",
     "xhtml2pdf>=0.2.17",
     "resend>=2.0.0",
     "sqlmodel>=0.0.34",
+    "stripe>=11.0",
     "structlog>=25.5.0",
     "twilio>=9.10.2",
     "celery[redis]>=5.4.0",
@@ -66,14 +68,18 @@ dev = [
 ]
 
 
+[tool.uv]
+# fleetmule-agents pins an older fleetmule-core tag; force the api pin instead.
+override-dependencies = ["fleetmule-core"]
+
 [tool.uv.sources]
 # Production: pin to a tagged release so deployments are reproducible and the
 # Docker build in CI does not need access to a local sibling directory.
 # For local development against unreleased sibling-package changes, swap to
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
-fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.3.51" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.6.1" }
+fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.9.21" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.29.8" }
 
 [tool.ruff]
 line-length = 88

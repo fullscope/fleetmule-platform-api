@@ -16,6 +16,8 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
+from src.api.v1.endpoints import search as search_module
+from src.api.v1.endpoints.search import _ActionSpec, _get_matching_actions
 from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
@@ -1150,3 +1152,244 @@ class TestGlobalSearchCrossCarrier:
         assert data["results"] == []
         assert data["count"] == 0
         assert data["query"] == "anything"
+
+
+# ---------------------------------------------------------------------------
+# _get_matching_actions — command-palette quick-action resolution
+# ---------------------------------------------------------------------------
+
+
+def _action_by_id(actions: list, action_id: str):
+    """Return the ActionItem in *actions* with the given id, or None."""
+    return next((a for a in actions if a.id == action_id), None)
+
+
+class TestGetMatchingActionsMatching:
+    """Keyword/title substring matching and empty-query handling."""
+
+    @pytest.mark.asyncio
+    async def test_blank_query_returns_no_actions(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """A whitespace-only query short-circuits to an empty list."""
+        carrier = await _make_carrier(db, usdot="9980001")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(db, admin_user, "   ", carrier.id)
+
+        assert actions == []
+
+    @pytest.mark.asyncio
+    async def test_nonmatching_query_returns_no_actions(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """A query that matches no title or keyword returns nothing."""
+        carrier = await _make_carrier(db, usdot="9980002")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(
+            db, admin_user, "zzznotanaction", carrier.id
+        )
+
+        assert actions == []
+
+    @pytest.mark.asyncio
+    async def test_matches_action_by_title(self, db: AsyncSession, admin_user: User):
+        """A query matching an action's title surfaces that action."""
+        carrier = await _make_carrier(db, usdot="9980003")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(db, admin_user, "Open inbox", carrier.id)
+
+        assert _action_by_id(actions, "open_inbox") is not None
+
+    @pytest.mark.asyncio
+    async def test_matches_action_by_keyword(self, db: AsyncSession, admin_user: User):
+        """A query matching a keyword (not the title) surfaces that action."""
+        carrier = await _make_carrier(db, usdot="9980004")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        # "messages" is a keyword of open_inbox but not in its title.
+        actions = await _get_matching_actions(db, admin_user, "messages", carrier.id)
+
+        assert _action_by_id(actions, "open_inbox") is not None
+
+    @pytest.mark.asyncio
+    async def test_matching_is_case_insensitive(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """Matching lowercases the query, so casing does not matter."""
+        carrier = await _make_carrier(db, usdot="9980005")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(db, admin_user, "INBOX", carrier.id)
+
+        assert _action_by_id(actions, "open_inbox") is not None
+
+
+class TestGetMatchingActionsScope:
+    """Scope semantics: how carrier_id is emitted per action scope."""
+
+    @pytest.mark.asyncio
+    async def test_global_action_has_null_carrier_in_carrier_context(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """A ``global`` action is emitted with no carrier_id even with a carrier."""
+        carrier = await _make_carrier(db, usdot="9981001")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(db, admin_user, "inbox", carrier.id)
+
+        inbox = _action_by_id(actions, "open_inbox")
+        assert inbox is not None
+        assert inbox.carrier_id is None
+
+    @pytest.mark.asyncio
+    async def test_adaptive_action_with_active_carrier_carries_carrier_id(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """An ``adaptive`` action emits the carrier_id when a carrier is active."""
+        carrier = await _make_carrier(db, usdot="9981002")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(db, admin_user, "tasks", carrier.id)
+
+        open_tasks = _action_by_id(actions, "open_tasks")
+        assert open_tasks is not None
+        assert open_tasks.carrier_id == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_adaptive_action_without_carrier_has_null_carrier(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """An ``adaptive`` action falls back to the global variant (no carrier_id)."""
+        actions = await _get_matching_actions(db, admin_user, "tasks", None)
+
+        open_tasks = _action_by_id(actions, "open_tasks")
+        assert open_tasks is not None
+        assert open_tasks.carrier_id is None
+
+    @pytest.mark.asyncio
+    async def test_carrier_action_skipped_without_active_carrier(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """A ``carrier``-scoped action is omitted when there is no active carrier."""
+        actions = await _get_matching_actions(db, admin_user, "add driver", None)
+
+        assert _action_by_id(actions, "add_driver") is None
+
+
+class TestGetMatchingActionsPermissions:
+    """Carrier-scoped actions are gated by their per-action permission key."""
+
+    @pytest.mark.asyncio
+    async def test_carrier_action_surfaces_for_permitted_user(self, db: AsyncSession):
+        """A user holding the action's permission sees the carrier action."""
+        owner, _ = await _make_user_with_role(db, email="action_owner@example.com")
+        carrier = await _make_carrier(db, usdot="9982001")
+        await _give_carrier_access(db, owner, carrier)  # carrier_owner → all perms
+
+        actions = await _get_matching_actions(db, owner, "add driver", carrier.id)
+
+        add_driver = _action_by_id(actions, "add_driver")
+        assert add_driver is not None
+        assert add_driver.carrier_id == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_carrier_action_hidden_for_unpermitted_user(self, db: AsyncSession):
+        """A user lacking the action's permission does not see the carrier action."""
+        viewer, _ = await _make_user_with_role(db, email="action_viewer@example.com")
+        carrier = await _make_carrier(db, usdot="9982002")
+        # viewer holds read-only keys only — no drivers.create.
+        await _assign_carrier_role(db, viewer, carrier, "viewer")
+
+        actions = await _get_matching_actions(db, viewer, "add driver", carrier.id)
+
+        assert _action_by_id(actions, "add_driver") is None
+
+    @pytest.mark.asyncio
+    async def test_permission_gate_differs_by_role(self, db: AsyncSession):
+        """The same query yields different fleet actions for owner vs viewer."""
+        viewer, _ = await _make_user_with_role(db, email="fleet_viewer@example.com")
+        owner, _ = await _make_user_with_role(db, email="fleet_owner@example.com")
+        carrier = await _make_carrier(db, usdot="9982003")
+        await _assign_carrier_role(db, viewer, carrier, "viewer")
+        await _give_carrier_access(db, owner, carrier)
+
+        viewer_actions = await _get_matching_actions(db, viewer, "truck", carrier.id)
+        owner_actions = await _get_matching_actions(db, owner, "truck", carrier.id)
+
+        # add_truck requires fleet.manage, which viewer lacks.
+        assert _action_by_id(viewer_actions, "add_truck") is None
+        assert _action_by_id(owner_actions, "add_truck") is not None
+
+    @pytest.mark.asyncio
+    async def test_unpermitted_adaptive_action_falls_back_to_global(
+        self, db: AsyncSession, monkeypatch
+    ):
+        """An adaptive action the user can't perform is still emitted, sans carrier.
+
+        The real registry has no permission-gated adaptive action, so install
+        one to exercise the adaptive permission branch: when the caller lacks
+        the permission the action still surfaces but with ``carrier_id=None`` so
+        the frontend routes to the global variant; a permitted caller keeps the
+        carrier context.
+        """
+        spec = _ActionSpec(
+            id="gated_adaptive",
+            title="Gated adaptive",
+            subtitle=None,
+            icon=None,
+            keywords=("gatedkw",),
+            scope="adaptive",
+            permission_key="drivers.create",
+        )
+        monkeypatch.setattr(search_module, "_ACTION_REGISTRY", (spec,))
+
+        viewer, _ = await _make_user_with_role(db, email="adaptive_viewer@example.com")
+        owner, _ = await _make_user_with_role(db, email="adaptive_owner@example.com")
+        carrier = await _make_carrier(db, usdot="9982004")
+        await _assign_carrier_role(db, viewer, carrier, "viewer")
+        await _give_carrier_access(db, owner, carrier)
+
+        viewer_actions = await _get_matching_actions(db, viewer, "gatedkw", carrier.id)
+        owner_actions = await _get_matching_actions(db, owner, "gatedkw", carrier.id)
+
+        viewer_action = _action_by_id(viewer_actions, "gated_adaptive")
+        owner_action = _action_by_id(owner_actions, "gated_adaptive")
+        assert viewer_action is not None
+        assert viewer_action.carrier_id is None  # fell back to global variant
+        assert owner_action is not None
+        assert owner_action.carrier_id == carrier.id
+
+
+class TestGetMatchingActionsShape:
+    """Returned ActionItems carry the registry metadata; multiple can match."""
+
+    @pytest.mark.asyncio
+    async def test_returned_action_carries_registry_metadata(
+        self, db: AsyncSession, admin_user: User
+    ):
+        """The emitted ActionItem mirrors the registry spec's title/subtitle/icon."""
+        carrier = await _make_carrier(db, usdot="9983001")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        actions = await _get_matching_actions(db, admin_user, "inbox", carrier.id)
+
+        inbox = _action_by_id(actions, "open_inbox")
+        assert inbox is not None
+        assert inbox.title == "Open inbox"
+        assert inbox.subtitle == "Go to the unified inbox"
+        assert inbox.icon == "Inbox"
+
+    @pytest.mark.asyncio
+    async def test_multiple_actions_match_shared_keyword(self, db: AsyncSession):
+        """A keyword shared across several actions surfaces all of them."""
+        owner, _ = await _make_user_with_role(db, email="action_multi@example.com")
+        carrier = await _make_carrier(db, usdot="9983002")
+        await _give_carrier_access(db, owner, carrier)
+
+        actions = await _get_matching_actions(db, owner, "add", carrier.id)
+
+        ids = {a.id for a in actions}
+        assert {"add_driver", "add_truck", "add_trailer"} <= ids

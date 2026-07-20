@@ -59,7 +59,10 @@ def poll_clearinghouse_consents():
 async def _poll_clearinghouse_consents() -> None:
     from datetime import UTC, datetime, timedelta
 
-    from fleetmule_core.integrations.clearinghouse import get_clearinghouse_check
+    from fleetmule_core.integrations.clearinghouse import (
+        ClearinghouseSecurityCheckError,
+        get_clearinghouse_check,
+    )
     from fleetmule_core.integrations.clearinghouse.screenshot import (
         upload_clearinghouse_screenshot,
     )
@@ -114,7 +117,24 @@ async def _poll_clearinghouse_consents() -> None:
                     for d in pending_drivers
                     if d.clearinghouse_query_id
                 ]
-                pending_results = await service.check_pending_queries(query_ids)
+                try:
+                    pending_results = await service.check_pending_queries(query_ids)
+                except ClearinghouseSecurityCheckError as exc:
+                    # Login.gov no longer recognises the device — a shared-login
+                    # problem, NOT a per-driver failure. Do NOT retry (autoretry
+                    # would loop into the same block) and do NOT mark the pending
+                    # drivers as error (their consent state is intact). Skip the
+                    # rest of this cycle; a later cycle (after the storage_state
+                    # bootstrap is re-run) resolves the drivers and runs the
+                    # stale-TTL sweep. Missing one ~15-min sweep is harmless
+                    # given the 7-day stale threshold.
+                    logger.error(
+                        "clearinghouse_security_check_failed",
+                        driver_count=len(pending_drivers),
+                        error=str(exc),
+                        non_retryable=True,
+                    )
+                    return
 
                 # Build lookup dict for quick access
                 results_by_id = {r.query_id: r for r in pending_results}
@@ -200,6 +220,27 @@ async def _poll_clearinghouse_consents() -> None:
                                     error=str(exc),
                                 )
 
+                        # Upload PDF of detail page if available
+                        if pending_result.pdf_bytes:
+                            try:
+                                from fleetmule_core.integrations.clearinghouse.screenshot import (
+                                    upload_clearinghouse_pdf,
+                                )
+
+                                await upload_clearinghouse_pdf(
+                                    db=db,
+                                    driver=driver,
+                                    pdf_bytes=pending_result.pdf_bytes,
+                                    uploaded_by_id=None,
+                                )
+                            except Exception as exc:
+                                logger.warning(
+                                    "clearinghouse_consent_poll_pdf_upload_failed",
+                                    driver_id=driver.id,
+                                    query_id=query_id,
+                                    error=str(exc),
+                                )
+
                         # Audit trail
                         activity = CandidateActivity(
                             driver_id=driver.id,
@@ -214,6 +255,22 @@ async def _poll_clearinghouse_consents() -> None:
                             },
                         )
                         await activity.save(db)
+
+                        # Auto-advance stage after clearinghouse consent resolved
+                        try:
+                            from fleetmule_core.services import hiring_service
+
+                            await hiring_service.maybe_auto_advance(
+                                db,
+                                candidate=driver,
+                                trigger_step="clearinghouse",
+                            )
+                        except Exception:
+                            logger.warning(
+                                "auto_advance_failed_after_clearinghouse_consent",
+                                driver_id=driver.id,
+                                exc_info=True,
+                            )
 
                         # Enqueue AI review + notification
                         from src.workers.tasks.screening_ai_review import (

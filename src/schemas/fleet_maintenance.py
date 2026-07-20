@@ -18,7 +18,7 @@ from fleetmule_core.models.fleet_maintenance import (
     WorkOrderSource,
     WorkOrderStatus,
 )
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 # ──────────────────────────────────────────────
@@ -144,12 +144,18 @@ class MaintenanceRecordRead(SQLModel):
     performed_at: datetime
     odometer_miles: int | None = None
     description: str | None = None
-    cost_total: float
+    cost_total: float = 0.0
     created_by: int | None = None
     created_at: datetime | None = None
 
     # Enrichment
     service_type_name: str | None = None
+
+    @field_validator("cost_total", mode="before")
+    @classmethod
+    def _coerce_cost_total(cls, v: float | None) -> float:
+        # Legacy rows may have NULL in this column; coerce to 0.0.
+        return 0.0 if v is None else v
 
 
 # ──────────────────────────────────────────────
@@ -205,7 +211,7 @@ class WorkOrderRead(SQLModel):
     priority: WorkOrderPriority
     source: WorkOrderSource = WorkOrderSource.manual
     source_ref_id: str | None = None
-    assigned_to: int | None = None
+    assigned_to: str | None = None
     vendor_name: str | None = None
     estimated_cost: float | None = None
     actual_cost: float | None = None
@@ -249,9 +255,15 @@ class MaintenanceAlertRead(SQLModel):
     title: str
     message: str | None = None
     dedupe_key: str
-    is_read: bool
+    is_read: bool = False
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @field_validator("is_read", mode="before")
+    @classmethod
+    def _coerce_is_read(cls, v: bool | None) -> bool:
+        # Legacy rows may have NULL; coerce to False (unread).
+        return False if v is None else v
 
 
 class MaintenanceAlertUpdate(SQLModel):
@@ -288,7 +300,7 @@ class DVIRDefectRead(SQLModel):
     category: DVIRDefectCategory
     severity: DVIRDefectSeverity
     description: str
-    requires_repair: bool
+    requires_repair: bool = True
     status: DVIRDefectStatus
     work_order_id: int | None = None
     created_by: int | None = None
@@ -297,6 +309,12 @@ class DVIRDefectRead(SQLModel):
 
     # Enrichment
     vehicle_unit_number: str | None = None
+
+    @field_validator("requires_repair", mode="before")
+    @classmethod
+    def _coerce_requires_repair(cls, v: bool | None) -> bool:
+        # Model default is True; legacy NULL rows coerce to True (assume repair needed).
+        return True if v is None else v
 
 
 class DVIRDefectUpdate(SQLModel):
@@ -345,6 +363,7 @@ class DVIRReportRead(SQLModel):
 
     # Enrichment
     vehicle_unit_number: str | None = None
+    driver_name: str | None = None
     defect_count: int | None = None
 
 

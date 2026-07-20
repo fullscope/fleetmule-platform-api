@@ -1,6 +1,6 @@
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import Response
 from fleetmule_core.db.session import get_db
 from fleetmule_core.models.uc_message import UcMessage
@@ -8,7 +8,7 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import authenticate_request_with_optional_token, get_uc_db
+from src.api.deps import authenticate_request, get_uc_db
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -91,7 +91,6 @@ async def _resolve_file_path(
 async def proxy_telegram_file(
     file_id: str,
     request: Request,
-    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
 ):
     """Proxy a Telegram file by its file_id.
@@ -100,7 +99,7 @@ async def proxy_telegram_file(
     content_attributes when available, otherwise calls ``getFile``
     to resolve it and persists the result for future requests.
     """
-    await authenticate_request_with_optional_token(request, token)
+    await authenticate_request(request)
 
     bot_token = get_settings().unifiedchat.telegram.bot_token.get_secret_value()
     if not bot_token:
@@ -189,17 +188,17 @@ async def proxy_telegram_file(
 async def proxy_email_attachment(
     attachment_id: str,
     request: Request,
-    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
-    """Proxy an email attachment by its AgentMail attachment_id.
+    """Proxy an email attachment by its attachment_id.
 
-    Looks up the message that contains the attachment, then calls the
-    AgentMail API to obtain a temporary download URL and streams the
-    file content back to the client.
+    Looks up the message that contains the attachment, then calls the owning
+    provider (AgentMail or Resend) to obtain a temporary presigned download
+    URL and streams the file content back to the client. The resolved URL is
+    cached on the message until shortly before it expires.
     """
-    current_user = await authenticate_request_with_optional_token(request, token)
+    current_user = await authenticate_request(request)
 
     # Find the message containing this attachment via JSONB text search
     import sqlalchemy as sa
@@ -219,36 +218,33 @@ async def proxy_email_attachment(
             detail="Attachment not found",
         )
 
-    # Tenant isolation: verify the requesting user can access this message's carrier.
-    # TODO: Remove the super_admin/admin bypass below — the admin-sees-all-carriers
-    #  policy was removed; all users must have explicit user_carrier_roles membership
-    #  (see get_carrier_ids). This bypass was copied from the stale
-    #  get_uc_carrier_scope() pattern which also needs the same cleanup.
+    # Tenant isolation: verify the requesting user has access to the
+    # message's carrier.  Carrier-scoped messages require explicit
+    # ``user_carrier_roles`` membership.  ``carrier_id IS NULL`` messages
+    # (platform primary inbox) are additionally accessible to
+    # ``super_admin``/``admin``, mirroring ``get_uc_carrier_scope``.
     from fleetmule_core.models.user import SystemRoleEnum
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if msg.carrier_id is not None:
-            membership_result = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == msg.carrier_id,
-                )
+    if msg.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
             )
-            if membership_result.first() is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail="Attachment not found",
-                )
+    else:
+        membership_result = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == msg.carrier_id,
+            )
+        )
+        if membership_result.first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
+            )
 
     attrs = msg.content_attributes or {}
-    agentmail_inbox_id = attrs.get("agentmail_inbox_id")
-    agentmail_message_id = attrs.get("agentmail_message_id")
-
-    if not agentmail_inbox_id or not agentmail_message_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Missing AgentMail metadata for attachment",
-        )
 
     # Find attachment metadata for content-type / filename
     att_meta = {}
@@ -258,6 +254,42 @@ async def proxy_email_attachment(
             att_meta = att
             att_index = idx
             break
+
+    # IMAP attachments are persisted to S3 at ingest time — there is no
+    # provider to re-fetch from, so serve the stored object directly.
+    s3_key = att_meta.get("s3_key")
+    if s3_key:
+        from fleetmule_core.integrations.s3.s3_service import get_s3_service
+
+        from src.utils.filename import sanitize_filename
+
+        content = await get_s3_service().download_object(s3_key)
+        if content is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to download attachment",
+            )
+        content_type = att_meta.get("content_type") or "application/octet-stream"
+        filename = sanitize_filename(att_meta.get("filename", "attachment"))
+        return Response(
+            content=content,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "Content-Disposition": f'inline; filename="{filename}"',
+            },
+        )
+
+    resend_email_id = attrs.get("resend_email_id")
+    agentmail_inbox_id = attrs.get("agentmail_inbox_id")
+    agentmail_message_id = attrs.get("agentmail_message_id")
+    is_resend = bool(resend_email_id)
+
+    if not is_resend and (not agentmail_inbox_id or not agentmail_message_id):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Missing provider metadata for attachment",
+        )
 
     # Check for a cached download_url that hasn't expired yet
     from datetime import UTC, datetime, timedelta
@@ -282,40 +314,54 @@ async def proxy_email_attachment(
                 error=str(exc),
             )
 
-    if not download_url:
-        # Cache miss or expired — call AgentMail API
+    provider_label = "resend" if is_resend else "agentmail"
+
+    def _resolve_fresh_download():
+        """Resolve a fresh presigned URL from whichever provider owns this message."""
         from src.services.unifiedchat_service.providers import (
             get_agentmail_email_service,
+            get_resend_email_service,
         )
 
-        try:
-            att_response = get_agentmail_email_service().get_unifiedchat_attachment(
-                inbox_id=agentmail_inbox_id,
-                message_id=agentmail_message_id,
+        if is_resend:
+            return get_resend_email_service().get_received_attachment(
+                email_id=resend_email_id,
                 attachment_id=attachment_id,
             )
-            download_url = att_response.download_url
+        return get_agentmail_email_service().get_unifiedchat_attachment(
+            inbox_id=agentmail_inbox_id,
+            message_id=agentmail_message_id,
+            attachment_id=attachment_id,
+        )
 
-            # Persist the download_url and expiry in content_attributes
-            if att_index >= 0:
-                attachments_list = list(attrs.get("attachments") or [])
-                attachments_list[att_index] = {
-                    **attachments_list[att_index],
-                    "cached_download_url": download_url,
-                    "cached_expires_at": att_response.expires_at.isoformat(),
-                }
-                updated_attrs = {**attrs, "attachments": attachments_list}
-                msg.content_attributes = updated_attrs
-                await msg.save(db)
+    async def _persist_cached_url(att_response) -> None:
+        if att_index < 0:
+            return
+        attachments_list = list(attrs.get("attachments") or [])
+        attachments_list[att_index] = {
+            **attachments_list[att_index],
+            "cached_download_url": att_response.download_url,
+            "cached_expires_at": att_response.expires_at.isoformat(),
+        }
+        msg.content_attributes = {**attrs, "attachments": attachments_list}
+        await msg.save(db)
+
+    if not download_url:
+        # Cache miss or expired — resolve a fresh URL from the provider.
+        try:
+            att_response = _resolve_fresh_download()
+            download_url = att_response.download_url
+            await _persist_cached_url(att_response)
         except Exception as exc:
             logger.warning(
-                "agentmail_get_attachment_failed",
+                "attachment_url_resolve_failed",
+                provider=provider_label,
                 attachment_id=attachment_id,
                 exc_info=True,
             )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Failed to retrieve attachment from AgentMail",
+                detail="Failed to retrieve attachment",
             ) from exc
 
     # Download the file from the (possibly cached) presigned URL
@@ -335,28 +381,10 @@ async def proxy_email_attachment(
 
         # If the cached URL is stale, re-resolve and retry once
         if file_resp.status_code != 200 and cached_url:
-            from src.services.unifiedchat_service.providers import (
-                get_agentmail_email_service,
-            )
-
             try:
-                att_response = get_agentmail_email_service().get_unifiedchat_attachment(
-                    inbox_id=agentmail_inbox_id,
-                    message_id=agentmail_message_id,
-                    attachment_id=attachment_id,
-                )
+                att_response = _resolve_fresh_download()
                 download_url = att_response.download_url
-
-                if att_index >= 0:
-                    attachments_list = list(attrs.get("attachments") or [])
-                    attachments_list[att_index] = {
-                        **attachments_list[att_index],
-                        "cached_download_url": download_url,
-                        "cached_expires_at": att_response.expires_at.isoformat(),
-                    }
-                    updated_attrs = {**attrs, "attachments": attachments_list}
-                    msg.content_attributes = updated_attrs
-                    await msg.save(db)
+                await _persist_cached_url(att_response)
 
                 try:
                     file_resp = await http.get(download_url)
@@ -387,6 +415,106 @@ async def proxy_email_attachment(
                 "Content-Disposition": disposition,
             },
         )
+
+
+async def _authorize_attachment_message(
+    db: AsyncSession,
+    main_db: AsyncSession,
+    current_user,
+    attachment_id: str,
+) -> UcMessage:
+    """Find the message owning ``attachment_id`` and enforce tenant isolation.
+
+    Mirrors the access rules in ``proxy_email_attachment``: carrier-scoped
+    messages require explicit ``user_carrier_roles`` membership; ``carrier_id
+    IS NULL`` (platform primary inbox) messages are additionally visible to
+    ``super_admin``/``admin``. Raises 404 on miss or denial (never leaks
+    existence).
+    """
+    import sqlalchemy as sa
+    from fleetmule_core.models.user import SystemRoleEnum
+
+    result = await db.exec(
+        select(UcMessage).where(
+            sa.cast(UcMessage.content_attributes["attachments"], sa.Text).contains(
+                attachment_id
+            )
+        )
+    )
+    msg = result.first()
+    if not msg:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
+
+    if msg.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+            )
+    else:
+        membership_result = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == msg.carrier_id,
+            )
+        )
+        if membership_result.first() is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+            )
+    return msg
+
+
+@router.get("/sms/{attachment_id}")
+async def proxy_sms_attachment(
+    attachment_id: str,
+    request: Request,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """Serve an SMS/MMS attachment that was copied to S3 at ingest/send time.
+
+    Twilio media is persisted to S3 (see ``sms/media.py``), so this streams the
+    stored object directly by its ``s3_key`` — there is no provider to re-fetch
+    from.
+    """
+    current_user = await authenticate_request(request)
+    msg = await _authorize_attachment_message(db, main_db, current_user, attachment_id)
+
+    attrs = msg.content_attributes or {}
+    att_meta: dict = {}
+    for att in attrs.get("attachments") or []:
+        if att.get("attachment_id") == attachment_id:
+            att_meta = att
+            break
+
+    s3_key = att_meta.get("s3_key")
+    if not s3_key:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found"
+        )
+
+    from fleetmule_core.integrations.s3.s3_service import get_s3_service
+
+    from src.utils.filename import sanitize_filename
+
+    content = await get_s3_service().download_object(s3_key)
+    if content is None:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to download attachment",
+        )
+    content_type = att_meta.get("content_type") or "application/octet-stream"
+    filename = sanitize_filename(att_meta.get("filename", "attachment"))
+    return Response(
+        content=content,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "Content-Disposition": f'inline; filename="{filename}"',
+        },
+    )
 
 
 async def _persist_file_path(db: AsyncSession, file_id: str, file_path: str) -> None:

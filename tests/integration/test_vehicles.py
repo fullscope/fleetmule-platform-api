@@ -6,8 +6,10 @@ unassign driver — all routed under /api/v1/carriers/{client_id}/vehicles.
 """
 
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
 
 import pytest
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
@@ -229,6 +231,66 @@ class TestVehiclesListEndpoint:
         assert current_driver is not None
         assert current_driver["id"] == driver.id
         assert current_driver["first_name"] == "CurrentDriver"
+        # No co-driver assigned — field must be null
+        assert matched[0]["co_driver"] is None
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_includes_co_driver_when_both_assigned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """List endpoint populates both current_driver and co_driver when both roles are active."""
+        tc = await _make_client(db, "VL888888", "List With Co-Driver")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "CODRV-V001")
+        primary = await _make_driver(db, tc.id, "PrimaryDriver", "primary@example.com")
+        co = await _make_driver(db, tc.id, "CoDriver", "co@example.com")
+
+        primary_assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=primary.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await primary_assignment.save(db)
+
+        co_assignment = VehicleAssignment(
+            vehicle_id=vehicle.id,
+            driver_id=co.id,
+            client_id=tc.id,
+            role=AssignmentRole.co_driver,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await co_assignment.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        matched = [v for v in items if v["unit_number"] == "CODRV-V001"]
+        assert len(matched) == 1
+        vehicle_item = matched[0]
+
+        current_driver = vehicle_item["current_driver"]
+        assert current_driver is not None
+        assert current_driver["id"] == primary.id
+        assert current_driver["first_name"] == "PrimaryDriver"
+        assert current_driver["last_name"] == "Driver"
+
+        co_driver = vehicle_item["co_driver"]
+        assert co_driver is not None
+        assert co_driver["id"] == co.id
+        assert co_driver["first_name"] == "CoDriver"
+        assert co_driver["last_name"] == "Driver"
 
     @pytest.mark.asyncio
     async def test_list_vehicles_current_driver_null_when_unassigned(
@@ -253,6 +315,99 @@ class TestVehiclesListEndpoint:
         matched = [v for v in items if v["unit_number"] == "NODRV-V001"]
         assert len(matched) == 1
         assert matched[0]["current_driver"] is None
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_with_active_driver_floats_to_top(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """SUP-19: vehicles with an active driver assignment sort ahead of
+        unassigned vehicles, even when the assigned vehicle is OLDER than the
+        unassigned one.
+
+        NOTE: the original version of this test created the unassigned
+        vehicle first and the assigned vehicle second. Since the default
+        sort_order is "desc" and the default tiebreaker column is
+        created_at, that setup passed regardless of whether the
+        has_active_driver ordering was applied at all -- created_at DESC
+        alone already puts the more-recently-created (assigned) vehicle on
+        top, so the assertion was a false positive that couldn't catch a
+        regression. This version creates the assigned vehicle FIRST (older)
+        so the assertion can only pass if has_active_driver genuinely
+        outranks created_at.
+        """
+        tc = await _make_client(db, "VL999999", "Driver Floats Top")
+        await _add_membership(db, admin_user, tc)
+
+        assigned = await _make_vehicle(db, tc.id, "HAS-DRIVER")
+        driver = await _make_driver(db, tc.id, "FloatDriver", "float@example.com")
+        assignment = VehicleAssignment(
+            vehicle_id=assigned.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        # Created AFTER the assigned vehicle, so it is newer -- under a bare
+        # created_at DESC sort it would rank first. It must NOT.
+        await _make_vehicle(db, tc.id, "NO-DRIVER")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        unit_numbers = [v["unit_number"] for v in response.json()["items"]]
+        assert unit_numbers.index("HAS-DRIVER") < unit_numbers.index("NO-DRIVER")
+
+    @pytest.mark.asyncio
+    async def test_list_vehicles_older_assigned_floats_above_newer_unassigned(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Reproduces the QA-reported repro shape directly: an older,
+        currently-assigned truck (T-AL-1006 w/ a driver) must float above
+        newer, unassigned trucks (QA-TEST-001/002) created after it -- even
+        though the unassigned trucks are more recent and would otherwise
+        win under the default created_at DESC sort."""
+        tc = await _make_client(db, "VLQAREPRO", "QA Repro Order")
+        await _add_membership(db, admin_user, tc)
+
+        assigned = await _make_vehicle(db, tc.id, "T-AL-1006")
+        driver = await _make_driver(db, tc.id, "Jennifer", "jennifer@example.com")
+        assignment = VehicleAssignment(
+            vehicle_id=assigned.id,
+            driver_id=driver.id,
+            client_id=tc.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+            start_date=datetime.now(UTC),
+        )
+        await assignment.save(db)
+
+        await _make_vehicle(db, tc.id, "QA-TEST-001")
+        await _make_vehicle(db, tc.id, "QA-TEST-002")
+
+        response = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        unit_numbers = [v["unit_number"] for v in items]
+        assert unit_numbers.index("T-AL-1006") < unit_numbers.index("QA-TEST-001")
+        assert unit_numbers.index("T-AL-1006") < unit_numbers.index("QA-TEST-002")
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +437,7 @@ class TestVehiclesCreateEndpoint:
             },
         )
 
-        assert response.status_code == 200
+        assert response.status_code == 201
         data = response.json()
         assert data["unit_number"] == "NEW-001"
         assert data["vin"] == "1FTFW1ET0EKE12345"
@@ -359,6 +514,240 @@ class TestVehiclesGetEndpoint:
         )
 
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_vehicle_detail_with_legacy_null_driver_fields_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Bug #5 regression: vehicle whose fleet_service returns a driver dict with
+        legacy NULL values for contact_attempts, application_progress, and
+        lifecycle_stage must still return 200, not an unhandled exception that
+        strips CORS headers.
+
+        Older production rows (e.g. IDs 1173-1176) were created before defaults
+        were enforced on those DB columns. In Postgres (unlike SQLite), NOT NULL
+        constraints added by a later migration leave pre-existing rows as NULL
+        until a backfill migration is run. DriverRead previously declared those
+        fields as bare ``int`` / ``LifecycleStage`` with no Python default, so
+        Pydantic raised a ValidationError during response serialization. That
+        exception escaped the handler (which had no try/except) and bypassed
+        CORSMiddleware, producing ``net::ERR_FAILED`` in the browser.
+
+        We simulate the Postgres-only NULL scenario via a mock that bypasses
+        the SQLite NOT NULL constraint (which prevents raw-SQL NULL injection
+        in the test database).
+        """
+        from unittest.mock import AsyncMock, patch
+
+        tc = await _make_client(db, "VG444444", "Get Legacy Driver")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "LEGACY-001")
+
+        # Build a response_data dict that mimics what get_vehicle_with_current_driver
+        # would return for a legacy row with NULL in the formerly non-optional fields.
+        legacy_driver_dict = {
+            "id": 9999,
+            "client_id": tc.id,
+            "first_name": "Legacy",
+            "last_name": "Driver",
+            "email": "legacy@example.com",
+            "status": "active",
+            "driver_type": "company",
+            # These were non-optional fields with no default in DriverRead — NULL
+            # in old Postgres rows caused a Pydantic ValidationError.
+            "contact_attempts": None,
+            "application_progress": None,
+            "lifecycle_stage": None,
+            # All other DriverRead fields that need defaults
+            "has_password": False,
+            "middle_name": None,
+            "phone": None,
+            "license_number": None,
+            "license_state": None,
+            "license_class": None,
+            "license_expiry": None,
+            "date_of_birth": None,
+            "date_of_hire": None,
+            "notes": None,
+            "emergency_contact": None,
+            "archived_at": None,
+            "archived_reason": None,
+            "created_at": None,
+            "updated_at": None,
+            "moved_to_active_at": None,
+            "recruiter_assigned": None,
+            "recruiter_user_id": None,
+            "last_contact_date": None,
+            "application_consent_status": None,
+            "application_consent_last_sent_at": None,
+            "application_consent_sent_count": 0,
+            "application_consent_last_sent_via": None,
+            "application_status": None,
+            "application_link_last_sent_at": None,
+            "application_link_sent_count": 0,
+            "application_link_last_sent_via": None,
+            "application_token": None,
+            "drug_test_status": None,
+            "drug_test_notes": None,
+            "orientation_status": None,
+            "orientation_date": None,
+            "orientation_notes": None,
+            "road_test_status": None,
+            "road_test_date": None,
+            "road_test_notes": None,
+            "contract_status": None,
+            "hired_date": None,
+            "source": None,
+            "insurance_notification_status": None,
+            "insurance_notification_sent_at": None,
+            "insurance_notification_sent_count": 0,
+            "insurance_notification_notes": None,
+            "insurance_notification_response": None,
+            "insurance_notification_responded_at": None,
+            "checkr_candidate_id": None,
+            "checkr_report_id": None,
+            "checkr_mvr_status": None,
+            "checkr_mvr_result": None,
+            "checkr_background_status": None,
+            "checkr_background_result": None,
+            "checkr_ordered_at": None,
+            "mvr_provider": None,
+            "mvr_order_id": None,
+            "mvr_applicant_id": None,
+            "mvr_status": None,
+            "mvr_result": None,
+            "mvr_ordered_at": None,
+            "mvr_completed_at": None,
+            "mvr_report_url": None,
+            "clearinghouse_status": None,
+            "clearinghouse_queried_at": None,
+            "clearinghouse_submission_status": None,
+            "clearinghouse_result": None,
+            "clearinghouse_query_type": None,
+            "clearinghouse_requested_at": None,
+            "clearinghouse_completed_at": None,
+            "clearinghouse_query_id": None,
+            "clearinghouse_limited_status": None,
+            "clearinghouse_limited_result": None,
+            "clearinghouse_limited_submission_status": None,
+            "clearinghouse_limited_completed_at": None,
+            "clearinghouse_limited_query_id": None,
+            "clearinghouse_screenshot_s3_key": None,
+            "clearinghouse_limited_screenshot_s3_key": None,
+            "cdl_review_status": None,
+            "cdl_review_notes": None,
+            "psp_provider": None,
+            "psp_order_id": None,
+            "psp_status": None,
+            "psp_result": None,
+            "psp_ordered_at": None,
+            "psp_completed_at": None,
+            "psp_report_url": None,
+            "psp_inspection_count": None,
+            "psp_violation_count": None,
+            "psp_crash_count": None,
+            "psp_oos_rate": None,
+            "psp_report_document_id": None,
+            "mvr_report_document_id": None,
+            "ai_screening_reviews": None,
+            "safety_score_samsara": None,
+            "safety_score_samsara_updated_at": None,
+            "safety_score_mvr": None,
+            "safety_score_psp": None,
+            "safety_score_roadside_inspection": None,
+            "safety_score_roadside_inspection_updated_at": None,
+            "overall_driver_score": None,
+            "overall_score_updated_at": None,
+            "is_reviewed": False,
+            "reviewed_at": None,
+            "reviewed_by": None,
+            "next_review_date": None,
+            "review_frequency": None,
+            "current_vehicle_id": None,
+            "current_vehicle_unit_number": None,
+        }
+
+        vehicle_data = vehicle.model_dump()
+        vehicle_data["current_driver"] = legacy_driver_dict
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.get_vehicle_with_current_driver = AsyncMock(
+                return_value=vehicle_data
+            )
+
+            response = await client.get(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        # Must be 200 with the full vehicle resource — not an unhandled crash.
+        # With the fix, DriverRead defaults contact_attempts=0, application_progress=0,
+        # lifecycle_stage=LifecycleStage.lead when the DB value is None/NULL.
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == vehicle.id
+        assert data["unit_number"] == "LEGACY-001"
+        assert data["current_driver"] is not None
+        assert data["current_driver"]["first_name"] == "Legacy"
+        # Confirm defaults were applied for the legacy-NULL fields
+        assert data["current_driver"]["contact_attempts"] == 0
+        assert data["current_driver"]["application_progress"] == 0
+
+
+# ---------------------------------------------------------------------------
+# TestGetVehicleDetailErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestGetVehicleDetailErrorHardening:
+    """GET /api/v1/carriers/{client_id}/vehicles/{vehicle_id} — CORS error-hardening.
+
+    An unhandled exception in get_vehicle_detail previously bypassed
+    CORSMiddleware, causing the browser to see ``net::ERR_FAILED`` with a
+    missing ``Access-Control-Allow-Origin`` header instead of an error JSON
+    body (Bug #5).  The handler now wraps its body in try/except so that any
+    exception is converted to an HTTPException and travels through the full
+    middleware stack, preserving CORS headers.
+    """
+
+    @pytest.mark.asyncio
+    async def test_get_vehicle_detail_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from fleet_service.get_vehicle_with_current_driver
+        becomes a 500 JSON response (not an unhandled exception that would
+        strip CORS headers).
+        """
+        from unittest.mock import AsyncMock, patch
+
+        tc = await _make_client(db, "GEH111111", "Get Detail Error 500")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "GEH-001")
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.get_vehicle_with_current_driver = AsyncMock(
+                side_effect=RuntimeError("unexpected serialization failure")
+            )
+
+            response = await client.get(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        # Must be a proper 500 JSON response with a ``detail`` key — not an
+        # unhandled exception that would strip CORS headers.
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "unexpected serialization failure" in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -667,3 +1056,199 @@ class TestVehicleIsReviewedToggle:
         data = response.json()
         assert data["is_reviewed"] is True
         assert data["reviewed_at"] is not None
+
+
+# ---------------------------------------------------------------------------
+# TestCreateVehicleErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestCreateVehicleErrorHardening:
+    """POST /api/v1/carriers/{client_id}/vehicles/ — CORS error-hardening.
+
+    An unhandled exception in create_vehicle previously bypassed CORSMiddleware,
+    causing the browser to report a CORS error instead of a real error.  These
+    tests prove that any exception is converted to a proper JSON HTTPException
+    (with a ``detail`` field) so FastAPI passes it through the middleware stack
+    and CORS headers are attached.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_happy_path_returns_201(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful create returns 201 with the new vehicle resource."""
+        tc = await _make_client(db, "CEH111111", "Create Error Happy")
+        await _add_membership(db, admin_user, tc)
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"unit_number": "CEH-001", "type": "tractor", "status": "active"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["unit_number"] == "CEH-001"
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_domain_validation_error_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DomainValidationError from fleet_service.create_vehicle is surfaced as 400."""
+        tc = await _make_client(db, "CEH222222", "Create Error 400")
+        await _add_membership(db, admin_user, tc)
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.create_vehicle = AsyncMock(
+                side_effect=DomainValidationError("unit_number already exists")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"unit_number": "CEH-DUP", "type": "tractor", "status": "active"},
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "unit_number already exists" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_create_vehicle_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from fleet_service.create_vehicle becomes a 500 JSON response.
+
+        This is the core CORS-bypass bug: an unhandled exception skips
+        CORSMiddleware and the browser sees a network error instead of a JSON
+        error body.  With the guard in place, the exception is caught and
+        re-raised as HTTPException(500), which FastAPI routes through the full
+        middleware stack (including CORSMiddleware).
+        """
+        tc = await _make_client(db, "CEH333333", "Create Error 500")
+        await _add_membership(db, admin_user, tc)
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.create_vehicle = AsyncMock(
+                side_effect=RuntimeError("DB constraint violation")
+            )
+
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"unit_number": "CEH-ERR", "type": "tractor", "status": "active"},
+            )
+
+        # Must be 500 with a JSON body — NOT an unhandled exception that would
+        # strip CORS headers.
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "DB constraint violation" in data["detail"]
+
+
+# ---------------------------------------------------------------------------
+# TestUpdateVehicleErrorHardening
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateVehicleErrorHardening:
+    """PATCH /api/v1/carriers/{client_id}/vehicles/{vehicle_id} — CORS error-hardening."""
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_happy_path_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Successful update returns 200 with the updated resource."""
+        tc = await _make_client(db, "UEH111111", "Update Error Happy")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-001")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"notes": "happy path note"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["notes"] == "happy path note"
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_domain_validation_error_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """DomainValidationError from fleet_service.update_vehicle is surfaced as 400."""
+        tc = await _make_client(db, "UEH222222", "Update Error 400")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-002")
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.update_vehicle = AsyncMock(
+                side_effect=DomainValidationError("invalid status transition")
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"notes": "trigger error"},
+            )
+
+        assert response.status_code == 400
+        data = response.json()
+        assert "detail" in data
+        assert "invalid status transition" in data["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_vehicle_generic_exception_returns_500_json(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """RuntimeError from fleet_service.update_vehicle becomes a 500 JSON response.
+
+        Without the guard, this was an unhandled exception that bypassed
+        CORSMiddleware.  With the guard, it is a proper HTTPException(500) that
+        travels through the full middleware stack.
+        """
+        tc = await _make_client(db, "UEH333333", "Update Error 500")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "UEH-003")
+
+        with patch("src.api.v1.endpoints.vehicles.fleet_service") as mock_fleet:
+            mock_fleet.update_vehicle = AsyncMock(
+                side_effect=RuntimeError("unexpected DB error")
+            )
+
+            response = await client.patch(
+                f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"notes": "trigger error"},
+            )
+
+        assert response.status_code == 500
+        data = response.json()
+        assert "detail" in data
+        assert "unexpected DB error" in data["detail"]

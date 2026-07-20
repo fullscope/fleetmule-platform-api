@@ -24,6 +24,27 @@ def process_telegram_event(payload: dict):
     run_async(_process_telegram_event_async(payload))
 
 
+@app.task(
+    name="src.workers.tasks.uc_telegram.finalize_telegram_media_group",
+    soft_time_limit=120,
+    time_limit=180,
+    autoretry_for=(Exception,),
+    retry_backoff=True,
+    retry_backoff_max=300,
+    retry_jitter=True,
+    max_retries=3,
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+)
+def finalize_telegram_media_group(chat_id: str, media_group_id: str):
+    """Celery task: collapse a buffered Telegram album into one message.
+
+    Scheduled (debounced) by each album image; only the firing that runs after
+    the buffer has been quiet for ``DEBOUNCE_SECONDS`` wins the atomic claim and
+    actually creates the grouped message.
+    """
+    run_async(_finalize_telegram_media_group_async(chat_id, media_group_id))
+
+
 async def _process_telegram_event_async(payload: dict):
     # Extract chat info from message or edited_message
     message_data = payload.get("message") or payload.get("edited_message") or {}
@@ -42,9 +63,7 @@ async def _process_telegram_event_async(payload: dict):
         logger.error("telegram_task_no_chat_id")
         return
 
-    from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
     from redis.asyncio import Redis
-    from sqlmodel import select
 
     from src.events.dispatcher import UcEventDispatcher
     from src.events.listeners import register_listeners
@@ -70,26 +89,7 @@ async def _process_telegram_event_async(payload: dict):
         return
 
     async with get_async_db_with_factory() as (db, session_factory):
-        # Route the incoming Telegram message to the carrier-owned custom inbox
-        # whose ``telegram_id`` matches the chat_id from the webhook payload.
-        # If no custom inbox matches, fall back to the platform-level primary
-        # inbox so messages from unconfigured chats still land somewhere.
-        inbox = (
-            await db.exec(
-                select(UcInbox).where(
-                    UcInbox.telegram_id == chat_id,
-                    UcInbox.type == UcInboxType.custom,
-                )
-            )
-        ).first()
-
-        if not inbox:
-            inbox = (
-                await db.exec(
-                    select(UcInbox).where(UcInbox.type == UcInboxType.primary)
-                )
-            ).first()
-
+        inbox = await _resolve_inbox(db, chat_id, chat_type)
         if not inbox:
             logger.info(
                 "telegram_ignored_no_inbox",
@@ -108,19 +108,175 @@ async def _process_telegram_event_async(payload: dict):
                 service = TelegramUpdateMessageService(db=db)
                 await service.process(payload["edited_message"])
             elif "message" in payload and payload["message"]:
-                service = TelegramIncomingMessageService(
-                    db=db,
-                    chat_id=chat_id,
-                    chat_type=chat_type,
-                    chat_title=chat_title,
-                    inbox=inbox,
-                    dispatcher=dispatcher,
-                )
-                await service.process(payload["message"])
+                message = payload["message"]
+                if message.get("media_group_id"):
+                    # Album: buffer each image and debounce a finalize task that
+                    # collapses the whole group into one grouped message.
+                    await _buffer_media_group_image(redis, chat_id, message)
+                else:
+                    service = TelegramIncomingMessageService(
+                        db=db,
+                        chat_id=chat_id,
+                        chat_type=chat_type,
+                        chat_title=chat_title,
+                        inbox=inbox,
+                        dispatcher=dispatcher,
+                    )
+                    await service.process(message)
 
             logger.info("telegram_task_completed", chat_id=chat_id)
         finally:
             await redis.aclose()
+
+
+async def _resolve_inbox(db, chat_id: str, chat_type: str):
+    """Resolve the inbox an inbound Telegram chat routes to.
+
+    Prefers the carrier-owned custom inbox whose ``telegram_id`` matches the
+    chat_id.  Direct messages fall back to the platform primary inbox; group/
+    supergroup messages without a matching custom inbox return ``None`` (ignored
+    rather than dumped into the shared primary inbox).
+    """
+    from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
+    from sqlmodel import select
+
+    inbox = (
+        await db.exec(
+            select(UcInbox).where(
+                UcInbox.telegram_id == chat_id,
+                UcInbox.type == UcInboxType.custom,
+            )
+        )
+    ).first()
+
+    if not inbox and chat_type == "private":
+        inbox = (
+            await db.exec(select(UcInbox).where(UcInbox.type == UcInboxType.primary))
+        ).first()
+
+    return inbox
+
+
+async def _buffer_media_group_image(redis, chat_id: str, message_data: dict) -> None:
+    """Buffer one album image in Redis and (re)schedule the debounced finalize."""
+    from src.services.unifiedchat_service.telegram.incoming import (
+        TelegramIncomingMessageService,
+    )
+    from src.services.unifiedchat_service.telegram.media_group import (
+        DEBOUNCE_SECONDS,
+        buffer_image,
+        extract_album_item,
+    )
+
+    media_group_id = str(message_data["media_group_id"])
+    item = extract_album_item(message_data)
+    if item is None:
+        logger.info("telegram_media_group_no_media", chat_id=chat_id)
+        return
+
+    file_id = item.get("telegram_file_id")
+    if file_id:
+        file_path = await TelegramIncomingMessageService._resolve_telegram_file_path(
+            file_id
+        )
+        if file_path:
+            item["telegram_file_path"] = file_path
+    item["telegram_message_id"] = message_data.get("message_id")
+    item["_caption"] = message_data.get("caption")
+
+    await buffer_image(redis, chat_id, media_group_id, item, message_data)
+
+    finalize_telegram_media_group.apply_async(
+        args=[chat_id, media_group_id],
+        countdown=DEBOUNCE_SECONDS,
+    )
+
+
+async def _finalize_telegram_media_group_async(chat_id: str, media_group_id: str):
+    from fleetmule_core.models.uc_message import ContentType
+    from redis.asyncio import Redis
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.telegram.incoming import (
+        PreparedMessage,
+        TelegramIncomingMessageService,
+    )
+    from src.services.unifiedchat_service.telegram.media_group import claim_group
+    from src.settings import settings
+
+    redis = Redis.from_url(settings.REDIS_URL)
+    try:
+        claim = await claim_group(redis, chat_id, media_group_id)
+        if claim is None:
+            # Still debounced (more images expected) or already drained.
+            return
+        envelope, attachments = claim
+        if not attachments:
+            return
+
+        chat = envelope.get("chat", {})
+        chat_type = chat.get("type", "private")
+        chat_title = chat.get("title")
+
+        # First non-empty caption wins; drop the transient key from every item.
+        caption: str | None = None
+        for att in attachments:
+            cap = att.pop("_caption", None)
+            if cap and caption is None:
+                caption = cap
+
+        first = attachments[0]
+        mime = str(first.get("mime_type", ""))
+        if mime.startswith("image/"):
+            content_type = ContentType.image
+        elif mime.startswith("video/"):
+            content_type = ContentType.video
+        else:
+            content_type = ContentType.file
+
+        content_attributes = {
+            "file_name": first.get("file_name"),
+            "mime_type": first.get("mime_type"),
+            "file_size": first.get("file_size"),
+            "attachments": attachments,
+            "media_group_id": media_group_id,
+        }
+
+        async with get_async_db_with_factory() as (db, session_factory):
+            inbox = await _resolve_inbox(db, chat_id, chat_type)
+            if not inbox:
+                logger.info("telegram_media_group_no_inbox", chat_id=chat_id)
+                return
+
+            dispatcher = UcEventDispatcher(
+                redis=redis, db_session_factory=session_factory, celery=None
+            )
+            register_listeners(dispatcher)
+            service = TelegramIncomingMessageService(
+                db=db,
+                chat_id=chat_id,
+                chat_type=chat_type,
+                chat_title=chat_title,
+                inbox=inbox,
+                dispatcher=dispatcher,
+            )
+            await service.process(
+                envelope,
+                prepared=PreparedMessage(
+                    content=caption,
+                    content_type=content_type,
+                    content_attributes=content_attributes,
+                ),
+            )
+            logger.info(
+                "telegram_media_group_finalized",
+                chat_id=chat_id,
+                media_group_id=media_group_id,
+                count=len(attachments),
+            )
+    finally:
+        await redis.aclose()
 
 
 async def _migrate_group_chat(

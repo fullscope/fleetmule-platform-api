@@ -106,6 +106,46 @@ def build_twilio_client_for_inbox(inbox: UcInbox) -> TwilioClient | None:
     )
 
 
+def get_twilio_basic_auth_for_inbox(inbox: UcInbox) -> tuple[str, str] | None:
+    """Return an HTTP Basic auth pair for downloading Twilio-hosted media.
+
+    Inbound MMS media URLs (``api.twilio.com/.../Media/...``) authenticate the
+    same way as any Twilio REST request. This mirrors :func:`_build_client`'s
+    preference: use the API Key SID + Secret when present (an account may have
+    no ``auth_token`` configured), otherwise fall back to Account SID + Auth
+    Token. Custom inboxes use their carrier's stored credentials; the primary
+    inbox falls back to settings. Returns ``None`` when no usable pair exists.
+    """
+    if inbox.type == UcInboxType.primary:
+        twilio = get_settings().unifiedchat.twilio
+        account_sid = twilio.account_sid
+        auth_token = twilio.auth_token.get_secret_value()
+        api_key_sid = twilio.api_key_sid
+        api_key_secret = twilio.api_key_secret.get_secret_value()
+    else:
+        from src.services.unifiedchat_service.inbox_channels import (
+            get_phone_credentials,
+        )
+
+        creds = get_phone_credentials(inbox)
+        account_sid = creds.get("twilio_account_sid") or ""
+        auth_token = creds.get("twilio_auth_token") or ""
+        api_key_sid = creds.get("twilio_api_key_sid") or ""
+        api_key_secret = creds.get("twilio_api_key_secret") or ""
+
+    def _usable(value: str) -> bool:
+        return bool(value) and value not in _PLACEHOLDER_VALUES
+
+    # Prefer API key auth (username=API Key SID, password=API Key Secret) —
+    # this is valid HTTP Basic auth for api.twilio.com even without an
+    # account auth token.
+    if _usable(api_key_sid) and _usable(api_key_secret):
+        return api_key_sid, api_key_secret
+    if _usable(account_sid) and _usable(auth_token):
+        return account_sid, auth_token
+    return None
+
+
 def _build_client(
     account_sid: str,
     auth_token: str,
@@ -171,14 +211,18 @@ class TwilioService:
         to_phone: str,
         body: str,
         from_phone: str | None = None,
+        media_urls: list[str] | None = None,
     ):
-        """Send an outbound SMS via Twilio; returns the Twilio message instance.
+        """Send an outbound SMS/MMS via Twilio; returns the Twilio message.
 
         Args:
             to_phone: Destination phone number. Formatted to E.164.
             body: Message content.
             from_phone: Optional sender number. Falls back to the configured
                 platform number.
+            media_urls: Optional list of publicly-reachable URLs to attach as
+                MMS media. Twilio fetches each URL server-side, so the links
+                must be accessible without our auth header (e.g. presigned S3).
 
         Raises:
             TwilioInvalidNumberError: ``to_phone`` is empty or rejected by Twilio.
@@ -196,15 +240,25 @@ class TwilioService:
         formatted_to = BaseSmsService.format_phone_number(to_phone)
         formatted_from = BaseSmsService.format_phone_number(from_number)
 
+        create_kwargs: dict = {
+            "body": body,
+            "to": formatted_to,
+            "from_": formatted_from,
+        }
+        if media_urls:
+            create_kwargs["media_url"] = media_urls
+
         try:
             client = await asyncio.to_thread(self._get_client)
             msg = await asyncio.to_thread(
-                client.messages.create,
-                body=body,
-                to=formatted_to,
-                from_=formatted_from,
+                lambda: client.messages.create(**create_kwargs)
             )
-            logger.info("sms_sent", sid=msg.sid, to=formatted_to)
+            logger.info(
+                "sms_sent",
+                sid=msg.sid,
+                to=formatted_to,
+                num_media=len(media_urls) if media_urls else 0,
+            )
             return msg
         except TwilioRestException as exc:
             logger.error(

@@ -51,6 +51,7 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
     ChannelPhone,
     ChannelTelegram,
     ConversationStatus,
+    DocumentRequest,
     UcAutomationRule,
     UcContact,
     UcContactInbox,
@@ -76,6 +77,11 @@ def test_settings():
     # UnifiedChat routes 404 via require_unifiedchat_enabled when this is off.
     # Local .env sets it, but CI runs without a .env, so force-enable here.
     os.environ["APP_UNIFIEDCHAT_ENABLED"] = "true"
+    # Same story for the self-service password-reset flow.
+    os.environ["APP_PASSWORD_RESET_ENABLED"] = "true"
+    # Subscription routes 404 via require_subscription_enabled when off; the
+    # subscription/onboarding tests assume the feature is on, so force-enable.
+    os.environ["APP_SUBSCRIPTION_ENABLED"] = "true"
     # Use a proper 32-byte test secret key to avoid JWT warnings
     os.environ["APP_SECRET_KEY"] = (
         "test-secret-key-32-bytes-minimum-length-1234567890abcdef"
@@ -202,11 +208,23 @@ async def client(db: AsyncSession):
     Async Test client with DB override.
     'db' is the AsyncSession from your previous fixture.
     """
+    from unittest.mock import AsyncMock
+
+    from src.api.deps import get_uc_dispatcher
 
     async def override_get_db():
         yield db
 
+    # The lifespan startup wires app.state.unifiedchat_dispatcher; under
+    # ASGITransport it doesn't run, so endpoints depending on
+    # get_uc_dispatcher would raise AttributeError. Give them a no-op mock
+    # by default. Tests that need to assert dispatch calls can re-override
+    # this in their own fixture (see tests/integration/test_uc_conversations.py).
+    async def override_get_uc_dispatcher():
+        return AsyncMock()
+
     app.dependency_overrides[get_db] = override_get_db
+    app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
 
     # Set the readiness gate so /health returns 200 in tests (the lifespan
     # startup sequence doesn't run under ASGITransport).
@@ -315,6 +333,19 @@ async def give_carrier_access(db, user: User, carrier: Client) -> None:
     explicit ``user_carrier_roles`` row to pass ``require_carrier_permission``
     and ``get_client`` / ``get_carrier`` checks.  Call this helper in test
     setup whenever an admin or any user needs to interact with a carrier.
+
+    Also sets ``carrier.owner_id = user.id`` (RBV2.9 — single-carrier-owner):
+    billing resolution (``balance_service.resolve_billing_owner``) and
+    delinquency now read ``carriers.owner_id`` directly rather than deriving
+    the owner from ``carrier_owner`` role rows, so tests that expect this user
+    to be the billing owner need it set explicitly.
+
+    Note: ``owner_id`` is only set when it is currently ``None``. Calling this
+    helper a second time for a different user on the same carrier will NOT
+    silently reassign ownership (that would be a last-writer-wins bug) —
+    tests that need to move ownership between users must do so explicitly
+    (e.g. via the transfer-ownership endpoint or by setting
+    ``carrier.owner_id`` directly).
     """
     membership = UserClientMembership(
         user_id=user.id,
@@ -323,6 +354,9 @@ async def give_carrier_access(db, user: User, carrier: Client) -> None:
     )
     await membership.save(db)
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+    if carrier.owner_id is None:
+        carrier.owner_id = user.id
+        await carrier.save(db)
 
 
 @pytest.fixture

@@ -2,7 +2,7 @@ from typing import Any
 
 import sqlalchemy as sa
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
@@ -25,6 +25,7 @@ from src.api.deps import (
     get_uc_db,
     get_uc_dispatcher,
     get_uc_redis,
+    uc_scope_filter,
 )
 from src.events.types import UcEventType
 from src.schemas.uc_contact import (
@@ -35,6 +36,12 @@ from src.schemas.uc_contact import (
     ContactUpdate,
 )
 from src.schemas.uc_message import MessageRead
+from src.services.unifiedchat_service.contact_resolver import (
+    find_contact_for_carrier,
+    find_driver_contact_for_carrier,
+    normalize_email,
+    normalize_phone,
+)
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -63,13 +70,16 @@ async def list_contacts(
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List contacts scoped by the user's role, optionally filtered by type."""
+    scope_where = uc_scope_filter(UcContact.carrier_id, carrier_scope)
+    if scope_where is None:
+        return []
+
     if is_blocked is not None:
         stmt = select(UcContact).where(UcContact.is_blocked == is_blocked)
     else:
         stmt = select(UcContact).where(UcContact.is_blocked == False)  # noqa: E712
 
-    if carrier_scope is not None:
-        stmt = stmt.where(UcContact.carrier_id.in_(carrier_scope))
+    stmt = stmt.where(scope_where)
 
     if carrier_id is not None:
         assert_in_uc_scope(carrier_scope, carrier_id)
@@ -117,12 +127,19 @@ async def create_contact(
     body: ContactCreate,
     current_user: CurrentUser,
     carrier_scope: UcCarrierScope,
+    response: Response,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Create a new contact.
+    """Create a new contact, or reuse and update an existing one.
 
     Requires a contact_type ('client' or 'driver') and the corresponding
-    carrier_id or driver_id.  Manually created contacts are never guests.
+    carrier_id or driver_id. Manually created contacts are never guests.
+
+    Per-carrier dedupe: a carrier has at most one contact per (driver,
+    email-or-phone). When a matching contact already exists, this endpoint
+    updates its fields from the body (and from the driver record for any
+    fields left empty) and returns the existing row with HTTP 200; a brand
+    new contact is created and returned with HTTP 201.
     """
     if body.carrier_id:
         assert_in_uc_scope(carrier_scope, body.carrier_id)
@@ -136,6 +153,7 @@ async def create_contact(
                 detail="Client not found",
             )
 
+    driver: Driver | None = None
     if body.driver_id:
         driver = await Driver.find(db, body.driver_id)
         if not driver:
@@ -143,8 +161,95 @@ async def create_contact(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found",
             )
+        # A driver (including hiring-stage candidates) always belongs to a
+        # carrier via Driver.client_id. Backfill so dedupe lookup, scope check,
+        # and the resulting uc_contacts row all see the same carrier when the
+        # admin only supplied driver_id.
+        if not body.carrier_id:
+            body.carrier_id = driver.client_id
+            assert_in_uc_scope(carrier_scope, body.carrier_id)
+        elif driver.client_id != body.carrier_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Driver does not belong to the specified carrier",
+            )
+
+    norm_email = normalize_email(body.email)
+    norm_phone = normalize_phone(body.phone_number)
+    # When the admin attaches a driver but didn't supply contact details,
+    # the driver record itself is the authoritative source for dedupe lookup.
+    if driver is not None:
+        if not norm_email and getattr(driver, "email", None):
+            norm_email = normalize_email(driver.email)
+        if not norm_phone and getattr(driver, "phone", None):
+            norm_phone = normalize_phone(driver.phone)
+
+    existing: UcContact | None = None
+    if body.carrier_id and body.driver_id:
+        existing = await find_driver_contact_for_carrier(
+            db, carrier_id=body.carrier_id, driver_id=body.driver_id
+        )
+    if existing is None and body.carrier_id and (norm_email or norm_phone):
+        existing = await find_contact_for_carrier(
+            db,
+            carrier_id=body.carrier_id,
+            email=norm_email,
+            phone_number=norm_phone,
+        )
+
+    if existing is not None:
+        body_data = body.model_dump(exclude_unset=True, exclude={"contact_type"})
+        # email/phone go through the resolved (body OR driver) values so the
+        # admin's explicit input wins but the driver record backfills when
+        # the admin left them blank.
+        body_data.pop("email", None)
+        body_data.pop("phone_number", None)
+        if norm_email:
+            body_data["email"] = norm_email
+        if norm_phone:
+            body_data["phone_number"] = norm_phone
+        if body.driver_id and existing.driver_id != body.driver_id:
+            body_data["driver_id"] = body.driver_id
+        if (
+            driver is not None
+            and not body_data.get("name")
+            and not existing.name
+            and getattr(driver, "name", None)
+        ):
+            body_data["name"] = driver.name
+
+        changed_fields = []
+        for key, value in body_data.items():
+            if getattr(existing, key, None) != value:
+                setattr(existing, key, value)
+                changed_fields.append(key)
+        if changed_fields:
+            await existing.save(db)
+        logger.info(
+            "contact_reused",
+            contact_id=existing.id,
+            contact_type=body.contact_type.value,
+            carrier_id=body.carrier_id,
+            driver_id=body.driver_id,
+            updated_fields=changed_fields,
+        )
+        response.status_code = status.HTTP_200_OK
+        return existing
 
     data = body.model_dump(exclude_unset=True, exclude={"contact_type"})
+    data.pop("email", None)
+    data.pop("phone_number", None)
+    # model_dump(exclude_unset=True) skips fields backfilled via attribute
+    # assignment after model construction, so carry carrier_id over explicitly.
+    if body.carrier_id is not None:
+        data["carrier_id"] = body.carrier_id
+    if norm_email:
+        data["email"] = norm_email
+    if norm_phone:
+        data["phone_number"] = norm_phone
+    if driver is not None and not data.get("name") and getattr(driver, "name", None):
+        data["name"] = driver.name
+
     contact = UcContact(**data, is_guest=False)
     await contact.save(db)
     logger.info(
@@ -155,6 +260,64 @@ async def create_contact(
         driver_id=body.driver_id,
     )
     return contact
+
+
+class AssignableCarrier(BaseModel):
+    id: int
+    name: str
+
+
+@router.get("/assignable-carriers", response_model=list[AssignableCarrier])
+async def list_assignable_carriers(
+    current_user: CurrentUser,
+    carrier_scope: UcCarrierScope,
+    channel: str = Query(
+        "phone",
+        description="Channel whose system-default inbox is required: "
+        "'phone', 'email', or 'telegram'.",
+    ),
+    search: str | None = Query(None, max_length=200),
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """List carriers the caller can claim a system-default-channel guest into.
+
+    Returns the carriers in the caller's UnifiedChat scope that have at least
+    one inbox routing ``channel`` through the platform primary (system default)
+    number/mailbox. The Add Contact modal uses this when claiming a guest that
+    reached us on the system-default number, so the operator can only pick a
+    carrier whose inbox mirrors that number — and the contact then lands on
+    that inbox (see ``PATCH /contacts/{id}``).
+    """
+    if channel not in ("phone", "email", "telegram"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="channel must be one of: phone, email, telegram",
+        )
+
+    from src.services.unifiedchat_service.inbox_resolver import (
+        find_carrier_ids_with_system_default_inbox,
+    )
+
+    eligible_ids = await find_carrier_ids_with_system_default_inbox(
+        db, channel, carrier_scope.carrier_ids
+    )
+    if not eligible_ids:
+        return []
+
+    stmt = select(Client.id, Client.name).where(Client.id.in_(eligible_ids))
+    if search:
+        pattern = f"%{escape_ilike(search)}%"
+        stmt = stmt.where(Client.name.ilike(pattern))
+    stmt = stmt.order_by(Client.name)
+    result = await db.exec(stmt)
+    carriers = [AssignableCarrier(id=row.id, name=row.name) for row in result.all()]
+    logger.info(
+        "assignable_carriers_listed",
+        user_id=current_user.id,
+        channel=channel,
+        count=len(carriers),
+    )
+    return carriers
 
 
 @router.get("/{contact_id}", response_model=ContactRead)
@@ -214,6 +377,17 @@ async def update_contact(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Driver not found",
             )
+        effective_carrier_id = (
+            data["carrier_id"] if "carrier_id" in data else contact.carrier_id
+        )
+        if (
+            effective_carrier_id is not None
+            and driver.client_id != effective_carrier_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Driver does not belong to the specified carrier",
+            )
         if not data.get("name"):
             data["name"] = driver.name
         if not data.get("email") and driver.email:
@@ -228,16 +402,46 @@ async def update_contact(
     # and contact↔inbox links so a future call/message lookup finds the
     # existing thread instead of starting a new one.
     if carrier_changed:
+        from src.services.unifiedchat_service.inbox_resolver import (
+            find_carrier_system_default_inbox,
+            load_primary_inbox,
+        )
+
+        primary_inbox = await load_primary_inbox(db)
+
+        # Load the contact's conversations up front so we can both detect where
+        # the thread originated and re-point them below in a single pass.
+        convs_result = await db.exec(
+            select(UcConversation).where(UcConversation.contact_id == contact.id)
+        )
+        conversations = list(convs_result.all())
+        # A guest who reached us on the platform's system-default number lives
+        # on the primary inbox. When claimed into a carrier, route the thread to
+        # the carrier inbox that mirrors that number (the one flagged
+        # ``channel_defaults.phone.use_system_default``) rather than an arbitrary
+        # inbox — otherwise a carrier with its own (e.g. RingCentral) inbox would
+        # swallow calls that actually came in on the shared platform number.
+        originated_on_primary = primary_inbox is not None and any(
+            conv.inbox_id == primary_inbox.id for conv in conversations
+        )
+
         if new_carrier_id is not None:
-            target_result = await db.exec(
-                select(UcInbox)
-                .where(
-                    UcInbox.type == UcInboxType.custom,
-                    UcInbox.carrier_id == new_carrier_id,
+            target_inbox = None
+            if originated_on_primary:
+                target_inbox = await find_carrier_system_default_inbox(
+                    db, new_carrier_id, "phone"
                 )
-                .limit(1)
-            )
-            target_inbox = target_result.first()
+            if target_inbox is None:
+                target_result = await db.exec(
+                    select(UcInbox)
+                    .where(
+                        UcInbox.type == UcInboxType.custom,
+                        UcInbox.carrier_id == new_carrier_id,
+                    )
+                    .order_by(UcInbox.id)
+                    .limit(1)
+                )
+                target_inbox = target_result.first()
             if target_inbox is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -247,21 +451,14 @@ async def update_contact(
                     ),
                 )
         else:
-            from src.services.unifiedchat_service.inbox_resolver import (
-                load_primary_inbox,
-            )
-
-            target_inbox = await load_primary_inbox(db)
+            target_inbox = primary_inbox
             if target_inbox is None:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail="Platform primary inbox not provisioned",
                 )
 
-        convs_result = await db.exec(
-            select(UcConversation).where(UcConversation.contact_id == contact.id)
-        )
-        for conv in convs_result.all():
+        for conv in conversations:
             conv.carrier_id = new_carrier_id
             conv.inbox_id = target_inbox.id
             db.add(conv)
@@ -627,23 +824,30 @@ async def delete_contact(
         )
     assert_in_uc_scope(carrier_scope, contact.carrier_id)
 
-    # Carrier-tier permission gate. super_admin/admin bypass per RBAC v2 §3;
-    # all other roles must have `contacts.delete` on the contact's carrier.
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+    # NULL-carrier contacts live in the platform primary inbox and have no
+    # carrier role to gate against; only super_admin/admin can reach them
+    # (see get_uc_carrier_scope().include_null) and only they may delete.
+    # Otherwise fall back to the carrier-tier `contacts.delete` permission.
+    if contact.carrier_id is None:
+        allowed = current_user.role in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        )
+    else:
         allowed = await has_carrier_permission(
             db, current_user, contact.carrier_id, "contacts.delete"
         )
-        if not allowed:
-            logger.warning(
-                "rbac.carrier_permission_denied",
-                user_id=current_user.id,
-                carrier_id=contact.carrier_id,
-                permission="contacts.delete",
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Permission denied",
-            )
+    if not allowed:
+        logger.warning(
+            "rbac.carrier_permission_denied",
+            user_id=current_user.id,
+            carrier_id=contact.carrier_id,
+            permission="contacts.delete",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied",
+        )
 
     convs_result = await db.exec(
         select(UcConversation.inbox_id, UcConversation.carrier_id).where(
@@ -782,7 +986,14 @@ async def initiate_contact_call(
     from src.api.v1.endpoints.uc_twilio_voice import is_user_busy
     from src.events.types import UcEventType as _Evt
     from src.services.unifiedchat_service.calls.send import InitiateCallService
+    from src.services.unifiedchat_service.inbox_channels import (
+        PHONE_PROVIDER_RINGCENTRAL,
+        get_phone_provider,
+    )
     from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+    from src.services.unifiedchat_service.ringcentral_calls.send import (
+        RingCentralInitiateCallService,
+    )
 
     caller_id = body.sender_id or current_user.id
     if await is_user_busy(redis, caller_id):
@@ -808,12 +1019,6 @@ async def initiate_contact_call(
     # scoped to the carrier's own ``inbox``.
     transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
 
-    service = InitiateCallService(
-        db=db,
-        inbox=inbox,
-        contact=contact,
-        transport_inbox=transport_inbox,
-    )
     parts = [
         getattr(current_user, "first_name", None),
         getattr(current_user, "last_name", None),
@@ -821,11 +1026,30 @@ async def initiate_contact_call(
     sender_name = " ".join(p for p in parts if p) or None
     sender_email = getattr(current_user, "email", None)
 
-    conversation, message = await service.initiate(
-        sender_id=caller_id,
-        sender_name=sender_name,
-        sender_email=sender_email,
-    )
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        rc_service = RingCentralInitiateCallService(
+            db=db,
+            inbox=inbox,
+            contact=contact,
+            transport_inbox=transport_inbox,
+        )
+        conversation, message = await rc_service.initiate_browser_call(
+            sender_id=caller_id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+    else:
+        service = InitiateCallService(
+            db=db,
+            inbox=inbox,
+            contact=contact,
+            transport_inbox=transport_inbox,
+        )
+        conversation, message = await service.initiate(
+            sender_id=caller_id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
 
     base_event = {
         "carrier_id": conversation.carrier_id,

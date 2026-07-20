@@ -20,17 +20,20 @@ from a global setting — so voice-enabled tenants can each have their own
 TwiML App.
 """
 
+import asyncio
 import secrets
 import time
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from fleetmule_core.db.session import get_db
-from fleetmule_core.models.uc_inbox import UcInboxType
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
@@ -40,16 +43,22 @@ from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
 from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
+from twilio.twiml.voice_response import VoiceResponse
 
 from src.api.deps import (
     AsyncSessionDep,
     CurrentUser,
-    authenticate_request_with_optional_token,
+    authenticate_request,
     get_uc_db,
     get_uc_dispatcher,
     get_uc_redis,
 )
 from src.events.types import UcEventType
+from src.services.unifiedchat_service.calls.fanout import (
+    count_switch_candidates,
+    resolve_call_audience,
+    select_fanout_identities,
+)
 from src.services.unifiedchat_service.calls.operator_identity import (
     inbox_id_from_identity,
     user_id_from_identity,
@@ -57,10 +66,14 @@ from src.services.unifiedchat_service.calls.operator_identity import (
 from src.services.unifiedchat_service.calls.recording_auth import (
     resolve_recording_auth,
 )
+from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_channels import get_phone_credentials
 from src.services.unifiedchat_service.inbox_resolver import (
     list_voice_inboxes_for_user,
     resolve_transport_inbox,
+)
+from src.services.unifiedchat_service.providers.twilio_provider import (
+    build_twilio_client_for_inbox,
 )
 from src.settings import settings
 from src.workers.celery_app import app as celery_app
@@ -208,14 +221,24 @@ async def _deregister_busy(redis: Any, identity: str) -> None:
 async def get_online_operators(redis: Any) -> list[str]:
     """Return the live operator identities, pruning expired entries in-place.
 
-    Stale entries (browsers that crashed or lost connectivity without signing
-    off) expire naturally once their heartbeat lapses. We prune them here so
-    the sorted set doesn't grow without bound.
+    Returned **newest-first** (highest expiry score, i.e. the most-recently
+    refreshed heartbeat). This ordering matters because
+    ``select_fanout_identities`` dedupes per user via a stable sort —
+    whichever identity appears *first* for a given user is what Twilio
+    ends up dialing. A hard-refresh leaves the old identity in the
+    presence set for the full TTL window (no /offline call gets sent
+    on a page navigation), and dialing that stale identity routes the
+    call to a Device that no longer exists → 25 s timeout → voicemail.
+    Returning newest-first lets the dedupe pick the live identity.
+
+    Stale entries (browsers that crashed or lost connectivity without
+    signing off) expire naturally once their heartbeat lapses. We prune
+    them here so the sorted set doesn't grow without bound.
     """
     now = int(time.time())
     # Drop entries whose expiry is already in the past.
     await redis.zremrangebyscore(VOICE_PRESENCE_KEY, "-inf", now - 1)
-    members = await redis.zrangebyscore(VOICE_PRESENCE_KEY, now, "+inf")
+    members = await redis.zrevrangebyscore(VOICE_PRESENCE_KEY, "+inf", now)
     return [m.decode() if isinstance(m, bytes) else m for m in members]
 
 
@@ -285,10 +308,11 @@ async def mint_voice_tokens(
     platform settings; custom → carrier sub-account), and a Device is
     bound to a single account by its access token.
 
-    Access rules (from ``list_voice_inboxes_for_user``):
-      - super_admin / admin: primary + every custom inbox.
-      - manager / regular users: every custom inbox for carriers they're
-        a member of (no primary).
+    Access rules (from ``list_voice_inboxes_for_user``, no admin bypass
+    for carrier-scoped inboxes per RBAC v2):
+      - Every user: every custom inbox for carriers they hold a role in.
+      - super_admin / admin: additionally the platform primary inbox
+        (the residual privilege over ``carrier_id IS NULL`` rows).
 
     Inboxes that haven't been provisioned (no ``twiml_app_sid``) or whose
     Twilio creds aren't filled in yet are silently skipped — the
@@ -458,38 +482,52 @@ async def voice_offline(
 async def get_call_recording(
     call_sid: str,
     request: Request,
-    token: str | None = Query(default=None, max_length=500),
     db: AsyncSession = Depends(get_uc_db),
     main_db: AsyncSession = Depends(get_db),
 ):
     """Stream a Twilio dual-channel call recording to the browser.
 
     Twilio's media URLs require HTTP Basic auth, which ``<audio src>`` can't
-    send, so this endpoint authenticates the caller (header *or* ``?token``
-    query param), verifies they can access the call's carrier, and proxies
-    the WAV bytes from Twilio using server-side API-key credentials.
+    send, so the SPA fetches this endpoint with a Bearer header and plays the
+    bytes from an object URL.  Authenticates the caller, verifies they can
+    access the call's carrier, and proxies the WAV bytes from Twilio using
+    server-side API-key credentials.
     """
-    user = await authenticate_request_with_optional_token(request, token)
+    user = await authenticate_request(request)
 
     result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
     message = result.first()
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    # Tenant isolation — match the membership-check pattern from
+    # Tenant isolation — primary-inbox messages (carrier_id IS NULL) are
+    # gated by the residual super_admin/admin privilege; carrier-scoped
+    # messages require explicit user_carrier_roles membership for every
+    # user (no admin bypass per RBAC v2). Matches
     # uc_attachments.proxy_email_attachment.
-    if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
+
+    # RingCentral path: the recording lives behind RC's media API and needs an
+    # OAuth Bearer token (not Twilio Basic auth), so we proxy it through the RC
+    # provider instead. ``recording_url`` is RC's ``contentUri``; Twilio calls
+    # never set it, so the field presence is a safe provider discriminator.
+    rc_recording_url = data.get("recording_url")
+    if not data.get("call_recording_url") and rc_recording_url:
+        return await _proxy_ringcentral_recording(db, message, data, call_sid)
+
     recording_url = data.get("call_recording_url")
     if not recording_url:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
@@ -522,6 +560,92 @@ async def get_call_recording(
     )
 
 
+async def _proxy_ringcentral_recording(
+    db: AsyncSession,
+    message: UcMessage,
+    data: dict,
+    call_sid: str,
+) -> Response:
+    """Stream a RingCentral recording to the browser via the RC provider.
+
+    Resolves the message's inbox so the RC provider can mint the OAuth token,
+    downloads the audio bytes, and returns them with the recording's stored
+    media type. Tenant isolation is already enforced by the caller.
+    """
+    from src.services.unifiedchat_service.providers import (
+        get_ringcentral_service_for_inbox,
+    )
+
+    recording_url = data.get("recording_url")
+    inbox = await UcInbox.find(db, message.inbox_id) if message.inbox_id else None
+    if inbox is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    try:
+        service = get_ringcentral_service_for_inbox(inbox)
+        audio = await service.fetch_recording_media(recording_url)
+    except Exception as exc:  # noqa: BLE001 — upstream RC/network failure
+        logger.warning(
+            "ringcentral_recording_proxy_failed", call_sid=call_sid, error=str(exc)
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY) from None
+
+    media_type = data.get("recording_content_type") or "audio/mpeg"
+    return Response(
+        content=audio,
+        media_type=media_type,
+        headers={"Cache-Control": "private, max-age=300"},
+    )
+
+
+@router.post("/calls/{call_sid}/answered", status_code=status.HTTP_204_NO_CONTENT)
+async def mark_call_answered(
+    call_sid: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+) -> None:
+    """Assign the answering operator as a member of an inbound call's conversation.
+
+    The browser POSTs this when it accepts an inbound call (``call.accept()``).
+    Best-effort by design: an unknown ``call_sid`` (the inbound leg isn't
+    indexed yet, or this is an outbound leg already credited to its sender) is a
+    silent no-op so the accept UX is never blocked. Tenant isolation mirrors the
+    transcribe/switch routes — a user who can't see the call gets a no-op too.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        return
+
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            return
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
+            )
+        )
+        if membership.first() is None:
+            return
+
+    # Only inbound calls credit their answerer; outbound legs are already
+    # credited to the user who placed them via the message builder.
+    data = (message.content_attributes or {}).get("data") or {}
+    if (data.get("call_direction") or "").lower() != "inbound":
+        return
+
+    await add_member(db, message.conversation_id, current_user.id)
+    logger.info(
+        "call_answered_member_added",
+        call_sid=call_sid,
+        conversation_id=message.conversation_id,
+        user_id=current_user.id,
+    )
+
+
 @router.post("/calls/{call_sid}/transcribe", status_code=status.HTTP_202_ACCEPTED)
 async def trigger_call_transcription(
     call_sid: str,
@@ -547,19 +671,27 @@ async def trigger_call_transcription(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     data = (message.content_attributes or {}).get("data") or {}
-    if not data.get("call_recording_url"):
+    # Either provider's recording field is enough to transcribe — Twilio sets
+    # ``call_recording_url`` (+ a VI-eligible ``call_recording_sid``), while
+    # RingCentral sets ``recording_url`` (its media ``contentUri``).
+    is_ringcentral = not data.get("call_recording_url") and bool(
+        data.get("recording_url")
+    )
+    if not data.get("call_recording_url") and not data.get("recording_url"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="No recording is attached to this call yet.",
@@ -594,17 +726,124 @@ async def trigger_call_transcription(
                 "transcript_status": "processing",
             }
 
-    celery_app.send_task(
-        "src.workers.tasks.uc_calls.process_call_transcription",
-        args=[{"CallSid": call_sid}],
+    # RingCentral has no Voice Intelligence equivalent — transcribe the
+    # recording audio with Gemini instead (the task downloads the media via
+    # the RC provider). Twilio keeps its out-of-band VI pipeline.
+    task_name = (
+        "src.workers.tasks.uc_calls.process_ringcentral_call_transcription"
+        if is_ringcentral
+        else "src.workers.tasks.uc_calls.process_call_transcription"
     )
+    celery_app.send_task(task_name, args=[{"CallSid": call_sid}])
     logger.info(
         "call_transcription_triggered",
         call_sid=call_sid,
         user_id=current_user.id,
         regenerate=regenerate,
+        provider="ringcentral" if is_ringcentral else "twilio",
     )
     return {"ok": True, "call_sid": call_sid, "transcript_status": "queued"}
+
+
+class CallSummaryTriggerResponse(BaseModel):
+    """Outcome of ``POST /calls/{call_sid}/summarize``.
+
+    ``summary_status`` reports the post-call state of the summary
+    pipeline: ``queued`` if a fresh task was just enqueued, ``processing``
+    if a prior task is still in flight, or ``ready`` if a cached summary
+    is already attached. The latter two are idempotent skips.
+    """
+
+    ok: bool
+    call_sid: str
+    summary_status: Literal["queued", "processing", "ready"]
+
+
+@router.post(
+    "/calls/{call_sid}/summarize",
+    status_code=status.HTTP_202_ACCEPTED,
+    response_model=CallSummaryTriggerResponse,
+)
+async def trigger_call_summary(
+    call_sid: str,
+    current_user: CurrentUser,
+    regenerate: bool = Query(default=False),
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+):
+    """Enqueue AI-summary generation for a call whose transcript is ready.
+
+    Fires on-demand when an operator opens the Call Summary tab — the
+    transcript itself auto-runs when Twilio finishes the recording, but the
+    summary's Gemini cost is only paid when the operator actually looks at it.
+
+    Returns ``409`` if the transcript isn't ready yet (no dialogue to feed
+    the model). Idempotent for in-flight or completed summaries unless
+    ``regenerate=true`` is passed — used by the retry button after a
+    summary-generation failure.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
+            )
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    data = (message.content_attributes or {}).get("data") or {}
+    transcript = data.get("transcript") or {}
+    if (
+        transcript.get("status") != "ready"
+        or not (transcript.get("dialogue") or "").strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Transcript is not ready yet — wait for transcription to finish.",
+        )
+
+    summary = data.get("summary") or {}
+    summary_status = summary.get("status")
+    if not regenerate:
+        if summary_status == "ready":
+            logger.info(
+                "call_summary_skipped_cached",
+                call_sid=call_sid,
+                user_id=current_user.id,
+            )
+            return {"ok": True, "call_sid": call_sid, "summary_status": "ready"}
+        if summary_status == "processing":
+            logger.info(
+                "call_summary_skipped_in_flight",
+                call_sid=call_sid,
+                user_id=current_user.id,
+            )
+            return {
+                "ok": True,
+                "call_sid": call_sid,
+                "summary_status": "processing",
+            }
+
+    celery_app.send_task(
+        "src.workers.tasks.uc_calls.process_call_summary",
+        args=[{"CallSid": call_sid}],
+    )
+    logger.info(
+        "call_summary_triggered",
+        call_sid=call_sid,
+        user_id=current_user.id,
+        regenerate=regenerate,
+    )
+    return {"ok": True, "call_sid": call_sid, "summary_status": "queued"}
 
 
 class _MarkActionExecutedBody(BaseModel):
@@ -639,16 +878,18 @@ async def mark_call_summary_action_executed(
     if not message:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
-    if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
-        if message.carrier_id is not None:
-            membership = await main_db.exec(
-                select(UserCarrierRole.carrier_id).where(
-                    UserCarrierRole.user_id == current_user.id,
-                    UserCarrierRole.carrier_id == message.carrier_id,
-                )
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
             )
-            if membership.first() is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     attrs = dict(message.content_attributes or {})
     data = dict(attrs.get("data") or {})
@@ -701,3 +942,380 @@ async def mark_call_summary_action_executed(
         resource_ref=body.resource_ref,
     )
     return {"ok": True, "action": updated}
+
+
+class SwitchCallResponse(BaseModel):
+    """Result of a successful switch.
+
+    ``fanout_size`` is the number of ``<Client>`` legs Twilio is now
+    ringing after the redirect — useful to log/toast on the caller side
+    so the operator who initiated the switch knows how many coworkers
+    were re-rung.
+    """
+
+    ok: bool
+    call_sid: str
+    fanout_size: int
+
+
+class SwitchCandidatesDebug(BaseModel):
+    """Step-by-step breakdown of the candidate-filter pipeline.
+
+    Only populated when the request includes ``?debug=true``. Exposed
+    so operators can diagnose "count: 0" without needing server-log
+    access — the field names mirror the filters in
+    ``select_fanout_identities`` so it's immediately obvious which
+    filter dropped people.
+    """
+
+    online_total: int
+    online_in_allowed_inbox: int
+    other_users_in_inbox: list[int]
+    busy_user_ids: list[int]
+    other_users_not_busy: list[int]
+    allowed_inbox_ids: list[int]
+
+
+class SwitchCandidatesResponse(BaseModel):
+    """Number of operators that could currently pick up the call if
+    switched out of it.
+
+    The modal fetches this once the call is in-progress to decide
+    whether to render the Switch button. Live online state can drift
+    between fetch and click, so the actual switch endpoint still
+    validates and may return 409 even after this returns ``count>0``.
+    """
+
+    call_sid: str
+    count: int
+    debug: SwitchCandidatesDebug | None = None
+
+
+_TERMINAL_CALL_STATUSES = {"completed", "failed", "busy", "canceled", "no-answer"}
+
+
+async def _load_switchable_call(
+    db: AsyncSession,
+    main_db: AsyncSession,
+    call_sid: str,
+    current_user: Any,
+    *,
+    require_in_progress: bool = True,
+) -> tuple[UcMessage, UcInbox]:
+    """Common load + auth + state validation for the switch endpoints.
+
+    Returns the call's message and the inbox it lives on, or raises
+    HTTPException with the appropriate status:
+      - 404 if no message with that CallSid is visible to the user,
+      - 409 if the call isn't an inbound voice call, or (when
+        ``require_in_progress=True``) isn't currently bridged.
+
+    ``require_in_progress`` is True for the POST switch endpoint — you
+    can only redirect a leg that's actually bridged. The GET candidates
+    endpoint passes False because there's a ~1-2 s lag between the user
+    accepting on the SDK side and Twilio's CallStatus webhook updating
+    ``data["status"]`` to ``"in-progress"`` server-side; if the frontend
+    fetches in that window we'd return 409 and the button would never
+    show. Non-terminal is sufficient for the count to be meaningful.
+    """
+    result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
+    message = result.first()
+    if not message:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    # Tenant isolation — same pattern as the recording / transcribe routes.
+    if message.carrier_id is None:
+        if current_user.role not in (SystemRoleEnum.super_admin, SystemRoleEnum.admin):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    else:
+        membership = await main_db.exec(
+            select(UserCarrierRole.carrier_id).where(
+                UserCarrierRole.user_id == current_user.id,
+                UserCarrierRole.carrier_id == message.carrier_id,
+            )
+        )
+        if membership.first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+
+    data = (message.content_attributes or {}).get("data") or {}
+    if (data.get("call_direction") or "").lower() != "inbound":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Switch is only supported on inbound calls.",
+        )
+    call_status_value = (data.get("status") or "").lower()
+    if require_in_progress:
+        if call_status_value not in ("in-progress", "answered"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Switch is only supported while the call is in progress.",
+            )
+    else:
+        # Looser check for the candidates endpoint — any non-terminal
+        # inbound call is fair game.
+        if call_status_value in _TERMINAL_CALL_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Call has already ended.",
+            )
+
+    if not message.inbox_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Call has no associated inbox.",
+        )
+    inbox = await UcInbox.find(db, message.inbox_id)
+    if inbox is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    return message, inbox
+
+
+@router.get(
+    "/calls/{call_sid}/switch-candidates",
+    response_model=SwitchCandidatesResponse,
+)
+async def list_switch_candidates(
+    call_sid: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+    redis: Any = Depends(get_uc_redis),
+    debug: bool = Query(default=False),
+):
+    """Return the number of operators eligible to take over this call.
+
+    Drives the visibility of the modal's Switch button. Excludes the
+    caller themselves from the count — a user can't switch a call to
+    themselves. The actual switch endpoint applies the same rules at
+    redirect time, so ``count > 0`` here is necessary but not strictly
+    sufficient (online state can flip between calls).
+
+    Allows the call to be in *any* non-terminal state — see the comment
+    on ``_load_switchable_call`` for why the strict "in-progress" check
+    isn't applied here.
+
+    Pass ``?debug=true`` to get the step-by-step filter breakdown back
+    in the response. Useful when count is 0 and you want to see which
+    filter (allowed-inbox, busy-flag, user-exclusion) dropped the
+    other operators.
+    """
+    message, inbox = await _load_switchable_call(
+        db, main_db, call_sid, current_user, require_in_progress=False
+    )
+    conversation = (
+        await UcConversation.find(db, message.conversation_id)
+        if message.conversation_id
+        else None
+    )
+    count, debug_info = await count_switch_candidates(
+        db,
+        redis=redis,
+        record_inbox=inbox,
+        conversation=conversation,
+        exclude_user_id=current_user.id,
+    )
+    return SwitchCandidatesResponse(
+        call_sid=call_sid,
+        count=count,
+        debug=SwitchCandidatesDebug(**debug_info) if debug else None,
+    )
+
+
+@router.post("/calls/{call_sid}/switch", response_model=SwitchCallResponse)
+async def switch_call(
+    call_sid: str,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+    main_db: AsyncSession = Depends(get_db),
+    redis: Any = Depends(get_uc_redis),
+    dispatcher=Depends(get_uc_dispatcher),
+):
+    """Redirect the active call's parent leg to a fresh fan-out that
+    excludes the current operator, effectively transferring the call
+    back to the rest of the audience.
+
+    Flow:
+      1. Validate the caller can see this call and it's an inbound
+         call currently in progress.
+      2. Re-resolve the same audience the initial /voice fan-out used
+         (called inbox + any carrier system-default inboxes whose
+         carrier has claimed the caller). Drop the requesting user
+         from the eligible pool.
+      3. ``Calls(sid).update(twiml=...)`` to a fresh
+         ``<Dial><Client>…</Client></Dial>`` re-rings the remaining
+         operators. Twilio drops the current bridged child leg as a
+         side effect, so the requesting user's browser sees a
+         ``disconnect`` event without us having to hang up explicitly.
+      4. Stamp the switch event onto ``message.content_attributes.data``
+         for audit/UI, and dispatch a ``CALL_STATUS_UPDATED`` event
+         (carrying ``switched_by_user_id``) so other operators' modals
+         re-open from the WS just like an original inbound ring.
+
+    Returns 409 when no other operator is available to take the call
+    (caller stays in the bridge) or the call isn't in a switchable
+    state. Returns 502 if the Twilio call.update() call fails — the
+    local DB state isn't mutated in that case so the operator can
+    retry.
+
+    State check is intentionally loose (non-terminal, not strictly
+    in-progress). The backend's stored ``data.status`` is updated by
+    Twilio's status webhook → Celery pipeline, which lags the SDK
+    accept by 1-2 s. The candidates endpoint gates visibility of the
+    button on the SDK actually having a bridged call, so if we got
+    here the call IS bridged on Twilio's side — even if the DB
+    hasn't caught up to ``in-progress`` yet, ``Calls.update(twiml=...)``
+    will succeed.
+    """
+    message, inbox = await _load_switchable_call(
+        db, main_db, call_sid, current_user, require_in_progress=False
+    )
+    conversation = (
+        await UcConversation.find(db, message.conversation_id)
+        if message.conversation_id
+        else None
+    )
+
+    (
+        allowed_inbox_ids,
+        audience_carrier_ids,
+        audience_inbox_ids,
+    ) = await resolve_call_audience(db, record_inbox=inbox, conversation=conversation)
+
+    online = await get_online_operators(redis)
+    busy_user_ids = await get_busy_user_ids(redis)
+    # Strip *all* of the current user's identities from busy too — they're
+    # the one bridged into the leg we're about to redirect, so their busy
+    # flag is expected. Excluding by user_id below is what actually drops
+    # them from the new fan-out.
+    fanout = select_fanout_identities(
+        online=online,
+        busy_user_ids=busy_user_ids,
+        allowed_inbox_ids=allowed_inbox_ids,
+        audience_inbox_ids=audience_inbox_ids,
+        record_inbox_id=inbox.id,
+        exclude_user_ids={current_user.id},
+    )
+    if not fanout:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="No other operators are available to take this call.",
+        )
+
+    # Voice transport may live on a different inbox than the one the call
+    # records against — a carrier inbox with
+    # ``channel_defaults.phone.use_system_default=True`` records the
+    # conversation on itself but routes the call through the platform
+    # primary's Twilio account. The credentials we need to call
+    # ``Calls.update()`` are the transport inbox's, not the record
+    # inbox's. Matches the pattern in /tokens and InitiateCallService.
+    try:
+        transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
+    except HTTPException:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Voice transport for this inbox is not provisioned.",
+        ) from None
+    twilio_client = build_twilio_client_for_inbox(transport_inbox)
+    if twilio_client is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Twilio credentials are not configured for this inbox.",
+        )
+
+    # Build the same TwiML shape the inbound /voice webhook generates for
+    # the initial ring — voicemail action so an unanswered re-ring drops
+    # to voicemail just like the original, and dual-channel recording
+    # status callback so the new bridge keeps recording.
+    base = (settings.API_BASE_URL or "").rstrip("/")
+    voicemail_action = (
+        f"{base}/api/v1/unifiedchat/webhooks/calls/voice/voicemail" if base else None
+    )
+    call_recording_action = (
+        f"{base}/api/v1/unifiedchat/webhooks/calls/voice/call-recorded"
+        if base
+        else None
+    )
+    vr = VoiceResponse()
+    dial_kwargs: dict[str, Any] = {"timeout": 25, "answer_on_bridge": True}
+    if voicemail_action:
+        dial_kwargs["action"] = voicemail_action
+    if call_recording_action:
+        dial_kwargs.update(
+            record="record-from-answer-dual",
+            recording_status_callback=call_recording_action,
+            recording_status_callback_event="completed",
+        )
+    dial = vr.dial(**dial_kwargs)
+    for identity in fanout:
+        dial.client(identity)
+    twiml_str = str(vr)
+
+    try:
+        await asyncio.to_thread(
+            lambda: twilio_client.calls(call_sid).update(twiml=twiml_str)
+        )
+    except Exception as exc:  # noqa: BLE001 — surface Twilio failures to caller
+        logger.exception("twilio_call_switch_failed", call_sid=call_sid, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Failed to redirect call via Twilio.",
+        ) from None
+
+    now_iso = datetime.now(UTC).isoformat()
+    attrs = dict(message.content_attributes or {})
+    data = dict(attrs.get("data") or {})
+    history = list(data.get("switch_history") or [])
+    history.append(
+        {
+            "from_user_id": current_user.id,
+            "at": now_iso,
+            "fanout_size": len(fanout),
+        }
+    )
+    data["switch_history"] = history
+    data["switched_by_user_id"] = current_user.id
+    data["switched_at"] = now_iso
+    # Flip the cached status back to ringing so a refresh of the
+    # candidates count reflects the new state (in-progress → ringing).
+    data["status"] = "ringing"
+    attrs["data"] = data
+    message.content_attributes = attrs
+    flag_modified(message, "content_attributes")
+    await message.save(db)
+
+    contact = (
+        await UcContact.find(db, message.contact_id) if message.contact_id else None
+    )
+
+    event: dict = {
+        "carrier_id": message.carrier_id,
+        "inbox_id": message.inbox_id,
+        "conversation_id": message.conversation_id,
+        "message_id": message.id,
+        "event": UcEventType.CALL_STATUS_UPDATED.value,
+        "call_sid": call_sid,
+        "call_status": "ringing",
+        "call_direction": "inbound",
+        "from": data.get("from"),
+        "to": data.get("to"),
+        "contact_name": contact.name if contact else None,
+        "contact_phone": contact.phone_number if contact else None,
+        "call_duration": data.get("call_duration"),
+        # Lets the initiating operator's frontend distinguish this
+        # ringing event from an unrelated re-ring of a different call —
+        # they should *close* their modal rather than reopen it.
+        "switched_by_user_id": current_user.id,
+    }
+    if audience_carrier_ids:
+        event["audience_carrier_ids"] = audience_carrier_ids
+    await dispatcher.dispatch(UcEventType.CALL_STATUS_UPDATED, event)
+
+    logger.info(
+        "twilio_call_switched",
+        call_sid=call_sid,
+        switched_by_user_id=current_user.id,
+        fanout_size=len(fanout),
+        fanout_identities=fanout,
+    )
+
+    return SwitchCallResponse(ok=True, call_sid=call_sid, fanout_size=len(fanout))

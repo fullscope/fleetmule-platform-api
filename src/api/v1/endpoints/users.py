@@ -3,23 +3,33 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import get_carrier_permissions_for
 from fleetmule_core.rbac.seed import _CARRIER_PERMISSIONS
 from fleetmule_core.rbac.system_role_service import get_system_permissions_for
+from fleetmule_core.services import user_service
+from fleetmule_core.services.billing import delinquency_service, subscription_service
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
+from src.core import two_factor
 from src.core.security import (
     get_password_hash,
     validate_password_strength,
     verify_password,
 )
+from src.schemas.two_factor import (
+    TwoFactorBackupCodesResponse,
+    TwoFactorCodeRequest,
+    TwoFactorSetupResponse,
+    TwoFactorStatus,
+)
 from src.schemas.user import UserPublic, UserUpdate
+from src.settings import get_settings
 
 router = APIRouter()  # Self-management (write) — UNTAGGED for agents
 context_router = APIRouter()  # Context-only (read) — agent:hiring tagged
@@ -43,30 +53,21 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
     user_data["is_admin"] = is_admin
     user_data["system_role"] = user.role.value if user.role else None
     user_data["roles"] = [user.role.value] if user.role else []
-
-    # Legacy client memberships (pre-RBV2)
-    membership_stmt = (
-        select(UserClientMembership, Client.name)
-        .join(Client, Client.id == UserClientMembership.client_id)
-        .where(UserClientMembership.user_id == user.id)
-    )
-    membership_result = await db.execute(membership_stmt)
-    client_memberships = [
-        {
-            "client_id": row[0].client_id,
-            "client_name": row[1],
-            "access_scope": row[0].access_scope,
-        }
-        for row in membership_result.all()
-    ]
-    user_data["client_memberships"] = client_memberships
+    user_data["totp_enabled"] = bool(user.totp_enabled)
+    user_data["totp_configured"] = bool(user.totp_secret)
 
     # RBV2.6: build carriers list with carrier-tier roles
+    # Exclude soft-deleted carriers so /me matches the carriers list endpoint
+    # (list_clients_for_user also filters Client.deleted_at IS NULL). Without
+    # this, a soft-deleted carrier the user still holds a role for resurfaces.
     carrier_roles_stmt = (
         select(UserCarrierRole.carrier_id, Client.name, CarrierRole.name)
         .join(Client, Client.id == UserCarrierRole.carrier_id)
         .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
-        .where(UserCarrierRole.user_id == user.id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            Client.deleted_at.is_(None),
+        )
     )
     carrier_roles_result = await db.execute(carrier_roles_stmt)
     carrier_map: dict[int, dict] = {}
@@ -80,16 +81,6 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
             }
         carrier_map[carrier_id]["roles"].append(role_name)
 
-    # Include carriers from legacy memberships that don't have v2 roles yet
-    for cm in client_memberships:
-        if cm["client_id"] not in carrier_map:
-            carrier_map[cm["client_id"]] = {
-                "carrier_id": cm["client_id"],
-                "carrier_name": cm["client_name"],
-                "roles": [],
-                "permissions": [],
-            }
-
     # Populate per-carrier permissions (RBV2 task #9).
     # Admin/super_admin bypass: return all carrier permission keys for every carrier.
     if is_admin:
@@ -101,7 +92,41 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
             perms = await get_carrier_permissions_for(db, user, cid)
             entry["permissions"] = sorted(perms)
 
+    # Per-carrier delinquency status: each carrier reflects ONLY its own billing
+    # owner's account step.  Delinquency is scoped to the carrier the owner funds
+    # and is never propagated onto a member's account — a member on several
+    # carriers gets an independent status per carrier, so a suspended owner locks
+    # only that carrier while the member's other carriers stay unaffected.  Drives
+    # the web per-carrier charge-gating + suspended gate.
+    carrier_statuses = await delinquency_service.evaluate_carrier_statuses(db, user)
+    for cid, entry in carrier_map.items():
+        entry["delinquency"] = carrier_statuses.get(cid)
+
     user_data["carriers"] = list(carrier_map.values())
+
+    # Top-level delinquency = the user's OWN billing account step (owners only;
+    # members are always Active here).  Display-only — drives the owner's stage
+    # badge.  It is NOT derived from any other owner's balance, so a member is
+    # never marked delinquent/suspended by their carrier's owner.
+    user_data["delinquency"] = await delinquency_service.evaluate_own_status(db, user)
+
+    # App-wide feature flags so the web client can hide disabled feature surfaces
+    # (subscription/usage/billing pages, onboarding plan step) instead of hitting
+    # 404s.  Global toggles, not user-specific.
+    settings = get_settings()
+    user_data["feature_flags"] = {
+        "subscription_enabled": settings.SUBSCRIPTION_ENABLED,
+    }
+
+    # Per-owner free-use window: while active the owner may use the platform
+    # without a subscription, so the web hides the onboarding plan step + shows a
+    # billing notice.  One indexed lookup on the client_discounts row; inactive
+    # (and harmless) for non-owners who never have such a row.
+    pricing = await subscription_service.get_discount(db, user.id)
+    user_data["free_use"] = {
+        "active": subscription_service.free_use_active(pricing),
+        "until": subscription_service.free_use_until(pricing),
+    }
 
     return user_data
 
@@ -155,3 +180,207 @@ async def update_user_me(
     await current_user.save(db)
 
     return await _build_user_response(current_user, db)
+
+
+class TelegramLinkResponse(BaseModel):
+    deep_link: str
+    expires_at: datetime
+
+
+@router.post("/me/telegram/link-token", response_model=TelegramLinkResponse)
+async def create_telegram_link(
+    current_user: CurrentUser, db: AsyncSessionDep
+) -> TelegramLinkResponse:
+    """Mint a one-time deep link the user taps to connect their Telegram account.
+
+    Opening the returned ``deep_link`` starts the bot with a ``/start <token>``
+    command; the bot consumes the token and links the user's Telegram chat id
+    automatically — no manual chat-id entry required.
+    """
+    settings = get_settings()
+    bot_username = settings.TELEGRAM_BOT_USERNAME
+    if not bot_username:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Telegram connection is not configured",
+        )
+    token = await user_service.generate_telegram_link_token(db, current_user)
+    return TelegramLinkResponse(
+        deep_link=f"https://t.me/{bot_username}?start={token}",
+        expires_at=current_user.telegram_link_token_expires_at,
+    )
+
+
+@router.delete("/me/telegram", response_model=UserPublic)
+async def disconnect_telegram_me(current_user: CurrentUser, db: AsyncSessionDep) -> Any:
+    """Unlink the current user's Telegram account."""
+    await user_service.disconnect_telegram(db, current_user)
+    return await _build_user_response(current_user, db)
+
+
+# ---------------------------------------------------------------------------
+# Account 2FA (TOTP) — self-management
+# ---------------------------------------------------------------------------
+
+
+@router.get("/me/2fa", response_model=TwoFactorStatus)
+async def get_2fa_status(current_user: CurrentUser) -> TwoFactorStatus:
+    """Report whether 2FA is configured and enforced for the current user."""
+    return TwoFactorStatus(
+        enabled=bool(current_user.totp_enabled),
+        configured=bool(current_user.totp_secret),
+        backup_codes_remaining=two_factor.backup_codes_remaining(
+            current_user.totp_backup_codes
+        ),
+    )
+
+
+@router.post("/me/2fa/setup", response_model=TwoFactorSetupResponse)
+async def setup_2fa(
+    current_user: CurrentUser, db: AsyncSessionDep
+) -> TwoFactorSetupResponse:
+    """Begin 2FA setup: generate a pending secret and return its otpauth URI.
+
+    The secret is stored immediately but stays inactive (``totp_enabled`` is
+    not set) until the user confirms a code via ``/me/2fa/enable``. Rejected
+    if 2FA is already active — disable it first to re-provision.
+    """
+    if current_user.totp_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="2FA is already enabled. Disable it before setting up again.",
+        )
+
+    secret = two_factor.generate_secret()
+    current_user.totp_secret = secret
+    await current_user.save(db)
+
+    return TwoFactorSetupResponse(
+        secret=secret,
+        otpauth_uri=two_factor.provisioning_uri(secret, current_user.email),
+    )
+
+
+@router.post("/me/2fa/enable", response_model=TwoFactorBackupCodesResponse)
+async def enable_2fa(
+    *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
+) -> TwoFactorBackupCodesResponse:
+    """Verify a code against the pending secret and turn 2FA on.
+
+    Backup codes are minted on the first activation and returned exactly once;
+    re-enabling later keeps the existing codes (empty list returned).
+    """
+    if not current_user.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Run 2FA setup before enabling.",
+        )
+    if not two_factor.verify_totp(current_user.totp_secret, body.code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid authentication code.",
+        )
+
+    current_user.totp_enabled = True
+    new_codes: list[str] = []
+    if not current_user.totp_backup_codes:
+        new_codes = two_factor.generate_backup_codes()
+        current_user.totp_backup_codes = two_factor.hash_backup_codes(new_codes)
+    await current_user.save(db)
+
+    return TwoFactorBackupCodesResponse(backup_codes=new_codes)
+
+
+@router.post("/me/2fa/disable", response_model=TwoFactorStatus)
+async def disable_2fa(
+    *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
+) -> TwoFactorStatus:
+    """Turn 2FA off for login while keeping the secret so it can be re-enabled.
+
+    Requires a valid current code (or backup code) so a hijacked session can't
+    silently weaken the account.
+    """
+    if not current_user.totp_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="2FA is not enabled.",
+        )
+
+    matched = two_factor.verify_totp(current_user.totp_secret, body.code)
+    if not matched:
+        ok, updated = two_factor.verify_and_consume_backup_code(
+            current_user.totp_backup_codes, body.code
+        )
+        if ok:
+            current_user.totp_backup_codes = updated
+            matched = True
+    if not matched:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid authentication code.",
+        )
+
+    current_user.totp_enabled = False
+    await current_user.save(db)
+    return TwoFactorStatus(
+        enabled=False,
+        configured=bool(current_user.totp_secret),
+        backup_codes_remaining=two_factor.backup_codes_remaining(
+            current_user.totp_backup_codes
+        ),
+    )
+
+
+@router.post("/me/2fa/backup-codes", response_model=TwoFactorBackupCodesResponse)
+async def regenerate_backup_codes(
+    *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
+) -> TwoFactorBackupCodesResponse:
+    """Replace all backup codes with a fresh set (old codes stop working)."""
+    if not current_user.totp_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Enable 2FA before generating backup codes.",
+        )
+    if not two_factor.verify_totp(current_user.totp_secret, body.code):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid authentication code.",
+        )
+
+    codes = two_factor.generate_backup_codes()
+    current_user.totp_backup_codes = two_factor.hash_backup_codes(codes)
+    await current_user.save(db)
+    return TwoFactorBackupCodesResponse(backup_codes=codes)
+
+
+@router.delete("/me/2fa", response_model=TwoFactorStatus)
+async def remove_2fa(
+    *, db: AsyncSessionDep, body: TwoFactorCodeRequest, current_user: CurrentUser
+) -> TwoFactorStatus:
+    """Fully remove 2FA — clears the secret and backup codes.
+
+    Requires a valid current code (or backup code) to confirm ownership.
+    """
+    if not current_user.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="2FA is not configured.",
+        )
+
+    matched = two_factor.verify_totp(current_user.totp_secret, body.code)
+    if not matched:
+        ok, _ = two_factor.verify_and_consume_backup_code(
+            current_user.totp_backup_codes, body.code
+        )
+        matched = ok
+    if not matched:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid authentication code.",
+        )
+
+    current_user.totp_secret = None
+    current_user.totp_enabled = False
+    current_user.totp_backup_codes = None
+    await current_user.save(db)
+    return TwoFactorStatus(enabled=False, configured=False, backup_codes_remaining=0)

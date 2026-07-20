@@ -22,6 +22,11 @@ from tests.conftest import give_carrier_access
 _PATCH_S3 = "fleetmule_core.integrations.s3.get_s3_service"
 _PATCH_DETECT = "src.services.overlay_ai_service.detect_overlay_fields"
 
+_DETECT_META = {
+    "field_summary": {"0": 4},
+    "page_dimensions": [{"width": 612.0, "height": 792.0}],
+}
+
 _SAMPLE_OVERLAY_CONFIG = {
     "page_count": 1,
     "fields": {
@@ -85,7 +90,9 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META)
+                ),
             ),
         ):
             response = await client.post(
@@ -147,7 +154,7 @@ class TestAIDetectOverlayEndpoint:
         ) -> tuple[dict, int, int]:
             captured_args["pdf_bytes"] = pdf_bytes
             captured_args["fields_definition"] = fields_definition
-            return _SAMPLE_OVERLAY_CONFIG, 100, 50
+            return _SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META
 
         with (
             patch(_PATCH_S3, return_value=mock_s3),
@@ -221,7 +228,7 @@ class TestAIDetectOverlayEndpoint:
         async def _failing_detect(
             pdf_bytes: bytes, fields_definition: dict | None = None
         ) -> tuple[dict, int, int]:
-            raise RuntimeError("Gemini API is unreachable")
+            raise RuntimeError("Anthropic API is unreachable")
 
         with (
             patch(_PATCH_S3, return_value=mock_s3),
@@ -404,6 +411,47 @@ class TestAIDetectOverlayEndpoint:
         assert "Access denied" in response.json()["detail"]
 
     @pytest.mark.asyncio
+    async def test_ai_detect_overlay_accepts_attachment_upload_prefix(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 200 for esign/attachments/{carrier_id}/... (template PDF upload path)."""
+        carrier = Client(
+            name="CarrierAttachment",
+            usdot_number="9990013",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        attachment_key = f"esign/attachments/{carrier.id}/abc123/form.pdf"
+        fake_pdf_bytes = b"%PDF-1.4 attachment upload pdf"
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = fake_pdf_bytes
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(
+                _PATCH_DETECT,
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META)
+                ),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": attachment_key},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+
+    @pytest.mark.asyncio
     async def test_ai_detect_overlay_accepts_own_tenant_clients_prefix(
         self,
         client: AsyncClient,
@@ -431,7 +479,9 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
                 _PATCH_DETECT,
-                new=AsyncMock(return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50)),
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META)
+                ),
             ),
         ):
             response = await client.post(
@@ -475,3 +525,84 @@ class TestAIDetectOverlayEndpoint:
 
         assert response.status_code == 413
         assert "20 MB" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_ai_detect_overlay_rejects_too_many_pages(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """Returns 413 when the PDF exceeds MAX_AI_DETECT_PAGES."""
+        from io import BytesIO
+
+        from reportlab.lib.pagesizes import letter
+        from reportlab.pdfgen import canvas as rl_canvas
+
+        from src.services.overlay_ai_service import OverlayAiPageLimitExceeded
+
+        carrier = Client(
+            name="CarrierPageLimit",
+            usdot_number="9990013",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        buf = BytesIO()
+        c = rl_canvas.Canvas(buf, pagesize=letter)
+        for _ in range(20):
+            c.showPage()
+        c.save()
+        pdf_bytes = buf.getvalue()
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = pdf_bytes
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(
+                _PATCH_DETECT,
+                new=AsyncMock(
+                    side_effect=OverlayAiPageLimitExceeded(20, 15),
+                ),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                json={"s3_key": f"esign/{carrier.id}/long.pdf"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 413
+        assert "20 pages" in response.json()["detail"]
+        assert "15" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_get_overlay_ai_config_returns_page_limit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """GET overlay-ai-config exposes APP_MAX_AI_DETECT_PAGES to the editor."""
+        carrier = Client(
+            name="CarrierAiConfig",
+            usdot_number="9990014",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/overlay-ai-config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["max_ai_detect_pages"] >= 1

@@ -1,5 +1,8 @@
+import html
+import urllib.parse
 from typing import Annotated
 
+import jwt
 import structlog
 from authlib.integrations.starlette_client import OAuth
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -10,8 +13,16 @@ from slowapi import Limiter
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
-from src.core import security
+from src.core import security, two_factor
 from src.db.crud.user import sync_user_with_db
+from src.deps.feature_flags import require_password_reset_enabled
+from src.schemas.password_reset import (
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
+    ResetPasswordRequest,
+    ResetPasswordResponse,
+)
+from src.schemas.two_factor import LoginVerifyRequest
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -71,9 +82,69 @@ async def login(
 
     assert user.id is not None  # persisted user always has a PK
 
+    # If the account has login 2FA switched on, don't hand out an access token
+    # yet — return a short-lived MFA token the client exchanges for the real
+    # token once it submits a valid TOTP/backup code. A configured-but-disabled
+    # secret deliberately does NOT trigger this step.
+    if user.totp_enabled and user.totp_secret:
+        logger.info("login_mfa_required", user_id=user.id)
+        return {
+            "mfa_required": True,
+            "mfa_token": security.create_mfa_token(subject=user.id),
+        }
+
     # DP.7b: junction is the authoritative role source. No sync needed at login.
     access_token = security.create_access_token(subject=user.id)
 
+    return {"access_token": access_token, "token_type": "bearer"}
+
+
+@router.post("/login/verify")
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
+async def login_verify(
+    request: Request,
+    db: AsyncSessionDep,
+    body: LoginVerifyRequest,
+):
+    """Second step of password login: exchange an MFA token + code for a JWT.
+
+    Accepts either a 6-digit TOTP code or a single-use backup code. The MFA
+    token (from ``/login``) proves the password step already passed.
+    """
+    try:
+        user_id = security.decode_mfa_token(body.mfa_token)
+    except jwt.InvalidTokenError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired verification session. Please sign in again.",
+        ) from None
+
+    user = await User.find(db, user_id)
+    if not user or not user.is_active or not user.totp_enabled or not user.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired verification session. Please sign in again.",
+        )
+
+    # Try TOTP first, then fall back to consuming a one-time backup code.
+    matched = two_factor.verify_totp(user.totp_secret, body.code)
+    if not matched:
+        ok, updated = two_factor.verify_and_consume_backup_code(
+            user.totp_backup_codes, body.code
+        )
+        if ok:
+            user.totp_backup_codes = updated
+            await user.save(db)
+            matched = True
+
+    if not matched:
+        logger.warning("login_mfa_failed", user_id=user.id)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid authentication code",
+        )
+
+    access_token = security.create_access_token(subject=user.id)
     return {"access_token": access_token, "token_type": "bearer"}
 
 
@@ -115,9 +186,154 @@ async def auth_callback(request: Request, db: AsyncSessionDep):
             url=f"{settings.FRONTEND_BASE_URL}/login?error=account_inactive"
         )
 
+    # Mirror the password-login 2FA branch: if the account has TOTP enabled,
+    # do not issue a full access token yet.  Instead redirect with a short-lived
+    # MFA token so the SPA can prompt for the second factor before exchanging it
+    # for a real access token via POST /auth/login/verify.
+    if user.totp_enabled and user.totp_secret:
+        logger.info("oauth_callback_mfa_required", user_id=user.id)
+        mfa_token = security.create_mfa_token(subject=user.id)
+        frontend_url = (
+            f"{settings.FRONTEND_BASE_URL}/auth/callback#mfa_token={mfa_token}"
+        )
+        return RedirectResponse(url=frontend_url)
+
     jwt_token = security.create_access_token(subject=user.id)
 
     # Use URL fragment (#) instead of query parameter (?) to avoid leaking
     # the JWT in server logs, referrer headers, and browser history (issue #3).
     frontend_url = f"{settings.FRONTEND_BASE_URL}/auth/callback#token={jwt_token}"
     return RedirectResponse(url=frontend_url)
+
+
+# Self-service password reset.  Distinct from POST /admin/users/{id}/reset-password,
+# which is an admin-initiated forced reset requiring an authenticated session.
+_BAD_RESET_LINK = "Invalid or expired reset link. Please request a new one."
+_FORGOT_ACK = "If that email is registered, a password reset link has been sent."
+
+
+def _password_reset_email_html(first_name: str | None, reset_url: str) -> str:
+    safe_first_name = html.escape(first_name or "there")
+    safe_url = html.escape(reset_url)
+    minutes = settings.PASSWORD_RESET_TOKEN_EXPIRE_MINUTES
+    return f"""<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="font-family:Arial,sans-serif;color:#333;max-width:600px;margin:0 auto;">
+  <div style="padding:32px 24px;">
+    <p style="margin:0 0 16px;">Hello {safe_first_name},</p>
+    <p style="margin:0 0 16px;">
+      We received a request to reset the password on your Fleetmule account.
+      Click the button below to choose a new password. This link is valid for
+      {minutes} minutes and can only be used once.
+    </p>
+    <div style="text-align:center;margin:32px 0;">
+      <a href="{safe_url}"
+         style="display:inline-block;background:#2563eb;color:#ffffff;
+                text-decoration:none;padding:14px 28px;border-radius:8px;
+                font-size:15px;font-weight:600;">
+        Reset your password
+      </a>
+    </div>
+    <p style="margin:0 0 16px;color:#4a5568;font-size:13px;">
+      If you did not request a password reset you can safely ignore this
+      email — your password will not change.
+    </p>
+    <p style="margin:0 0 4px;">Best,</p>
+    <p style="margin:0;font-weight:600;">The Fleetmule Team</p>
+  </div>
+</body>
+</html>"""
+
+
+@router.post(
+    "/forgot-password",
+    response_model=ForgotPasswordResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(require_password_reset_enabled)],
+)
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
+async def forgot_password(
+    request: Request,
+    db: AsyncSessionDep,
+    body: ForgotPasswordRequest,
+) -> ForgotPasswordResponse:
+    """Always returns 202 with a generic acknowledgement so the caller cannot
+    enumerate registered accounts.
+    """
+    result = await db.exec(select(User).where(User.email == body.email))
+    user = result.one_or_none()
+
+    # Skip Google-OAuth-only accounts (no hashed_password) so we do not silently
+    # create a password-auth path they never opted into.  Skip inactive accounts
+    # — those go through support.
+    if user is None or not user.is_active or not user.hashed_password:
+        logger.info(
+            "password_reset_requested_no_send",
+            email=body.email,
+            has_user=user is not None,
+        )
+        return ForgotPasswordResponse(detail=_FORGOT_ACK)
+
+    assert user.id is not None  # persisted user always has a PK
+    token = security.create_password_reset_token(
+        user_id=user.id, hashed_password=user.hashed_password
+    )
+    reset_url = (
+        f"{settings.FRONTEND_BASE_URL}/reset-password"
+        f"?token={urllib.parse.quote(token, safe='')}"
+    )
+    try:
+        from fleetmule_core.integrations.email import get_email_service
+
+        get_email_service().send_notification_email(
+            to=user.email,
+            subject="Reset your Fleetmule password",
+            html=_password_reset_email_html(user.first_name, reset_url),
+        )
+        logger.info("password_reset_email_sent", user_id=user.id)
+    except Exception as exc:
+        # Swallow — surfacing a 500 would leak that the address maps to a real
+        # account.
+        logger.error("password_reset_email_failed", user_id=user.id, error=str(exc))
+
+    return ForgotPasswordResponse(detail=_FORGOT_ACK)
+
+
+@router.post(
+    "/reset-password",
+    response_model=ResetPasswordResponse,
+    dependencies=[Depends(require_password_reset_enabled)],
+)
+@limiter.limit(lambda: settings.AUTH_RATE_LIMIT_LOGIN)
+async def reset_password(
+    request: Request,
+    db: AsyncSessionDep,
+    body: ResetPasswordRequest,
+) -> ResetPasswordResponse:
+    """Complete a password reset using the token emailed by ``/forgot-password``."""
+    try:
+        user_id, pwh_claim = security.decode_password_reset_token(body.token)
+    except jwt.InvalidTokenError:
+        logger.warning("password_reset_invalid_token")
+        raise HTTPException(400, _BAD_RESET_LINK) from None
+
+    user = await User.find(db, user_id)
+    if not user or not user.is_active:
+        logger.warning("password_reset_user_missing_or_inactive", user_id=user_id)
+        raise HTTPException(400, _BAD_RESET_LINK)
+
+    if pwh_claim != security.password_reset_fingerprint(user.hashed_password):
+        logger.warning("password_reset_token_stale", user_id=user_id)
+        raise HTTPException(400, _BAD_RESET_LINK)
+
+    try:
+        security.validate_password_strength(body.new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+    user.hashed_password = security.get_password_hash(body.new_password)
+    await user.save(db)
+    logger.info("password_reset_completed", user_id=user.id)
+
+    return ResetPasswordResponse(detail="Your password has been reset.")

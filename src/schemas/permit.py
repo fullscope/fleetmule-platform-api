@@ -1,9 +1,21 @@
+import re
 from datetime import datetime
 from typing import Any
 
-from fleetmule_core.models.permit import PermitStatus, PermitType
-from pydantic import ConfigDict
+from fleetmule_core.models.permit import (
+    PermitFetchStatus,
+    PermitStatus,
+    PermitType,
+)
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 from sqlmodel import SQLModel
+
+_PHONE_RE = re.compile(r"^[\d\s\+\-\(\)\.]{7,32}$")
+
+
+def _coerce_int_none(v: int | None, default: int = 0) -> int:
+    """Return *default* when v is None (NULL from DB); otherwise return v unchanged."""
+    return default if v is None else v
 
 
 class VehiclePermitCreate(SQLModel):
@@ -40,8 +52,15 @@ class VehiclePermitRead(SQLModel):
     renewal_due_at: datetime | None = None
     cost_cents: int | None = None
     error_message: str | None = None
-    retry_count: int
+    retry_count: int = 0
     permit_number: str | None = None
+
+    @field_validator("retry_count", mode="before")
+    @classmethod
+    def _coerce_retry_count(cls, v: int | None) -> int:
+        # DB column is NOT NULL with default 0, but legacy rows may carry NULL.
+        return _coerce_int_none(v, 0)
+
     notes: str | None = None
     document_id: int | None = None
     auto_renew: bool = False
@@ -95,38 +114,109 @@ class VehicleIrpDataUpdate(SQLModel):
     usdot_number: str | None = None
 
 
-class ClientPaymentCardCreate(SQLModel):
-    card_label: str
-    card_last_four: str
-    card_holder_name: str
-    card_number: str
-    card_expiry: str
-    card_cvv: str
-    billing_zip: str | None = None
-    is_default_backup: bool = False
+# ── Owner permit-card pool + per-carrier assignment ────────────────────────────
+# Cards are owner-scoped (fleetmule_core.models.user_payment_card.UserPaymentCard),
+# stored raw+encrypted for the state permit portals. The owner assigns which card
+# each carrier uses (CarrierPermitCard). This is separate from Stripe top-ups.
 
 
-class ClientPaymentCardUpdate(SQLModel):
+class PermitCardCreate(BaseModel):
+    card_label: str = Field(..., min_length=1, max_length=255)
+    card_holder_name: str = Field(..., min_length=1, max_length=255)
+    card_number: str = Field(..., min_length=12, max_length=19)
+    card_expiry: str = Field(..., min_length=4, max_length=7)
+    card_cvv: str = Field(..., min_length=3, max_length=4)
+    billing_zip: str | None = Field(default=None, max_length=10)
+    billing_email: EmailStr | None = None
+    billing_phone: str | None = Field(default=None, max_length=32)
+
+    @field_validator("card_number", mode="before")
+    @classmethod
+    def _strip_card_number(cls, v: object) -> object:
+        if isinstance(v, str):
+            return v.replace(" ", "").replace("-", "")
+        return v
+
+    @field_validator("billing_phone", mode="before")
+    @classmethod
+    def _validate_billing_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = str(v).strip()
+        if not v:
+            return None
+        if not _PHONE_RE.match(v):
+            raise ValueError(
+                "billing_phone must contain only digits, spaces, +, -, (, ), . "
+                "and be between 7 and 32 characters"
+            )
+        return v
+
+
+class PermitCardUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    card_label: str | None = None
-    card_holder_name: str | None = None
-    billing_zip: str | None = None
-    is_default_backup: bool | None = None
+    card_label: str | None = Field(default=None, max_length=255)
+    card_holder_name: str | None = Field(default=None, max_length=255)
+    billing_zip: str | None = Field(default=None, max_length=10)
+    billing_email: EmailStr | None = None
+    billing_phone: str | None = Field(default=None, max_length=32)
     is_active: bool | None = None
 
+    @field_validator("billing_phone", mode="before")
+    @classmethod
+    def _validate_billing_phone(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = str(v).strip()
+        if not v:
+            return None
+        if not _PHONE_RE.match(v):
+            raise ValueError(
+                "billing_phone must contain only digits, spaces, +, -, (, ), . "
+                "and be between 7 and 32 characters"
+            )
+        return v
 
-class ClientPaymentCardRead(SQLModel):
+
+class PermitCardRead(BaseModel):
+    """A permit card in the owner's pool (never exposes raw PAN/CVV)."""
+
     id: int
-    client_id: int
     card_label: str
-    card_last_four: str
     card_holder_name: str
+    card_last_four: str
     billing_zip: str | None = None
-    is_default_backup: bool
-    is_active: bool
+    billing_email: str | None = None
+    billing_phone: str | None = None
+    is_active: bool = True
     created_at: datetime | None = None
-    updated_at: datetime | None = None
+
+
+class PermitCardAssignmentRead(BaseModel):
+    """Which permit card a carrier the owner owns uses (None = fall back)."""
+
+    carrier_id: int
+    carrier_name: str
+    card_id: int | None = None
+
+
+class PermitCardAssignmentUpdate(BaseModel):
+    card_id: int | None = None
+
+
+class AssignedPermitCardRead(BaseModel):
+    """The card a specific carrier will use for permit purchases (masked).
+
+    ``is_fallback`` is True when the carrier has no explicit assignment and is
+    using the owner's default (first) permit card. All fields are null when the
+    owner has no permit cards at all.
+    """
+
+    card_id: int | None = None
+    card_label: str | None = None
+    card_last_four: str | None = None
+    is_fallback: bool = False
 
 
 # ── Portal interaction schemas ─────────────────────────────────────────────────
@@ -166,6 +256,14 @@ class SyncResultRead(SQLModel):
     message: str
 
 
+class PermitTaskStatusResponse(SQLModel):
+    """Status of an async permit portal task (Celery AsyncResult)."""
+
+    task_id: str
+    status: str  # PENDING, STARTED, SUCCESS, FAILURE, RETRY
+    result: dict | None = None
+
+
 class AddVehicleToPortalRequest(SQLModel):
     """Request to add a vehicle to a state portal."""
 
@@ -197,6 +295,10 @@ class CarrierPermitConfigRead(SQLModel):
     credential_id: int | None = None
     config_data: dict
     is_active: bool
+    # True once the linked credential has been verified against the portal;
+    # reset to False whenever the linked credential changes. Managed
+    # server-side (verify worker / update endpoint) — not user-settable.
+    credential_verified: bool = False
     auto_sync: bool
     sync_interval_minutes: int
     last_sync_at: datetime | None = None
@@ -223,3 +325,61 @@ class CarrierPermitConfigUpdate(SQLModel):
     is_active: bool | None = None
     auto_sync: bool | None = None
     sync_interval_minutes: int | None = None
+
+
+# ── Inventory-fetch schemas (full portal pull + saved snapshot) ────────────────
+
+
+class StartInventoryFetchRequest(SQLModel):
+    """Body for POST /portal/inventory/fetch — the confirm-modal options."""
+
+    # Raise an in-app alert for the requester when the run finishes
+    # (the "Show alert once it is completed" checkbox).
+    notify_on_complete: bool = False
+
+
+class PermitInventoryFetchRead(SQLModel):
+    """A "fetch inventory" run — status, progress, and outcome."""
+
+    id: int
+    client_id: int
+    permit_type: PermitType
+    status: PermitFetchStatus
+    celery_task_id: str | None = None
+    notify_on_complete: bool = False
+    requested_by: int | None = None
+    cancel_requested: bool = False
+    total_count: int = 0
+    processed_count: int = 0
+    matched_count: int = 0
+    document_count: int = 0
+    error_message: str | None = None
+    started_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+class PermitPortalVehicleRead(SQLModel):
+    """One unit from the last fetch snapshot, with fleet-match info."""
+
+    id: int
+    fetch_id: int
+    permit_type: PermitType
+    vin: str | None = None
+    unit_number: str | None = None
+    plate_number: str | None = None
+    registered_state: str | None = None
+    model_year: str | None = None
+    make: str | None = None
+    portal_guid: str | None = None
+    document_id: int | None = None
+    matched_vehicle_id: int | None = None
+    is_matched: bool = False
+
+
+class PermitInventorySnapshotRead(SQLModel):
+    """The persisted inventory for a portal: the latest run + its units."""
+
+    fetch: PermitInventoryFetchRead | None = None
+    vehicles: list[PermitPortalVehicleRead] = []

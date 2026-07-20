@@ -32,6 +32,7 @@ from src.core.security import get_password_hash
 
 EVENTS_URL = "/api/v1/notification-events"
 PREFS_URL = "/api/v1/users/me/notification-preferences"
+INBOX_CHANNELS_URL = "/api/v1/users/me/inbox-channel-notifications"
 
 # Expected categories in the catalog
 EXPECTED_CATEGORIES = {
@@ -416,6 +417,113 @@ class TestUpdateNotificationPreferences:
         assert admin_response.status_code == 200
         # task_assigned default for in_app is True (it's in default_channels)
         assert admin_response.json()["task_assigned"]["in_app"] is True
+
+
+# ---------------------------------------------------------------------------
+# TestInboxChannelNotifications
+# ---------------------------------------------------------------------------
+
+
+class TestInboxChannelNotifications:
+    """Tests for GET/PUT /api/v1/users/me/inbox-channel-notifications"""
+
+    @pytest.mark.asyncio
+    async def test_get_defaults_all_enabled_for_new_user(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """A user with no saved row gets every channel enabled."""
+        response = await client.get(
+            INBOX_CHANNELS_URL,
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"email": True, "telegram": True, "phone": True}
+
+    @pytest.mark.asyncio
+    async def test_partial_update_only_changes_named_channel(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """A partial PUT mutes only the named channel and leaves the rest enabled."""
+        response = await client.put(
+            INBOX_CHANNELS_URL,
+            json={"phone": False},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"email": True, "telegram": True, "phone": False}
+
+    @pytest.mark.asyncio
+    async def test_update_persists_across_requests(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """A muted channel saved via PUT is visible in a later GET, and a second
+        partial PUT does not resurrect it."""
+        first = await client.put(
+            INBOX_CHANNELS_URL,
+            json={"telegram": False},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert first.status_code == 200
+
+        # A subsequent partial update of a different channel must preserve the
+        # previously muted telegram channel.
+        second = await client.put(
+            INBOX_CHANNELS_URL,
+            json={"email": False},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert second.status_code == 200
+
+        get_response = await client.get(
+            INBOX_CHANNELS_URL,
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert get_response.status_code == 200
+        assert get_response.json() == {
+            "email": False,
+            "telegram": False,
+            "phone": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_requires_auth(
+        self,
+        client: AsyncClient,
+    ):
+        """No auth token → 401 on both GET and PUT."""
+        assert (await client.get(INBOX_CHANNELS_URL)).status_code == 401
+        assert (
+            await client.put(INBOX_CHANNELS_URL, json={"phone": False})
+        ).status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_isolated_per_user(
+        self,
+        client: AsyncClient,
+        test_token: str,
+        admin_token: str,
+    ):
+        """Muting a channel for one user does not affect another user."""
+        await client.put(
+            INBOX_CHANNELS_URL,
+            json={"phone": False},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        admin_response = await client.get(
+            INBOX_CHANNELS_URL,
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert admin_response.status_code == 200
+        assert admin_response.json()["phone"] is True
 
 
 # ---------------------------------------------------------------------------

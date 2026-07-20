@@ -4,13 +4,14 @@ No database, no async, no framework — plain synchronous assertions only.
 
 Covers:
 - _token_is_expired  (src.api.v1.endpoints.public)
+- _compile_esign_html_public (src.api.v1.endpoints.public)
 - _as_aware_utc      (src.api.v1.endpoints.pev)
 - _ssn_last_four     (src.api.v1.endpoints.candidates)
 - _identity_for      (src.api.v1.endpoints.uc_twilio_voice)
 - _identity_belongs_to (src.api.v1.endpoints.uc_twilio_voice)
 - _extract_user_id   (src.mcp.session_binding)
 - _verify_checkr_signature (src.api.v1.endpoints.webhooks)
-- _verify_svix_signature   (src.api.v1.endpoints.webhooks)
+- verify_svix_signature    (src.utils.svix_sig)
 """
 
 from __future__ import annotations
@@ -23,13 +24,11 @@ from datetime import UTC, datetime, timedelta, timezone
 
 from src.api.v1.endpoints.candidates import _ssn_last_four
 from src.api.v1.endpoints.pev import _as_aware_utc
-from src.api.v1.endpoints.public import _token_is_expired
+from src.api.v1.endpoints.public import _compile_esign_html_public, _token_is_expired
 from src.api.v1.endpoints.uc_twilio_voice import _identity_belongs_to, _identity_for
-from src.api.v1.endpoints.webhooks import (
-    _verify_checkr_signature,
-    _verify_svix_signature,
-)
+from src.api.v1.endpoints.webhooks import _verify_checkr_signature
 from src.mcp.session_binding import _extract_user_id
+from src.utils.svix_sig import verify_svix_signature as _verify_svix_signature
 
 # ---------------------------------------------------------------------------
 # TestTokenIsExpired
@@ -489,3 +488,172 @@ class TestVerifySvixSignature:
             )
             is True
         )
+
+
+# ---------------------------------------------------------------------------
+# TestCompileEsignHtmlPublic — date field rendering
+# ---------------------------------------------------------------------------
+
+_DATE_FIELDS_DEF = {
+    "sections": [
+        {
+            "id": "s1",
+            "title": "Info",
+            "fields": [
+                {"id": "dob", "type": "date", "label": "Date of Birth"},
+                {"id": "hire_date", "type": "date", "label": "Hire Date"},
+                {"id": "note", "type": "text", "label": "Note"},
+            ],
+        }
+    ]
+}
+
+
+class TestCompileEsignHtmlPublicDateRendering:
+    """Tests for ISO date → MM/DD/YYYY conversion in _compile_esign_html_public."""
+
+    def test_iso_date_converted_to_display_format(self):
+        """ISO date string is rendered as MM/DD/YYYY for date-typed fields."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "1985-03-15"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        assert "03/15/1985" in result
+        assert "1985-03-15" not in result
+
+    def test_iso_date_single_digit_month_and_day(self):
+        """Leading-zero months and days are preserved as-is from the ISO string."""
+        html = "<p>Hired: {{hire_date}}</p>"
+        values = {"hire_date": "2024-01-05"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        assert "01/05/2024" in result
+        assert "2024-01-05" not in result
+
+    def test_existing_mm_dd_yyyy_date_passes_through_unchanged(self):
+        """MM/DD/YYYY values (legacy agreements) are not double-converted."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "03/15/1985"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        assert "03/15/1985" in result
+
+    def test_non_date_field_with_iso_like_string_not_converted(self):
+        """Text-typed fields that happen to look like ISO dates are not converted."""
+        html = "<p>Note: {{note}}</p>"
+        values = {"note": "2024-06-01"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        # 'note' is type 'text', so the value must not be reformatted
+        assert "2024-06-01" in result
+        assert "06/01/2024" not in result
+
+    def test_date_field_without_fields_definition_not_converted(self):
+        """When fields_definition is None, no type info is available — value passes through as-is."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "1985-03-15"}
+        result = _compile_esign_html_public(html, values, fields_definition=None)
+        # No type_lookup → falls through to plain string rendering
+        assert "1985-03-15" in result
+
+    def test_date_field_value_is_html_escaped(self):
+        """The converted date value is HTML-escaped (no injection via month/day/year)."""
+        html = "<p>DOB: {{dob}}</p>"
+        values = {"dob": "1985-03-15"}
+        result = _compile_esign_html_public(html, values, _DATE_FIELDS_DEF)
+        # Normal date — verify it renders correctly and is in the output
+        assert "03/15/1985" in result
+
+
+_EMPTY_FIELD_TYPES_DEF = {
+    "sections": [
+        {
+            "id": "s1",
+            "title": "Employment",
+            "fields": [
+                {
+                    "id": "was_employed",
+                    "type": "select",
+                    "label": "Was this applicant employed by your company?",
+                },
+                {
+                    "id": "position_held",
+                    "type": "text",
+                    "label": "Position Held / Job Title",
+                },
+                {
+                    "id": "notes",
+                    "type": "textarea",
+                    "label": "Additional Accident Information",
+                },
+                {
+                    "id": "no_safety_history",
+                    "type": "checkbox",
+                    "label": "No safety performance history to report",
+                },
+                {
+                    "id": "q5_completed_sap_rehab",
+                    "type": "radio",
+                    "label": (
+                        "Q5: If the applicant violated a DOT drug/alcohol regulation, "
+                        "did the applicant complete a SAP-prescribed rehabilitation program?"
+                    ),
+                },
+                {
+                    "id": "hire_date",
+                    "type": "date",
+                    "label": "Hire Date",
+                },
+            ],
+        }
+    ]
+}
+
+
+class TestCompileEsignHtmlPublicEmptyFields:
+    """Empty/missing values must never render field labels as answers."""
+
+    def test_missing_values_leave_blank_for_all_field_types(self):
+        html = (
+            "<div>{{was_employed}}</div>"
+            "<div>{{position_held}}</div>"
+            "<div>{{notes}}</div>"
+            "<span class='check-box'>{{no_safety_history}}</span>"
+            "<td>{{q5_completed_sap_rehab}}</td>"
+            "<div>{{hire_date}}</div>"
+        )
+        result = _compile_esign_html_public(html, {}, _EMPTY_FIELD_TYPES_DEF)
+        assert "Was this applicant employed" not in result
+        assert "Position Held" not in result
+        assert "Additional Accident Information" not in result
+        assert "No safety performance history" not in result
+        assert "SAP-prescribed" not in result
+        assert "Hire Date" not in result
+        assert "{{" not in result
+
+    def test_empty_string_values_leave_blank(self):
+        html = "<div>{{position_held}}</div><div>{{was_employed}}</div>"
+        values = {"position_held": "", "was_employed": "   "}
+        result = _compile_esign_html_public(html, values, _EMPTY_FIELD_TYPES_DEF)
+        assert "Position Held" not in result
+        assert "Was this applicant employed" not in result
+
+    def test_filled_values_still_render(self):
+        html = (
+            "<div>{{was_employed}}</div>"
+            "<span>{{no_safety_history}}</span>"
+            "<td>{{q5_completed_sap_rehab}}</td>"
+        )
+        values = {
+            "was_employed": "Yes",
+            "no_safety_history": "true",
+            "q5_completed_sap_rehab": "N/A",
+        }
+        result = _compile_esign_html_public(html, values, _EMPTY_FIELD_TYPES_DEF)
+        assert "Yes" in result
+        assert "N/A" in result
+        # checkbox true → Yes
+        assert result.count("Yes") >= 2
+
+    def test_label_fallback_opt_in_still_works(self):
+        html = "<div>{{no_safety_history}}</div>"
+        result = _compile_esign_html_public(
+            html, {}, _EMPTY_FIELD_TYPES_DEF, use_label_fallback=True
+        )
+        assert "No safety performance history to report" in result

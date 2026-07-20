@@ -3,12 +3,21 @@
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from celery.exceptions import SoftTimeLimitExceeded
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
 logger = structlog.get_logger()
+
+# A run in "running" status older than this many seconds is considered a zombie
+# (worker was killed mid-execution). Must be greater than task time_limit (2100s —
+# see execute_automation's per-task override below, needed for the ~1030-1290s
+# document_ai_backfill runs). 2400s keeps a 300s buffer so the reap-zombie-
+# automation-runs beat job (every 300s) doesn't race a run that just finished
+# at the hard limit.
+_ZOMBIE_THRESHOLD_SECONDS = 2400
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -18,18 +27,34 @@ def _ensure_utc(dt: datetime) -> datetime:
 
 @app.task(
     name="src.workers.tasks.automation_runner.execute_automation",
-    soft_time_limit=240,
-    time_limit=300,
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    retry_backoff_max=600,
-    retry_jitter=True,
-    max_retries=3,
-    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    # Per-task override — well above the global 240s/300s defaults in
+    # celery_app.py. document_ai_backfill runs (50-document batch cap) have
+    # been observed taking ~1030-1290s (17-21 min) in production; 1800s/2100s
+    # gives headroom without changing limits for every other Celery task.
+    soft_time_limit=1800,
+    time_limit=2100,
+    # Only retry on SoftTimeLimitExceeded — hard kills (SIGKILL) are handled
+    # by the zombie-run reclaim path in the idempotency guard on re-dispatch.
+    # Exception is NOT listed here because a generic retry with the same run_id
+    # would immediately bail on the idempotency guard (status=running).
+    # Instead, errors are written to the run record and the scheduler creates
+    # a fresh run on the next poll.
+    dont_autoretry_for=(Exception,),
+    max_retries=0,
+    acks_late=True,
+    reject_on_worker_lost=True,
 )
 def execute_automation(task_id: int, run_id: int):
     """Execute a deterministic (Tier 1) automation."""
-    run_async(_execute_automation_async(task_id, run_id))
+    try:
+        run_async(_execute_automation_async(task_id, run_id))
+    except SoftTimeLimitExceeded:
+        # SoftTimeLimitExceeded is raised in the sync wrapper, interrupting
+        # run_until_complete before the async exception handler can write
+        # status=failed. Mark the run as timed-out now, then re-raise so
+        # Celery records the task as failed (not retried).
+        run_async(_mark_run_timeout(run_id))
+        raise
 
 
 async def _execute_automation_async(task_id: int, run_id: int):
@@ -57,7 +82,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
         try:
             row = await db.execute(
                 text(
-                    "SELECT status FROM scheduledtaskrun "
+                    "SELECT status FROM scheduled_task_runs "
                     "WHERE id = :run_id FOR UPDATE SKIP LOCKED"
                 ),
                 {"run_id": run_id},
@@ -69,6 +94,17 @@ async def _execute_automation_async(task_id: int, run_id: int):
             # Roll back any aborted transaction first so subsequent queries
             # don't raise InFailedSQLTransactionError on asyncpg.
             await db.rollback()
+            # Re-fetch task after rollback: rollback() expires ALL in-session
+            # objects regardless of expire_on_commit. Reading an expired attribute
+            # (e.g. task.task_type) in an async context raises MissingGreenlet.
+            task = await db.get(ScheduledTask, task_id)
+            if task is None:
+                logger.error(
+                    "automation_runner_missing_records",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                return
             run_obj = await db.get(ScheduledTaskRun, run_id)
             result_row = (run_obj.status,) if run_obj else None
 
@@ -82,7 +118,9 @@ async def _execute_automation_async(task_id: int, run_id: int):
             return
 
         current_status = result_row[0]
-        if current_status in (RunStatus.running, RunStatus.success):
+
+        if current_status == RunStatus.success:
+            # Already completed successfully — skip.
             logger.info(
                 "automation_runner_run_already_processed",
                 task_id=task_id,
@@ -100,6 +138,48 @@ async def _execute_automation_async(task_id: int, run_id: int):
             )
             return
 
+        if current_status == RunStatus.running:
+            # Could be a live worker or a zombie left by a killed ECS task.
+            # Reclaim the run if it has been stuck longer than the hard time limit.
+            elapsed = (
+                (datetime.now(UTC) - _ensure_utc(run.started_at)).total_seconds()
+                if run.started_at
+                else _ZOMBIE_THRESHOLD_SECONDS + 1
+            )
+            if elapsed < _ZOMBIE_THRESHOLD_SECONDS:
+                # Another worker appears to be actively executing — skip.
+                logger.info(
+                    "automation_runner_run_locked_active",
+                    task_id=task_id,
+                    run_id=run_id,
+                    elapsed_s=int(elapsed),
+                )
+                return
+            # Zombie run — reclaim it as failed so we can re-execute.
+            logger.warning(
+                "automation_runner_run_zombie_reclaimed",
+                task_id=task_id,
+                run_id=run_id,
+                elapsed_s=int(elapsed),
+            )
+            run.status = RunStatus.failed
+            run.finished_at = datetime.now(UTC)
+            run.error_message = (
+                f"Auto-reclaimed: worker was killed after {int(elapsed)}s "
+                "(ECS task replaced or OOM). Re-executing now."
+            )
+            db.add(run)
+            await db.commit()
+            # Fall through to re-execute below
+
+        if current_status == RunStatus.failed:
+            # Previously failed — re-execute (e.g. manual retry via Trigger Now).
+            logger.info(
+                "automation_runner_run_retrying",
+                task_id=task_id,
+                run_id=run_id,
+            )
+
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
         db.add(run)
@@ -116,6 +196,13 @@ async def _execute_automation_async(task_id: int, run_id: int):
             run.output_text = result.get("output_text", "")
             run.output_data = result.get("output_data")
 
+        except SoftTimeLimitExceeded:
+            # Let the Celery soft-timeout propagate to the sync wrapper
+            # (execute_automation), which marks the run as ``timeout`` via
+            # _mark_run_timeout. Catching it in the broad handler below would
+            # record the run as ``failed`` with an empty error message
+            # (str(SoftTimeLimitExceeded()) == "").
+            raise
         except Exception as exc:
             logger.error(
                 "automation_runner_error",
@@ -127,30 +214,47 @@ async def _execute_automation_async(task_id: int, run_id: int):
             # writing the failure status — asyncpg leaves the session in a
             # broken state after any DB error and every subsequent query will
             # raise InFailedSQLTransactionError until an explicit ROLLBACK.
+            error_message = str(exc)
             await db.rollback()
+            # Re-fetch run and task after rollback: SQLAlchemy expires ALL
+            # in-session objects on rollback() regardless of expire_on_commit.
+            # Reading an expired attribute (e.g. run.started_at) in an async
+            # context raises MissingGreenlet — the root cause of the stuck-run
+            # bug.  Fresh fetches guarantee clean, non-expired objects.
+            run = await db.get(ScheduledTaskRun, run_id)
+            task = await db.get(ScheduledTask, task_id)
+            if run is None:
+                logger.error(
+                    "automation_runner_run_missing_after_rollback",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                return
             run.status = RunStatus.failed
-            run.error_message = str(exc)
+            run.error_message = error_message
 
         run.finished_at = datetime.now(UTC)
-        if run.started_at:
+        started = run.started_at  # read once — safe on the freshly-fetched object
+        if started:
             run.duration_ms = int(
-                (run.finished_at - run.started_at).total_seconds() * 1000
+                (run.finished_at - _ensure_utc(started)).total_seconds() * 1000
             )
 
         try:
             db.add(run)
             await db.commit()
 
-            # Update task stats
-            task.last_run_at = run.started_at
-            task.run_count = (task.run_count or 0) + 1
-            db.add(task)
-            await db.commit()
+            # Update task stats (task may be None if re-fetch failed above)
+            if task is not None:
+                task.last_run_at = started
+                task.run_count = (task.run_count or 0) + 1
+                db.add(task)
+                await db.commit()
         except Exception:
             # A commit failure here (e.g. a serialisation error or connection
             # drop) must not leave the session permanently broken.  Roll back
             # so the context-manager can close cleanly, then re-raise so
-            # Celery marks the task as failed and schedules a retry.
+            # Celery marks the task as failed.
             logger.error(
                 "automation_runner_commit_error",
                 task_id=task_id,
@@ -173,6 +277,81 @@ async def _execute_automation_async(task_id: int, run_id: int):
                     run_id=run_id,
                     exc_info=True,
                 )
+
+
+@app.task(
+    name="src.workers.tasks.automation_runner.reap_zombie_runs",
+    soft_time_limit=60,
+    time_limit=90,
+    max_retries=0,
+)
+def reap_zombie_runs():
+    """Periodic beat task: reset runs stuck in 'running' for > time_limit seconds.
+
+    Workers killed with SIGKILL (OOM, ECS replace) cannot write their own
+    failure status. This task catches those orphans every 5 minutes and marks
+    them as 'failed' so they appear correctly in the UI and don't block future
+    runs via the idempotency guard.
+    """
+    run_async(_reap_zombie_runs_async())
+
+
+async def _reap_zombie_runs_async() -> None:
+    from sqlalchemy import text
+
+    cutoff = datetime.now(UTC) - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
+
+    async with get_async_db() as db:
+        result = await db.execute(
+            text(
+                "UPDATE scheduled_task_runs "
+                "SET status = 'failed', "
+                "    finished_at = NOW(), "
+                "    error_message = 'Auto-reclaimed by zombie reaper: worker killed before completion' "
+                "WHERE status = 'running' "
+                "  AND (started_at IS NULL OR started_at < :cutoff) "
+                "RETURNING id"
+            ),
+            {"cutoff": cutoff},
+        )
+        reaped_ids = [row[0] for row in result.fetchall()]
+        if reaped_ids:
+            await db.commit()
+            logger.warning(
+                "automation_runner_zombie_runs_reaped",
+                count=len(reaped_ids),
+                run_ids=reaped_ids,
+            )
+
+
+async def _mark_run_timeout(run_id: int) -> None:
+    """Best-effort: mark a run as timed-out after SoftTimeLimitExceeded."""
+    from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun
+
+    try:
+        async with get_async_db() as db:
+            run = await db.get(ScheduledTaskRun, run_id)
+            if run and run.status == RunStatus.running:
+                run.status = RunStatus.timeout
+                run.finished_at = datetime.now(UTC)
+                run.error_message = "Timed out: exceeded 1800s soft limit"
+                if run.started_at:
+                    run.duration_ms = int(
+                        (run.finished_at - _ensure_utc(run.started_at)).total_seconds()
+                        * 1000
+                    )
+                db.add(run)
+                await db.commit()
+                logger.warning(
+                    "automation_runner_run_timed_out",
+                    run_id=run_id,
+                )
+    except Exception:
+        logger.error(
+            "automation_runner_timeout_mark_failed",
+            run_id=run_id,
+            exc_info=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -286,212 +465,6 @@ async def _compliance_scan_report(db, task):
             "by_category": by_category,
             "by_severity": by_severity,
             "items": top_items,
-        },
-    }
-
-
-async def _handle_expiration_reminder(db, task, _run):
-    """Scan all expiry date fields across drivers, vehicles, and documents."""
-    from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.models.document import (
-        DocumentStatus,
-        EntityDocument,
-        EntityType,
-    )
-    from fleetmule_core.models.driver import Driver, Vehicle
-    from sqlmodel import select
-
-    config = task.config or {}
-    days_ahead = config.get("days_ahead", 30)
-    now = datetime.now(UTC)
-    cutoff = now + timedelta(days=days_ahead)
-    warning_cutoff = now + timedelta(days=7)
-
-    expiring_items = []
-
-    # Fetch all non-archived drivers for this client (used for CDL expiry check
-    # and for building name lookup dict for document entity labels)
-    stmt = select(Driver).where(
-        Driver.client_id == task.client_id,
-        Driver.archived_at.is_(None),
-    )
-    result = await db.exec(stmt)
-    all_drivers = result.all()
-
-    # --- Drivers: license_expiry ---
-    for driver in all_drivers:
-        expiry = driver.license_expiry
-        if expiry is None:
-            continue
-        expiry = _ensure_utc(expiry)
-        if expiry > cutoff:
-            continue
-        if expiry < now:
-            urgency = "expired"
-        elif expiry < warning_cutoff:
-            urgency = "critical"
-        else:
-            urgency = "warning"
-        expiring_items.append(
-            {
-                "entity": f"Driver: {driver.first_name} {driver.last_name}",
-                "field": "CDL License",
-                "expiry": str(expiry.date())
-                if hasattr(expiry, "date")
-                else str(expiry),
-                "urgency": urgency,
-                "days_until": (expiry - now).days,
-            }
-        )
-
-    # --- Vehicles: registration_expiry and inspection_expiry ---
-    stmt = select(Vehicle).where(
-        Vehicle.client_id == task.client_id,
-        Vehicle.archived_at.is_(None),
-    )
-    result = await db.exec(stmt)
-    all_vehicles = result.all()
-
-    for vehicle in all_vehicles:
-        label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
-        for field_name, field_label in [
-            ("registration_expiry", "Registration"),
-            ("inspection_expiry", "Annual Inspection"),
-        ]:
-            expiry = getattr(vehicle, field_name)
-            if expiry is None:
-                continue
-            expiry = _ensure_utc(expiry)
-            if expiry > cutoff:
-                continue
-            if expiry < now:
-                urgency = "expired"
-            elif expiry < warning_cutoff:
-                urgency = "critical"
-            else:
-                urgency = "warning"
-            expiring_items.append(
-                {
-                    "entity": f"Vehicle: {label}",
-                    "field": field_label,
-                    "expiry": str(expiry.date())
-                    if hasattr(expiry, "date")
-                    else str(expiry),
-                    "urgency": urgency,
-                    "days_until": (expiry - now).days,
-                }
-            )
-
-    # Build name lookup dicts for document entity labels
-    driver_names = {d.id: f"{d.first_name} {d.last_name}" for d in all_drivers}
-    vehicle_labels = {
-        v.id: v.unit_number or v.vin or f"ID {v.id}" for v in all_vehicles
-    }
-
-    # Fetch client name for carrier-level document labels
-    client_obj = await db.get(Client, task.client_id)
-    client_name = client_obj.name if client_obj else f"ID {task.client_id}"
-
-    # --- Entity documents: expiry_date (only valid/pending_review) ---
-    # Exclude rejected/expired docs — they are already known-bad and alerting
-    # on their expiry date is noise.
-    stmt = select(EntityDocument).where(
-        EntityDocument.client_id == task.client_id,
-        EntityDocument.expiry_date.isnot(None),
-        EntityDocument.expiry_date <= cutoff,
-        EntityDocument.status.in_(
-            [DocumentStatus.valid, DocumentStatus.pending_review]
-        ),
-    )
-    result = await db.exec(stmt)
-    for doc in result.all():
-        expiry = _ensure_utc(doc.expiry_date)
-        if expiry < now:
-            urgency = "expired"
-            # Auto-transition document status
-            if doc.status != DocumentStatus.expired:
-                doc.status = DocumentStatus.expired
-                db.add(doc)
-        elif expiry < warning_cutoff:
-            urgency = "critical"
-        else:
-            urgency = "warning"
-
-        # Resolve entity name from pre-fetched lookup dicts
-        if doc.entity_type in (
-            EntityType.driver.value,
-            EntityType.candidate.value,
-            "driver",
-            "candidate",
-        ):
-            name = driver_names.get(doc.entity_id, f"ID {doc.entity_id}")
-            if doc.entity_type in (EntityType.candidate.value, "candidate"):
-                entity_label = f"Candidate: {name}"
-            else:
-                entity_label = f"Driver: {name}"
-        elif doc.entity_type in (EntityType.vehicle.value, "vehicle"):
-            entity_label = (
-                f"Vehicle: {vehicle_labels.get(doc.entity_id, f'ID {doc.entity_id}')}"
-            )
-        elif doc.entity_type in (EntityType.carrier.value, "carrier"):
-            entity_label = f"Carrier: {client_name}"
-        else:
-            entity_label = f"{doc.entity_type}: ID {doc.entity_id}"
-
-        expiring_items.append(
-            {
-                "entity": entity_label,
-                "field": str(doc.document_type),
-                "expiry": str(expiry.date())
-                if hasattr(expiry, "date")
-                else str(expiry),
-                "urgency": urgency,
-                "days_until": (expiry - now).days,
-            }
-        )
-
-    await db.commit()
-
-    # Sort: expired first, then critical, then warning
-    urgency_order = {"expired": 0, "critical": 1, "warning": 2}
-    expiring_items.sort(key=lambda x: urgency_order.get(x["urgency"], 3))
-
-    expired_count = sum(1 for i in expiring_items if i["urgency"] == "expired")
-    critical_count = sum(1 for i in expiring_items if i["urgency"] == "critical")
-    warning_count = sum(1 for i in expiring_items if i["urgency"] == "warning")
-
-    lines = [f"Expiration Report ({len(expiring_items)} items found):\n"]
-    if expired_count:
-        lines.append(f"EXPIRED ({expired_count}):")
-        for item in expiring_items:
-            if item["urgency"] == "expired":
-                lines.append(
-                    f"  - {item['entity']} — {item['field']} expired {item['expiry']} ({abs(item['days_until'])}d overdue)"
-                )
-    if critical_count:
-        lines.append(f"\nEXPIRING WITHIN 7 DAYS ({critical_count}):")
-        for item in expiring_items:
-            if item["urgency"] == "critical":
-                lines.append(
-                    f"  - {item['entity']} — {item['field']} expires {item['expiry']} ({item['days_until']}d)"
-                )
-    if warning_count:
-        lines.append(f"\nEXPIRING WITHIN {days_ahead} DAYS ({warning_count}):")
-        for item in expiring_items:
-            if item["urgency"] == "warning":
-                lines.append(
-                    f"  - {item['entity']} — {item['field']} expires {item['expiry']} ({item['days_until']}d)"
-                )
-    if not expiring_items:
-        lines.append("No expiring items found.")
-
-    return {
-        "output_text": "\n".join(lines),
-        "output_data": {
-            "expired": expired_count,
-            "critical": critical_count,
-            "warning": warning_count,
-            "items": expiring_items,
         },
     }
 
@@ -723,104 +696,6 @@ async def _handle_weekly_kpi_report(db, task, _run):
     }
 
 
-async def _handle_missing_documents_check(db, task, _run):
-    """Find active drivers and vehicles missing required document types."""
-    from fleetmule_core.models.document import (
-        DocumentStatus,
-        EntityDocument,
-        EntityType,
-    )
-    from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
-    from sqlmodel import select
-
-    # Required document types per entity class
-    REQUIRED_DRIVER_DOCS = ["CDL", "Medical Card"]
-    REQUIRED_VEHICLE_DOCS = ["Vehicle Registration", "Insurance Certificate"]
-
-    missing_report = []
-
-    # --- Active drivers ---
-    stmt = select(Driver).where(
-        Driver.client_id == task.client_id,
-        Driver.archived_at.is_(None),
-        Driver.lifecycle_stage == LifecycleStage.active,
-    )
-    result = await db.exec(stmt)
-    active_drivers = result.all()
-
-    for driver in active_drivers:
-        # Fetch document_types already uploaded for this driver (valid or pending_review only)
-        doc_stmt = select(EntityDocument.document_type).where(
-            EntityDocument.client_id == task.client_id,
-            EntityDocument.entity_type == EntityType.driver,
-            EntityDocument.entity_id == driver.id,
-            EntityDocument.status.in_(
-                [DocumentStatus.valid, DocumentStatus.pending_review]
-            ),
-        )
-        doc_result = await db.exec(doc_stmt)
-        uploaded_types = set(doc_result.all())
-
-        missing_types = [dt for dt in REQUIRED_DRIVER_DOCS if dt not in uploaded_types]
-        if missing_types:
-            missing_report.append(
-                {
-                    "entity": f"Driver: {driver.first_name} {driver.last_name}",
-                    "entity_type": "driver",
-                    "entity_id": driver.id,
-                    "missing_documents": missing_types,
-                }
-            )
-
-    # --- Active vehicles ---
-    stmt = select(Vehicle).where(
-        Vehicle.client_id == task.client_id,
-        Vehicle.archived_at.is_(None),
-    )
-    result = await db.exec(stmt)
-    active_vehicles = result.all()
-
-    for vehicle in active_vehicles:
-        label = vehicle.unit_number or vehicle.vin or f"ID {vehicle.id}"
-        doc_stmt = select(EntityDocument.document_type).where(
-            EntityDocument.client_id == task.client_id,
-            EntityDocument.entity_type == EntityType.vehicle,
-            EntityDocument.entity_id == vehicle.id,
-            EntityDocument.status.in_(
-                [DocumentStatus.valid, DocumentStatus.pending_review]
-            ),
-        )
-        doc_result = await db.exec(doc_stmt)
-        uploaded_types = set(doc_result.all())
-
-        missing_types = [dt for dt in REQUIRED_VEHICLE_DOCS if dt not in uploaded_types]
-        if missing_types:
-            missing_report.append(
-                {
-                    "entity": f"Vehicle: {label}",
-                    "entity_type": "vehicle",
-                    "entity_id": vehicle.id,
-                    "missing_documents": missing_types,
-                }
-            )
-
-    lines = [f"Missing Documents Report ({len(missing_report)} entities with gaps):\n"]
-    if missing_report:
-        for entry in missing_report:
-            docs_str = ", ".join(entry["missing_documents"])
-            lines.append(f"  - {entry['entity']}: missing {docs_str}")
-    else:
-        lines.append("All active drivers and vehicles have required documents on file.")
-
-    return {
-        "output_text": "\n".join(lines),
-        "output_data": {
-            "missing": missing_report,
-            "total_with_gaps": len(missing_report),
-        },
-    }
-
-
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
@@ -867,12 +742,265 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     }
 
 
+# Cap per run so a single automation execution can't exceed the Celery soft
+# time limit on a carrier with a large document backlog.
+BACKFILL_BATCH_LIMIT = 50
+
+
+async def _persist_backfill_extraction_error(
+    db, document_id: int, error_message: str, client_id: int
+) -> None:
+    """Persist an ``{"error": ...}`` blob after a failed extraction so the
+    ``extracted_data IS NULL`` backfill query excludes this document on the
+    next daily run — otherwise a permanently broken document (e.g. one that
+    points at a deleted S3 object) is re-attempted forever.
+
+    Must be called immediately after catching an exception from
+    ``extract_document_data``. asyncpg leaves the session's transaction in a
+    state that rejects any further query until an explicit ``ROLLBACK`` —
+    without it, the very next ORM access (even a simple attribute read) can
+    raise ``sqlalchemy.exc.PendingRollbackError``, which — left uncaught —
+    aborts the whole per-carrier run instead of just this one document. We
+    roll back first, then re-fetch a clean copy of the document to write the
+    error blob on.
+    """
+    from fleetmule_core.models.document import EntityDocument
+
+    await db.rollback()
+    try:
+        doc = await EntityDocument.find(db, document_id)
+        if doc is None:
+            return
+        doc.extracted_data = {"error": error_message}
+        await doc.save(db)
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        logger.error(
+            "document_ai_backfill_error_persist_failed",
+            client_id=client_id,
+            document_id=document_id,
+            exc_info=True,
+        )
+        # Clear the transaction again so the caller's loop can move on to
+        # the next document instead of cascading into every subsequent
+        # query for the rest of the batch.
+        await db.rollback()
+
+
+async def _handle_document_ai_backfill(db, task, _run):
+    """System task: run AI extraction on documents that have never been processed.
+
+    Selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument`` rows per run —
+    oldest first — where ``extracted_data IS NULL``, excluding rejected
+    documents and documents with no attached files. A failed extraction
+    writes an ``{"error": ...}`` blob to ``extracted_data`` (see
+    ``_persist_backfill_extraction_error`` below), so broken documents are
+    not re-attempted on every subsequent daily run. A single failing
+    document cannot abort the rest of the batch. Stops early once the
+    carrier's monthly Document AI credit limit is exhausted.
+    """
+    import sqlalchemy as sa
+    from fleetmule_core.models.document import (
+        DocumentStatus,
+        EntityDocument,
+        EntityDocumentFile,
+    )
+    from fleetmule_core.services.docs.documents import extract_document_data
+    from fleetmule_core.services.usage.constants import (
+        CATEGORY_DOCUMENT_AI,
+        SOURCE_DOC_EXTRACTION,
+    )
+    from fleetmule_core.services.usage.usage_service import (
+        check_credit_limit,
+        record_usage,
+    )
+    from sqlmodel import select
+
+    # Capture as a plain int up front. `task` is an ORM object; a rollback
+    # triggered later in the loop (see _persist_backfill_extraction_error)
+    # expires ALL in-session objects, and re-reading an expired attribute
+    # (e.g. task.client_id) in an async context can raise MissingGreenlet /
+    # PendingRollbackError. Using a local variable sidesteps that entirely.
+    client_id = task.client_id
+
+    has_file_exists = (
+        select(EntityDocumentFile.id)
+        .where(EntityDocumentFile.document_id == EntityDocument.id)
+        .exists()
+    )
+
+    # "Not yet extracted" must match both a true SQL NULL (columns added via
+    # ALTER TABLE ADD COLUMN on rows that pre-date this feature) and a JSON
+    # 'null' literal (SQLAlchemy's JSON type default is `none_as_null=False`,
+    # so ORM writes of Python `None` are stored as JSON null, not SQL NULL).
+    # NOTE: compare via a text cast — Postgres `json` has no `=` operator,
+    # so `extracted_data == sa.JSON.NULL` would raise at runtime.
+    not_yet_extracted = sa.or_(
+        EntityDocument.extracted_data.is_(None),
+        sa.cast(EntityDocument.extracted_data, sa.Text) == "null",
+    )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client_id,
+            not_yet_extracted,
+            EntityDocument.status != DocumentStatus.rejected,
+            has_file_exists,
+        )
+        .order_by(EntityDocument.created_at.asc())
+        .limit(BACKFILL_BATCH_LIMIT)
+    )
+    result = await db.exec(stmt)
+    docs = list(result.all())
+    scanned = len(docs)
+    # Capture IDs only — a rollback triggered mid-batch (after a failed
+    # document) expires every ORM object loaded in this session, including
+    # the rest of this list. Re-fetching by ID each iteration guarantees a
+    # non-expired object regardless of what happened on a prior iteration.
+    doc_ids = [d.id for d in docs]
+    del docs
+
+    extracted = 0
+    expiry_captured = 0
+    failed = 0
+    credit_blocked = 0
+    # True once any per-document rollback happens (see
+    # _persist_backfill_extraction_error). A rollback expires every in-session
+    # ORM object, including `task` and `_run` — both owned by the caller
+    # (_execute_automation_async), which reads attributes off them (e.g.
+    # `task.run_count`, `run.started_at`) after this handler returns. Without
+    # refreshing them below, those reads would raise MissingGreenlet /
+    # PendingRollbackError in the caller, turning a single bad document into
+    # a run-ending crash even though the batch itself completed fine.
+    any_rollback = False
+
+    for i, doc_id in enumerate(doc_ids):
+        allowed, used, limit = await check_credit_limit(
+            db, client_id, CATEGORY_DOCUMENT_AI
+        )
+        if not allowed:
+            credit_blocked = scanned - i
+            logger.info(
+                "document_ai_backfill_credit_exhausted",
+                client_id=client_id,
+                used=used,
+                limit=limit,
+                remaining=credit_blocked,
+            )
+            break
+
+        doc = await EntityDocument.find(db, doc_id)
+        if doc is None:
+            # Deleted mid-run — nothing to extract or persist an error onto.
+            logger.warning(
+                "document_ai_backfill_document_missing",
+                client_id=client_id,
+                document_id=doc_id,
+            )
+            continue
+
+        expiry_before = doc.expiry_date
+        usage_out: list[tuple[int, int]] = []
+        try:
+            await extract_document_data(db, doc.id, usage_out=usage_out)
+        except SoftTimeLimitExceeded:
+            # Never swallow a Celery soft-timeout here — let it propagate so
+            # the outer run is marked as timed-out (automation_runner_run_
+            # timed_out / _mark_run_timeout) instead of silently continuing
+            # to burn through the rest of the batch past the hard limit.
+            raise
+        except Exception as exc:
+            failed += 1
+            error_message = str(exc)
+            logger.warning(
+                "document_ai_backfill_extraction_failed",
+                client_id=client_id,
+                document_id=doc_id,
+                error=error_message,
+            )
+            await _persist_backfill_extraction_error(
+                db, doc_id, error_message, client_id
+            )
+            any_rollback = True
+        else:
+            extracted += 1
+            if expiry_before is None and doc.expiry_date is not None:
+                expiry_captured += 1
+
+        # Record Document AI usage for the tokens consumed processing this
+        # document — success or failure (partial usage still counts) — so
+        # check_credit_limit above actually reflects backfill consumption.
+        if usage_out:
+            total_input = sum(t[0] for t in usage_out)
+            total_output = sum(t[1] for t in usage_out)
+            if total_input or total_output:
+                try:
+                    await record_usage(
+                        db=db,
+                        carrier_id=client_id,
+                        user_id=None,
+                        category=CATEGORY_DOCUMENT_AI,
+                        source=SOURCE_DOC_EXTRACTION,
+                        input_tokens=total_input,
+                        output_tokens=total_output,
+                        metadata={
+                            "document_id": doc_id,
+                            "trigger": "document_ai_backfill",
+                        },
+                    )
+                except SoftTimeLimitExceeded:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "document_ai_backfill_usage_record_failed",
+                        client_id=client_id,
+                        document_id=doc_id,
+                        exc_info=True,
+                    )
+
+    if any_rollback:
+        # Restore `task` (and `_run`, if given) to a fully-loaded state
+        # before returning control to the caller — see the `any_rollback`
+        # comment above for why this is required.
+        try:
+            await db.refresh(task)
+            if _run is not None:
+                await db.refresh(_run)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            logger.warning(
+                "document_ai_backfill_post_run_refresh_failed",
+                client_id=client_id,
+                exc_info=True,
+            )
+
+    output_data = {
+        "scanned": scanned,
+        "extracted": extracted,
+        "expiry_captured": expiry_captured,
+        "failed": failed,
+        "credit_blocked": credit_blocked,
+    }
+    output_text = (
+        f"Document analysis complete. Scanned: {scanned}, "
+        f"Extracted: {extracted}, Expiry captured: {expiry_captured}, "
+        f"Failed: {failed}, Credit blocked: {credit_blocked}."
+    )
+
+    return {
+        "output_text": output_text,
+        "output_data": output_data,
+    }
+
+
 # Handler registry — maps ScheduledTaskType to async handler functions
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
     ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
-    ScheduledTaskType.expiration_reminder: _handle_expiration_reminder,
     ScheduledTaskType.inactive_candidate_followup: _handle_inactive_candidate_followup,
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
-    ScheduledTaskType.missing_documents_check: _handle_missing_documents_check,
+    ScheduledTaskType.document_ai_backfill: _handle_document_ai_backfill,
 }

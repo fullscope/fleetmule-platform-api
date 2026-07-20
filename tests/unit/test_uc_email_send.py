@@ -1,0 +1,175 @@
+"""Unit tests for SendEmailService outbound body composition.
+
+Focus: the ``signature_html`` path. The signature must be *appended* to the
+outbound HTML so a rich-HTML body is never clobbered, while the persisted
+``body_html`` stays signature-free (the platform shows the plain body).
+"""
+
+from __future__ import annotations
+
+import base64
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import UcMessage
+
+from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.email import send as send_module
+from src.services.unifiedchat_service.email.send import SendEmailService
+
+
+def make_conversation(additional_attributes: dict | None = None) -> MagicMock:
+    conv = MagicMock(spec=UcConversation)
+    conv.id = 1
+    conv.carrier_id = 5
+    conv.contact_id = 20
+    conv.additional_attributes = additional_attributes or {}
+    return conv
+
+
+def mock_inbox() -> MagicMock:
+    inbox = MagicMock()
+    inbox.id = 10
+    return inbox
+
+
+def _service(conversation=None) -> SendEmailService:
+    db = AsyncMock()
+    db.exec = AsyncMock()
+    return SendEmailService(
+        db=db,
+        inbox=mock_inbox(),
+        conversation=conversation or make_conversation(),
+    )
+
+
+async def _send(svc, **kwargs):
+    """Drive send_text with all I/O mocked; return (dispatch_call, persist_kwargs)."""
+    contact = MagicMock()
+    contact.email = "to@example.com"
+    result = MagicMock(message_id="EMsent1")
+    dispatch_mock = AsyncMock(return_value=(result, None, {"transport": "agentmail"}))
+    create_mock = AsyncMock(return_value=MagicMock(spec=UcMessage, id=1))
+
+    with (
+        patch.object(UcContact, "find", new_callable=AsyncMock, return_value=contact),
+        patch.object(SendEmailService, "_dispatch_send", dispatch_mock),
+        patch.object(MessageBuilder, "create", create_mock),
+        patch.object(send_module, "track_email_outgoing", new_callable=AsyncMock),
+    ):
+        await svc.send_text(sender_id=7, **kwargs)
+
+    return dispatch_mock.call_args.kwargs, create_mock.call_args[1]
+
+
+class TestSignatureAppending:
+    async def test_signature_appended_to_rich_html_body(self):
+        """Rich HTML body is preserved; the signature is appended, not replacing."""
+        svc = _service()
+        dispatch_kwargs, persisted = await _send(
+            svc,
+            content="plain fallback",
+            content_attributes={"body_html": "<p>Rich <b>body</b></p>"},
+            signature_html="<br><br>Alice<br>Recruiter",
+        )
+
+        # The rich HTML survives and the signature trails it.
+        assert (
+            dispatch_kwargs["body_html"]
+            == "<p>Rich <b>body</b></p><br><br>Alice<br>Recruiter"
+        )
+        # Persisted body is the rich HTML WITHOUT the signature.
+        assert persisted["content_attributes"]["body_html"] == "<p>Rich <b>body</b></p>"
+
+    async def test_signature_appended_to_plain_content_body(self):
+        """With no rich body_html, the plain content is used and signed."""
+        svc = _service()
+        dispatch_kwargs, persisted = await _send(
+            svc,
+            content="hello",
+            signature_html="<br><br>Bob",
+        )
+        assert dispatch_kwargs["body_html"] == "hello<br><br>Bob"
+        assert persisted["content_attributes"]["body_html"] == "hello"
+
+    async def test_no_signature_sends_body_unchanged(self):
+        svc = _service()
+        dispatch_kwargs, persisted = await _send(
+            svc,
+            content="hello",
+            content_attributes={"body_html": "<p>Rich</p>"},
+            signature_html=None,
+        )
+        assert dispatch_kwargs["body_html"] == "<p>Rich</p>"
+        assert persisted["content_attributes"]["body_html"] == "<p>Rich</p>"
+
+
+class TestOutboundAttachmentPersistence:
+    """Sent attachments are uploaded to S3 with ``attachment_id`` + ``s3_key``
+    so the ``/attachments/email/{id}`` proxy can serve them back."""
+
+    def test_persist_uploads_and_returns_retrievable_metadata(self):
+        upload = MagicMock(return_value=True)
+        s3 = MagicMock(upload_file=upload)
+        att = {
+            "content": base64.b64encode(b"hello").decode(),
+            "filename": "aaa.png",
+            "content_type": "image/png",
+        }
+        with patch.object(send_module, "get_s3_service", return_value=s3):
+            out = send_module._persist_outbound_attachments(
+                [att], carrier_id=5, inbox_id=10
+            )
+
+        assert len(out) == 1
+        meta = out[0]
+        assert meta["filename"] == "aaa.png"
+        assert meta["content_type"] == "image/png"
+        assert meta["size"] == 5
+        assert meta["attachment_id"]
+        assert meta["s3_key"].startswith("clients/5/unifiedchat/inbox/10/sent/")
+        assert meta["s3_key"].endswith("/aaa.png")
+        # Uploaded the *decoded* bytes with the right content type.
+        content_arg, _key, type_arg = upload.call_args[0]
+        assert content_arg == b"hello"
+        assert type_arg == "image/png"
+
+    def test_persist_s3_failure_is_non_fatal(self):
+        s3 = MagicMock(upload_file=MagicMock(return_value=False))
+        att = {
+            "content": base64.b64encode(b"x").decode(),
+            "filename": "f.pdf",
+            "content_type": "application/pdf",
+        }
+        with patch.object(send_module, "get_s3_service", return_value=s3):
+            out = send_module._persist_outbound_attachments(
+                [att], carrier_id=None, inbox_id=10
+            )
+
+        assert len(out) == 1
+        # Recorded but NOT retrievable — no s3_key / attachment_id.
+        assert "s3_key" not in out[0]
+        assert "attachment_id" not in out[0]
+        assert out[0]["filename"] == "f.pdf"
+
+    async def test_send_text_persists_attachments_with_s3_key(self):
+        svc = _service()
+        s3 = MagicMock(upload_file=MagicMock(return_value=True))
+        with patch.object(send_module, "get_s3_service", return_value=s3):
+            _dispatch_kwargs, persisted = await _send(
+                svc,
+                content="see attached",
+                attachments=[
+                    {
+                        "content": base64.b64encode(b"data").decode(),
+                        "filename": "doc.pdf",
+                        "content_type": "application/pdf",
+                    }
+                ],
+            )
+
+        stored = persisted["content_attributes"]["attachments"]
+        assert len(stored) == 1
+        assert stored[0]["s3_key"].endswith("/doc.pdf")
+        assert stored[0]["attachment_id"]

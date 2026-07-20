@@ -7,6 +7,7 @@ Handler functions use ``carrier_id`` path parameters. Service-layer kwargs
 still use ``client_id=`` naming (DB column rename deferred to RBV2.8).
 """
 
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
@@ -19,17 +20,38 @@ from fastapi import (
     Query,
     status,
 )
+from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle, VehicleStatus
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    Vehicle,
+    VehicleStatus,
+)
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.rbac import carrier_ownership_service
+from fleetmule_core.rbac.carrier_role_admin_service import (
+    create_custom_carrier_role,
+    delete_custom_carrier_role,
+    list_carrier_permission_catalog,
+    list_carrier_roles,
+    update_custom_carrier_role,
+)
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
     list_carrier_members,
     revoke_carrier_role,
 )
-from fleetmule_core.rbac.errors import PermissionDenied, RoleNotFound
+from fleetmule_core.rbac.errors import (
+    PermissionDenied,
+    RoleConflict,
+    RoleInUse,
+    RoleNotFound,
+)
 from fleetmule_core.services.client_service import list_clients_for_user
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -49,13 +71,21 @@ from src.schemas.carrier import (
     CarrierMemberAssignRole,
     CarrierMemberInvite,
     CarrierMemberRead,
+    CarrierPermissionRead,
     CarrierRead,
+    CarrierRoleCreate,
+    CarrierRoleRead,
+    CarrierRoleUpdate,
+    CarrierTransferOwnership,
+    OwnerSummary,
 )
 from src.schemas.client import (
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
+    DriverScoreWeights,
     HiringPipelineSettings,
+    InsuranceNotificationSettings,
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
@@ -63,6 +93,16 @@ from src.schemas.client import (
 log = structlog.get_logger()
 
 router = APIRouter()
+
+# The single-owner role name — assigning/revoking it directly through the
+# member-management endpoints is blocked at the core layer (RBV2.9); this
+# module maps that specific rejection to a clean 400 pointing callers at the
+# dedicated transfer endpoint instead of a raw 403.
+_OWNER_ROLE_NAME = "carrier_owner"
+_OWNER_ROLE_ASSIGN_MESSAGE = (
+    "The Owner role can't be assigned here. Use “Transfer Ownership” in "
+    "the carrier's Advanced settings to change who owns this carrier."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -78,6 +118,7 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
         .where(
             Driver.client_id == carrier.id,
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.status == DriverStatus.active,
             Driver.archived_at.is_(None),
         )
     )
@@ -94,10 +135,22 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
     active_drivers = (await db.execute(driver_count_stmt)).scalar_one()
     active_vehicles = (await db.execute(vehicle_count_stmt)).scalar_one()
 
+    owner_summary = None
+    if carrier.owner_id is not None:
+        owner_user = await User.find(db, carrier.owner_id)
+        if owner_user is not None:
+            owner_summary = OwnerSummary(
+                id=owner_user.id,
+                email=owner_user.email,
+                first_name=owner_user.first_name,
+                last_name=owner_user.last_name,
+            )
+
     return CarrierRead(
         **carrier.model_dump(),
         active_driver_count=active_drivers,
         active_vehicle_count=active_vehicles,
+        owner=owner_summary,
     )
 
 
@@ -120,6 +173,7 @@ async def _build_carrier_read_bulk(
         .where(
             col(Driver.client_id).in_(carrier_ids),
             Driver.lifecycle_stage == LifecycleStage.active,
+            Driver.status == DriverStatus.active,
             Driver.archived_at.is_(None),
         )
         .group_by(col(Driver.client_id))
@@ -140,11 +194,32 @@ async def _build_carrier_read_bulk(
     driver_counts: dict[int, int] = {row[0]: row[1] for row in driver_rows}
     vehicle_counts: dict[int, int] = {row[0]: row[1] for row in vehicle_rows}
 
+    # Batch-fetch owner summaries in a single query (avoids N+1).
+    owner_ids = {c.owner_id for c in carriers if c.owner_id is not None}
+    owner_by_id: dict[int, User] = {}
+    if owner_ids:
+        owner_rows = (
+            await db.execute(select(User).where(col(User.id).in_(owner_ids)))
+        ).scalars()
+        owner_by_id = {u.id: u for u in owner_rows}
+
+    def _owner_summary(carrier_id: int | None) -> OwnerSummary | None:
+        owner_user = owner_by_id.get(carrier_id) if carrier_id is not None else None
+        if owner_user is None:
+            return None
+        return OwnerSummary(
+            id=owner_user.id,
+            email=owner_user.email,
+            first_name=owner_user.first_name,
+            last_name=owner_user.last_name,
+        )
+
     return [
         CarrierRead(
             **c.model_dump(),
             active_driver_count=driver_counts.get(c.id, 0),
             active_vehicle_count=vehicle_counts.get(c.id, 0),
+            owner=_owner_summary(c.owner_id),
         )
         for c in carriers
     ]
@@ -155,7 +230,12 @@ async def _build_carrier_read_bulk(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/", response_model=FleetPage[CarrierRead])
+@router.get(
+    "/",
+    response_model=FleetPage[CarrierRead],
+    tags=["agent:settings"],
+    operation_id="list_carriers",
+)
 async def list_carriers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -176,6 +256,10 @@ async def list_carriers(
         allowed_columns={
             "created_at": Client.created_at,
             "name": Client.name,
+            "usdot_number": Client.usdot_number,
+            "authority_status": Client.authority_status,
+            "driver_count": Client.driver_count,
+            "vehicle_count": Client.vehicle_count,
         },
         default_column=Client.created_at,
     )
@@ -183,7 +267,16 @@ async def list_carriers(
     async def transform(items: list) -> list:
         return await _build_carrier_read_bulk(db, items)
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("list_carriers_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load carriers: {exc}",
+        ) from exc
 
 
 @router.post(
@@ -191,6 +284,7 @@ async def list_carriers(
     response_model=CarrierRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_system_permission("system.carriers.create"))],
+    operation_id="create_carrier",
 )
 async def create_carrier(
     db: AsyncSessionDep,
@@ -273,6 +367,14 @@ async def create_carrier(
     # Runs in the same uncommitted transaction — any failure rolls back carrier.
     await auto_assign_carrier_owner(db, user=current_user, carrier=carrier)
 
+    # Seed the single billing owner (RBV2.9 — single-carrier-owner). Set the
+    # attribute directly rather than calling
+    # ``carrier_ownership_service.set_initial_owner`` — that helper commits
+    # internally (via ``Carrier.save()``), which would break the atomicity of
+    # this transaction. The final ``db.commit()`` below persists it together
+    # with everything else.
+    carrier.owner_id = current_user.id
+
     # Also create legacy membership row for backward compat with ClientDep.
     membership = UserClientMembership(
         user_id=current_user.id,
@@ -284,11 +386,13 @@ async def create_carrier(
     # Seed system automations for the new carrier (idempotent).
     from fleetmule_core.services.compliance_service import (
         ensure_compliance_scan_task,
+        ensure_document_ai_backfill_task,
         ensure_fmcsa_auto_sync_task,
     )
 
     await ensure_compliance_scan_task(db, carrier.id)
     await ensure_fmcsa_auto_sync_task(db, carrier.id)
+    await ensure_document_ai_backfill_task(db, carrier.id)
 
     from src.services.permit_credential_service import ensure_permit_portal_credentials
 
@@ -309,20 +413,36 @@ async def create_carrier(
     return await _build_carrier_read(db, carrier)
 
 
-@router.get("/{carrier_id}", response_model=CarrierRead)
+@router.get(
+    "/{carrier_id}",
+    response_model=CarrierRead,
+    tags=["agent:settings"],
+    operation_id="get_carrier",
+)
 async def get_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     carrier: CarrierDep,
 ) -> Any:
     """Get carrier detail. Verifies access (membership or admin)."""
-    return await _build_carrier_read(db, carrier)
+    try:
+        return await _build_carrier_read(db, carrier)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.exception("get_carrier_failed", carrier_id=carrier.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load carrier: {exc}",
+        ) from exc
 
 
 @router.patch(
     "/{carrier_id}",
     response_model=CarrierRead,
     dependencies=[Depends(require_carrier_permission("carriers.edit"))],
+    tags=["agent:settings"],
+    operation_id="update_carrier",
 )
 async def update_carrier(
     db: AsyncSessionDep,
@@ -339,11 +459,13 @@ async def update_carrier(
 
     from fleetmule_core.services.compliance_service import (
         ensure_compliance_scan_task,
+        ensure_document_ai_backfill_task,
         ensure_fmcsa_auto_sync_task,
     )
 
     await ensure_compliance_scan_task(db, carrier.id)
     await ensure_fmcsa_auto_sync_task(db, carrier.id)
+    await ensure_document_ai_backfill_task(db, carrier.id)
     await db.commit()
 
     return await _build_carrier_read(db, carrier)
@@ -353,19 +475,26 @@ async def update_carrier(
     "/{carrier_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_system_permission("system.carriers.delete"))],
+    operation_id="delete_carrier",
 )
 async def delete_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     carrier_id: int,
 ) -> None:
-    """Delete a carrier."""
+    """Soft-delete a carrier by setting deleted_at.
+
+    The carrier row and all linked data (drivers, documents, etc.) are
+    retained in the database.  Subsequent lookups treat the carrier as
+    non-existent (404).
+    """
     carrier = await Client.find(db, carrier_id)
-    if carrier is None:
+    if carrier is None or carrier.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
-    await carrier.delete(db)
+    carrier.deleted_at = datetime.now(UTC)
+    await carrier.save(db)
     log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
 
@@ -374,7 +503,11 @@ async def delete_carrier(
 # ---------------------------------------------------------------------------
 
 
-@router.get("/hiring/pipeline-defaults")
+@router.get(
+    "/hiring/pipeline-defaults",
+    tags=["agent:settings"],
+    operation_id="get_pipeline_defaults",
+)
 async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
     """Return the platform default hiring pipeline step configuration.
 
@@ -407,6 +540,8 @@ async def get_pipeline_defaults(current_user: CurrentUser) -> Any:
     "/{carrier_id}/settings",
     response_model=ClientSettingsRead,
     dependencies=[Depends(require_carrier_permission("settings.view"))],
+    tags=["agent:settings"],
+    operation_id="get_carrier_settings",
 )
 async def get_carrier_settings(
     db: AsyncSessionDep,
@@ -430,11 +565,23 @@ async def get_carrier_settings(
         if "hiring_pipeline" in raw
         else None
     )
+    ins = (
+        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
+        if "insurance_notification" in raw
+        else None
+    )
+    dsw = (
+        DriverScoreWeights.model_validate(raw["driver_score_weights"])
+        if "driver_score_weights" in raw
+        else None
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
         hiring_pipeline=hp,
         hiring_requirements=raw.get("hiring_requirements"),
+        insurance_notification=ins,
+        driver_score_weights=dsw,
     )
 
 
@@ -442,6 +589,8 @@ async def get_carrier_settings(
     "/{carrier_id}/settings",
     response_model=ClientSettingsRead,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    tags=["agent:settings"],
+    operation_id="update_carrier_settings",
 )
 async def update_carrier_settings(
     db: AsyncSessionDep,
@@ -485,6 +634,20 @@ async def update_carrier_settings(
         else:
             current_settings["hiring_requirements"] = hr_update
 
+    if "insurance_notification" in update_data:
+        ins_update = update_data["insurance_notification"]
+        if ins_update is None:
+            current_settings.pop("insurance_notification", None)
+        else:
+            current_settings["insurance_notification"] = ins_update
+
+    if "driver_score_weights" in update_data:
+        dsw_update = update_data["driver_score_weights"]
+        if dsw_update is None:
+            current_settings.pop("driver_score_weights", None)
+        else:
+            current_settings["driver_score_weights"] = dsw_update
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
@@ -505,11 +668,23 @@ async def update_carrier_settings(
         if "hiring_pipeline" in raw
         else None
     )
+    ins = (
+        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
+        if "insurance_notification" in raw
+        else None
+    )
+    dsw = (
+        DriverScoreWeights.model_validate(raw["driver_score_weights"])
+        if "driver_score_weights" in raw
+        else None
+    )
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
         hiring_pipeline=hp,
         hiring_requirements=raw.get("hiring_requirements"),
+        insurance_notification=ins,
+        driver_score_weights=dsw,
     )
 
 
@@ -517,6 +692,8 @@ async def update_carrier_settings(
     "/{carrier_id}/settings/required-documents",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    tags=["agent:settings"],
+    operation_id="reset_required_documents",
 )
 async def reset_required_documents(
     db: AsyncSessionDep,
@@ -541,6 +718,8 @@ async def reset_required_documents(
     "/{carrier_id}/members",
     response_model=list[CarrierMemberRead],
     dependencies=[Depends(require_carrier_permission("users.view"))],
+    tags=["agent:settings"],
+    operation_id="list_members",
 )
 async def list_members(
     db: AsyncSessionDep,
@@ -556,6 +735,7 @@ async def list_members(
             first_name=u.first_name,
             last_name=u.last_name,
             roles=[r.name for r in roles],
+            has_telegram=u.telegram_chat_id is not None,
         )
         for u, roles in members
     ]
@@ -566,6 +746,7 @@ async def list_members(
     response_model=CarrierMemberRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("members.invite"))],
+    operation_id="invite_member",
 )
 async def invite_member(
     db: AsyncSessionDep,
@@ -649,6 +830,14 @@ async def invite_member(
 
         background_tasks.add_task(_send_invite)
 
+    # Ownership is transfer-only (RBV2.9) — reject before calling the core
+    # service so the caller gets a clean 400 instead of a raw 403.
+    if data.carrier_role_name == _OWNER_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+        )
+
     # Assign the carrier role (idempotent).
     try:
         await assign_carrier_role(
@@ -682,6 +871,7 @@ async def invite_member(
                 first_name=member_user.first_name,
                 last_name=member_user.last_name,
                 roles=[r.name for r in member_roles],
+                has_telegram=member_user.telegram_chat_id is not None,
             )
 
     # Fallback (role not yet in list_carrier_members due to flush timing)
@@ -691,6 +881,7 @@ async def invite_member(
         first_name=target_user.first_name,
         last_name=target_user.last_name,
         roles=[data.carrier_role_name],
+        has_telegram=target_user.telegram_chat_id is not None,
     )
 
 
@@ -699,6 +890,7 @@ async def invite_member(
     response_model=CarrierMemberRead,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("members.assign_role"))],
+    operation_id="assign_member_role",
 )
 async def assign_member_role(
     db: AsyncSessionDep,
@@ -712,6 +904,14 @@ async def assign_member_role(
     if target_user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
+        )
+
+    # Ownership is transfer-only (RBV2.9) — reject before calling the core
+    # service so the caller gets a clean 400 instead of a raw 403.
+    if data.carrier_role_name == _OWNER_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
         )
 
     try:
@@ -744,6 +944,7 @@ async def assign_member_role(
                 first_name=member_user.first_name,
                 last_name=member_user.last_name,
                 roles=[r.name for r in member_roles],
+                has_telegram=member_user.telegram_chat_id is not None,
             )
 
     return CarrierMemberRead(
@@ -752,6 +953,7 @@ async def assign_member_role(
         first_name=target_user.first_name,
         last_name=target_user.last_name,
         roles=[data.carrier_role_name],
+        has_telegram=target_user.telegram_chat_id is not None,
     )
 
 
@@ -759,6 +961,7 @@ async def assign_member_role(
     "/{carrier_id}/members/{user_id}/roles/{role_name}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("members.assign_role"))],
+    operation_id="revoke_member_role",
 )
 async def revoke_member_role(
     db: AsyncSessionDep,
@@ -797,6 +1000,376 @@ async def revoke_member_role(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=str(exc),
             ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    # Clean up the legacy UserClientMembership row when the user has no
+    # remaining carrier roles.  Without this, stale rows cause the ghost-carrier
+    # bug: /me re-includes a carrier the user was removed from.
+    remaining_stmt = (
+        select(UserCarrierRole)
+        .where(
+            UserCarrierRole.user_id == user_id,
+            UserCarrierRole.carrier_id == carrier_id,
+        )
+        .limit(1)
+    )
+    has_remaining = (await db.exec(remaining_stmt)).first() is not None
+    if not has_remaining:
+        stale_membership_result = await db.exec(
+            select(UserClientMembership).where(
+                UserClientMembership.user_id == user_id,
+                UserClientMembership.client_id == carrier_id,
+            )
+        )
+        stale_membership = stale_membership_result.one_or_none()
+        if stale_membership:
+            await db.delete(stale_membership)
+            log.info(
+                "carrier_member_legacy_membership_removed",
+                user_id=user_id,
+                carrier_id=carrier_id,
+            )
+
+    await db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Ownership transfer (RBV2.9 — single carrier owner)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{carrier_id}/transfer-ownership",
+    response_model=CarrierRead,
+    dependencies=[Depends(require_carrier_permission("carriers.transfer_ownership"))],
+    operation_id="transfer_carrier_ownership",
+)
+async def transfer_carrier_ownership(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier: CarrierDep,
+    data: CarrierTransferOwnership,
+) -> Any:
+    """Transfer the carrier's single billing ownership to another member.
+
+    Only the sitting owner (``carrier.owner_id``) may initiate a transfer; the
+    ``carriers.transfer_ownership`` permission gate above is necessary but not
+    sufficient, since a custom role could in principle be granted that
+    permission without actually holding ``carrier.owner_id``.
+
+    The new owner must already be a member of the carrier (any carrier role).
+    On success, every other ``carrier_owner`` on the carrier is demoted to
+    ``carrier_admin`` and loses billing access. The outgoing owner's prepaid
+    balance follows the carrier to the new owner (full signed amount, funds or
+    debt), so billing continuity is preserved.
+
+    Returns 400 if the target user is not a carrier member, 403 if the actor
+    is not the sitting owner, and 409 if the outgoing owner's balance is
+    shared across other carriers they own (settle it to zero first — there is
+    no per-carrier amount to move).
+    """
+    if carrier.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the current carrier owner can transfer ownership.",
+        )
+
+    try:
+        carrier = await carrier_ownership_service.transfer_carrier_owner(
+            db,
+            carrier,
+            data.new_owner_user_id,
+            actor=current_user,
+        )
+    except Conflict as exc:
+        # Outgoing owner's prepaid balance is shared across other carriers, so
+        # there is no unambiguous amount to move — the caller must settle it
+        # first. A resource-state conflict, not bad input, so map to 409.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        # new_owner_user_id is not an existing carrier member.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
+        # Authorization failure (e.g. a custom role grants
+        # ``carriers.transfer_ownership`` without ``members.assign_role``,
+        # so the core service can't demote the prior owner) — not a resource
+        # conflict, so this maps to 403 like the other authz checks above.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+    await db.refresh(carrier)
+
+    log.info(
+        "carrier_ownership_transferred",
+        carrier_id=carrier.id,
+        new_owner_id=data.new_owner_user_id,
+        actor_id=current_user.id,
+    )
+
+    return await _build_carrier_read(db, carrier)
+
+
+# ---------------------------------------------------------------------------
+# Custom role management
+# ---------------------------------------------------------------------------
+
+
+def _derive_category(key: str) -> str:
+    """Derive a display category from a permission key's namespace prefix.
+
+    ``drivers.create`` → ``"drivers"``.  Keys without a dot → key itself.
+    """
+    dot_pos = key.find(".")
+    return key[:dot_pos] if dot_pos != -1 else key
+
+
+@router.get(
+    "/{carrier_id}/roles",
+    response_model=list[CarrierRoleRead],
+    dependencies=[Depends(require_carrier_permission("users.view"))],
+    tags=["agent:settings"],
+    operation_id="list_roles",
+)
+async def list_roles(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_id: int = Path(...),
+) -> Any:
+    """List all roles visible to the carrier (built-in + custom).
+
+    Gated by ``users.view`` so the Team page and role-assign dialogs can
+    read the list without requiring elevated ``roles.manage``.
+    """
+    pairs = await list_carrier_roles(db, carrier_id)
+    return [
+        CarrierRoleRead(
+            id=role.id,
+            name=role.name,
+            description=role.description,
+            is_system=role.is_system,
+            carrier_id=role.carrier_id,
+            permissions=perm_keys,
+        )
+        for role, perm_keys in pairs
+    ]
+
+
+@router.get(
+    "/{carrier_id}/permissions-catalog",
+    response_model=list[CarrierPermissionRead],
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
+    operation_id="list_permissions_catalog",
+)
+async def list_permissions_catalog(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_id: int = Path(...),
+) -> Any:
+    """Return all available carrier permissions for the role editor.
+
+    Gated by ``roles.manage`` — only users who can manage custom roles need
+    to see the full catalog.
+    """
+    permissions = await list_carrier_permission_catalog(db)
+    return [
+        CarrierPermissionRead(
+            key=p.key,
+            description=p.description,
+            category=_derive_category(p.key),
+        )
+        for p in permissions
+    ]
+
+
+@router.post(
+    "/{carrier_id}/roles",
+    response_model=CarrierRoleRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
+    operation_id="create_role",
+)
+async def create_role(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    data: CarrierRoleCreate,
+    carrier_id: int = Path(...),
+) -> Any:
+    """Create a new custom role scoped to the carrier.
+
+    Returns 409 on name conflict (built-in or existing custom role),
+    422 if an unknown permission key is supplied.
+    """
+    try:
+        role = await create_custom_carrier_role(
+            db,
+            carrier_id=carrier_id,
+            name=data.name,
+            description=data.description,
+            permission_keys=data.permission_keys,
+            actor=current_user,
+        )
+    except RoleConflict as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+
+    # Re-fetch permissions for the response (flush populated the ID; permissions
+    # were inserted in the same flush so they are visible in this session).
+    pairs = await list_carrier_roles(db, carrier_id)
+    for r, perm_keys in pairs:
+        if r.id == role.id:
+            return CarrierRoleRead(
+                id=r.id,
+                name=r.name,
+                description=r.description,
+                is_system=r.is_system,
+                carrier_id=r.carrier_id,
+                permissions=perm_keys,
+            )
+
+    # Fallback: return with empty permissions list (should not happen).
+    return CarrierRoleRead(
+        id=role.id,
+        name=role.name,
+        description=role.description,
+        is_system=role.is_system,
+        carrier_id=role.carrier_id,
+        permissions=[],
+    )
+
+
+@router.put(
+    "/{carrier_id}/roles/{role_id}",
+    response_model=CarrierRoleRead,
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
+    operation_id="update_role",
+)
+async def update_role(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    data: CarrierRoleUpdate,
+    carrier_id: int = Path(...),
+    role_id: int = Path(...),
+) -> Any:
+    """Update the description and/or permission set of a custom role.
+
+    Returns 403 if the role is built-in or belongs to a different carrier,
+    404 if the role does not exist, 422 on unknown permission keys.
+    """
+    try:
+        role = await update_custom_carrier_role(
+            db,
+            carrier_id=carrier_id,
+            role_id=role_id,
+            description=data.description,
+            permission_keys=data.permission_keys,
+            actor=current_user,
+        )
+    except RoleNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    await db.commit()
+
+    # Re-fetch permissions for the response.
+    pairs = await list_carrier_roles(db, carrier_id)
+    for r, perm_keys in pairs:
+        if r.id == role.id:
+            return CarrierRoleRead(
+                id=r.id,
+                name=r.name,
+                description=r.description,
+                is_system=r.is_system,
+                carrier_id=r.carrier_id,
+                permissions=perm_keys,
+            )
+
+    return CarrierRoleRead(
+        id=role.id,
+        name=role.name,
+        description=role.description,
+        is_system=role.is_system,
+        carrier_id=role.carrier_id,
+        permissions=[],
+    )
+
+
+@router.delete(
+    "/{carrier_id}/roles/{role_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("roles.manage"))],
+    tags=["agent:settings"],
+    operation_id="delete_role",
+)
+async def delete_role(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    carrier_id: int = Path(...),
+    role_id: int = Path(...),
+) -> None:
+    """Delete a custom carrier role.
+
+    Returns 204 on success, 403 if built-in or cross-carrier,
+    404 if not found, 409 if the role has active member assignments.
+    """
+    try:
+        await delete_custom_carrier_role(
+            db,
+            carrier_id=carrier_id,
+            role_id=role_id,
+            actor=current_user,
+        )
+    except RoleNotFound as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except RoleInUse as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionDenied as exc:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),

@@ -1,0 +1,965 @@
+"""Analyse a UnifiedChat conversation in one pass: summary + task creation.
+
+The DB/event-dispatch counterpart to ``analyse_conversation`` in
+``analysis.py``. Called by the Celery task fired by the
+``conversation_analysis`` listener after the debounce window elapses. It
+replaces the two former pipelines (``ConversationSummaryService`` and
+``ConversationTaskService``) with a single Gemini call that emits both halves.
+
+Flow:
+1. Resolve conversation → contact → driver. Derive the effective carrier:
+   ``conversation.carrier_id or driver.client_id`` — a driver always belongs
+   to a carrier, so any driver-linked conversation has one. Skip when there is
+   no effective carrier (nowhere to attach tasks, and no driver to summarise).
+2. Load the prior ``conversation_summary`` activity (only when driver-linked)
+   and the open AI tasks already created for this conversation (dedup baseline).
+   The prior summary doubles as the high-water mark: only messages newer than
+   it are fed to the model (fallback: the last N when there is no prior
+   summary). Both incoming and outgoing messages count as new content — an
+   operator reply can carry a commitment that becomes a task.
+3. Build one chronological transcript from those new messages, extracting
+   voice-call dialogue and annotating messages that carry files with an
+   ``[ATTACHMENTS ...]`` marker. Pre-resolve a small entity context — the
+   owning carrier and the conversation's default linked driver/candidate — into
+   the prompt, and expose the carrier's wider driver/candidate rosters as
+   on-demand tools (``AnalysisDeps``) so the model can link a task to whichever
+   person the message names without inlining the whole roster every run. Also
+   load the conversation's staff members (the people working it) — these are the
+   candidate assignees for any task the run creates, listed in the prompt so the
+   model can pick the best one.
+4. Run the combined agent (capped at one tool-call round, then output).
+5. Persist the summary activity — only when the conversation is driver-linked
+   and the model marked it significant. Persist each non-duplicate proposed
+   task (+ assignee + subtasks + downloaded files). The assignee the model
+   chooses is validated against the actual member set here (authoritative, like
+   dedup): a hallucinated id is dropped and a fallback member chosen.
+6. Track the single call's LLM token usage (under the conversation-analysis
+   category) and emit a ``CONVERSATION_UPDATED`` event carrying both
+   ``summary_added`` and ``tasks_created`` so the frontend can refresh the
+   driver's activities, the conversation's task list, and the Tasks screen.
+
+De-duplication is enforced authoritatively here (not just in the prompt): a
+proposed task is skipped when an open AI task with the same ``ai_dedup_key``
+already exists for the conversation. This also makes Celery retries safe.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from functools import partial
+
+import structlog
+from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.driver import Driver, LifecycleStage
+from fleetmule_core.models.subtask import Subtask
+from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.models.user import User
+from fleetmule_core.services import audit_service, driver_service, hiring_service
+from sqlmodel import desc, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+from src.services.unifiedchat_service.conversation.analysis import (
+    AnalysisDeps,
+    ConversationAnalysisOutput,
+    ProposedTask,
+    analyse_conversation,
+)
+from src.services.unifiedchat_service.conversation.attachment_ingest import (
+    attach_message_files_to_task,
+)
+from src.services.unifiedchat_service.conversation_member_service import (
+    list_member_user_ids,
+)
+from src.services.unifiedchat_service.usage_tracking import (
+    track_conversation_analysis_tokens,
+)
+
+logger = structlog.get_logger(__name__)
+
+
+CONVERSATION_SUMMARY_ACTIVITY_TYPE = "conversation_summary"
+
+# How many recent messages to feed the model when there is no prior summary to
+# bound from. Caps the prompt size on long-running threads; once a summary
+# exists we only feed messages newer than it, so this rarely bites.
+MAX_MESSAGES_FOR_PROMPT = 12
+
+# Statuses that count as "still open" for task dedup purposes.
+_OPEN_STATUSES = (TaskStatus.todo, TaskStatus.in_progress)
+
+# Telegram chat types that make a conversation a GROUP (many participants) rather
+# than a DIRECT one-to-one thread. Everything else (sms, email, voice_call, and a
+# private Telegram DM) is treated as direct. Mirrors the _GROUP_CHAT_TYPES set in
+# telegram/incoming.py, plus broadcast channels.
+_GROUP_TELEGRAM_CHAT_TYPES = {"group", "supergroup", "channel"}
+
+# Display name stamped on AI-created / AI-closed task audit rows so the task
+# history reads "Molly (AI Assistant) created/closed this task".
+_AI_ACTOR_NAME = "Molly (AI Assistant)"
+
+# When the model proposes an AI task with no derivable due date, fall back to
+# this many days out — AI tasks always carry a deadline (drives the Overdue
+# grouping and keeps them from lingering without a date).
+DEFAULT_AI_TASK_DUE_DAYS = 3
+
+# Cap on how many existing open AI tasks are listed in the prompt as the dedup
+# baseline. Bounds prompt size on conversations that accumulate many open tasks.
+# Only the prompt listing is capped — every open task's dedup key is still loaded
+# so authoritative de-duplication (and Celery-retry safety) stays exact.
+MAX_EXISTING_TASKS_FOR_PROMPT = 10
+
+# Lifecycle stages that mark a person as a hiring-pipeline *candidate* rather
+# than an active *driver* — used to label the pre-resolved linked entity.
+_CANDIDATE_STAGES = frozenset(
+    {
+        LifecycleStage.lead,
+        LifecycleStage.screening,
+        LifecycleStage.background_check,
+        LifecycleStage.offer,
+        LifecycleStage.onboarding,
+    }
+)
+
+# Cap on how many drivers/candidates of the carrier roster are dumped into the
+# prompt (per list). Bounds prompt size/cost on large fleets; if a carrier
+# exceeds it we log and truncate rather than blow up the context. Revisit with
+# a search tool if real carriers routinely run past this.
+_ROSTER_LIMIT = 200
+
+
+class ConversationAnalysisService:
+    """Generate and persist an AI summary and AI tasks from one conversation."""
+
+    def __init__(self, db: AsyncSession, dispatcher: UcEventDispatcher):
+        self.db = db
+        self.dispatcher = dispatcher
+
+    async def process(self, payload: dict) -> None:
+        conversation_id = payload.get("conversation_id")
+        trigger_message_id = payload.get("trigger_message_id") or payload.get(
+            "message_id"
+        )
+        if not conversation_id:
+            logger.info("conversation_analysis_skip_missing_conversation")
+            return
+
+        conversation = await UcConversation.find(self.db, conversation_id)
+        if not conversation:
+            logger.info(
+                "conversation_analysis_no_conversation",
+                conversation_id=conversation_id,
+            )
+            return
+
+        contact = await UcContact.find(self.db, conversation.contact_id)
+        driver = await self._resolve_driver(contact)
+
+        # Derive the effective carrier. A driver always belongs to a carrier,
+        # so a driver-linked conversation has one even when the conversation
+        # row itself sits in the platform (NULL-carrier) inbox.
+        carrier_id = conversation.carrier_id or (driver.client_id if driver else None)
+        if carrier_id is None:
+            logger.info(
+                "conversation_analysis_skip_no_carrier",
+                conversation_id=conversation_id,
+                contact_id=conversation.contact_id,
+            )
+            return
+
+        # When task creation is disabled the pass only produces a driver
+        # summary, so a non-driver conversation has nothing to do — skip before
+        # spending any LLM tokens. (The listener already filters this; re-check
+        # here in case the toggle flipped during the debounce window, and so a
+        # Celery retry stays correct.)
+        tasks_enabled = conversation.ai_task_creation_enabled
+        if not tasks_enabled and driver is None:
+            logger.info(
+                "conversation_analysis_skip_disabled_no_driver",
+                conversation_id=conversation_id,
+            )
+            return
+
+        # The prior summary is both context and the high-water mark: only
+        # messages newer than it are "new" content to analyse.
+        prior_activity = (
+            await self._latest_prior_summary_activity(driver.id) if driver else None
+        )
+        prior_summary = prior_activity.description if prior_activity else None
+        since = prior_activity.created_at if prior_activity else None
+
+        messages = await self._load_new_messages(conversation_id, since)
+        if not messages:
+            logger.info(
+                "conversation_analysis_skip_no_new_messages",
+                conversation_id=conversation_id,
+            )
+            return
+
+        transcript = self._build_transcript(messages, contact, driver)
+        if not transcript.strip():
+            logger.info(
+                "conversation_analysis_skip_empty_transcript",
+                conversation_id=conversation_id,
+            )
+            return
+
+        # Task-only context (existing tasks, entity roster, member assignees) is
+        # built only when task creation is enabled — the summary-only run does
+        # not use it, so loading it would be wasted DB work and prompt tokens.
+        existing_keys: set[str] = set()
+        existing_summary = ""
+        entity_context = ""
+        members_summary = ""
+        member_ids: set[int] = set()
+        deps: AnalysisDeps | None = None
+        if tasks_enabled:
+            existing_keys, existing_summary = await self._load_existing_ai_tasks(
+                conversation_id
+            )
+            entity_context = await self._build_entity_context(carrier_id, driver)
+            members = await self._load_conversation_members(conversation_id)
+            members_summary = self._format_members_context(members)
+            member_ids = {m.id for m in members}
+            deps = AnalysisDeps(
+                list_drivers=partial(self._format_driver_roster, carrier_id),
+                list_candidates=partial(self._format_candidate_roster, carrier_id),
+            )
+
+        conversation_kind = self._conversation_kind(conversation)
+
+        try:
+            output, usage = await analyse_conversation(
+                transcript=transcript,
+                prior_summary=prior_summary,
+                existing_tasks_summary=existing_summary,
+                entity_context=entity_context,
+                members_summary=members_summary,
+                deps=deps,
+                today=datetime.now(UTC).date(),
+                tasks_enabled=tasks_enabled,
+                conversation_kind=conversation_kind,
+            )
+        except Exception:
+            logger.exception(
+                "conversation_analysis_generation_failed",
+                conversation_id=conversation_id,
+                carrier_id=carrier_id,
+            )
+            raise
+
+        trigger_message = self._resolve_trigger(messages, trigger_message_id)
+
+        # --- Summary half: only for driver-linked, significant conversations.
+        activity: CandidateActivity | None = None
+        if driver and output.is_significant:
+            activity = await self._record_activity(
+                driver=driver,
+                conversation=conversation,
+                trigger_message=trigger_message,
+                output=output,
+            )
+        elif driver:
+            logger.info(
+                "conversation_analysis_summary_not_significant",
+                conversation_id=conversation_id,
+                driver_id=driver.id,
+                reason=output.reason_skipped,
+            )
+
+        # --- Task half: persist at most ONE task per run. Multiple actionable
+        # items in the content are folded into that task's subtasks by the model.
+        # When task creation is disabled the summary-only run returns task=None,
+        # so there is nothing to persist here — the suppression is enforced at
+        # the model layer (lean prompt, no task output) rather than discarded
+        # after the fact.
+        message_by_id = {m.id: m for m in messages}
+        created_count = 0
+        assigned_to: int | None = None
+        skipped_group_unassignable = False
+        proposed = output.task
+        if proposed is not None:
+            key = self._normalize_key(proposed.dedup_key)
+            if key and key in existing_keys:
+                logger.info(
+                    "conversation_analysis_skip_duplicate_task",
+                    conversation_id=conversation_id,
+                    dedup_key=key,
+                )
+            else:
+                assigned_to = self._resolve_assignee(
+                    proposed.assignee_id, member_ids, conversation, conversation_kind
+                )
+                # Group channels: only create a task we can assign to a specific
+                # member. An ambiguous owner (no assignee resolved) means we drop
+                # the task rather than persist an unassigned/guessed one. Direct
+                # conversations always resolve an assignee (see _resolve_assignee).
+                if conversation_kind == "group" and assigned_to is None:
+                    skipped_group_unassignable = True
+                    logger.info(
+                        "conversation_analysis_skip_group_task_no_assignee",
+                        conversation_id=conversation_id,
+                        dedup_key=key,
+                    )
+                else:
+                    task = await self._persist_task(
+                        conversation=conversation,
+                        carrier_id=carrier_id,
+                        proposed=proposed,
+                        dedup_key=key,
+                        assignee_id=assigned_to,
+                        message_by_id=message_by_id,
+                    )
+                    if task is not None:
+                        created_count += 1
+
+        # --- Resolution half: auto-close open AI tasks the model marked done.
+        closed_count = await self._close_resolved_tasks(
+            conversation_id=conversation_id,
+            carrier_id=carrier_id,
+            resolved_keys=output.resolved_dedup_keys,
+        )
+
+        # One call, one usage record (under the conversation-analysis category).
+        await self._track_usage(
+            conversation=conversation,
+            carrier_id=carrier_id,
+            driver=driver,
+            trigger_message=trigger_message,
+            usage=usage,
+        )
+
+        if activity is not None or created_count or closed_count:
+            await self._dispatch_updated(
+                conversation=conversation,
+                carrier_id=carrier_id,
+                driver=driver,
+                activity=activity,
+                created_count=created_count,
+                closed_count=closed_count,
+            )
+
+        logger.info(
+            "conversation_analysis_processed",
+            conversation_id=conversation_id,
+            carrier_id=carrier_id,
+            driver_id=driver.id if driver else None,
+            conversation_kind=conversation_kind,
+            summary_added=activity is not None,
+            proposed_tasks=1 if output.task is not None else 0,
+            tasks_created=created_count,
+            tasks_closed=closed_count,
+            skipped_group_unassignable=skipped_group_unassignable,
+            task_assignee_id=assigned_to,
+            member_count=len(member_ids),
+            # The model's own explanation of what it found / why nothing was
+            # created — the key signal when proposed_tasks=0 (model declined vs.
+            # already covered by an existing task).
+            task_reasoning=output.reasoning,
+            existing_open_task_count=len(existing_keys),
+            messages_analysed=len(messages),
+        )
+
+    async def _resolve_driver(self, contact: UcContact | None) -> Driver | None:
+        if not contact or contact.driver_id is None:
+            return None
+        return await Driver.find(self.db, contact.driver_id)
+
+    @staticmethod
+    def _conversation_kind(conversation: UcConversation) -> str:
+        """Classify a conversation as ``"direct"`` or ``"group"`` for assignment.
+
+        Group = a Telegram group/supergroup/broadcast channel (many participants,
+        ambiguous ownership). Everything else — SMS, email, voice call, and a
+        private Telegram DM — is a direct one-to-one thread. The only reliable
+        group marker on the conversation is ``telegram_chat_type`` (set by the
+        Telegram ingest for group threads).
+        """
+        chat_type = (conversation.telegram_chat_type or "").lower()
+        if chat_type in _GROUP_TELEGRAM_CHAT_TYPES:
+            return "group"
+        return "direct"
+
+    async def _load_new_messages(
+        self, conversation_id: int, since: datetime | None
+    ) -> list[UcMessage]:
+        """Fetch conversation messages newer than ``since``, oldest first.
+
+        Both incoming (contact → carrier) and outgoing (operator → contact)
+        messages count as new content: an operator reply can carry a commitment
+        that becomes a task, so it is analysed too. System ``activity`` markers
+        are excluded. When there is no prior summary (``since is None``) we fall
+        back to the last ``MAX_MESSAGES_FOR_PROMPT`` messages so a
+        never-summarised conversation still gets a bounded transcript.
+        """
+        stmt = (
+            select(UcMessage)
+            .where(UcMessage.conversation_id == conversation_id)
+            .where(UcMessage.message_type != "activity")
+        )
+        if since is not None:
+            stmt = stmt.where(UcMessage.created_at > since)
+        stmt = stmt.order_by(desc(UcMessage.created_at), desc(UcMessage.id)).limit(
+            MAX_MESSAGES_FOR_PROMPT
+        )
+        result = await self.db.exec(stmt)
+        newest_first = list(result.all())
+        return list(reversed(newest_first))
+
+    def _resolve_trigger(
+        self, messages: Sequence[UcMessage], trigger_message_id: int | None
+    ) -> UcMessage:
+        """Pick the message that fired the listener (or the newest fallback)."""
+        if trigger_message_id is not None:
+            for m in messages:
+                if m.id == trigger_message_id:
+                    return m
+        return messages[-1]
+
+    async def _latest_prior_summary_activity(
+        self, driver_id: int
+    ) -> CandidateActivity | None:
+        """Return the most recent conversation-summary activity, or None.
+
+        Its ``description`` is the prior summary; its ``created_at`` is the
+        high-water mark for selecting new incoming messages.
+        """
+        result = await self.db.exec(
+            select(CandidateActivity)
+            .where(CandidateActivity.driver_id == driver_id)
+            .where(CandidateActivity.type == CONVERSATION_SUMMARY_ACTIVITY_TYPE)
+            .order_by(desc(CandidateActivity.created_at), desc(CandidateActivity.id))
+            .limit(1)
+        )
+        return result.first()
+
+    async def _build_entity_context(
+        self, carrier_id: int, driver: Driver | None
+    ) -> str:
+        """Build the small, always-relevant entity context for the prompt.
+
+        Only the owning carrier and the conversation's own (default) linked
+        driver/candidate go here — both are small and needed on nearly every
+        run. The carrier's wider driver/candidate rosters are NOT inlined; the
+        agent fetches them on demand via the ``list_carrier_drivers`` /
+        ``list_carrier_candidates`` tools (see ``_format_driver_roster`` /
+        ``_format_candidate_roster``), so a conversation that links nothing
+        beyond the contact never pays for the roster.
+        """
+        sections: list[str] = []
+
+        carrier = await Client.find(self.db, carrier_id)
+        if carrier is not None:
+            sections.append(
+                f"Owning carrier: id={carrier.id}, name={carrier.name} "
+                f"(link with linked_entity_type='carrier', "
+                f"linked_entity_id={carrier.id})"
+            )
+
+        if driver is not None:
+            entity_type = (
+                "candidate" if driver.lifecycle_stage in _CANDIDATE_STAGES else "driver"
+            )
+            name = f"{driver.first_name} {driver.last_name}".strip()
+            sections.append(
+                f"This conversation's contact is linked to {entity_type} "
+                f"id={driver.id} ({name}). Prefer this entity when the message "
+                f"refers to the contact generically ('the driver', 'you'); look "
+                f"up the roster tools only when a different person is clearly "
+                f"named."
+            )
+
+        return "\n\n".join(sections)
+
+    async def _load_conversation_members(self, conversation_id: int) -> list[User]:
+        """Load the conversation's staff members (the task's assignee pool).
+
+        Members are the carrier users actively working the conversation (anyone
+        who sent an outgoing message, answered a call, or was added manually).
+        Returned in assignment order (oldest first), matching the order
+        ``list_member_user_ids`` yields. Empty when the conversation has none.
+        """
+        user_ids = await list_member_user_ids(self.db, conversation_id)
+        if not user_ids:
+            return []
+        result = await self.db.exec(select(User).where(User.id.in_(user_ids)))
+        by_id = {u.id: u for u in result.all()}
+        return [by_id[uid] for uid in user_ids if uid in by_id]
+
+    @staticmethod
+    def _format_members_context(members: Sequence[User]) -> str:
+        """Format the member roster for the prompt — one line per staff user.
+
+        Each line exposes the platform ``user_id`` the model copies into a task's
+        ``assignee_id`` plus the name/email/role it matches against the message
+        senders. Empty string when there are no members.
+        """
+        lines: list[str] = []
+        for u in members:
+            name = f"{u.first_name} {u.last_name or ''}".strip()
+            bits = [f"user_id={u.id}", f"name={name}"]
+            if u.email:
+                bits.append(f"email={u.email}")
+            if u.role:
+                bits.append(f"role={u.role}")
+            lines.append("- " + ", ".join(bits))
+        return "\n".join(lines)
+
+    def _resolve_assignee(
+        self,
+        proposed_id: int | None,
+        member_ids: set[int],
+        conversation: UcConversation,
+        conversation_kind: str,
+    ) -> int | None:
+        """Pick the task's assignee, authoritatively constrained to members.
+
+        The model proposes an assignee from the conversation's members; we honour
+        it only when it really is one (guarding against a hallucinated id). When
+        the model gives nothing usable, fall back to the conversation's own
+        assignee if they are a member, then to the sole member when there is no
+        ambiguity.
+
+        Direct vs group policy (requirements 4–6):
+        - ``direct`` (phone call, email, SMS, private Telegram): ALWAYS resolve an
+          assignee — never return None. If no member matches, fall back to the
+          conversation's own assignee (even if not a recorded member), then to a
+          deterministic member pick. Only genuinely empty conversations (no
+          members and no conversation assignee) yield None.
+        - ``group`` (Telegram group/supergroup/channel): return None when the
+          owner is ambiguous; the caller then DROPS the task rather than guess.
+        """
+        if proposed_id is not None and proposed_id in member_ids:
+            return proposed_id
+        if proposed_id is not None:
+            logger.info(
+                "conversation_analysis_assignee_not_member",
+                conversation_id=conversation.id,
+                proposed_assignee_id=proposed_id,
+            )
+        if conversation.assignee_id in member_ids:
+            return conversation.assignee_id
+        if len(member_ids) == 1:
+            return next(iter(member_ids))
+
+        # Direct conversations must always assign — reach past strict membership.
+        if conversation_kind == "direct":
+            if conversation.assignee_id is not None:
+                return conversation.assignee_id
+            if member_ids:
+                # Deterministic best-effort pick (lowest user id) so retries are
+                # stable; a 1:1 thread rarely has more than one member anyway.
+                return min(member_ids)
+
+        return None
+
+    async def _format_driver_roster(self, carrier_id: int) -> str:
+        """Tool body for ``list_carrier_drivers``: the carrier's active drivers.
+
+        Returns one ``- id=..., name=..., ...`` line per driver, or a short
+        sentinel when the carrier has none.
+        """
+        drivers = await self._list_roster(driver_service.list_for_client, carrier_id)
+        if not drivers:
+            return "(no active drivers in this carrier)"
+        return "\n".join(self._format_roster_line(d) for d in drivers)
+
+    async def _format_candidate_roster(self, carrier_id: int) -> str:
+        """Tool body for ``list_carrier_candidates``: hiring-pipeline candidates.
+
+        Returns one ``- id=..., name=..., ...`` line per candidate, or a short
+        sentinel when the carrier has none.
+        """
+        candidates = await self._list_roster(hiring_service.list_for_client, carrier_id)
+        if not candidates:
+            return "(no hiring-pipeline candidates in this carrier)"
+        return "\n".join(self._format_roster_line(c) for c in candidates)
+
+    async def _list_roster(self, list_fn, carrier_id: int) -> list[Driver]:
+        """Run a ``*_service.list_for_client`` builder and return capped rows."""
+        stmt = await list_fn(self.db, client_id=carrier_id)
+        result = await self.db.exec(stmt.limit(_ROSTER_LIMIT + 1))
+        rows = list(result.all())
+        if len(rows) > _ROSTER_LIMIT:
+            logger.info(
+                "conversation_analysis_roster_truncated",
+                carrier_id=carrier_id,
+                limit=_ROSTER_LIMIT,
+            )
+            rows = rows[:_ROSTER_LIMIT]
+        return rows
+
+    @staticmethod
+    def _format_roster_line(d: Driver) -> str:
+        bits = [f"id={d.id}", f"name={d.first_name} {d.last_name}".rstrip()]
+        if d.email:
+            bits.append(f"email={d.email}")
+        if d.phone:
+            bits.append(f"phone={d.phone}")
+        bits.append(f"status={d.status}")
+        bits.append(f"stage={d.lifecycle_stage}")
+        return "- " + ", ".join(bits)
+
+    async def _load_existing_ai_tasks(
+        self, conversation_id: int
+    ) -> tuple[set[str], str]:
+        """Return ``(open_dedup_keys, prompt_summary)`` for prior AI tasks."""
+        result = await self.db.exec(
+            select(Task)
+            .where(Task.source_conversation_id == conversation_id)
+            .where(Task.created_source == TaskCreatedSource.ai_agent)
+            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
+            .order_by(desc(Task.created_at))
+        )
+        tasks = list(result.all())
+        keys: set[str] = set()
+        lines: list[str] = []
+        # Tasks come newest-first; keep every key for dedup but only list the
+        # latest few in the prompt to bound context size.
+        for t in tasks:
+            key = self._normalize_key(t.ai_dedup_key)
+            if key:
+                keys.add(key)
+            if len(lines) >= MAX_EXISTING_TASKS_FOR_PROMPT:
+                continue
+            entity = (
+                f" [{t.linked_entity_type} #{t.linked_entity_id}]"
+                if t.linked_entity_type
+                else ""
+            )
+            lines.append(f"- (key={t.ai_dedup_key or 'none'}) {t.title}{entity}")
+        return keys, "\n".join(lines)
+
+    async def _close_resolved_tasks(
+        self,
+        *,
+        conversation_id: int,
+        carrier_id: int,
+        resolved_keys: Sequence[str],
+    ) -> int:
+        """Auto-close open AI tasks the model flagged as resolved (trigger b).
+
+        Matches each returned ``dedup_key`` against this conversation's open AI
+        tasks, marks the matches ``done`` (auto-closing their open subtasks,
+        Linear-style), and records an AI-actor ``task.ai_completed`` history entry
+        so the timeline reads "Molly (AI Assistant) closed this task". Returns how
+        many tasks were closed. Unknown keys are ignored.
+        """
+        wanted = {
+            self._normalize_key(k) for k in resolved_keys if self._normalize_key(k)
+        }
+        if not wanted:
+            return 0
+
+        result = await self.db.exec(
+            select(Task)
+            .where(Task.source_conversation_id == conversation_id)
+            .where(Task.created_source == TaskCreatedSource.ai_agent)
+            .where(Task.status.in_(_OPEN_STATUSES))  # type: ignore[attr-defined]
+        )
+        now = datetime.now(UTC)
+        closed = 0
+        for task in result.all():
+            if self._normalize_key(task.ai_dedup_key) not in wanted:
+                continue
+            task.status = TaskStatus.done
+            task.completed_at = now
+            task.completed_by = None
+            await task.save(self.db)
+
+            # Auto-close remaining open subtasks to match the endpoint's behaviour.
+            sub_result = await self.db.exec(
+                select(Subtask).where(
+                    Subtask.task_id == task.id,
+                    Subtask.is_completed == False,  # noqa: E712
+                )
+            )
+            for subtask in sub_result.all():
+                subtask.is_completed = True
+                subtask.completed_at = now
+                await subtask.save(self.db)
+
+            try:
+                await audit_service.record(
+                    self.db,
+                    actor=None,
+                    actor_name=_AI_ACTOR_NAME,
+                    action="task.ai_completed",
+                    target_type="task",
+                    target_id=task.id,
+                    client_id=carrier_id,
+                    metadata={
+                        "dedup_key": task.ai_dedup_key,
+                        "reason": "ai_detected_resolution",
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "conversation_analysis_task_close_audit_failed",
+                    task_id=task.id,
+                    exc_info=True,
+                )
+            closed += 1
+
+        if closed:
+            logger.info(
+                "conversation_analysis_tasks_autoclosed",
+                conversation_id=conversation_id,
+                closed=closed,
+            )
+        return closed
+
+    def _build_transcript(
+        self,
+        messages: Sequence[UcMessage],
+        contact: UcContact | None,
+        driver: Driver | None,
+    ) -> str:
+        lines: list[str] = []
+        default_name = self._default_sender_name(contact, driver)
+        for m in messages:
+            content = self._extract_content(m).strip()
+            attachment_marker = self._attachment_marker(m)
+            if not content and not attachment_marker:
+                continue
+            channel = m.channel_type or "unknown"
+            direction = m.message_type or "unknown"
+            sender = self._sender_label(m, default_name)
+            ts = m.created_at.isoformat() if m.created_at else "?"
+            body = content or "(no text)"
+            suffix = f" {attachment_marker}" if attachment_marker else ""
+            lines.append(
+                f"[{channel}] [{direction}] [{ts}] (msg={m.id}) "
+                f"{sender}: {body}{suffix}"
+            )
+        return "\n".join(lines)
+
+    def _default_sender_name(
+        self, contact: UcContact | None, driver: Driver | None
+    ) -> str:
+        if driver:
+            name = f"{driver.first_name} {driver.last_name}".strip()
+            if name:
+                return name
+        if contact and contact.name:
+            return contact.name
+        return "contact"
+
+    def _extract_content(self, m: UcMessage) -> str:
+        if m.content_type == "voice_call":
+            data = (m.content_attributes or {}).get("data") or {}
+            transcript = data.get("transcript") or {}
+            dialogue = (transcript.get("dialogue") or "").strip()
+            if not dialogue:
+                return ""
+            return f"(call transcript)\n{dialogue}"
+        return m.content or ""
+
+    def _attachment_marker(self, m: UcMessage) -> str:
+        """Build an ``[ATTACHMENTS ...]`` marker the agent can cite, or ''."""
+        attrs = m.content_attributes or {}
+        files: list[str] = []
+        # Multi-file messages: email attachments carry ``attachment_id``; Telegram
+        # albums (media groups) carry ``telegram_file_id`` per item.
+        for att in attrs.get("attachments") or []:
+            ref = att.get("attachment_id") or att.get("telegram_file_id")
+            name = att.get("filename") or att.get("file_name") or "file"
+            if ref:
+                files.append(f"{name}(ref={ref})")
+        # Telegram single-file message.
+        tg_ref = attrs.get("telegram_file_id")
+        if tg_ref:
+            name = attrs.get("file_name") or "file"
+            files.append(f"{name}(ref={tg_ref})")
+        if not files:
+            return ""
+        return f"[ATTACHMENTS msg={m.id} files={', '.join(files)}]"
+
+    def _sender_label(self, m: UcMessage, default_name: str) -> str:
+        if m.message_type == "incoming":
+            return m.sender_name or default_name
+        if m.message_type == "outgoing":
+            base = m.sender_name or "operator"
+            # Tag the staff sender with their platform user_id so the model can
+            # map an outgoing message to a conversation member when choosing the
+            # task's assignee.
+            if m.sender_id is not None:
+                return f"{base} (staff user_id={m.sender_id})"
+            return base
+        return m.sender_name or m.message_type or "system"
+
+    @staticmethod
+    def _normalize_key(key: str | None) -> str:
+        return (key or "").strip().lower()
+
+    async def _record_activity(
+        self,
+        *,
+        driver: Driver,
+        conversation: UcConversation,
+        trigger_message: UcMessage,
+        output: ConversationAnalysisOutput,
+    ) -> CandidateActivity:
+        activity = CandidateActivity(
+            driver_id=driver.id,
+            type=CONVERSATION_SUMMARY_ACTIVITY_TYPE,
+            description=output.summary or "",
+            metadata_={
+                "conversation_id": conversation.id,
+                "message_id": trigger_message.id,
+                "channel_type": trigger_message.channel_type,
+                "topics": list(output.topics),
+                "model_spec": "google:gemini-2.5-flash",
+            },
+            actor_id=None,
+        )
+        await activity.save(self.db)
+        return activity
+
+    async def _persist_task(
+        self,
+        *,
+        conversation: UcConversation,
+        carrier_id: int,
+        proposed: ProposedTask,
+        dedup_key: str,
+        assignee_id: int | None,
+        message_by_id: dict[int, UcMessage],
+    ) -> Task | None:
+        # AI tasks always carry a deadline — fall back to a near-term default
+        # when the model could not derive one from the conversation.
+        due_date = proposed.due_date or (
+            datetime.now(UTC).date() + timedelta(days=DEFAULT_AI_TASK_DUE_DAYS)
+        )
+        task = Task(
+            client_id=carrier_id,
+            title=proposed.title,
+            description=proposed.description,
+            notes=proposed.notes,
+            priority=proposed.priority,
+            status=TaskStatus.todo,
+            due_date=due_date,
+            module="unifiedchat",
+            linked_entity_type=proposed.linked_entity_type,
+            linked_entity_id=proposed.linked_entity_id,
+            assignee_ids=[assignee_id] if assignee_id is not None else [],
+            created_by=None,
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conversation.id,
+            source_message_id=proposed.source_message_id,
+            ai_dedup_key=dedup_key or None,
+        )
+        await task.save(self.db)
+
+        # Record provenance in the task history so it reads "Molly (AI Assistant)
+        # created this task". Best-effort — a history write must not fail the run.
+        try:
+            await audit_service.record(
+                self.db,
+                actor=None,
+                actor_name=_AI_ACTOR_NAME,
+                action="task.created",
+                target_type="task",
+                target_id=task.id,
+                client_id=carrier_id,
+                metadata={
+                    "source_conversation_id": conversation.id,
+                    "dedup_key": dedup_key or None,
+                    "assignee_id": assignee_id,
+                    "created_source": TaskCreatedSource.ai_agent.value,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "conversation_analysis_task_created_audit_failed",
+                task_id=task.id,
+                exc_info=True,
+            )
+
+        for idx, sub in enumerate(proposed.subtasks):
+            subtask = Subtask(
+                task_id=task.id,
+                client_id=carrier_id,
+                title=sub.title,
+                sort_order=idx,
+                created_by=None,
+            )
+            await subtask.save(self.db)
+
+        for att in proposed.attachments:
+            message = message_by_id.get(att.source_message_id)
+            if message is None:
+                logger.info(
+                    "conversation_analysis_attachment_message_missing",
+                    task_id=task.id,
+                    source_message_id=att.source_message_id,
+                )
+                continue
+            await attach_message_files_to_task(
+                self.db,
+                task=task,
+                carrier_id=carrier_id,
+                message=message,
+                attachment_ref=att.attachment_ref,
+            )
+
+        return task
+
+    async def _track_usage(
+        self,
+        *,
+        conversation: UcConversation,
+        carrier_id: int,
+        driver: Driver | None,
+        trigger_message: UcMessage,
+        usage: dict,
+    ) -> None:
+        try:
+            await track_conversation_analysis_tokens(
+                self.db,
+                carrier_id=carrier_id,
+                input_tokens=usage["input_tokens"],
+                output_tokens=usage["output_tokens"],
+                model_spec=usage["model_spec"],
+                inbox_id=conversation.inbox_id,
+                conversation_id=conversation.id,
+                driver_id=driver.id if driver else None,
+                message_id=trigger_message.id,
+            )
+        except Exception:
+            logger.warning(
+                "conversation_analysis_usage_track_failed",
+                conversation_id=conversation.id,
+                exc_info=True,
+            )
+
+    async def _dispatch_updated(
+        self,
+        *,
+        conversation: UcConversation,
+        carrier_id: int,
+        driver: Driver | None,
+        activity: CandidateActivity | None,
+        created_count: int,
+        closed_count: int = 0,
+    ) -> None:
+        payload: dict = {
+            "carrier_id": carrier_id,
+            "conversation_id": conversation.id,
+            "event": UcEventType.CONVERSATION_UPDATED.value,
+        }
+        if activity is not None:
+            payload["driver_id"] = driver.id if driver else None
+            payload["activity_id"] = activity.id
+            payload["summary_added"] = True
+        if created_count:
+            payload["tasks_created"] = created_count
+        if closed_count:
+            payload["tasks_closed"] = closed_count
+        await self.dispatcher.dispatch(UcEventType.CONVERSATION_UPDATED, payload)

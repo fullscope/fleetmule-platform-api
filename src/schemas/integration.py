@@ -1,0 +1,127 @@
+from datetime import datetime
+from typing import Any
+
+from fleetmule_core.models.carrier_integration import (
+    IntegrationRegion,
+    IntegrationStatus,
+    TelematicsProvider,
+)
+from pydantic import ConfigDict, Field, model_validator
+from sqlmodel import SQLModel
+
+
+class CarrierIntegrationCreate(SQLModel):
+    provider: TelematicsProvider
+    # For Samsara/Datatruck this is the static API token. For QuickManage
+    # this is the ``client_secret`` (the long-lived credential used to
+    # mint short-lived JWTs via POST /auth/token).
+    api_token: str = Field(min_length=1)
+    region: IntegrationRegion = IntegrationRegion.us
+    sync_interval_minutes: int = Field(default=60, ge=1, le=1440)
+    # Datatruck-only: subdomain of the carrier's Datatruck instance
+    # (e.g. "acme" for acme.datatruck.io). Required when provider=datatruck;
+    # ignored for other providers.
+    company_name: str | None = Field(default=None, max_length=100)
+    # QuickManage-only: the carrier's ``client_id`` from the QuickManage
+    # platform (paired with client_secret sent via ``api_token``). Required
+    # when provider=quickmanage; ignored for other providers.
+    quickmanage_client_id: str | None = Field(default=None, max_length=100)
+
+    @model_validator(mode="after")
+    def _require_provider_specific_fields(self) -> "CarrierIntegrationCreate":
+        if self.provider == TelematicsProvider.datatruck and not (
+            self.company_name and self.company_name.strip()
+        ):
+            raise ValueError("company_name is required for Datatruck integrations")
+        if self.provider == TelematicsProvider.quickmanage and not (
+            self.quickmanage_client_id and self.quickmanage_client_id.strip()
+        ):
+            raise ValueError(
+                "quickmanage_client_id is required for QuickManage integrations"
+            )
+        return self
+
+
+class CarrierIntegrationUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    api_token: str | None = None
+    region: IntegrationRegion | None = None
+    sync_interval_minutes: int | None = Field(default=None, ge=1, le=1440)
+    status: IntegrationStatus | None = None
+    company_name: str | None = Field(default=None, max_length=100)
+    quickmanage_client_id: str | None = Field(default=None, max_length=100)
+
+
+class CarrierIntegrationRead(SQLModel):
+    id: int
+    client_id: int
+    provider: TelematicsProvider
+    region: IntegrationRegion
+    status: IntegrationStatus
+    sync_interval_minutes: int
+    last_sync_at: datetime | None = None
+    last_sync_error: str | None = None
+    last_sync_summary: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    # Sourced from settings.company_name; only meaningful for Datatruck.
+    company_name: str | None = None
+    # Sourced from settings.quickmanage_client_id; only meaningful for QuickManage.
+    quickmanage_client_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _project_settings(cls, data: Any) -> Any:
+        # When constructed from a SQLModel row, lift provider-specific
+        # settings onto the response object. Accepts both ORM objects and dicts.
+        if hasattr(data, "settings"):
+            settings = getattr(data, "settings", None) or {}
+            settings_dict = settings if isinstance(settings, dict) else {}
+            # Build a dict so we can inject extra fields without mutating the ORM.
+            base = {
+                f: getattr(data, f, None)
+                for f in (
+                    "id",
+                    "client_id",
+                    "provider",
+                    "region",
+                    "status",
+                    "sync_interval_minutes",
+                    "last_sync_at",
+                    "last_sync_error",
+                    "last_sync_summary",
+                    "created_at",
+                    "updated_at",
+                )
+            }
+            base["company_name"] = settings_dict.get("company_name")
+            base["quickmanage_client_id"] = settings_dict.get("quickmanage_client_id")
+            return base
+        return data
+
+
+class ValidateResult(SQLModel):
+    valid: bool
+    error: str | None = None
+    # Samsara-only: per-scope probe results, keyed by "vehicles", "drivers",
+    # "safety_events". Each value is tri-state: True (2xx), False (401/403 —
+    # bad token or missing scope), or None (indeterminate — other HTTP error
+    # or network failure; not a confirmed scope problem). None (the whole
+    # field) for non-Samsara providers.
+    scopes: dict[str, bool | None] | None = None
+    # Samsara-only: human-readable names of missing/failed scopes (e.g.
+    # "Read Safety Events & Scores"). Empty list when valid. None for
+    # non-Samsara providers.
+    missing_scopes: list[str] | None = None
+
+
+class DatatruckSyncResult(SQLModel):
+    """Result shape for Datatruck fleet sync. Mirrors the Samsara SyncResult
+    fields the UI already understands, plus an errors list for partial
+    failures."""
+
+    fetched: int
+    created: int
+    updated: int
+    errors: list[str] = Field(default_factory=list)

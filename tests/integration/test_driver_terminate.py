@@ -3,6 +3,7 @@ Integration tests for the POST /{driver_id}/terminate endpoint.
 """
 
 from datetime import date
+from unittest.mock import Mock
 
 import pytest
 from fleetmule_core.models.carrier import (
@@ -484,3 +485,509 @@ class TestDriverTerminatePermissions:
         )
 
         assert response.status_code == 422
+
+
+# ===========================================================================
+# TestDriverTerminateFollowupTasks
+# ===========================================================================
+
+
+class TestDriverTerminateFollowupTasks:
+    """Terminate endpoint must auto-create AP and insurance follow-up tasks."""
+
+    @pytest.mark.asyncio
+    async def test_terminate_creates_ap_followup_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Terminating a driver creates an AP / final-pay closeout task."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900020")
+        driver = await _make_driver(db, carrier.id, first_name="Tom", last_name="Hanks")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+            Task.module == "driver_ops",
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+
+        ap_tasks = [
+            t for t in tasks if "AP" in t.title or "final pay" in t.title.lower()
+        ]
+        assert len(ap_tasks) >= 1, "Expected at least one AP/final-pay follow-up task"
+        ap_task = ap_tasks[0]
+        assert ap_task.status.value == "todo"
+        assert ap_task.priority.value == "high"
+        assert "Tom Hanks" in ap_task.title
+
+    @pytest.mark.asyncio
+    async def test_terminate_creates_insurance_removal_followup_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Terminating a driver creates an insurance-removal follow-up task."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900021")
+        driver = await _make_driver(db, carrier.id, first_name="Jane", last_name="Doe")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+            Task.module == "driver_ops",
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+
+        ins_tasks = [t for t in tasks if "insurance" in t.title.lower()]
+        assert len(ins_tasks) >= 1, (
+            "Expected at least one insurance-removal follow-up task"
+        )
+        ins_task = ins_tasks[0]
+        assert ins_task.status.value == "todo"
+        assert ins_task.priority.value == "high"
+        assert "Jane Doe" in ins_task.title
+
+    @pytest.mark.asyncio
+    async def test_terminate_creates_exactly_two_followup_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Exactly two follow-up tasks (AP + insurance) are created per termination."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900022")
+        driver = await _make_driver(db, carrier.id)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+            Task.module == "driver_ops",
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+
+        assert len(tasks) == 2, f"Expected 2 follow-up tasks, got {len(tasks)}"
+
+    @pytest.mark.asyncio
+    async def test_terminate_followup_tasks_linked_to_actor(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Follow-up tasks are created with actor_id as created_by."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900023")
+        driver = await _make_driver(db, carrier.id)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+
+        for task in tasks:
+            assert task.created_by == admin_user.id
+
+
+# ===========================================================================
+# TestDriverTerminateFollowupIdempotency
+# ===========================================================================
+
+
+class TestDriverTerminateFollowupIdempotency:
+    """Duplicate termination calls must not create duplicate follow-up tasks."""
+
+    @pytest.mark.asyncio
+    async def test_second_termination_attempt_does_not_duplicate_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """If the driver is re-terminated (via direct DB update), tasks are not doubled.
+
+        Simulates the idempotency check: manually re-set driver status to active
+        then terminate again; the second termination should not create new tasks
+        because the dedup keys already exist.
+        """
+        from fleetmule_core.models.driver import DriverStatus, LifecycleStage
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900030")
+        driver = await _make_driver(db, carrier.id)
+
+        # First termination
+        response1 = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+        assert response1.status_code == 200
+
+        # Re-open driver (bypass service layer to simulate edge case)
+        driver.status = DriverStatus.active
+        driver.lifecycle_stage = LifecycleStage.active
+        await driver.save(db)
+
+        # Second termination
+        response2 = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-04-01"},
+        )
+        assert response2.status_code == 200
+
+        # Still only 2 tasks despite 2 terminations
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+            Task.module == "driver_ops",
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+
+        assert len(tasks) == 2, (
+            f"Expected 2 follow-up tasks after 2 terminations, got {len(tasks)}"
+        )
+
+
+# ===========================================================================
+# TestDriverTerminateFollowupNonFatal
+# ===========================================================================
+
+
+class TestDriverTerminateFollowupNonFatal:
+    """Task creation failures must not break the termination itself."""
+
+    @pytest.mark.asyncio
+    async def test_task_creation_failure_does_not_break_termination(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """When follow-up task creation raises, termination still returns 200."""
+        from src.services import termination_followup_service
+
+        async def _failing_create(*args, **kwargs):
+            raise RuntimeError("Simulated DB failure")
+
+        monkeypatch.setattr(
+            termination_followup_service,
+            "create_termination_followup_tasks",
+            _failing_create,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900040")
+        driver = await _make_driver(db, carrier.id)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "terminated"
+
+
+# ===========================================================================
+# TestDriverTerminateInsuranceNotification
+# ===========================================================================
+
+
+class TestDriverTerminateInsuranceNotification:
+    """Insurance contacts are notified when send_insurance_email=True.
+
+    The email service is mocked in tests (APP_DEBUG_MOCK_EMAIL_SERVICE=true)
+    so these tests verify the endpoint succeeds and the insurance-removal task
+    is always created regardless of whether send_insurance_email is set.
+    """
+
+    @pytest.mark.asyncio
+    async def test_insurance_removal_task_created_regardless_of_email_flag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Insurance-removal task is created even when send_insurance_email=False."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900050")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Carl", last_name="Lewis"
+        )
+
+        # Create an insurance contact (to verify email path does not interfere)
+        contact = InsuranceContact(
+            client_id=carrier.id,
+            agent_name="Risk Manager",
+            agent_email="risk@insurer.com",
+            company_name="Insurer LLC",
+        )
+        await contact.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "termination_date": "2026-03-01",
+                "send_insurance_email": False,
+            },
+        )
+
+        assert response.status_code == 200
+
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+            Task.module == "driver_ops",
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+        ins_tasks = [t for t in tasks if "insurance" in t.title.lower()]
+        assert len(ins_tasks) == 1
+
+    @pytest.mark.asyncio
+    async def test_send_insurance_email_true_with_contacts_still_creates_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Insurance-removal task is also created when send_insurance_email=True."""
+        from fleetmule_core.models.task import Task
+        from sqlmodel import select
+
+        carrier = await _make_client(db, admin_user, "9900051")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Mary", last_name="Johnson"
+        )
+
+        contact = InsuranceContact(
+            client_id=carrier.id,
+            agent_name="Policy Agent",
+            agent_email="policy@coverage.com",
+            company_name="Coverage Co",
+        )
+        await contact.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "termination_date": "2026-03-01",
+                "send_insurance_email": True,
+            },
+        )
+
+        assert response.status_code == 200
+
+        stmt = select(Task).where(
+            Task.client_id == carrier.id,
+            Task.linked_entity_type == "driver",
+            Task.linked_entity_id == driver.id,
+            Task.module == "driver_ops",
+        )
+        result = await db.exec(stmt)
+        tasks = result.all()
+        assert len(tasks) == 2
+
+
+# ===========================================================================
+# TestDriverTerminateDriverEmail
+# ===========================================================================
+
+
+class TestDriverTerminateDriverEmail:
+    """POST /terminate accepts send_driver_email and threads it to the service.
+
+    The email service is mocked (APP_DEBUG_MOCK_EMAIL_SERVICE=true in tests),
+    so these assertions focus on the request being accepted and the driver
+    email service method being invoked (or not), rather than actual delivery.
+    """
+
+    @pytest.mark.asyncio
+    async def test_terminate_with_send_driver_email_true_and_email_present_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """send_driver_email=True with driver.email set reaches the email service."""
+        from fleetmule_core.integrations.email import base as email_base
+
+        mock_send = Mock()
+        monkeypatch.setattr(
+            email_base.BaseEmailService,
+            "send_driver_termination_email",
+            mock_send,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900060")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Nina", last_name="Reyes"
+        )
+        driver.email = "nina.reyes@example.com"
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "termination_date": "2026-03-01",
+                "send_driver_email": True,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "terminated"
+        mock_send.assert_called_once()
+        call_kwargs = mock_send.call_args.kwargs
+        assert call_kwargs["to_email"] == "nina.reyes@example.com"
+        assert call_kwargs["driver_first_name"] == "Nina"
+        assert "reason" not in call_kwargs
+
+    @pytest.mark.asyncio
+    async def test_terminate_with_send_driver_email_true_and_no_email_skips(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """send_driver_email=True but driver has no email: request still succeeds
+        and the driver email service method is not called."""
+        from fleetmule_core.integrations.email import base as email_base
+
+        mock_send = Mock()
+        monkeypatch.setattr(
+            email_base.BaseEmailService,
+            "send_driver_termination_email",
+            mock_send,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900061")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Omar", last_name="Diallo"
+        )
+        assert driver.email is None
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "termination_date": "2026-03-01",
+                "send_driver_email": True,
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "terminated"
+        mock_send.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_terminate_without_send_driver_email_flag_does_not_send(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Default (send_driver_email omitted / False) never sends the driver email,
+        even when the driver has an email on file — confirming opt-in default."""
+        from fleetmule_core.integrations.email import base as email_base
+
+        mock_send = Mock()
+        monkeypatch.setattr(
+            email_base.BaseEmailService,
+            "send_driver_termination_email",
+            mock_send,
+        )
+
+        carrier = await _make_client(db, admin_user, "9900062")
+        driver = await _make_driver(
+            db, carrier.id, first_name="Priya", last_name="Nair"
+        )
+        driver.email = "priya.nair@example.com"
+        await driver.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/terminate",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"termination_date": "2026-03-01"},
+        )
+
+        assert response.status_code == 200
+        mock_send.assert_not_called()

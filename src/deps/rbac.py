@@ -18,12 +18,49 @@ from collections.abc import Callable
 import structlog
 from fastapi import HTTPException, Request, status
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.rbac.system_role_service import has_system_permission
+from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 
 log = structlog.get_logger()
+
+# Built-in carrier role whose holders own a prepaid billing balance.
+CARRIER_OWNER_ROLE = "carrier_owner"
+
+
+async def require_carrier_owner(
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+) -> User:
+    """Dependency: allow only users who own at least one carrier.
+
+    Billing (``/users/me/billing/*``) is global — not nested under a carrier —
+    so it cannot use :func:`require_carrier_permission`.  Only carrier-owner
+    users have a prepaid balance; everyone else gets 403.  Returns the user so
+    handlers can declare ``owner: CarrierOwnerDep``.
+    """
+    stmt = (
+        select(UserCarrierRole.id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == current_user.id,
+            CarrierRole.name == CARRIER_OWNER_ROLE,
+        )
+        .limit(1)
+    )
+    result = await db.exec(stmt)
+    if result.first() is None:
+        log.warning("billing.not_carrier_owner", user_id=current_user.id)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only carrier owners have a balance",
+        )
+    return current_user
 
 
 def require_system_permission(permission_key: str) -> Callable:

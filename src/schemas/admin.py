@@ -3,36 +3,7 @@ from datetime import datetime
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.utils.phone import normalize_e164
 from pydantic import ConfigDict, field_validator
-from sqlmodel import SQLModel
-
-
-class PermissionRead(SQLModel):
-    id: int
-    key: str
-    name: str
-    description: str | None = None
-    category: str
-    is_active: bool
-
-
-class RoleRead(SQLModel):
-    id: int
-    key: str
-    name: str
-    description: str | None = None
-    is_system: bool
-    permissions: list[PermissionRead] = []
-
-
-class RoleCreate(SQLModel):
-    key: str
-    name: str
-    description: str | None = None
-    permission_ids: list[int]
-
-
-class RolePermissionsUpdate(SQLModel):
-    permission_ids: list[int]
+from sqlmodel import Field, SQLModel
 
 
 class UserAdminRead(SQLModel):
@@ -53,6 +24,11 @@ class UserAdminCreate(SQLModel):
     last_name: str | None = None
     role: SystemRoleEnum
     password: str | None = None
+    # Optional per-client custom subscription price (in cents), only meaningful
+    # for role ``user`` (a future carrier-owner / "client").  Ignored for other
+    # roles.  ``None`` / 0 for an interval means it isn't offered.
+    custom_price_cents: int | None = None
+    custom_annual_price_cents: int | None = None
 
 
 class UserAdminUpdate(SQLModel):
@@ -90,3 +66,194 @@ class UserClientMembershipRead(SQLModel):
     client_id: int
     access_scope: str
     created_at: datetime
+
+
+class PlatformStatistics(SQLModel):
+    """Aggregate platform-wide statistics for the super admin panel."""
+
+    total_carriers: int
+    total_users: int
+    total_active_drivers: int
+    total_active_vehicles: int
+
+
+class CarrierUsageLimitRead(SQLModel):
+    """Full view of carrier's configurable usage limits."""
+
+    id: int
+    carrier_id: int
+    molly_credits_limit: int
+    document_ai_credits_limit: int
+    bulk_intake_count_limit: int
+    doc_extraction_count_limit: int
+    team_members_limit: int
+    mvr_checks_limit: int
+    clearinghouse_queries_limit: int
+    psp_checks_limit: int
+    driver_applications_limit: int
+    agreements_signed_limit: int
+    document_storage_bytes_limit: int
+    document_count_limit: int
+    active_drivers_limit: int
+    active_vehicles_limit: int
+    uc_email_incoming_limit: int
+    uc_email_outgoing_limit: int
+    uc_sms_incoming_limit: int
+    uc_sms_outgoing_limit: int
+    uc_call_incoming_minutes_limit: int
+    uc_call_outgoing_minutes_limit: int
+    uc_call_transcription_minutes_limit: int
+    uc_call_summary_credits_limit: int
+    uc_conversation_analysis_credits_limit: int
+    updated_at: datetime | None = None
+
+
+class CarrierUsageLimitUpdate(SQLModel):
+    model_config = ConfigDict(extra="ignore")
+
+    molly_credits_limit: int | None = Field(default=None, ge=0)
+    document_ai_credits_limit: int | None = Field(default=None, ge=0)
+    bulk_intake_count_limit: int | None = Field(default=None, ge=0)
+    doc_extraction_count_limit: int | None = Field(default=None, ge=0)
+    team_members_limit: int | None = Field(default=None, ge=0)
+    mvr_checks_limit: int | None = Field(default=None, ge=0)
+    clearinghouse_queries_limit: int | None = Field(default=None, ge=0)
+    psp_checks_limit: int | None = Field(default=None, ge=0)
+    driver_applications_limit: int | None = Field(default=None, ge=0)
+    agreements_signed_limit: int | None = Field(default=None, ge=0)
+    document_storage_bytes_limit: int | None = Field(default=None, ge=0)
+    document_count_limit: int | None = Field(default=None, ge=0)
+    active_drivers_limit: int | None = Field(default=None, ge=0)
+    active_vehicles_limit: int | None = Field(default=None, ge=0)
+    uc_email_incoming_limit: int | None = Field(default=None, ge=0)
+    uc_email_outgoing_limit: int | None = Field(default=None, ge=0)
+    uc_sms_incoming_limit: int | None = Field(default=None, ge=0)
+    uc_sms_outgoing_limit: int | None = Field(default=None, ge=0)
+    uc_call_incoming_minutes_limit: int | None = Field(default=None, ge=0)
+    uc_call_outgoing_minutes_limit: int | None = Field(default=None, ge=0)
+    uc_call_transcription_minutes_limit: int | None = Field(default=None, ge=0)
+    uc_call_summary_credits_limit: int | None = Field(default=None, ge=0)
+    uc_conversation_analysis_credits_limit: int | None = Field(default=None, ge=0)
+
+
+class DelinquencyStepRead(SQLModel):
+    """A single step in the global delinquency flow."""
+
+    id: int
+    position: int
+    name: str
+    min_balance_cents: int
+    max_days: int | None = None
+    blocks_charges: bool
+    blocks_platform: bool
+
+
+class DelinquencyStepInput(SQLModel):
+    """One step in a flow-replacement payload (order = position)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = Field(min_length=1, max_length=80)
+    # Exit threshold in signed cents (negative for the usual below-zero
+    # thresholds; positive values are also accepted).
+    min_balance_cents: int
+    max_days: int | None = Field(default=None, ge=0)
+    blocks_charges: bool = False
+    blocks_platform: bool = False
+
+
+class DelinquencyFlowUpdate(SQLModel):
+    """Bulk-replace the whole delinquency flow (ordered list of steps)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    steps: list[DelinquencyStepInput] = Field(min_length=1)
+
+
+class AuditLogAdminRead(SQLModel):
+    """Single audit log entry for the admin audit log viewer."""
+
+    id: int
+    actor_user_id: int | None = None
+    actor_name: str | None = None
+    action: str
+    target_type: str
+    target_id: str | None = None
+    client_id: int | None = None
+    metadata_: dict | None = None
+    created_at: datetime
+
+
+class AuditLogAdminPage(SQLModel):
+    """Paginated list of audit log entries."""
+
+    items: list[AuditLogAdminRead]
+    total: int
+    page: int
+    size: int
+    pages: int
+
+
+class AuditLogFilterOptions(SQLModel):
+    """Distinct values for audit log filter dropdowns."""
+
+    actions: list[str]
+    target_types: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Admin Analytics schemas
+# ---------------------------------------------------------------------------
+
+
+class AnalyticsOverview(SQLModel):
+    """Enhanced platform-wide metrics including monthly growth and daily activity."""
+
+    total_carriers: int
+    total_users: int
+    total_active_drivers: int
+    total_active_vehicles: int
+    new_carriers_this_month: int
+    new_users_this_month: int
+    new_drivers_this_month: int
+    active_users_today: int
+
+
+class DriverPipelineStage(SQLModel):
+    """Driver count for a single lifecycle stage."""
+
+    stage: str
+    count: int
+
+
+class DriverPipelineResponse(SQLModel):
+    """Driver counts broken down by lifecycle stage."""
+
+    stages: list[DriverPipelineStage]
+    total: int
+
+
+class ComplianceSummary(SQLModel):
+    """Aggregate FMCSA compliance metrics across all carriers."""
+
+    total_inspections: int
+    total_violations: int
+    total_crashes: int
+    oos_violations: int
+    carriers_with_inspections: int
+    recent_inspections_30d: int
+
+
+class GrowthDataPoint(SQLModel):
+    """Monthly data point for the growth time-series chart."""
+
+    month: str  # e.g. "2026-01"
+    carriers: int
+    users: int
+    drivers: int
+
+
+class GrowthResponse(SQLModel):
+    """Monthly growth time-series for carriers, users, and drivers."""
+
+    data: list[GrowthDataPoint]

@@ -20,7 +20,6 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.scheduled_task import (
-    AvailableToolRead,
     ScheduledTaskCreate,
     ScheduledTaskRead,
     ScheduledTaskRunRead,
@@ -31,104 +30,6 @@ from src.schemas.scheduled_task import (
 router = APIRouter()
 
 logger = structlog.get_logger(__name__)
-
-AVAILABLE_TOOLS = [
-    {
-        "name": "list_drivers",
-        "description": "List all drivers with ID, contact info, status, CDL details, and screening statuses",
-        "category": "data",
-    },
-    {
-        "name": "list_vehicles",
-        "description": "List all vehicles with ID, unit number, VIN, make/model/year, plate, odometer, and expiry dates",
-        "category": "data",
-    },
-    {
-        "name": "get_driver_details",
-        "description": "Get detailed info for a specific driver",
-        "category": "data",
-    },
-    {
-        "name": "get_expiring_documents",
-        "description": "Find documents expiring within N days",
-        "category": "data",
-    },
-    {
-        "name": "get_active_alerts",
-        "description": "Get current compliance alerts",
-        "category": "data",
-    },
-    {
-        "name": "get_candidates_by_stage",
-        "description": "Get hiring pipeline summary by lifecycle stage",
-        "category": "data",
-    },
-    {
-        "name": "get_inactive_candidates",
-        "description": "Find candidates with no recent activity",
-        "category": "data",
-    },
-    {
-        "name": "get_hiring_kpis",
-        "description": "Get hiring KPI metrics for a time period",
-        "category": "data",
-    },
-    {
-        "name": "get_vehicle_maintenance_due",
-        "description": "Find overdue preventive maintenance schedules",
-        "category": "data",
-    },
-    {
-        "name": "get_open_work_orders",
-        "description": "List open maintenance work orders",
-        "category": "data",
-    },
-    {
-        "name": "get_dvir_reports",
-        "description": "Get recent DVIR inspection reports with condition, status, and defect counts",
-        "category": "data",
-    },
-    {
-        "name": "get_dvir_open_defects",
-        "description": "Get open/unresolved DVIR defects with severity, category, and repair status",
-        "category": "data",
-    },
-    {
-        "name": "get_fmcsa_inspections",
-        "description": "Get FMCSA/DOT inspection records with violation counts and out-of-service status",
-        "category": "data",
-    },
-    {
-        "name": "get_fmcsa_violations",
-        "description": "Get FMCSA violation details with codes, BASIC categories, and OOS status",
-        "category": "data",
-    },
-    {
-        "name": "send_telegram_message",
-        "description": "Send a text message to the configured Telegram chat",
-        "category": "output",
-    },
-    {
-        "name": "create_notification",
-        "description": "Create an in-app notification for client users",
-        "category": "output",
-    },
-    {
-        "name": "send_email_report",
-        "description": "Send an email report to configured recipients",
-        "category": "output",
-    },
-    {
-        "name": "read_document_content",
-        "description": "Read AI-extracted content from documents (CDL fields, medical card details, etc)",
-        "category": "data",
-    },
-    {
-        "name": "extract_document",
-        "description": "Run AI extraction on a specific document to get structured field data",
-        "category": "data",
-    },
-]
 
 TASK_TYPES = [
     {
@@ -142,18 +43,6 @@ TASK_TYPES = [
         "name": "FMCSA Auto-Sync",
         "description": "Automatically sync inspection, violation, crash, and carrier data from FMCSA",
         "config_schema": None,
-    },
-    {
-        "type": "expiration_reminder",
-        "name": "Expiration Reminder",
-        "description": "Alert when documents, licenses, or inspections are expiring soon",
-        "config_schema": {
-            "days_ahead": {
-                "type": "integer",
-                "default": 30,
-                "description": "Number of days to look ahead",
-            }
-        },
     },
     {
         "type": "inactive_candidate_followup",
@@ -171,15 +60,18 @@ TASK_TYPES = [
         "config_schema": {"days": {"type": "integer", "default": 7}},
     },
     {
-        "type": "missing_documents_check",
-        "name": "Missing Documents Check",
-        "description": "Find drivers and vehicles missing required documents",
+        "type": "cron_agent",
+        "name": "AI Agent",
+        "description": (
+            "Molly AI agent runs your custom prompt on a schedule with full "
+            "platform access (drivers, fleet, compliance, hiring, documents)"
+        ),
         "config_schema": None,
     },
     {
-        "type": "cron_agent",
-        "name": "AI Agent",
-        "description": "Custom AI-powered agent with your own prompt and selected data tools",
+        "type": "document_ai_backfill",
+        "name": "Document Analysis",
+        "description": "Run AI extraction on documents that have not yet been processed",
         "config_schema": None,
     },
 ]
@@ -187,21 +79,45 @@ TASK_TYPES = [
 
 @router.get(
     "/available-tools",
-    response_model=list[AvailableToolRead],
+    response_model=list[dict],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_available_tools",
+    summary="[Deprecated] List available cron_agent tools (always empty)",
+    description=(
+        "Deprecated — cron_agent tasks no longer use a per-task tool "
+        "registry; they run the full Molly orchestrator instead. Always "
+        "returns an empty list. Do not call this before create_scheduled_task "
+        "— it is not required and provides no useful data."
+    ),
 )
 async def list_available_tools(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """List available cron agent tools."""
-    return AVAILABLE_TOOLS
+    """Deprecated — cron_agent tasks no longer use a per-task tool registry.
+
+    They run the Molly orchestrator (all platform sub-agents) instead of a
+    hand-picked tool list. Always returns ``[]``. Kept for one release so
+    older frontend builds — which auto-hide the tool picker when this is
+    empty — keep working against a newer API. Slated for removal.
+    """
+    return []
 
 
 @router.get(
     "/task-types",
     response_model=list[TaskTypeInfo],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_task_types",
+    summary="List available scheduled task types and their config schemas",
+    description=(
+        "Returns the authoritative, live list of valid task_type values "
+        "accepted by create_scheduled_task, each with a human-readable name, "
+        "description, and (where applicable) a config_schema describing the "
+        "shape of the optional `config` field for that type. Call this "
+        "before create_scheduled_task if unsure which task_type or config "
+        "keys to use."
+    ),
 )
 async def list_task_types(
     current_user: CurrentUser,
@@ -215,6 +131,13 @@ async def list_task_types(
     "/",
     response_model=FleetPage[ScheduledTaskRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_scheduled_tasks",
+    summary="List scheduled tasks (automations) for a carrier",
+    description=(
+        "Returns a paginated list of scheduled tasks configured for this "
+        "carrier, including both user-created automations and system-managed "
+        "ones (is_system=true). Sortable by created_at."
+    ),
 )
 async def list_scheduled_tasks(
     db: AsyncSessionDep,
@@ -240,6 +163,17 @@ async def list_scheduled_tasks(
     response_model=ScheduledTaskRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="create_scheduled_task",
+    summary="Create a scheduled task (automation) for a carrier",
+    description=(
+        "Creates a new scheduled task that runs on an interval. See the "
+        "task_type field description (or call list_task_types) for the full "
+        "list of valid types. Special rules for task_type=cron_agent: "
+        "agent_prompt is required (max 2000 chars), interval_minutes must be "
+        "at least 720 (12 hours), and a carrier may have at most 3 cron_agent "
+        "tasks — violating any of these returns 422. The response includes "
+        "the computed next_run_at."
+    ),
 )
 async def create_scheduled_task(
     db: AsyncSessionDep,
@@ -256,11 +190,6 @@ async def create_scheduled_task(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="agent_prompt is required for cron_agent task type",
-            )
-        if not data.get("agent_tools"):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="agent_tools is required for cron_agent task type",
             )
         if data.get("agent_prompt") and len(data["agent_prompt"]) > 2000:
             raise HTTPException(
@@ -314,6 +243,9 @@ async def create_scheduled_task(
     "/{scheduled_task_id}",
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="get_scheduled_task",
+    summary="Get a single scheduled task by ID",
+    description="Returns full details for one scheduled task, or 404 if it does not belong to this carrier.",
 )
 async def get_scheduled_task(
     db: AsyncSessionDep,
@@ -335,6 +267,16 @@ async def get_scheduled_task(
     "/{scheduled_task_id}",
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="update_scheduled_task",
+    summary="Update a scheduled task (partial update)",
+    description=(
+        "Partial update — only send the fields you want to change; "
+        "task_type cannot be changed after creation (delete and recreate "
+        "instead). Changing interval_minutes recalculates next_run_at "
+        "immediately. If the task is system-managed (is_system=true), only "
+        "the status field may be updated (pause/resume) — any other field "
+        "returns 403."
+    ),
 )
 async def update_scheduled_task(
     db: AsyncSessionDep,
@@ -377,6 +319,9 @@ async def update_scheduled_task(
     "/{scheduled_task_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="delete_scheduled_task",
+    summary="Delete a scheduled task",
+    description="Permanently deletes a scheduled task. System-managed tasks (is_system=true) cannot be deleted — returns 403.",
 )
 async def delete_scheduled_task(
     db: AsyncSessionDep,
@@ -404,6 +349,14 @@ async def delete_scheduled_task(
     response_model=ScheduledTaskRunRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="trigger_scheduled_task",
+    summary="Manually trigger an immediate run of a scheduled task",
+    description=(
+        "Creates a new run record and dispatches it to the Celery worker "
+        "immediately, outside its normal interval schedule. Returns the "
+        "created run (initially status=pending); poll list_scheduled_task_runs "
+        "or get_scheduled_task to see final status/output."
+    ),
 )
 async def trigger_scheduled_task(
     db: AsyncSessionDep,
@@ -454,6 +407,9 @@ async def trigger_scheduled_task(
     "/{scheduled_task_id}/runs",
     response_model=list[ScheduledTaskRunRead],
     dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_scheduled_task_runs",
+    summary="List recent execution runs for a scheduled task",
+    description="Returns up to the 10 most recent runs (scheduled and manually triggered) for a task, newest first.",
 )
 async def list_scheduled_task_runs(
     db: AsyncSessionDep,

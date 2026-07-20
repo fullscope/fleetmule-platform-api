@@ -14,6 +14,9 @@ class BotAllowedDMRead(SQLModel):
     client_id: int
     added_by_user_id: int | None
     is_active: bool
+    linked_user_id: int | None = None
+    linked_user_name: str | None = None
+    linked_user_email: str | None = None
 
 
 class BotAllowedDMUpdate(SQLModel):
@@ -21,3 +24,7 @@ class BotAllowedDMUpdate(SQLModel):
 
     display_name: str | None = None
     is_active: bool | None = None
+
+
+class BotAllowedDMCreateFromMember(SQLModel):
+    user_id: int

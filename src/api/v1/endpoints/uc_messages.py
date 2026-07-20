@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import (
     APIRouter,
@@ -31,8 +32,25 @@ from src.api.deps import (
 )
 from src.events.types import UcEventType
 from src.schemas.uc_message import MessageCreate, MessageRead
+from src.services.unifiedchat_service.channel_permissions import (
+    allowed_channel_types,
+    assert_can_send_channel,
+    get_allowed_channels,
+    is_unrestricted,
+)
 from src.services.unifiedchat_service.email.send import SendEmailService
+from src.services.unifiedchat_service.inbox_channels import (
+    PHONE_PROVIDER_RINGCENTRAL,
+    get_phone_provider,
+)
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
+from src.services.unifiedchat_service.ringcentral_sms.send import (
+    RingCentralSendSmsService,
+)
+from src.services.unifiedchat_service.sender_signature import (
+    build_email_signature_html,
+    build_signed_content,
+)
 from src.services.unifiedchat_service.sms.send import SendSmsService
 from src.services.unifiedchat_service.telegram.send import SendTelegramService
 
@@ -83,10 +101,24 @@ async def list_messages(
         )
     assert_in_uc_scope(carrier_scope, conversation.carrier_id)
 
+    # Per-role channel access: a restricted role only sees messages on the
+    # channels it may view (activity / NULL-channel entries always show).
+    # Owner/admin and platform-inbox callers are unrestricted — no filter.
+    stmt = select(UcMessage).where(UcMessage.conversation_id == conversation_id)
+    inbox = await UcInbox.find(db, conversation.inbox_id)
+    if inbox is not None:
+        allowed = await get_allowed_channels(db, current_user, inbox)
+        if not is_unrestricted(allowed):
+            types = allowed_channel_types(allowed)
+            stmt = stmt.where(
+                sa.or_(
+                    UcMessage.channel_type.is_(None),
+                    UcMessage.channel_type.in_(types),
+                )
+            )
+
     result = await db.exec(
-        select(UcMessage)
-        .where(UcMessage.conversation_id == conversation_id)
-        .order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
+        stmt.order_by(UcMessage.created_at.desc(), UcMessage.id.desc())
         .limit(limit)
         .offset(offset)
     )
@@ -126,18 +158,51 @@ async def create_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, body.channel_type)
+    await assert_can_send_channel(db, current_user, inbox, channel_type)
+
+    # When "include me" is on, build the name signature that goes out to the
+    # external channel. The plain ``body.content`` is still what gets persisted,
+    # so the platform only shows the message body.
+    #
+    # telegram/sms transmit plain text, so we sign the whole body here. Email's
+    # outbound body is rich HTML resolved inside the send service (the endpoint
+    # only sees ``body.content``), so we hand the service an HTML signature it
+    # appends to the real body — otherwise rich HTML would be clobbered by the
+    # plain-text content. See ``_create_email_message``.
+    transport_content: str | None = None
+    email_signature_html: str | None = None
+    if body.include_sender_name:
+        fallback_name, _ = _resolve_sender_info(current_user)
+        sender_name = body.sender_name or fallback_name
+        if channel_type == ChannelType.email:
+            email_signature_html = build_email_signature_html(
+                sender_name, body.sender_role
+            )
+        else:
+            transport_content = build_signed_content(
+                body.content or "",
+                channel_type,
+                sender_name,
+                body.sender_role,
+            )
 
     if channel_type == ChannelType.telegram:
         return await _create_telegram_message(
-            conversation, inbox, current_user, body, db, dispatcher
+            conversation, inbox, current_user, body, db, dispatcher, transport_content
         )
     if channel_type == ChannelType.email:
         return await _create_email_message(
-            conversation, inbox, current_user, body, db, dispatcher
+            conversation,
+            inbox,
+            current_user,
+            body,
+            db,
+            dispatcher,
+            email_signature_html,
         )
     if channel_type == ChannelType.sms:
         return await _create_sms_message(
-            conversation, inbox, current_user, body, db, dispatcher
+            conversation, inbox, current_user, body, db, dispatcher, transport_content
         )
 
     raise HTTPException(
@@ -153,6 +218,7 @@ async def _create_telegram_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
+    transport_content: str | None = None,
 ) -> MessageRead:
     """Send a text message to a Telegram conversation via SendTelegramService."""
     service = SendTelegramService(db=db, inbox=inbox, conversation=conversation)
@@ -165,6 +231,7 @@ async def _create_telegram_message(
         private=body.private,
         sender_name=body.sender_name or fallback_name,
         sender_email=body.sender_email or fallback_email,
+        transport_content=transport_content,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
@@ -180,25 +247,44 @@ async def _create_sms_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
+    transport_content: str | None = None,
 ) -> MessageRead:
-    """Send an SMS via Twilio and persist the outgoing message."""
+    """Send an SMS via the inbox's configured provider (Twilio or RingCentral)."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
-    service = SendSmsService(
-        db=db,
-        inbox=inbox,
-        conversation=conversation,
-        transport_inbox=transport_inbox,
-    )
     fallback_name, fallback_email = _resolve_sender_info(current_user)
 
-    message = await service.send_text(
-        content=body.content or "",
-        sender_id=current_user.id,
-        content_attributes=body.content_attributes or {},
-        private=body.private,
-        sender_name=body.sender_name or fallback_name,
-        sender_email=body.sender_email or fallback_email,
-    )
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        rc_service = RingCentralSendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await rc_service.send_text(
+            content=body.content or "",
+            sender_id=current_user.id,
+            content_attributes=body.content_attributes or {},
+            private=body.private,
+            sender_name=body.sender_name or fallback_name,
+            sender_email=body.sender_email or fallback_email,
+            transport_content=transport_content,
+        )
+    else:
+        service = SendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await service.send_text(
+            content=body.content or "",
+            sender_id=current_user.id,
+            content_attributes=body.content_attributes or {},
+            private=body.private,
+            sender_name=body.sender_name or fallback_name,
+            sender_email=body.sender_email or fallback_email,
+            transport_content=transport_content,
+        )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
     await _dispatch_message_events(dispatcher, conversation, message)
@@ -213,6 +299,7 @@ async def _create_email_message(
     body: MessageCreate,
     db: AsyncSession,
     dispatcher,
+    signature_html: str | None = None,
 ) -> MessageRead:
     """Send a text message via AgentMail and persist the outgoing message."""
     transport_inbox = await resolve_transport_inbox(db, inbox, "email")
@@ -224,15 +311,23 @@ async def _create_email_message(
     )
     fallback_name, fallback_email = _resolve_sender_info(current_user)
 
+    # Top-level ``subject`` from the request takes precedence over
+    # ``content_attributes.subject`` so the composer's subject input wins
+    # over any stale value carried in the attributes blob.
+    content_attrs = dict(body.content_attributes or {})
+    if body.subject and body.subject.strip():
+        content_attrs["subject"] = body.subject.strip()
+
     message = await service.send_text(
         content=body.content or "",
         sender_id=current_user.id,
         content_type=body.content_type,
         message_type=body.message_type,
-        content_attributes=body.content_attributes or {},
+        content_attributes=content_attrs,
         private=body.private,
         sender_name=body.sender_name or fallback_name,
         sender_email=body.sender_email or fallback_email,
+        signature_html=signature_html,
     )
 
     await _update_sender_last_seen(db, current_user.id, conversation.id)
@@ -277,12 +372,17 @@ async def create_file_message(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Inbox not found")
 
     channel_type = _resolve_channel_type(inbox, channel_type)
+    await assert_can_send_channel(db, current_user, inbox, channel_type)
     if channel_type == ChannelType.email:
         return await _create_email_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
         )
     if channel_type == ChannelType.telegram:
         return await _create_telegram_file_message(
+            conversation, inbox, current_user, file, caption, db, dispatcher
+        )
+    if channel_type == ChannelType.sms:
+        return await _create_sms_file_message(
             conversation, inbox, current_user, file, caption, db, dispatcher
         )
 
@@ -315,6 +415,54 @@ async def _create_telegram_file_message(
         )
     else:
         message = await service.send_media_group(
+            files=files,
+            caption=caption,
+            sender_id=current_user.id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+
+    await _update_sender_last_seen(db, current_user.id, conversation.id)
+    await _dispatch_message_events(dispatcher, conversation, message)
+
+    return MessageRead.model_validate(message)
+
+
+async def _create_sms_file_message(
+    conversation: UcConversation,
+    inbox: UcInbox,
+    current_user,
+    files: list[UploadFile],
+    caption: str,
+    db: AsyncSession,
+    dispatcher,
+) -> MessageRead:
+    """Send one or more files as an MMS via the inbox's phone provider."""
+    transport_inbox = await resolve_transport_inbox(db, inbox, "phone")
+    sender_name, sender_email = _resolve_sender_info(current_user)
+
+    if get_phone_provider(transport_inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        rc_service = RingCentralSendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await rc_service.send_media(
+            files=files,
+            caption=caption,
+            sender_id=current_user.id,
+            sender_name=sender_name,
+            sender_email=sender_email,
+        )
+    else:
+        service = SendSmsService(
+            db=db,
+            inbox=inbox,
+            conversation=conversation,
+            transport_inbox=transport_inbox,
+        )
+        message = await service.send_media(
             files=files,
             caption=caption,
             sender_id=current_user.id,

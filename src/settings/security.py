@@ -30,15 +30,6 @@ class SecuritySettings(BaseSettings):
     BOT_API_KEY: SecretStr = SecretStr("")
 
     MCP_PATH: str = "/mcp"
-    # Deprecated alias served during the one-release migration window.
-    # Set to "" to disable the alias immediately once all external clients
-    # have migrated to MCP_PATH ("/mcp").
-    MCP_DEPRECATED_PATH: str = "/mcp-9f7b2c4e1a3d"
-    # RFC 8594 Sunset date emitted on every response served through the
-    # deprecated path.  Must be in RFC 1123 format.  Override via
-    # APP_MCP_DEPRECATED_SUNSET_DATE to adjust the migration deadline without
-    # a code deploy.
-    MCP_DEPRECATED_SUNSET_DATE: str = "Wed, 01 Jul 2026 00:00:00 GMT"
     MCP_BASE_URL: str = ""  # Public URL for MCP OAuth callbacks
 
     # MCP JWT token TTL in seconds (default 5 minutes).
@@ -69,6 +60,18 @@ class SecuritySettings(BaseSettings):
     #   APP_AUTH_RATE_LIMIT_OAUTH=10/minute  (default — normal OAuth flow)
     AUTH_RATE_LIMIT_LOGIN: str = "5/minute"
     AUTH_RATE_LIMIT_OAUTH: str = "10/minute"
+
+    # ── Password reset (self-service "Forgot password" flow) ─────────────────
+    # Gates POST /auth/forgot-password and POST /auth/reset-password.  When
+    # False both endpoints return 404 so the feature appears absent, mirroring
+    # ``require_unifiedchat_enabled`` / ``require_chat_enabled``.
+    #
+    # TODO: flip to True later on.
+    PASSWORD_RESET_ENABLED: bool = False
+
+    # Lifetime of the signed reset token emailed to the user.  Kept short to
+    # limit exposure if the reset email is intercepted.
+    PASSWORD_RESET_TOKEN_EXPIRE_MINUTES: int = 30
 
     # ── Webhook endpoint rate limits ─────────────────────────────────────────
     # Per-IP limits for unauthenticated public webhook endpoints.  These
@@ -185,20 +188,25 @@ class SecuritySettings(BaseSettings):
     # Env var: APP_MCP_RATE_LIMIT=100/minute
     MCP_RATE_LIMIT: str = "100/minute"
 
-    # ── Tag-based MCP tool visibility (P5.7) ─────────────────────────────────
-    # Controls which FastAPI route tags are hidden from MCP clients via the
-    # TagFilter Transform (replaces the ad-hoc .disable(tags=...) call).
-    #
-    # MCP_DENY_TAGS  — tags whose tools are always hidden (denylist).
-    #                  Default: {"mcp_exclude"} — preserves legacy behaviour.
-    # MCP_ALLOW_TAGS — when non-empty, ONLY tools with these tags are visible.
-    #                  Default: empty set (no allowlist — all non-denied shown).
-    # MCP_TAGFILTER_STRICT — when True, startup fails if any configured tag
-    #                  matches no registered tool (fail-fast on typos).
-    #                  Default: False (log-only mode for initial rollout).
-    MCP_DENY_TAGS: set[str] = Field(default_factory=lambda: {"mcp_exclude"})
+    # ── Tag-based MCP tool visibility ────────────────────────────────────────
+    # A FastAPI route is exposed as an MCP tool iff at least one of its tags
+    # matches ``MCP_ALLOW_TAGS`` (exact) or ``MCP_ALLOW_TAG_PREFIXES`` (prefix).
+    # When ``MCP_TAGFILTER_STRICT`` is True, an unmatched exact tag raises at
+    # startup — a fail-fast guard against typos. Prefixes are not validated
+    # (they are patterns, not exact tags).
     MCP_ALLOW_TAGS: set[str] = Field(default_factory=set)
+    MCP_ALLOW_TAG_PREFIXES: set[str] = Field(default_factory=lambda: {"agent:"})
     MCP_TAGFILTER_STRICT: bool = False
+
+    # ── MCP usage tracking (issue #308) ──────────────────────────────────────
+    # Same ``off | log_only | enforce`` rollout pattern as the other MCP
+    # observation flags (aud, origin, session-binding, rate-limit).  Flip to
+    # ``enforce`` after the fleetmule-core migration adding the
+    # ``mcp_tool_usage`` table has landed in the target environment.  Value
+    # semantics live in ``src/mcp/usage_persistence.py``.
+    #
+    # Env var: APP_MCP_USAGE_TRACKING=enforce
+    MCP_USAGE_TRACKING: Literal["off", "log_only", "enforce"] = "log_only"
 
     @model_validator(mode="after")
     def _validate_secrets(self) -> "SecuritySettings":

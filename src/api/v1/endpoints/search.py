@@ -8,6 +8,7 @@ carriers the user belongs to), returning typed results suitable for a command
 palette UI.
 """
 
+from dataclasses import dataclass
 from typing import Annotated, Literal
 
 import structlog
@@ -15,11 +16,14 @@ from fastapi import APIRouter, Query
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver, Vehicle
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlalchemy import func
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import or_, select
 
 from src.api.deps import AsyncSessionDep, CarrierScope, ClientDep, CurrentUser
-from src.schemas.search import SearchResponse, SearchResultItem
+from src.schemas.search import ActionItem, SearchResponse, SearchResultItem
 
 logger = structlog.get_logger(__name__)
 
@@ -99,7 +103,205 @@ def _build_vehicle_result(
     )
 
 
-@router.get("/", response_model=SearchResponse)
+@dataclass(frozen=True)
+class _ActionSpec:
+    """Static definition of a command-palette quick-action.
+
+    The backend owns *which* actions surface (keyword match + permission
+    gate) and their carrier context; the frontend owns routing — it maps the
+    returned ``id`` (+ ``carrier_id``) to a concrete route.
+
+    Scope semantics:
+
+    * ``"carrier"``  — requires an active ``carrier_id``; skipped otherwise.
+      Emitted carrying that ``carrier_id``.
+    * ``"global"``   — app-wide (e.g. inbox); emitted with no ``carrier_id``.
+    * ``"adaptive"`` — surfaces in both contexts. Emitted with ``carrier_id``
+      when there is an active carrier (and the caller holds ``permission_key``
+      if set); otherwise emitted with no ``carrier_id`` so the frontend routes
+      to the global variant.
+
+    ``permission_key`` is the carrier-tier RBAC key required for the action to
+    surface in carrier context; ``None`` means "any user with carrier access".
+    """
+
+    id: str
+    title: str
+    subtitle: str | None
+    icon: str | None
+    keywords: tuple[str, ...]
+    scope: Literal["carrier", "global", "adaptive"]
+    permission_key: str | None
+
+
+_ACTION_REGISTRY: tuple[_ActionSpec, ...] = (
+    _ActionSpec(
+        id="open_tasks",
+        title="Open tasks",
+        subtitle="Go to the tasks page",
+        icon="ListChecks",
+        keywords=("tasks", "open tasks", "view tasks"),
+        scope="adaptive",
+        permission_key=None,
+    ),
+    _ActionSpec(
+        id="create_task",
+        title="Create a task",
+        subtitle="Open the new-task form",
+        icon="Plus",
+        keywords=("create task", "new task", "add task"),
+        scope="carrier",
+        permission_key="tasks.create",
+    ),
+    _ActionSpec(
+        id="add_driver",
+        title="Add a driver",
+        subtitle="Open the new-driver form",
+        icon="UserPlus",
+        keywords=("add driver", "new driver", "create driver"),
+        scope="carrier",
+        permission_key="drivers.create",
+    ),
+    _ActionSpec(
+        id="add_candidate",
+        title="Add a candidate",
+        subtitle="Open the new-candidate form",
+        icon="UserPlus",
+        keywords=("add candidate", "new candidate", "hire", "hiring", "applicant"),
+        scope="carrier",
+        permission_key="hiring.manage",
+    ),
+    _ActionSpec(
+        id="open_inbox",
+        title="Open inbox",
+        subtitle="Go to the unified inbox",
+        icon="Inbox",
+        keywords=("inbox", "open inbox", "messages"),
+        scope="global",
+        permission_key=None,
+    ),
+    _ActionSpec(
+        id="add_insurance_contact",
+        title="Add insurance contact",
+        subtitle="Open the new insurance contact form",
+        icon="Plus",
+        keywords=(
+            "insurance",
+            "add insurance",
+            "insurance contact",
+            "new insurance",
+        ),
+        scope="carrier",
+        permission_key="settings.manage",
+    ),
+    _ActionSpec(
+        id="new_incident",
+        title="New incident",
+        subtitle="Open the new incident form",
+        icon="AlertTriangle",
+        keywords=("incident", "new incident", "create incident", "claim"),
+        scope="carrier",
+        permission_key="incidents.manage",
+    ),
+    _ActionSpec(
+        id="create_automation",
+        title="Create automation",
+        subtitle="Open the new automation form",
+        icon="Zap",
+        keywords=("automation", "create automation", "new automation"),
+        scope="carrier",
+        permission_key="automations.manage",
+    ),
+    _ActionSpec(
+        id="invite_team_member",
+        title="Invite team member",
+        subtitle="Open the invite-member dialog",
+        icon="UserPlus",
+        keywords=("invite", "team", "invite member", "invite team", "add member"),
+        scope="carrier",
+        permission_key="members.invite",
+    ),
+    _ActionSpec(
+        id="add_truck",
+        title="Add a truck",
+        subtitle="Open the new tractor form",
+        icon="Truck",
+        keywords=("truck", "tractor", "add truck", "new truck", "add tractor"),
+        scope="carrier",
+        permission_key="fleet.manage",
+    ),
+    _ActionSpec(
+        id="add_trailer",
+        title="Add a trailer",
+        subtitle="Open the new trailer form",
+        icon="Container",
+        keywords=("trailer", "add trailer", "new trailer"),
+        scope="carrier",
+        permission_key="fleet.manage",
+    ),
+)
+
+
+async def _get_matching_actions(
+    db: AsyncSession,
+    user: User,
+    query: str,
+    carrier_id: int | None,
+) -> list[ActionItem]:
+    """Return the command-palette actions matching ``query`` for ``user``.
+
+    Filters by (1) substring match against title + keywords and (2) per-action
+    permission gate. Carrier-scoped actions are skipped when ``carrier_id`` is
+    ``None``. Permission resolution uses the per-request RBAC cache, so
+    repeated calls are cheap.
+    """
+    q_lower = query.lower().strip()
+    if not q_lower:
+        return []
+
+    matches: list[ActionItem] = []
+    for spec in _ACTION_REGISTRY:
+        haystacks = (spec.title.lower(), *spec.keywords)
+        if not any(q_lower in h for h in haystacks):
+            continue
+
+        if spec.scope == "carrier":
+            if carrier_id is None:
+                continue
+            if spec.permission_key is not None:
+                allowed = await has_carrier_permission(
+                    db, user, carrier_id, spec.permission_key
+                )
+                if not allowed:
+                    continue
+            item_carrier_id: int | None = carrier_id
+        elif spec.scope == "adaptive":
+            # Emit with carrier context when there is an active carrier and
+            # the caller holds the permission; otherwise emit without a
+            # carrier so the frontend routes to the global variant.
+            in_carrier_ctx = carrier_id is not None
+            if in_carrier_ctx and spec.permission_key is not None:
+                in_carrier_ctx = await has_carrier_permission(
+                    db, user, carrier_id, spec.permission_key
+                )
+            item_carrier_id = carrier_id if in_carrier_ctx else None
+        else:  # "global"
+            item_carrier_id = None
+
+        matches.append(
+            ActionItem(
+                id=spec.id,
+                title=spec.title,
+                subtitle=spec.subtitle,
+                icon=spec.icon,
+                carrier_id=item_carrier_id,
+            )
+        )
+
+    return matches
+
+
+@router.get("/", response_model=SearchResponse, operation_id="search_carrier")
 async def search_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -172,22 +374,26 @@ async def search_carrier(
                 _build_vehicle_result(vehicle, client.id, carrier_name=client.name)
             )
 
+    actions = await _get_matching_actions(db, current_user, q, client.id)
+
     logger.info(
         "carrier_search",
         client_id=client.id,
         query=q,
         entity_type=entity_type,
         result_count=len(results),
+        action_count=len(actions),
     )
 
     return SearchResponse(
         results=results,
+        actions=actions,
         query=q,
         count=len(results),
     )
 
 
-@global_router.get("/", response_model=SearchResponse)
+@global_router.get("/", response_model=SearchResponse, operation_id="search_global")
 async def search_global(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -197,6 +403,7 @@ async def search_global(
         Literal["driver", "vehicle"] | None, Query(alias="type")
     ] = None,
     limit: Annotated[int, Query(ge=1, le=50)] = 20,
+    carrier_id: Annotated[int | None, Query(ge=1)] = None,
 ) -> SearchResponse:
     """Search across drivers and vehicles for all carriers the user belongs to.
 
@@ -219,13 +426,21 @@ async def search_global(
         bypass the membership check.  Use the per-carrier endpoint
         (``GET /carriers/{client_id}/search``) for admin-scoped queries.
     """
+    # Only honor ``carrier_id`` if the caller is actually a member of it — this
+    # prevents probing permissions on carriers the user does not belong to.
+    effective_carrier_id = (
+        carrier_id if carrier_id is not None and carrier_id in carrier_ids else None
+    )
+
     if not carrier_ids:
+        actions = await _get_matching_actions(db, current_user, q, effective_carrier_id)
         logger.info(
             "global_search_no_carriers",
             user_id=current_user.id,
             query=q,
+            action_count=len(actions),
         )
-        return SearchResponse(results=[], query=q, count=0)
+        return SearchResponse(results=[], actions=actions, query=q, count=0)
 
     # Fetch carrier names once so we can annotate each result.
     carrier_stmt = select(Client).where(Client.id.in_(carrier_ids))
@@ -289,6 +504,8 @@ async def search_global(
                 )
             )
 
+    actions = await _get_matching_actions(db, current_user, q, effective_carrier_id)
+
     logger.info(
         "global_search",
         user_id=current_user.id,
@@ -296,10 +513,12 @@ async def search_global(
         query=q,
         entity_type=entity_type,
         result_count=len(results),
+        action_count=len(actions),
     )
 
     return SearchResponse(
         results=results,
+        actions=actions,
         query=q,
         count=len(results),
     )

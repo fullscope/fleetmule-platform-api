@@ -46,6 +46,7 @@ async def _create_credential(
     portal_url: str | None = "https://portal.fmcsa.dot.gov",
     username: str = "carrier_user",
     password: str = "s3cr3tP@ss",
+    totp_secret: str | None = None,
     mfa_backup_codes: str | None = None,
     notes: str | None = None,
     status: CredentialStatus = CredentialStatus.missing,
@@ -58,6 +59,7 @@ async def _create_credential(
         portal_url=portal_url,
         username=username,
         password=password,
+        totp_secret=totp_secret,
         mfa_backup_codes=mfa_backup_codes,
         notes=notes,
         status=status,
@@ -485,6 +487,111 @@ class TestGetCredential:
         assert response.status_code == 401
 
 
+class TestGetCredentialTotp:
+    """GET /api/v1/carriers/{client_id}/credentials/{credential_id}/totp"""
+
+    @pytest.mark.asyncio
+    async def test_get_totp_returns_current_code(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A valid Base32 secret yields a 6-digit code and a 30s window."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400001")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="JBSWY3DPEHPK3PXP"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert data["code"].isdigit() and len(data["code"]) == 6
+        assert data["period"] == 30
+        assert 1 <= data["seconds_remaining"] <= 30
+
+    @pytest.mark.asyncio
+    async def test_get_totp_tolerates_spaced_lowercase_secret(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Secrets copied with spaces and lowercase are normalised, not rejected."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400002")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="jbsw y3dp ehpk 3pxp"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["code"].isdigit()
+
+    @pytest.mark.asyncio
+    async def test_get_totp_no_secret_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A credential without a TOTP secret returns 404."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400003")
+        credential = await _create_credential(db, carrier.id, totp_secret=None)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_totp_invalid_secret_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A stored secret that is not valid Base32 returns 422."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400004")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="not-base32!!!0189"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_get_totp_requires_authentication(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unauthenticated request is rejected with 401."""
+        carrier = await _create_client_with_membership(db, admin_user, "9400005")
+        credential = await _create_credential(
+            db, carrier.id, totp_secret="JBSWY3DPEHPK3PXP"
+        )
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}/totp",
+        )
+        assert response.status_code == 401
+
+
 # ===========================================================================
 # UPDATE  PATCH /api/v1/carriers/{client_id}/credentials/{credential_id}
 # ===========================================================================
@@ -729,3 +836,98 @@ class TestCredentialStatusEnum:
         )
         assert response.status_code == 201
         assert response.json()["status"] == status_value
+
+
+# ===========================================================================
+# secondary_identifier — dedicated NY OSCAR Tax ID column
+# ===========================================================================
+
+
+class TestCredentialSecondaryIdentifier:
+    """secondary_identifier flows through create / read / update."""
+
+    @pytest.mark.asyncio
+    async def test_create_credential_with_secondary_identifier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """secondary_identifier is accepted on create and echoed back."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700010")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/credentials/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "portal_name": "NY OSCAR",
+                "username": "1234567",
+                "password": "hutpass",
+                "secondary_identifier": "12-3456789",
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["secondary_identifier"] == "12-3456789"
+
+    @pytest.mark.asyncio
+    async def test_create_credential_secondary_identifier_optional(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Omitting secondary_identifier defaults it to null (non-NY portals)."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700011")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/credentials/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "portal_name": "Kentucky KYU",
+                "username": "kyuser",
+                "password": "kypass",
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["secondary_identifier"] is None
+
+    @pytest.mark.asyncio
+    async def test_get_credential_returns_secondary_identifier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The detail read includes secondary_identifier."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700012")
+        credential = await _create_credential(db, carrier.id, admin_user.id)
+        credential.secondary_identifier = "98-7654321"
+        await credential.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["secondary_identifier"] == "98-7654321"
+
+    @pytest.mark.asyncio
+    async def test_update_credential_secondary_identifier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH can set/replace secondary_identifier."""
+        carrier = await _create_client_with_membership(db, admin_user, "9700013")
+        credential = await _create_credential(db, carrier.id, admin_user.id)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/credentials/{credential.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"secondary_identifier": "55-5555555"},
+        )
+        assert response.status_code == 200
+        assert response.json()["secondary_identifier"] == "55-5555555"

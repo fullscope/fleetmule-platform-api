@@ -1,20 +1,22 @@
-import base64
 import hashlib
 import hmac
 import json
 import re
-import time
 from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
+from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.driver import Driver
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
+from src.services import subscription_webhook
 from src.settings import get_settings
+from src.utils.svix_sig import verify_svix_signature
 
 logger = structlog.get_logger()
 
@@ -37,64 +39,6 @@ def _verify_checkr_signature(body: bytes, header: str, secret: str) -> bool:
     expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     received = header[len("sha256=") :]
     return hmac.compare_digest(expected, received)
-
-
-# Resend uses Svix for webhook signing.  The signature is sent in the
-# ``svix-signature`` header as comma-separated ``v1,<base64_hmac>``
-# entries.  See https://docs.svix.com/receiving/verifying-payloads/how
-_SVIX_TOLERANCE_SECONDS = 300  # 5-minute timestamp tolerance
-
-
-def _verify_svix_signature(
-    body: bytes,
-    *,
-    svix_id: str,
-    svix_timestamp: str,
-    svix_signature: str,
-    secret: str,
-) -> bool:
-    """Verify a Svix-style webhook signature (used by Resend).
-
-    *secret* is the raw signing key from the provider dashboard, typically
-    prefixed with ``whsec_``.  The prefix is stripped before decoding the
-    base64 key material.
-
-    Returns ``True`` when at least one ``v1`` signature entry matches the
-    expected HMAC-SHA256 over ``{svix_id}.{svix_timestamp}.{body}``.
-    Also rejects stale timestamps (> 5 min) to prevent replay attacks.
-    """
-    # Validate timestamp freshness
-    try:
-        ts = int(svix_timestamp)
-    except (ValueError, TypeError):
-        return False
-    if abs(time.time() - ts) > _SVIX_TOLERANCE_SECONDS:
-        return False
-
-    # Decode the signing key (strip optional whsec_ prefix)
-    raw_secret = secret.removeprefix("whsec_")
-    try:
-        key = base64.b64decode(raw_secret)
-    except Exception:
-        return False
-    if len(key) < 16:
-        # Reject misconfigured secrets with insufficient key material
-        # (e.g. operator pasted just "whsec_" without the base64 payload)
-        return False
-
-    # Compute expected signature
-    signed_content = f"{svix_id}.{svix_timestamp}.".encode() + body
-    expected = base64.b64encode(
-        hmac.new(key, signed_content, hashlib.sha256).digest()
-    ).decode()
-
-    # Check each v1 entry in the comma-separated signature header
-    for entry in svix_signature.split(" "):
-        parts = entry.split(",", 1)
-        if len(parts) == 2 and parts[0] == "v1":
-            if hmac.compare_digest(expected, parts[1]):
-                return True
-    return False
 
 
 @router.post("/checkr")
@@ -351,6 +295,29 @@ async def _process_tazworks_order_completed(
             driver.mvr_completed_at = datetime.now(UTC)
         await driver.save(db)
 
+        # Credit back the MVR charge when the order failed. The debit was taken
+        # at placement time (status "pending"), so an error/cancelled terminal
+        # status means the owner paid for nothing — refund it. Idempotent, so a
+        # webhook re-delivery (or a concurrent manual poll) never double-refunds.
+        if normalized_status in ("error", "cancelled"):
+            from fleetmule_core.models.billing import LedgerEntryType
+            from fleetmule_core.services.billing import balance_service
+
+            try:
+                await balance_service.refund_screening(
+                    db,
+                    entry_type=LedgerEntryType.mvr,
+                    reference=order_guid,
+                    description=f"MVR {normalized_status} — automatic refund",
+                )
+            except Exception:
+                logger.warning(
+                    "mvr_refund_failed",
+                    driver_id=driver.id,
+                    order_guid=order_guid,
+                    exc_info=True,
+                )
+
         if normalized_status == "clear":
             # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
             # Guard against re-delivery: skip if a document is already attached.
@@ -363,7 +330,7 @@ async def _process_tazworks_order_completed(
                             db,
                             driver,
                             pdf_bytes,
-                            document_type="MVR Report",
+                            document_type=MVR_REPORT_DOC_TYPE,
                             filename=filename,
                             uploaded_by_id=None,  # webhook-initiated, no user actor
                         )
@@ -386,6 +353,7 @@ async def _process_tazworks_order_completed(
                 driver_id=driver.id,
                 screening_type="mvr",
                 send_notification=True,
+                document_id=driver.mvr_report_document_id,
             )
         elif normalized_status in ("cancelled", "error"):
             from fleetmule_core.services.notification_service import (
@@ -399,6 +367,52 @@ async def _process_tazworks_order_completed(
                 screening_type="MVR",
                 passed=False,
                 db=db,
+            )
+
+        # Auto-trigger insurance notification if configured
+        if normalized_status in ("clear", "review"):
+            try:
+                from fleetmule_core.services import hiring_service
+
+                await hiring_service.maybe_auto_send_insurance_notification(
+                    db,
+                    candidate=driver,
+                    trigger_step="mvr",
+                )
+            except Exception:
+                logger.warning(
+                    "insurance_auto_send_failed_after_mvr",
+                    driver_id=driver.id,
+                    exc_info=True,
+                )
+
+        # Auto-advance stage after MVR result
+        if normalized_status in ("clear", "review"):
+            try:
+                from fleetmule_core.services import hiring_service
+
+                await hiring_service.maybe_auto_advance(
+                    db,
+                    candidate=driver,
+                    trigger_step="mvr",
+                )
+            except Exception:
+                logger.warning(
+                    "auto_advance_failed_after_mvr",
+                    driver_id=driver.id,
+                    exc_info=True,
+                )
+
+        # Opportunistic composite score recompute after MVR result
+        try:
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            recompute_driver_score.delay(driver.id)
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed_after_mvr",
+                driver_id=driver.id,
+                exc_info=True,
             )
 
         logger.info(
@@ -573,7 +587,7 @@ async def resend_webhook(
                 status_code=401, detail="Missing webhook signature headers"
             )
 
-        if not _verify_svix_signature(
+        if not verify_svix_signature(
             raw_body,
             svix_id=svix_id,
             svix_timestamp=svix_timestamp,
@@ -702,3 +716,52 @@ async def agentphone_sms_webhook(
     )
 
     return {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
+# Stripe — subscription / recurring billing webhook
+# ---------------------------------------------------------------------------
+@router.post("/stripe")
+async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
+    """Handle Stripe subscription webhooks (checkout, invoices, subscription).
+
+    Verifies the ``Stripe-Signature`` header against ``APP_STRIPE__WEBHOOK_SECRET``
+    and reconciles subscription state.  Handlers are idempotent, so a Stripe
+    re-delivery is safe.  Always returns 200 after a verified event is dispatched
+    (individual handlers swallow their own errors) so Stripe doesn't hammer
+    retries for a transient hiccup.
+    """
+    # Subscription webhooks are the only Stripe webhooks in the codebase
+    # (balance top-ups confirm inline). When the subscription feature is off,
+    # the endpoint should not exist — mirror the router-level 404 gate.
+    if not get_settings().SUBSCRIPTION_ENABLED:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Subscription feature is not enabled",
+        )
+
+    raw_body = await request.body()
+    sig_header = request.headers.get("stripe-signature", "")
+
+    svc = get_stripe_service()
+    if not svc.configured:
+        raise HTTPException(status_code=503, detail="Stripe is not configured")
+
+    try:
+        event = svc.construct_webhook_event(raw_body, sig_header)
+    except StripeNotConfigured as exc:
+        raise HTTPException(
+            status_code=503, detail="Stripe webhook secret is not configured"
+        ) from exc
+    except Exception as exc:  # noqa: BLE001 — signature/parse failure
+        logger.warning("stripe_webhook_invalid_signature")
+        raise HTTPException(
+            status_code=400, detail="Invalid webhook signature"
+        ) from exc
+
+    try:
+        await subscription_webhook.process_stripe_event(db, event)
+    except Exception:
+        logger.exception("stripe_webhook_processing_failed")
+
+    return {"received": True}

@@ -40,6 +40,15 @@ class VehicleListItem(SQLModel):
     archived_at: datetime | None = None
     created_at: datetime | None = None
     current_driver: DriverBrief | None = None
+    co_driver: DriverBrief | None = None
+    datatruck_id: int | None = None
+    quickmanage_id: str | None = None
+    # Permit documents ready for this vehicle (from the last portal fetch) over
+    # the number of configured permit portals — rendered as e.g. "3 / 5" ("0 / 5"
+    # when the vehicle has no permit yet). Both are None only when the carrier
+    # has no permit portals configured, so the UI renders nothing.
+    permits_ready: int | None = None
+    permits_total: int | None = None
 
 
 class VehicleRead(SQLModel):
@@ -62,6 +71,10 @@ class VehicleRead(SQLModel):
     registration_expiry: datetime | None = None
     inspection_expiry: datetime | None = None
     registered_address: str | None = None
+    number_of_axles: int | None = None
+    is_owned: bool | None = None
+    unloaded_weight_lbs: int | None = None
+    fuel_type: str | None = None
     notes: str | None = None
     linked_trailer_id: int | None = None
 

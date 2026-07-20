@@ -8,9 +8,10 @@ from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db
+from src.api.deps import CurrentUser, UcCarrierScope, get_uc_db, uc_scope_filter
 from src.schemas.uc_inbox import (
     ChannelDefaultsMap,
+    ChannelRolePermissions,
     ChannelUpdateBody,
     InboxChannelsRead,
     InboxChannelsUpdate,
@@ -22,9 +23,13 @@ from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     CHANNEL_PHONE,
     CHANNEL_TELEGRAM,
-    ensure_email_carrier_uid,
+    PHONE_PROVIDER_RINGCENTRAL,
     get_channels_view,
+    get_phone_provider,
     set_channel_config,
+)
+from src.services.unifiedchat_service.ringcentral_calls.subscription import (
+    provision_ringcentral_subscription,
 )
 from src.settings import get_settings
 
@@ -51,6 +56,11 @@ class InboxCreate(SQLModel):
     telegram_id: str | None = None
     # Per-channel preferences merged into ``additional_attributes.channel_defaults``.
     channel_defaults: ChannelDefaultsMap | None = None
+    # Per-channel, per-role send+view access merged into
+    # ``additional_attributes.channel_role_permissions``. Owner/admin always
+    # have full access (via ``inboxes.manage``); every other role is disabled
+    # by default until toggled on here.
+    channel_role_permissions: ChannelRolePermissions | None = None
     # Per-channel config (SMTP / Twilio / Telegram bot creds) applied
     # atomically with the create — saves the modal a second round-trip.
     channels: InboxChannelsUpdate | None = None
@@ -72,6 +82,9 @@ class InboxUpdate(SQLModel):
     # so toggling one channel doesn't clobber the others or the encrypted
     # channel config that lives in the same JSON column.
     channel_defaults: ChannelDefaultsMap | None = None
+    # Per-channel, per-role send+view access merged (not clobbered) into
+    # ``additional_attributes.channel_role_permissions``.
+    channel_role_permissions: ChannelRolePermissions | None = None
     # Same per-channel config payload accepted on create — apply atomically
     # so the settings modal can save the whole form in one PATCH.
     channels: InboxChannelsUpdate | None = None
@@ -80,21 +93,19 @@ class InboxUpdate(SQLModel):
 @router.get("/", response_model=list[InboxRead])
 async def list_inboxes(
     current_user: CurrentUser,
-    carrier_ids: UcCarrierScope,
+    scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """List inboxes the caller can see.
 
     Carrier users see only the custom inboxes for carriers they hold a
-    role in — the platform primary inbox is hidden from them even when
-    one of their carrier inboxes is configured to use the system default.
-    super_admin/admin always see every inbox, including the primary.
+    ``user_carrier_roles`` role in.  ``super_admin``/``admin`` additionally
+    see the platform primary inbox (``carrier_id IS NULL``).
     """
-    if carrier_ids is not None and not carrier_ids:
+    where = uc_scope_filter(UcInbox.carrier_id, scope)
+    if where is None:
         return []
-    stmt = select(UcInbox)
-    if carrier_ids is not None:
-        stmt = stmt.where(UcInbox.carrier_id.in_(carrier_ids))
+    stmt = select(UcInbox).where(where)
     result = await db.exec(stmt)
     inboxes = list(result.all())
 
@@ -137,28 +148,20 @@ async def create_inbox(
             detail="No inbox management permission for this carrier",
         )
 
-    # One-inbox-per-carrier: reject if the carrier already has a custom inbox.
-    existing = await db.exec(
-        select(UcInbox).where(UcInbox.carrier_id == body.carrier_id)
-    )
-    if existing.first() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Carrier already has an inbox",
-        )
+    # Carriers may have multiple custom inboxes — each is its own named
+    # bundle of channels. Inbound routing keys off the channel identifier
+    # (email address / Telegram chat / phone number), not the carrier, so
+    # distinct inboxes coexist as long as their channel identifiers differ.
 
     payload = body.model_dump(exclude_unset=True)
     incoming_defaults = payload.pop("channel_defaults", None)
+    incoming_role_perms = payload.pop("channel_role_permissions", None)
     incoming_channels = payload.pop("channels", None)
 
     inbox = UcInbox(type=UcInboxType.custom, **payload)
     _merge_channel_defaults(inbox, incoming_defaults)
+    _merge_channel_role_permissions(inbox, incoming_role_perms)
     channels_touched = _apply_channel_updates(inbox, incoming_channels)
-
-    # Always derive the email forwarding address so the modal can render it
-    # in the post-create response even when the operator didn't customize
-    # the email channel.
-    ensure_email_carrier_uid(inbox)
 
     await inbox.save(db)
     logger.info(
@@ -172,11 +175,35 @@ async def create_inbox(
     return _to_inbox_with_channels(inbox)
 
 
+class TelegramConfigRead(SQLModel):
+    """Public, non-sensitive Telegram bot info for the inbox settings UI."""
+
+    bot_username: str
+
+
+@router.get("/telegram-config", response_model=TelegramConfigRead)
+async def get_telegram_config(current_user: CurrentUser) -> Any:
+    """Return the platform Telegram bot's public @handle.
+
+    Surfaced so the inbox settings modal can tell operators which bot to add
+    to their group/channel before configuring a Telegram inbox. The value is
+    public (a bot username), so no carrier scoping is needed — any
+    authenticated user may read it.
+
+    Registered *before* ``/{inbox_id}`` so the static path wins over the int
+    path param.
+    """
+    settings = get_settings()
+    return TelegramConfigRead(
+        bot_username=settings.unifiedchat.telegram.bot_username,
+    )
+
+
 @router.get("/{inbox_id}", response_model=InboxRead)
 async def get_inbox(
     inbox_id: int,
     current_user: CurrentUser,
-    carrier_ids: UcCarrierScope,
+    scope: UcCarrierScope,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
     """Get a single inbox by ID, scoped by the caller's carrier access."""
@@ -185,7 +212,12 @@ async def get_inbox(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
-    if carrier_ids is not None and inbox.carrier_id not in carrier_ids:
+    in_scope = (
+        inbox.carrier_id in scope.carrier_ids
+        if inbox.carrier_id is not None
+        else scope.include_null
+    )
+    if not in_scope:
         # 404 rather than 403 — don't leak existence across tenants.
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
@@ -220,17 +252,19 @@ async def update_inbox(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    is_system_admin = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
-
-    if not is_system_admin:
-        if inbox.carrier_id is None:
-            # Primary inbox — not accessible without carrier membership.
+    # Permission gate: primary inboxes (carrier_id IS NULL) are managed
+    # via the residual super_admin/admin privilege over NULL-carrier rows.
+    # Carrier-scoped inboxes require `inboxes.manage` on the owning carrier
+    # for every user — no admin bypass per RBAC v2.
+    if inbox.carrier_id is None:
+        if current_user.role not in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
             )
+    else:
         allowed = await has_carrier_permission(
             db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
         )
@@ -239,23 +273,29 @@ async def update_inbox(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="No inbox management permission for this carrier",
             )
-        # Non-admin users may not reassign an inbox to a different carrier.
-        updates = body.model_dump(exclude_unset=True)
-        new_carrier_id = updates.get("carrier_id", inbox.carrier_id)
-        if new_carrier_id != inbox.carrier_id:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot change the carrier of an inbox",
-            )
+
+    # Reassigning an inbox to a different carrier is not supported via
+    # this endpoint — applies uniformly to every user.
+    updates_preview = body.model_dump(exclude_unset=True)
+    if (
+        "carrier_id" in updates_preview
+        and updates_preview["carrier_id"] != inbox.carrier_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot change the carrier of an inbox",
+        )
 
     previous_phone = inbox.phone_number
     previous_carrier_id = inbox.carrier_id
 
     updates = body.model_dump(exclude_unset=True)
     incoming_defaults = updates.pop("channel_defaults", None)
+    incoming_role_perms = updates.pop("channel_role_permissions", None)
     incoming_channels = updates.pop("channels", None)
 
     _merge_channel_defaults(inbox, incoming_defaults)
+    _merge_channel_role_permissions(inbox, incoming_role_perms)
 
     for field, value in updates.items():
         setattr(inbox, field, value)
@@ -282,6 +322,37 @@ async def update_inbox(
     return _to_inbox_with_channels(inbox)
 
 
+@router.delete("/{inbox_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_inbox(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> None:
+    """Delete a custom carrier inbox.
+
+    Gated like the channel/update endpoints: the caller must hold
+    ``inboxes.manage`` on the owning carrier. The platform primary inbox
+    (``carrier_id IS NULL`` / ``type == primary``) is a singleton and cannot
+    be deleted here. Child rows (conversations, messages, channel configs)
+    cascade via their ``ondelete=CASCADE`` foreign keys.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+
+    if inbox.carrier_id is None or inbox.type == UcInboxType.primary:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The platform primary inbox cannot be deleted",
+        )
+
+    await inbox.delete(db)
+    logger.info(
+        "inbox_deleted",
+        inbox_id=inbox_id,
+        carrier_id=inbox.carrier_id,
+        user_id=current_user.id,
+    )
+
+
 _VALID_CHANNELS = {CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE}
 
 
@@ -292,8 +363,11 @@ async def _load_inbox_for_manage(
 ) -> UcInbox:
     """Load an inbox and assert the caller can manage its channels.
 
-    Mirrors the gating in :func:`update_inbox` so channel mutation goes
-    through the same ``inboxes.manage`` permission check.
+    Mirrors the gating in :func:`update_inbox`: primary inboxes
+    (``carrier_id IS NULL``) are managed via the residual
+    super_admin/admin privilege; carrier-scoped inboxes require
+    ``inboxes.manage`` on the owning carrier for every user — no admin
+    bypass per RBAC v2.
     """
     inbox = await UcInbox.find(db, inbox_id)
     if not inbox:
@@ -301,17 +375,16 @@ async def _load_inbox_for_manage(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
         )
 
-    is_system_admin = current_user.role in (
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    )
-    if is_system_admin:
+    if inbox.carrier_id is None:
+        if current_user.role not in (
+            SystemRoleEnum.super_admin,
+            SystemRoleEnum.admin,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
+            )
         return inbox
 
-    if inbox.carrier_id is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Inbox not found"
-        )
     allowed = await has_carrier_permission(
         db, current_user, inbox.carrier_id, _MANAGE_PERMISSION
     )
@@ -329,14 +402,8 @@ async def get_inbox_channels(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Return per-channel configuration with sensitive fields masked.
-
-    Lazily provisions a stable forwarding address for the email channel so
-    the modal can render it the first time the operator opens the dialog.
-    """
+    """Return per-channel configuration with sensitive fields masked."""
     inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
-    ensure_email_carrier_uid(inbox)
-    await inbox.save(db)
     view = get_channels_view(inbox)
     return InboxChannelsRead(
         email=view.get(CHANNEL_EMAIL),
@@ -380,9 +447,13 @@ async def update_inbox_channel(
     # Email channel mutation can change ``inbox.email`` (forwarding address)
     # and may need voice provisioning if the operator updates phone metadata.
     if channel == CHANNEL_PHONE:
-        # Mirror the Twilio number into the canonical column so existing
-        # voice provisioning continues to work without a schema change.
-        new_phone = incoming.get("twilio_phone_number")
+        # Mirror the provider-specific number into the canonical column so
+        # existing voice provisioning continues to work without a schema
+        # change. The RC field wins when present (the operator just edited
+        # an RC inbox); otherwise we fall back to the Twilio field.
+        new_phone = incoming.get("ringcentral_phone_number") or incoming.get(
+            "twilio_phone_number"
+        )
         if isinstance(new_phone, str) and new_phone:
             inbox.phone_number = new_phone
 
@@ -432,6 +503,31 @@ def _merge_channel_defaults(inbox: UcInbox, incoming: dict[str, Any] | None) -> 
     inbox.additional_attributes = attrs
 
 
+def _merge_channel_role_permissions(
+    inbox: UcInbox, incoming: dict[str, Any] | None
+) -> None:
+    """Merge ``incoming`` per-role channel access into ``additional_attributes``.
+
+    ``channel_role_permissions`` is a ``{channel: {role_name: bool}}`` map that
+    lives inside the ``additional_attributes`` JSON column, so we merge per
+    channel rather than overwriting — toggling one channel leaves the others
+    (and the encrypted channel config under ``["channels"]``) untouched.
+    """
+    if not incoming:
+        return
+    attrs = dict(inbox.additional_attributes or {})
+    existing = dict(attrs.get("channel_role_permissions") or {})
+    for channel_name, role_map in incoming.items():
+        if role_map is None:
+            continue
+        existing[channel_name] = {
+            **(existing.get(channel_name) or {}),
+            **role_map,
+        }
+    attrs["channel_role_permissions"] = existing
+    inbox.additional_attributes = attrs
+
+
 def _apply_channel_updates(inbox: UcInbox, incoming: dict[str, Any] | None) -> set[str]:
     """Apply per-channel config blocks from a combined create/update body.
 
@@ -450,7 +546,10 @@ def _apply_channel_updates(inbox: UcInbox, incoming: dict[str, Any] | None) -> s
         set_channel_config(inbox, channel, cfg)
         touched.add(channel)
         if channel == CHANNEL_PHONE:
-            new_phone = cfg.get("twilio_phone_number")
+            # Either provider's phone field can drive the canonical column.
+            new_phone = cfg.get("ringcentral_phone_number") or cfg.get(
+                "twilio_phone_number"
+            )
             if isinstance(new_phone, str) and new_phone:
                 inbox.phone_number = new_phone
     return touched
@@ -469,11 +568,11 @@ def _to_inbox_with_channels(inbox: UcInbox) -> InboxReadWithChannels:
 
 
 async def _provision_if_applicable(db: AsyncSession, inbox: UcInbox) -> None:
-    """Provision voice for voice-capable custom inboxes (phone + carrier_id).
+    """Provision voice for the inbox's active phone provider.
 
-    Best-effort: all errors are swallowed and logged so a Twilio outage
-    doesn't block inbox CRUD. The inbox row is saved with whatever SID
-    was resolved (or left NULL on failure, recoverable by re-PATCH).
+    Best-effort: all errors are swallowed and logged so a provider outage
+    doesn't block inbox CRUD. The inbox row is saved with whatever
+    provisioning state was resolved; the operator can re-save to retry.
     """
     settings = get_settings()
     base_url = settings.API_BASE_URL
@@ -484,6 +583,16 @@ async def _provision_if_applicable(db: AsyncSession, inbox: UcInbox) -> None:
             inbox_id=inbox.id,
         )
         return
+
+    if get_phone_provider(inbox) == PHONE_PROVIDER_RINGCENTRAL:
+        await provision_ringcentral_subscription(
+            db=db,
+            inbox=inbox,
+            settings=settings,
+            base_url=base_url,
+        )
+        return
+
     await provision_voice_for_inbox(
         db=db,
         inbox=inbox,

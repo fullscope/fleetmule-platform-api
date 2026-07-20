@@ -2,6 +2,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -52,7 +53,12 @@ async def _build_client_user_read(
     return ClientUserRead(**u_dict)
 
 
-@router.get("/", response_model=FleetPage[ClientUserRead])
+@router.get(
+    "/",
+    response_model=FleetPage[ClientUserRead],
+    tags=["agent:settings"],
+    operation_id="list_carrier_members",
+)
 async def list_client_users(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -80,7 +86,12 @@ async def list_client_users(
     stmt = apply_sorting(
         stmt,
         sort,
-        allowed_columns={"created_at": User.created_at},
+        allowed_columns={
+            "created_at": User.created_at,
+            "first_name": User.first_name,
+            "last_name": User.last_name,
+            "email": User.email,
+        },
         default_column=User.created_at,
     )
 
@@ -114,7 +125,10 @@ async def list_client_users(
 
 
 @router.post(
-    "/invite", response_model=ClientUserRead, status_code=status.HTTP_201_CREATED
+    "/invite",
+    response_model=ClientUserRead,
+    status_code=status.HTTP_201_CREATED,
+    operation_id="invite_carrier_member",
 )
 async def invite_client_user(
     *,
@@ -125,113 +139,124 @@ async def invite_client_user(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Invite a user (carrier-tier role, default ``recruiter``) to this client."""
-    # Permission check: all callers need members.invite on this carrier.
-    allowed = await has_carrier_permission(
-        db, current_user, client.id, "members.invite"
-    )
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You do not have permission to invite users",
+    try:
+        # Permission check: all callers need members.invite on this carrier.
+        allowed = await has_carrier_permission(
+            db, current_user, client.id, "members.invite"
         )
-
-    # Resolve the requested carrier role.
-    role_row = await db.exec(
-        select(CarrierRole).where(CarrierRole.name == data.carrier_role)
-    )
-    carrier_role = role_row.one_or_none()
-    if carrier_role is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unknown carrier role: {data.carrier_role}",
-        )
-
-    # Check if the user already exists.
-    result = await db.exec(select(User).where(User.email == data.email))
-    existing_user = result.one_or_none()
-
-    if existing_user:
-        membership_result = await db.exec(
-            select(UserClientMembership).where(
-                UserClientMembership.user_id == existing_user.id,
-                UserClientMembership.client_id == client.id,
-            )
-        )
-        if membership_result.one_or_none():
+        if not allowed:
             raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="User is already a member of this client",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have permission to invite users",
             )
 
-        membership = UserClientMembership(
-            user_id=existing_user.id,
-            client_id=client.id,
-            access_scope="full",
+        # Resolve the requested carrier role.
+        role_row = await db.exec(
+            select(CarrierRole).where(CarrierRole.name == data.carrier_role)
         )
-        db.add(membership)
-        # Assign the carrier role (no-op if identical row already exists).
-        existing_ucr = await db.exec(
-            select(UserCarrierRole).where(
-                UserCarrierRole.user_id == existing_user.id,
-                UserCarrierRole.carrier_id == client.id,
-                UserCarrierRole.carrier_role_id == carrier_role.id,
+        carrier_role = role_row.one_or_none()
+        if carrier_role is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Unknown carrier role: {data.carrier_role}",
             )
-        )
-        if existing_ucr.one_or_none() is None:
-            db.add(
-                UserCarrierRole(
-                    user_id=existing_user.id,
-                    carrier_id=client.id,
-                    carrier_role_id=carrier_role.id,
+
+        # Check if the user already exists.
+        result = await db.exec(select(User).where(User.email == data.email))
+        existing_user = result.one_or_none()
+
+        if existing_user:
+            membership_result = await db.exec(
+                select(UserClientMembership).where(
+                    UserClientMembership.user_id == existing_user.id,
+                    UserClientMembership.client_id == client.id,
                 )
             )
-        await db.commit()
-        return await _build_client_user_read(db, existing_user, client.id)
+            if membership_result.one_or_none():
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="User is already a member of this client",
+                )
 
-    # New user path.
-    raw_password = generate_password()
-    hashed_pwd = get_password_hash(raw_password)
-    user = User(
-        email=data.email,
-        first_name=data.first_name,
-        last_name=data.last_name,
-        hashed_password=hashed_pwd,
-        role=SystemRoleEnum.user,
-    )
-    db.add(user)
-    await db.flush()  # populate user.id
-
-    db.add(
-        UserClientMembership(
-            user_id=user.id,
-            client_id=client.id,
-            access_scope="full",
-        )
-    )
-    db.add(
-        UserCarrierRole(
-            user_id=user.id,
-            carrier_id=client.id,
-            carrier_role_id=carrier_role.id,
-        )
-    )
-    await db.commit()
-    await db.refresh(user)
-
-    async def _send_invite() -> None:
-        try:
-            from fleetmule_core.integrations.email import get_email_service
-
-            from src.utils.email_compat import idem_kwargs
-
-            get_email_service().send_user_invite(
-                to_email=user.email,
-                first_name=user.first_name,
-                temporary_password=raw_password,
-                **idem_kwargs(f"client_user:invite:{client.id}:user:{user.id}"),
+            membership = UserClientMembership(
+                user_id=existing_user.id,
+                client_id=client.id,
+                access_scope="full",
             )
-        except Exception:
-            log.exception("client_user_invite_email_failed", user_id=user.id)
+            db.add(membership)
+            # Assign the carrier role (no-op if identical row already exists).
+            existing_ucr = await db.exec(
+                select(UserCarrierRole).where(
+                    UserCarrierRole.user_id == existing_user.id,
+                    UserCarrierRole.carrier_id == client.id,
+                    UserCarrierRole.carrier_role_id == carrier_role.id,
+                )
+            )
+            if existing_ucr.one_or_none() is None:
+                db.add(
+                    UserCarrierRole(
+                        user_id=existing_user.id,
+                        carrier_id=client.id,
+                        carrier_role_id=carrier_role.id,
+                    )
+                )
+            await db.commit()
+            return await _build_client_user_read(db, existing_user, client.id)
 
-    background_tasks.add_task(_send_invite)
-    return await _build_client_user_read(db, user, client.id)
+        # New user path.
+        raw_password = generate_password()
+        hashed_pwd = get_password_hash(raw_password)
+        user = User(
+            email=data.email,
+            first_name=data.first_name,
+            last_name=data.last_name,
+            hashed_password=hashed_pwd,
+            role=SystemRoleEnum.user,
+        )
+        db.add(user)
+        await db.flush()  # populate user.id
+
+        db.add(
+            UserClientMembership(
+                user_id=user.id,
+                client_id=client.id,
+                access_scope="full",
+            )
+        )
+        db.add(
+            UserCarrierRole(
+                user_id=user.id,
+                carrier_id=client.id,
+                carrier_role_id=carrier_role.id,
+            )
+        )
+        await db.commit()
+        await db.refresh(user)
+
+        async def _send_invite() -> None:
+            try:
+                from fleetmule_core.integrations.email import get_email_service
+
+                from src.utils.email_compat import idem_kwargs
+
+                get_email_service().send_user_invite(
+                    to_email=user.email,
+                    first_name=user.first_name,
+                    temporary_password=raw_password,
+                    **idem_kwargs(f"client_user:invite:{client.id}:user:{user.id}"),
+                )
+            except Exception:
+                log.exception("client_user_invite_email_failed", user_id=user.id)
+
+        background_tasks.add_task(_send_invite)
+        return await _build_client_user_read(db, user, client.id)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        log.exception("invite_client_user_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to invite user. Please try again or contact support.",
+        ) from exc

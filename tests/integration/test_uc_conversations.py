@@ -12,16 +12,19 @@ Endpoints tested:
 """
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from httpx import ASGITransport, AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import (
+    UcScope,
     get_carrier_ids,
     get_uc_carrier_scope,
     get_uc_db,
@@ -31,6 +34,7 @@ from src.db import get_db
 from src.db.models import (
     UcContact,
     UcConversation,
+    UcConversationMember,
     UcConversationParticipant,
     UcInbox,
     UcMessage,
@@ -45,9 +49,17 @@ BASE = "/api/v1/unifiedchat/conversations"
 # ---------------------------------------------------------------------------
 
 
+# Default test carrier id used by the helpers below.  The CRUD tests in this
+# module are orthogonal to the UC membership-only policy, so the fixture's
+# scope override (see ``uc_client``) treats this id as in-scope for admin.
+# Tests that exercise platform-primary-inbox semantics (``carrier_id IS NULL``)
+# pass ``carrier_id=None`` explicitly and exercise the policy refusal.
+_DEFAULT_CARRIER_ID = 1
+
+
 async def _make_inbox(
     db: AsyncSession,
-    carrier_id: int | None = None,
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
     name: str = "Test Inbox",
     email: str | None = "inbox@test.com",
     phone_number: str | None = None,
@@ -64,7 +76,7 @@ async def _make_inbox(
 
 async def _make_contact(
     db: AsyncSession,
-    carrier_id: int | None = None,
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
     email: str | None = "contact@test.com",
     phone_number: str | None = None,
     name: str = "Test Contact",
@@ -87,7 +99,7 @@ async def _make_conversation(
     db: AsyncSession,
     inbox_id: int,
     contact_id: int,
-    carrier_id: int | None = None,
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
     status: str = "open",
 ) -> UcConversation:
     # Compute next display_id manually
@@ -132,7 +144,16 @@ async def _make_message(
 
 @pytest_asyncio.fixture
 async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
-    """AsyncClient with UC dependency overrides for admin user."""
+    """AsyncClient with UC dependency overrides for admin user.
+
+    The admin is given a permissive UC carrier scope (every distinct
+    ``carrier_id`` present on UC inbox / contact / conversation rows at
+    request time, plus the default test carrier id).  In production every
+    user — admins included — must hold an explicit ``user_carrier_roles``
+    row; pre-assigning that for the CRUD tests below would just be
+    ceremony.  Tests that specifically verify the membership-only policy
+    override ``get_uc_carrier_scope`` themselves to a narrower set.
+    """
     mock_dispatcher = AsyncMock()
     mock_dispatcher.dispatch = AsyncMock()
 
@@ -145,14 +166,46 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     async def override_get_uc_dispatcher(request=None):
         return mock_dispatcher
 
+    async def override_carrier_scope():
+        ids: set[int] = {_DEFAULT_CARRIER_ID}
+        for col in (
+            UcConversation.carrier_id,
+            UcContact.carrier_id,
+            UcInbox.carrier_id,
+        ):
+            result = await db.exec(select(col).where(col.isnot(None)))
+            ids.update(result.all())
+        return UcScope(carrier_ids=list(ids), include_null=True)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+    app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
-    async with AsyncClient(
-        transport=ASGITransport(app=app), base_url="http://test"
-    ) as ac:
-        yield ac, mock_dispatcher, admin_token
+    # The admin is the actor for these tests and is also assigned as a member in
+    # a couple of them; give it a real ``user_carrier_roles`` row for the default
+    # carrier so ``add_conversation_member``'s membership check passes.
+    await _grant_membership(db, admin_user, _DEFAULT_CARRIER_ID)
+
+    # These CRUD tests use a permissive scope override instead of real
+    # ``user_carrier_roles`` rows (see docstring above). The per-role channel
+    # access check resolves ``inboxes.manage`` from those rows, so treat the
+    # permissive admin as an unrestricted inbox manager here. Real per-role
+    # enforcement is covered in ``test_uc_channel_permissions.py``.
+    with (
+        patch(
+            "src.services.unifiedchat_service.channel_permissions.has_carrier_permission",
+            new=AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=True),
+        ),
+    ):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as ac:
+            yield ac, mock_dispatcher, admin_token
 
     app.dependency_overrides.clear()
 
@@ -172,13 +225,14 @@ class TestListConversations:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_conversations_returns_all_for_admin(
+    async def test_list_conversations_admin_sees_primary_inbox_rows(
         self, uc_client: tuple, db: AsyncSession
     ):
-        """Admin sees all conversations regardless of carrier."""
+        """Admin/super_admin see ``carrier_id IS NULL`` conversations
+        (platform primary inbox) in addition to their member carriers."""
         ac, _, token = uc_client
         inbox = await _make_inbox(db, carrier_id=None)
-        contact = await _make_contact(db)
+        contact = await _make_contact(db, carrier_id=None)
         await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
         await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
 
@@ -186,8 +240,7 @@ class TestListConversations:
             BASE + "/", headers={"Authorization": f"Bearer {token}"}
         )
         assert response.status_code == 200
-        data = response.json()
-        assert len(data) == 2
+        assert len(response.json()) == 2
 
     async def test_list_conversations_filter_by_inbox_id(
         self, uc_client: tuple, db: AsyncSession
@@ -271,6 +324,79 @@ class TestListConversations:
         assert data[0]["last_message"] is not None
         assert data[0]["last_message"]["content"] == "Last"
 
+    async def test_list_conversations_filter_by_channel_type(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?channel_type= keeps only conversations whose latest message is on
+        the requested channel."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+
+        email_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, email_conv.id, inbox.id, channel_type="email")
+        tg_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, tg_conv.id, inbox.id, channel_type="telegram")
+
+        response = await ac.get(
+            BASE + "/?channel_type=email",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["id"] == email_conv.id
+
+    async def test_list_conversations_filter_by_phone_spans_sms_and_call(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?channel_type=phone matches both SMS and voice-call messages."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+
+        sms_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, sms_conv.id, inbox.id, channel_type="sms")
+        call_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, call_conv.id, inbox.id, channel_type="phone_call")
+        email_conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, email_conv.id, inbox.id, channel_type="email")
+
+        response = await ac.get(
+            BASE + "/?channel_type=phone",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert {row["id"] for row in data} == {sms_conv.id, call_conv.id}
+
+    async def test_list_conversations_channel_type_matches_latest_message(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Channel narrowing uses the latest message, mirroring the embedded
+        last_message preview — an older email message doesn't keep a now-phone
+        conversation in the email view."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        await _make_message(db, conv.id, inbox.id, channel_type="email")
+        await _make_message(db, conv.id, inbox.id, channel_type="sms")
+
+        email_resp = await ac.get(
+            BASE + "/?channel_type=email",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert email_resp.status_code == 200
+        assert email_resp.json() == []
+
+        phone_resp = await ac.get(
+            BASE + "/?channel_type=phone",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert phone_resp.status_code == 200
+        assert len(phone_resp.json()) == 1
+
 
 # ---------------------------------------------------------------------------
 # TestGetConversation
@@ -312,7 +438,9 @@ class TestGetConversation:
         conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
 
         async def override_carrier_scope():
-            return [999]  # Different from conv.carrier_id=42
+            return UcScope(
+                carrier_ids=[999], include_null=False
+            )  # Different from conv.carrier_id=42
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -434,6 +562,159 @@ class TestStartConversation:
 
 
 # ---------------------------------------------------------------------------
+# TestStartConversationDedupe — enforce one contact per carrier per
+# (email-or-phone). Covers the profile-page action and the unified-inbox
+# new-conversation flows.
+# ---------------------------------------------------------------------------
+
+
+class TestStartConversationDedupe:
+    async def test_profile_click_populates_both_identifiers_on_create(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """When the caller (driver/candidate profile) provides both email and
+        phone, the new contact is created with BOTH fields populated so the
+        next inbound on either channel reuses it."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=7, email="inbox@test.com")
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "email",
+            "email": "alice@example.com",
+            "phone_number": "+15555550100",
+            "name": "Alice",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        contact = response.json()["conversation"]["contact"]
+        assert contact["email"] == "alice@example.com"
+        assert contact["phone_number"] == "+15555550100"
+        assert contact["carrier_id"] == 7
+
+    async def test_phone_only_lookup_finds_email_only_contact_when_both_supplied(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """An existing contact has email but no phone. A profile click on the
+        phone field — knowing both — must find the existing contact via the
+        email match (not create a phone-only duplicate)."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(
+            db, carrier_id=7, email="inbox@test.com", phone_number="+15550000007"
+        )
+        existing = await _make_contact(
+            db,
+            carrier_id=7,
+            email="alice@example.com",
+            phone_number=None,
+            is_guest=False,
+        )
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "phone",
+            "email": "alice@example.com",
+            "phone_number": "+15555550100",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        body = response.json()
+        assert body["conversation"]["contact_id"] == existing.id
+
+    async def test_existing_contact_backfilled_with_missing_channel(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """When a profile click reuses an existing contact and supplies the
+        channel the contact was missing, the missing field is backfilled."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(
+            db, carrier_id=7, email="inbox@test.com", phone_number="+15550000007"
+        )
+        existing = await _make_contact(
+            db,
+            carrier_id=7,
+            email="alice@example.com",
+            phone_number=None,
+            is_guest=False,
+        )
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "phone",
+            "email": "alice@example.com",
+            "phone_number": "+15555550100",
+        }
+        await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        await db.refresh(existing)
+        assert existing.phone_number == "+15555550100"
+
+    async def test_unnormalized_phone_in_request_normalized_before_lookup(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A caller that forgets to E.164-normalize still gets a match."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(
+            db, carrier_id=7, email="inbox@test.com", phone_number="+15550000007"
+        )
+        existing = await _make_contact(
+            db,
+            carrier_id=7,
+            email=None,
+            phone_number="+15555550100",
+            is_guest=False,
+        )
+
+        payload = {
+            "inbox_id": inbox.id,
+            "channel": "phone",
+            "phone_number": "5555550100",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        assert response.json()["conversation"]["contact_id"] == existing.id
+
+    async def test_other_carriers_contact_not_returned(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Same email under a different carrier creates a distinct contact —
+        carriers don't share contact rows."""
+        ac, _, token = uc_client
+        other_inbox = await _make_inbox(db, carrier_id=8, email="inbox8@test.com")
+        await _make_contact(db, carrier_id=9, email="alice@example.com", is_guest=False)
+
+        payload = {
+            "inbox_id": other_inbox.id,
+            "channel": "email",
+            "email": "alice@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        new_contact = response.json()["conversation"]["contact"]
+        assert new_contact["carrier_id"] == 8
+
+
+# ---------------------------------------------------------------------------
 # TestUpdateConversation
 # ---------------------------------------------------------------------------
 
@@ -466,6 +747,72 @@ class TestUpdateConversation:
         )
         assert response.status_code == 404
 
+    async def test_update_ai_task_creation_enabled_as_owner_admin(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """An owner/admin (holds inboxes.manage) can toggle AI task creation."""
+        ac, _, token = uc_client  # fixture patches has_carrier_permission -> True
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        assert conv.ai_task_creation_enabled is True  # default
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"ai_task_creation_enabled": False},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["ai_task_creation_enabled"] is False
+
+        await db.refresh(conv)
+        assert conv.ai_task_creation_enabled is False
+
+    async def test_update_ai_task_creation_forbidden_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A user lacking inboxes.manage gets 403 when toggling AI task creation."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        # Override the fixture's permissive patch for this conversation endpoint.
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            response = await ac.patch(
+                BASE + f"/{conv.id}",
+                json={"ai_task_creation_enabled": False},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 403
+        await db.refresh(conv)
+        assert conv.ai_task_creation_enabled is True  # unchanged
+
+    async def test_non_owner_can_still_update_other_fields(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """The owner/admin guard is scoped to the toggle only — a non-owner can
+        still change status etc. in the same endpoint."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id, status="open")
+
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            response = await ac.patch(
+                BASE + f"/{conv.id}",
+                json={"status": "resolved"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert response.status_code == 200
+        assert response.json()["status"] == "resolved"
+
     async def test_update_conversation_forbidden_cross_tenant(
         self, uc_client: tuple, db: AsyncSession
     ):
@@ -476,7 +823,7 @@ class TestUpdateConversation:
         conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
 
         async def override_carrier_scope():
-            return [999]
+            return UcScope(carrier_ids=[999], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -657,7 +1004,7 @@ class TestDeleteConversation:
         conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
 
         async def override_carrier_scope():
-            return [999]
+            return UcScope(carrier_ids=[999], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -668,3 +1015,568 @@ class TestDeleteConversation:
             assert response.status_code == 403
         finally:
             app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+
+# ---------------------------------------------------------------------------
+# TestListConversationTasks
+# ---------------------------------------------------------------------------
+
+
+class TestListConversationTasks:
+    """GET /{id}/tasks — tasks back-linked to a conversation (header history)."""
+
+    async def test_returns_tasks_for_conversation_with_subtask_counts(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        from fleetmule_core.models.subtask import Subtask
+        from fleetmule_core.models.task import Task, TaskCreatedSource
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        task = Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Upload CDL",
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            ai_dedup_key="upload-cdl",
+        )
+        await task.save(db)
+        await Subtask(
+            task_id=task.id, client_id=_DEFAULT_CARRIER_ID, title="front", sort_order=0
+        ).save(db)
+        await Subtask(
+            task_id=task.id,
+            client_id=_DEFAULT_CARRIER_ID,
+            title="back",
+            sort_order=1,
+            is_completed=True,
+        ).save(db)
+
+        # A task linked to a *different* conversation must not appear.
+        other = await _make_conversation(db, inbox.id, contact.id)
+        await Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Other",
+            source_conversation_id=other.id,
+        ).save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        items = body["items"]
+        assert len(items) == 1
+        assert items[0]["title"] == "Upload CDL"
+        assert items[0]["created_source"] == "ai_agent"
+        assert items[0]["source_conversation_id"] == conv.id
+        assert items[0]["subtask_count"] == 2
+        assert items[0]["subtask_completed_count"] == 1
+
+    async def test_empty_when_no_tasks(self, uc_client: tuple, db: AsyncSession):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["items"] == []
+        assert body["total"] == 0
+
+    async def test_status_filter_narrows_to_single_status(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        from fleetmule_core.models.task import Task, TaskStatus
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        await Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Open task",
+            source_conversation_id=conv.id,
+            status=TaskStatus.todo,
+        ).save(db)
+        await Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Finished task",
+            source_conversation_id=conv.id,
+            status=TaskStatus.done,
+        ).save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            params={"status_filter": "done"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 1
+        assert [t["title"] for t in body["items"]] == ["Finished task"]
+
+    async def test_pagination_caps_page_size(self, uc_client: tuple, db: AsyncSession):
+        from fleetmule_core.models.task import Task
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        for i in range(3):
+            await Task(
+                client_id=_DEFAULT_CARRIER_ID,
+                title=f"Task {i}",
+                source_conversation_id=conv.id,
+            ).save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            params={"size": 2, "page": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 3
+        assert body["pages"] == 2
+        assert len(body["items"]) == 2
+
+    async def test_404_for_missing_conversation(self, uc_client: tuple):
+        ac, _, token = uc_client
+        response = await ac.get(
+            BASE + "/999999/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 404
+
+    async def test_403_when_carrier_out_of_scope(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=42)
+
+        async def override_carrier_scope():
+            return UcScope(carrier_ids=[999], include_null=False)
+
+        app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
+        try:
+            response = await ac.get(
+                BASE + f"/{conv.id}/tasks",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert response.status_code == 403
+        finally:
+            app.dependency_overrides.pop(get_uc_carrier_scope, None)
+
+
+# ---------------------------------------------------------------------------
+# TestConversationMembers
+# ---------------------------------------------------------------------------
+
+
+async def _grant_membership(
+    db: AsyncSession,
+    user: User,
+    carrier_id: int = _DEFAULT_CARRIER_ID,
+    role_name: str = "recruiter",
+) -> None:
+    """Give *user* an explicit ``user_carrier_roles`` row for *carrier_id*.
+
+    ``add_conversation_member`` rejects a target user who isn't a member of the
+    conversation's carrier, so members assigned in these tests must hold a real
+    role row (the seeded built-in roles come from ``seed_rbac_v2`` in conftest).
+    """
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+    role = result.first()
+    await UserCarrierRole(
+        user_id=user.id,
+        carrier_id=carrier_id,
+        carrier_role_id=role.id,
+    ).save(db)
+
+
+async def _make_user(
+    db: AsyncSession,
+    email: str,
+    first_name: str = "Mem",
+    last_name: str | None = "Ber",
+    carrier_id: int | None = _DEFAULT_CARRIER_ID,
+) -> User:
+    user = User(
+        email=email,
+        first_name=first_name,
+        last_name=last_name,
+        is_active=True,
+    )
+    await user.save(db)
+    # Default to granting carrier membership so the user can be assigned as a
+    # conversation member; pass ``carrier_id=None`` to exercise the rejection.
+    if carrier_id is not None:
+        await _grant_membership(db, user, carrier_id)
+    return user
+
+
+class TestConversationMembers:
+    async def test_add_and_list_members(self, uc_client: tuple, db: AsyncSession):
+        """POST adds a member; GET lists it with display info."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "m1@test.com", "Alice", "Smith")
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 201
+        body = resp.json()
+        assert [m["user_id"] for m in body] == [member.id]
+        assert body[0]["first_name"] == "Alice"
+        assert body[0]["email"] == "m1@test.com"
+
+        listed = await ac.get(
+            BASE + f"/{conv.id}/members",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert listed.status_code == 200
+        assert [m["user_id"] for m in listed.json()] == [member.id]
+
+    async def test_add_member_is_idempotent(self, uc_client: tuple, db: AsyncSession):
+        """Adding the same member twice never produces a duplicate."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "dup@test.com")
+
+        for _ in range(2):
+            resp = await ac.post(
+                BASE + f"/{conv.id}/members",
+                json={"user_id": member.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            assert resp.status_code == 201
+        assert [m["user_id"] for m in resp.json()] == [member.id]
+
+    async def test_remove_member(self, uc_client: tuple, db: AsyncSession):
+        """DELETE removes a member and returns the updated list."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "rm@test.com")
+
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        resp = await ac.delete(
+            BASE + f"/{conv.id}/members/{member.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    async def test_conversation_detail_embeds_members(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /{id} embeds the member avatar stack."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "embed@test.com")
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + f"/{conv.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert [m["user_id"] for m in resp.json()["members"]] == [member.id]
+
+    async def test_mine_filter_returns_only_member_conversations(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """member_user_id narrows the list to the user's conversations."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        mine = await _make_conversation(db, inbox.id, contact.id)
+        await _make_conversation(db, inbox.id, contact.id)  # not mine
+
+        await ac.post(
+            BASE + f"/{mine.id}/members",
+            json={"user_id": admin_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + f"/?member_user_id={admin_user.id}",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert [c["id"] for c in resp.json()] == [mine.id]
+
+    async def test_unassigned_filter_returns_only_memberless(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """unassigned=true returns only conversations with no members."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        assigned = await _make_conversation(db, inbox.id, contact.id)
+        unassigned = await _make_conversation(db, inbox.id, contact.id)
+
+        await ac.post(
+            BASE + f"/{assigned.id}/members",
+            json={"user_id": admin_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + "/?unassigned=true",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        ids = [c["id"] for c in resp.json()]
+        assert unassigned.id in ids
+        assert assigned.id not in ids
+
+    async def test_add_member_forbidden_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Non owner/admin (no inboxes.manage) cannot add members → 403."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "forbidden@test.com")
+
+        # Override the fixture's permissive manage-permission patch for this
+        # carrier-scoped conversation so the gate actually denies.
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = await ac.post(
+                BASE + f"/{conv.id}/members",
+                json={"user_id": member.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 403
+
+    async def test_remove_member_forbidden_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Non owner/admin cannot remove members → 403."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "rmforbidden@test.com")
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = await ac.delete(
+                BASE + f"/{conv.id}/members/{member.id}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 403
+
+    async def test_list_members_allowed_for_non_owner(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Any user in scope can view members, even without manage rights."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "viewer-target@test.com")
+        await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        with patch(
+            "src.api.v1.endpoints.uc_conversations.has_carrier_permission",
+            new=AsyncMock(return_value=False),
+        ):
+            resp = await ac.get(
+                BASE + f"/{conv.id}/members",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        assert resp.status_code == 200
+        assert [m["user_id"] for m in resp.json()] == [member.id]
+
+    async def test_counts_reflect_membership_buckets(
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
+    ):
+        """/counts returns per-tab counts: mine, unassigned, all."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        mine = await _make_conversation(db, inbox.id, contact.id)
+        others = await _make_conversation(db, inbox.id, contact.id)
+        await _make_conversation(db, inbox.id, contact.id)  # unassigned
+        other_user = await _make_user(db, "countother@test.com")
+
+        await ac.post(
+            BASE + f"/{mine.id}/members",
+            json={"user_id": admin_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        await ac.post(
+            BASE + f"/{others.id}/members",
+            json={"user_id": other_user.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        resp = await ac.get(
+            BASE + "/counts", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["all"] == 3
+        assert data["mine"] == 1
+        assert data["unassigned"] == 1
+
+    async def test_no_duplicate_member_row_at_db_level(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Repeated adds leave exactly one membership row (unique constraint)."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "once@test.com")
+
+        for _ in range(3):
+            await ac.post(
+                BASE + f"/{conv.id}/members",
+                json={"user_id": member.id},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        result = await db.exec(
+            select(UcConversationMember).where(
+                UcConversationMember.conversation_id == conv.id,
+                UcConversationMember.user_id == member.id,
+            )
+        )
+        assert len(result.all()) == 1
+
+    async def test_add_member_not_in_carrier_rejected(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A user with no role in the conversation's carrier can't be assigned —
+        400, and no membership row is created."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        # Outsider: exists, but holds no user_carrier_roles row for the carrier.
+        outsider = await _make_user(db, "outsider@test.com", carrier_id=None)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": outsider.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 400
+        assert "not a member" in resp.json()["detail"].lower()
+
+        result = await db.exec(
+            select(UcConversationMember).where(
+                UcConversationMember.conversation_id == conv.id,
+                UcConversationMember.user_id == outsider.id,
+            )
+        )
+        assert result.first() is None
+
+    async def test_add_member_other_carrier_membership_rejected(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Holding a role in a *different* carrier doesn't grant access — the
+        membership must be for the conversation's own carrier."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        # Member of carrier 999, not the conversation's carrier (_DEFAULT_CARRIER_ID).
+        wrong = await _make_user(db, "wrongcarrier@test.com", carrier_id=999)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": wrong.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 400
+        assert "not a member" in resp.json()["detail"].lower()
+
+    async def test_add_member_unknown_user_returns_404(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A nonexistent target user is a 404 (checked before the carrier
+        membership gate)."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": 999999},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 404
+
+    async def test_add_member_platform_inbox_skips_membership_check(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Platform-inbox conversations (carrier_id IS NULL) are system-admin
+        only and have no carrier to check against — a user with no carrier role
+        can still be assigned there."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=None)
+        contact = await _make_contact(db, carrier_id=None)
+        conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
+        # No carrier membership granted — would be rejected on a carrier-scoped
+        # conversation, but the platform inbox skips the check.
+        member = await _make_user(db, "platform-member@test.com", carrier_id=None)
+
+        resp = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 201
+        assert [m["user_id"] for m in resp.json()] == [member.id]

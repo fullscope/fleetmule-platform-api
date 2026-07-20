@@ -1,4 +1,5 @@
 # Current / Temporary - dev
+tmp/
 
 # TODO: remove
 # /alembic/versions
@@ -151,6 +152,7 @@ celerybeat.pid
 
 # Claude Code local tooling
 .claude/
+worktrees/
 
 # SageMath parsed files
 *.sage.py

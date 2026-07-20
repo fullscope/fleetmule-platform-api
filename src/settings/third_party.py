@@ -60,9 +60,24 @@ class UnifiedChatAgentMailConfig(BaseModel):
     inboxes: str = ""
 
 
+class UnifiedChatResendConfig(BaseModel):
+    api_key: SecretStr = SecretStr("")
+    # Svix webhook signing secret from the Resend dashboard (format:
+    # ``whsec_<base64>``). When empty, inbound signature verification is
+    # skipped (dev/local-only). Env: APP_UNIFIEDCHAT__RESEND__WEBHOOK_SECRET
+    webhook_secret: SecretStr = SecretStr("")
+    # Default sender / inbox address used for the primary inbox when Resend is
+    # the active UnifiedChat provider. Must be on a Resend-verified domain.
+    inboxes: str = ""
+
+
 class UnifiedChatTelegramConfig(BaseModel):
     bot_token: SecretStr = SecretStr("")
     webhook_secret: SecretStr = SecretStr("")
+    # Public @handle of the platform Telegram bot. Operators must add this bot
+    # to their group/channel before configuring a Telegram inbox, so it's
+    # surfaced (non-sensitive) to the inbox settings UI.
+    bot_username: str = ""
 
 
 class UnifiedChatTwilioConfig(BaseModel):
@@ -78,20 +93,31 @@ class UnifiedChatConfig(BaseModel):
     """UnifiedChat third-party channel credentials.
 
     Env vars (APP_ prefix + __ nested delimiter):
+        APP_UNIFIEDCHAT__EMAIL_PROVIDER       — "agentmail" (default) | "resend"
         APP_UNIFIEDCHAT__AGENTMAIL__API_KEY
         APP_UNIFIEDCHAT__AGENTMAIL__INBOXES
+        APP_UNIFIEDCHAT__RESEND__API_KEY
+        APP_UNIFIEDCHAT__RESEND__WEBHOOK_SECRET
+        APP_UNIFIEDCHAT__RESEND__INBOXES
         APP_UNIFIEDCHAT__TELEGRAM__BOT_TOKEN
         APP_UNIFIEDCHAT__TELEGRAM__WEBHOOK_SECRET
+        APP_UNIFIEDCHAT__TELEGRAM__BOT_USERNAME
         APP_UNIFIEDCHAT__TWILIO__ACCOUNT_SID
         APP_UNIFIEDCHAT__TWILIO__AUTH_TOKEN
         APP_UNIFIEDCHAT__TWILIO__PHONE_NUMBER
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SID
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SECRET
+
+    ``email_provider`` selects which provider carries UnifiedChat email
+    (send + receive). Custom carrier inboxes with their own SMTP config
+    always send via SMTP regardless of this flag.
     """
 
+    email_provider: Literal["agentmail", "resend"] = "agentmail"
     agentmail: UnifiedChatAgentMailConfig = Field(
         default_factory=UnifiedChatAgentMailConfig
     )
+    resend: UnifiedChatResendConfig = Field(default_factory=UnifiedChatResendConfig)
     telegram: UnifiedChatTelegramConfig = Field(
         default_factory=UnifiedChatTelegramConfig
     )
@@ -105,11 +131,12 @@ class TazWorksConfig(BaseModel):
     """TazWorks MVR API credentials.
 
     Env vars (APP_ prefix + __ nested delimiter):
-        APP_TAZWORKS__API_TOKEN           — JWT bearer token
-        APP_TAZWORKS__API_BASE_URL        — base URL (sandbox default)
-        APP_TAZWORKS__CLIENT_GUID         — CRA client GUID (required in URL paths)
-        APP_TAZWORKS__CLIENT_PRODUCT_GUID — MVR product GUID from portal
-        APP_TAZWORKS__WEBHOOK_SECRET      — shared secret for postback URL verification
+        APP_TAZWORKS__API_TOKEN               — JWT bearer token
+        APP_TAZWORKS__API_BASE_URL            — base URL (sandbox default)
+        APP_TAZWORKS__CLIENT_GUID             — CRA client GUID (required in URL paths)
+        APP_TAZWORKS__CLIENT_PRODUCT_GUID     — MVR product GUID from portal
+        APP_TAZWORKS__DRUG_TEST_PRODUCT_GUID  — Drug test product GUID from portal
+        APP_TAZWORKS__WEBHOOK_SECRET          — shared secret for postback URL verification
 
     All three GUIDs are obtained from https://developer.tazworks.com/
     Register your server's egress IP in the portal (IP allowlist required).
@@ -119,6 +146,7 @@ class TazWorksConfig(BaseModel):
     api_base_url: str = "https://api-sandbox.instascreen.net"
     client_guid: str = ""  # CRA client identifier — required in URL paths
     client_product_guid: str = ""  # MVR product GUID — sent in order body
+    drug_test_product_guid: str = ""  # Drug test product GUID from portal
     webhook_secret: SecretStr = SecretStr("")  # Shared secret for postback verification
     optional_searches: list[str] = Field(
         default_factory=lambda: ["INSTANT_DRIVING"],
@@ -161,6 +189,31 @@ class FmcsaPspConfig(BaseModel):
 
     api_key: SecretStr = SecretStr("")
     api_base_url: str = "https://www.psp.fmcsa.dot.gov/PspRestService"
+
+
+# ------------------------------------------------------------------
+# Permit portal config (nested model)
+# ------------------------------------------------------------------
+class PermitsConfig(BaseModel):
+    """Permit-portal automation config.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_PERMITS__HUT_REPLY_BASE          — base address OSCAR emails the HUT
+                                               vehicle-list CSV to. Per-carrier
+                                               plus-tags (``+hut-<carrierId>-<sig>``)
+                                               are derived from this; must be an
+                                               inbound-routed mailbox (defaults to
+                                               the shared molly@ inbox).
+        APP_PERMITS__HUT_EMAIL_TIMEOUT_HOURS — how long a NY fetch may wait for its
+                                               vehicle-list CSV email (sitting
+                                               ``in_progress``) before the beat
+                                               sweeper fails it. OSCAR's guidance is
+                                               "wait one business day", so the
+                                               default spans a weekend (72h).
+    """
+
+    hut_reply_base: str = "molly@fleetmule.com"
+    hut_email_timeout_hours: int = 72
 
 
 # ------------------------------------------------------------------
@@ -224,12 +277,22 @@ class ThirdPartySettings(BaseSettings):
     resend: ResendConfig = Field(default_factory=ResendConfig)
     agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
 
+    # Permit portals (NY OSCAR HUT vehicle-list email routing + timeout)
+    permits: PermitsConfig = Field(default_factory=PermitsConfig)
+
     # Compliance — FMCSA
     FMCSA_WEBKEY: SecretStr = SecretStr("")
     # Clearinghouse — browser automation credentials
     fmcsa_clearinghouse: FmcsaClearinghouseConfig = Field(
         default_factory=FmcsaClearinghouseConfig
     )
+    # Master switch for the scheduled Clearinghouse consent poll. Disabled by
+    # default: Login.gov fronts sign-in with reCAPTCHA that blocks the datacenter
+    # IP, and repeated failed logins put the account into a multi-week lockout —
+    # so the poll must stay OFF until a durable session/proxy solution is in
+    # place and the account is unlocked. Enable via
+    # APP_CLEARINGHOUSE_CONSENT_POLL_ENABLED=true once it is safe to resume.
+    CLEARINGHOUSE_CONSENT_POLL_ENABLED: bool = False
     SOCRATA_APP_TOKEN: SecretStr = SecretStr(
         ""
     )  # Optional - higher rate limits with token
@@ -245,6 +308,8 @@ class ThirdPartySettings(BaseSettings):
 
     # MVR screening — provider selection + per-provider config
     mvr_default_provider: Literal["tazworks"] = "tazworks"
+    # Drug test screening — provider selection
+    drug_test_default_provider: Literal["tazworks"] = "tazworks"
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
@@ -263,11 +328,24 @@ class ThirdPartySettings(BaseSettings):
     sms_default_provider: Literal["twilio", "agentphone"] = "twilio"
     agentphone_sms: AgentPhoneSmsConfig = Field(default_factory=AgentPhoneSmsConfig)
 
+    # CAPTCHA solver — CapSolver API (used for Kentucky KYU reCAPTCHA bypass)
+    CAPSOLVER_API_KEY: SecretStr = SecretStr("")
+
+    # CAPTCHA solver — CaptchaSonic API (used for the California CTC SnapPay
+    # hCaptcha on the past-due-fee payment flow)
+    CAPTCHASONIC_API_KEY: SecretStr = SecretStr("")
+
     # Telegram
     TELEGRAM_BOT_TOKEN: SecretStr = Field(
         SecretStr(""), validation_alias="TELEGRAM_BOT_TOKEN"
     )
     TELEGRAM_HIRING_CHAT_ID: str = Field("", validation_alias="TELEGRAM_HIRING_CHAT_ID")
+    # Bot username (without @) used to build "Connect Telegram" deep links:
+    # https://t.me/<TELEGRAM_BOT_USERNAME>?start=<token>
+    # Hardcoded default for now; override via env when the bot username changes.
+    TELEGRAM_BOT_USERNAME: str = Field(
+        "fleetmule_bot", validation_alias="TELEGRAM_BOT_USERNAME"
+    )
     # Webhook secret for validating X-Telegram-Bot-Api-Secret-Token header
     TELEGRAM_WEBHOOK_SECRET: SecretStr = Field(
         SecretStr(""), validation_alias="TELEGRAM_WEBHOOK_SECRET"
@@ -276,3 +354,11 @@ class ThirdPartySettings(BaseSettings):
     # UnifiedChat — feature flag (APP_UNIFIEDCHAT_ENABLED) + grouped credentials
     UNIFIEDCHAT_ENABLED: bool = False
     unifiedchat: UnifiedChatConfig = Field(default_factory=UnifiedChatConfig)
+
+    # Carrier-owner monthly platform subscription — feature flag
+    # (APP_SUBSCRIPTION_ENABLED). When off, the subscription/usage endpoints,
+    # super-admin tier/discount management, the Stripe subscription webhook,
+    # its startup auto-registration, the daily scan, and the onboarding
+    # ``select_plan`` step are all disabled. Stripe balance top-ups are a
+    # separate feature and are unaffected.
+    SUBSCRIPTION_ENABLED: bool = False

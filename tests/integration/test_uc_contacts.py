@@ -17,9 +17,11 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.user import SystemRoleEnum, User
 from httpx import ASGITransport, AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import (
+    UcScope,
     get_carrier_ids,
     get_uc_carrier_scope,
     get_uc_db,
@@ -100,6 +102,26 @@ async def _make_contact(
     return contact
 
 
+async def _assign_carrier_admin(db: AsyncSession, user: User, carrier: Client) -> None:
+    """Give `user` the `carrier_admin` role on `carrier` (grants
+    `contacts.delete` among others — see fleetmule_core.rbac.seed)."""
+    from fleetmule_core.models.carrier_role import CarrierRole
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    result = await db.exec(
+        select(CarrierRole).where(CarrierRole.name == "carrier_admin")
+    )
+    role = result.one()
+    db.add(
+        UserCarrierRole(
+            user_id=user.id,
+            carrier_id=carrier.id,
+            carrier_role_id=role.id,
+        )
+    )
+    await db.commit()
+
+
 async def _make_driver(db: AsyncSession, *, client_id: int) -> Driver:
     driver = Driver(
         first_name="John",
@@ -119,7 +141,16 @@ async def _make_driver(db: AsyncSession, *, client_id: int) -> Driver:
 
 @pytest_asyncio.fixture
 async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
-    """AsyncClient with UC dependency overrides — logged in as admin."""
+    """AsyncClient with UC dependency overrides — logged in as admin.
+
+    The admin user is given a *permissive* UC carrier scope (all carriers
+    currently in the db at request time).  In production every user — admins
+    included — must hold an explicit ``user_carrier_roles`` row, but the CRUD
+    tests below are orthogonal to that policy; pre-assigning the admin to
+    every carrier created in a test would just be ceremony.  Tests that
+    specifically assert the membership-only policy override
+    ``get_uc_carrier_scope`` themselves to a narrower set.
+    """
     mock_dispatcher = AsyncMock()
     mock_dispatcher.dispatch = AsyncMock()
 
@@ -132,9 +163,14 @@ async def uc_client(db: AsyncSession, admin_user: User, admin_token: str):
     async def override_get_uc_dispatcher(request=None):
         return mock_dispatcher
 
+    async def override_carrier_scope():
+        result = await db.exec(select(Client.id))
+        return UcScope(carrier_ids=list(result.all()), include_null=True)
+
     app.dependency_overrides[get_db] = override_get_db
     app.dependency_overrides[get_uc_db] = override_get_uc_db
     app.dependency_overrides[get_uc_dispatcher] = override_get_uc_dispatcher
+    app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
 
     async with AsyncClient(
         transport=ASGITransport(app=app), base_url="http://test"
@@ -159,10 +195,11 @@ class TestListContacts:
         assert response.status_code == 200
         assert response.json() == []
 
-    async def test_list_contacts_admin_sees_all(
+    async def test_list_contacts_admin_sees_member_and_null_carrier(
         self, uc_client: tuple, db: AsyncSession
     ):
-        """Admin sees all non-blocked contacts regardless of carrier."""
+        """Admin sees contacts for member carriers AND ``carrier_id IS NULL``
+        (platform primary inbox).  Non-admins do not see the NULL rows."""
         ac, _, token = uc_client
         carrier = await _make_carrier(db, usdot="8880002")
         await _make_contact(db, name="Contact A", carrier_id=carrier.id)
@@ -174,8 +211,8 @@ class TestListContacts:
             BASE + "/", headers={"Authorization": f"Bearer {token}"}
         )
         assert response.status_code == 200
-        data = response.json()
-        assert len(data) == 2
+        names = {row["name"] for row in response.json()}
+        assert names == {"Contact A", "Contact B"}
 
     async def test_list_contacts_excludes_blocked_by_default(
         self, uc_client: tuple, db: AsyncSession
@@ -451,10 +488,15 @@ class TestCreateContact:
         assert data["is_guest"] is False
         assert data["id"] is not None
 
-    async def test_create_contact_returns_404_for_invalid_carrier_id(
+    async def test_create_contact_returns_403_for_carrier_id_out_of_scope(
         self, uc_client: tuple
     ):
-        """POST / returns 404 when the referenced carrier_id does not exist."""
+        """POST / returns 403 when the carrier_id is outside the caller's scope.
+
+        The scope check fires before the existence lookup so we don't leak
+        existence of carriers the caller has no membership in.  This applies
+        equally to genuinely non-existent carrier ids.
+        """
         ac, _, token = uc_client
         payload = {
             "contact_type": "client",
@@ -466,8 +508,7 @@ class TestCreateContact:
             json=payload,
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert response.status_code == 404
-        assert "client" in response.json()["detail"].lower()
+        assert response.status_code == 403
 
     async def test_create_contact_with_valid_driver_id(
         self, uc_client: tuple, db: AsyncSession
@@ -596,6 +637,176 @@ class TestCreateContact:
 
 
 # ---------------------------------------------------------------------------
+# TestCreateContactDedupe — admin POST / dedupes on (carrier, driver_id) and
+# on (carrier, email-or-phone). On a match the endpoint returns 200 with the
+# updated existing row instead of inserting a duplicate.
+# ---------------------------------------------------------------------------
+
+
+class TestCreateContactDedupe:
+    async def test_reuses_existing_contact_for_same_driver(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881001")
+        driver = await _make_driver(db, client_id=carrier.id)
+        existing = UcContact(
+            carrier_id=carrier.id,
+            driver_id=driver.id,
+            name="Pre-existing",
+            email="old@example.com",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "driver",
+            "carrier_id": carrier.id,
+            "driver_id": driver.id,
+            "email": "new@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == existing.id
+        assert body["email"] == "new@example.com"
+
+    async def test_reuses_existing_contact_by_email_for_client_type(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881002")
+        existing = UcContact(
+            carrier_id=carrier.id,
+            email="dup@example.com",
+            name="Original",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "email": "dup@example.com",
+            "name": "Updated",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == existing.id
+        assert body["name"] == "Updated"
+
+    async def test_reuses_existing_contact_by_phone_match(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881003")
+        existing = UcContact(
+            carrier_id=carrier.id,
+            phone_number="+15555550100",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "phone_number": "5555550100",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["id"] == existing.id
+
+    async def test_create_new_when_no_match_returns_201(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881004")
+        payload = {
+            "contact_type": "client",
+            "carrier_id": carrier.id,
+            "email": "fresh@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+
+    async def test_driver_record_backfills_missing_email_and_phone_on_create(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """When the admin attaches a driver without supplying contact details,
+        the driver's email and phone are written onto the new contact so
+        future lookups by either channel resolve here."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881005")
+        driver = await _make_driver(db, client_id=carrier.id)
+        # Driver fixture seeds email="driver@example.com", phone="+15559876543"
+
+        payload = {
+            "contact_type": "driver",
+            "carrier_id": carrier.id,
+            "driver_id": driver.id,
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 201
+        body = response.json()
+        assert body["email"] == "driver@example.com"
+        assert body["phone_number"] == "+15559876543"
+
+    async def test_driver_dedupe_wins_when_email_differs(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Existing contact matched by driver_id but with a different email
+        is reused (driver_id is the dominant dedupe key) and its email gets
+        overwritten by the admin's input."""
+        ac, _, token = uc_client
+        carrier = await _make_carrier(db, usdot="8881006")
+        driver = await _make_driver(db, client_id=carrier.id)
+        existing = UcContact(
+            carrier_id=carrier.id,
+            driver_id=driver.id,
+            email="legacy@example.com",
+            is_guest=False,
+        )
+        await existing.save(db)
+
+        payload = {
+            "contact_type": "driver",
+            "carrier_id": carrier.id,
+            "driver_id": driver.id,
+            "email": "preferred@example.com",
+        }
+        response = await ac.post(
+            BASE + "/",
+            json=payload,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["id"] == existing.id
+        assert body["email"] == "preferred@example.com"
+
+
+# ---------------------------------------------------------------------------
 # TestGetContact
 # ---------------------------------------------------------------------------
 
@@ -640,7 +851,7 @@ class TestGetContact:
         )
 
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -754,7 +965,7 @@ class TestUpdateContact:
         )
 
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:
@@ -840,7 +1051,11 @@ class TestUpdateContact:
     ):
         """Reassigning a contact to a carrier moves its existing conversation
         and messages onto the carrier's inbox so a callback from that carrier
-        reuses the thread instead of starting a new one."""
+        reuses the thread instead of starting a new one.
+
+        The contact starts with ``carrier_id=NULL`` (guest on the platform
+        primary inbox) which is accessible only to admin/super_admin.
+        """
         from fleetmule_core.models.uc_inbox import UcInboxType
 
         ac, _, token = uc_client
@@ -906,8 +1121,6 @@ class TestUpdateContact:
         assert msg.carrier_id == carrier.id
         assert msg.inbox_id == carrier_inbox.id
 
-        from sqlmodel import select
-
         ci_rows = (
             await db.exec(
                 select(UcContactInbox).where(UcContactInbox.contact_id == contact.id)
@@ -941,6 +1154,194 @@ class TestUpdateContact:
             headers={"Authorization": f"Bearer {token}"},
         )
         assert response.status_code == 503
+
+    async def test_update_contact_primary_guest_routes_to_system_default_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A guest that reached us on the platform primary (system-default)
+        number is routed to the carrier inbox flagged
+        ``phone.use_system_default`` — not an arbitrary sibling inbox (e.g. one
+        on its own RingCentral number)."""
+        from fleetmule_core.models.uc_inbox import UcInboxType
+
+        ac, _, token = uc_client
+
+        primary_inbox = UcInbox(
+            name="Fleetmule Platform",
+            type=UcInboxType.primary,
+            carrier_id=None,
+            phone_number="+15550000002",
+        )
+        await primary_inbox.save(db)
+
+        carrier = await _make_carrier(db, usdot="8880040")
+        # Sibling inbox on the carrier's own number — created first so the old
+        # ``.limit(1)`` (id order) would have wrongly picked it.
+        ringcentral_inbox = UcInbox(
+            carrier_id=carrier.id,
+            name="RingCentral Inbox",
+            phone_number="+15557770000",
+        )
+        await ringcentral_inbox.save(db)
+        system_default_inbox = UcInbox(
+            carrier_id=carrier.id,
+            name="System Default Inbox",
+            additional_attributes={
+                "channel_defaults": {"phone": {"use_system_default": True}}
+            },
+        )
+        await system_default_inbox.save(db)
+
+        contact = await _make_contact(
+            db,
+            name="Caller",
+            carrier_id=None,
+            email=None,
+            phone_number="+15555550200",
+        )
+        conv = await _make_conversation(
+            db, inbox_id=primary_inbox.id, contact_id=contact.id, carrier_id=None
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+
+        await db.refresh(conv)
+        assert conv.inbox_id == system_default_inbox.id
+        assert conv.inbox_id != ringcentral_inbox.id
+
+    async def test_update_contact_non_primary_guest_uses_first_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """A contact whose thread did not originate on the primary inbox keeps
+        the default behavior — the carrier's first inbox — even if a
+        system-default-phone inbox exists."""
+        ac, _, token = uc_client
+
+        origin_carrier = await _make_carrier(db, usdot="8880041")
+        origin_inbox = await _make_inbox(
+            db, carrier_id=origin_carrier.id, name="Origin Inbox"
+        )
+
+        target_carrier = await _make_carrier(db, usdot="8880042")
+        first_inbox = await _make_inbox(
+            db, carrier_id=target_carrier.id, name="First Inbox"
+        )
+        system_default_inbox = UcInbox(
+            carrier_id=target_carrier.id,
+            name="System Default Inbox",
+            additional_attributes={
+                "channel_defaults": {"phone": {"use_system_default": True}}
+            },
+        )
+        await system_default_inbox.save(db)
+
+        contact = await _make_contact(
+            db, name="Existing", carrier_id=origin_carrier.id, email=None
+        )
+        conv = await _make_conversation(
+            db,
+            inbox_id=origin_inbox.id,
+            contact_id=contact.id,
+            carrier_id=origin_carrier.id,
+        )
+
+        response = await ac.patch(
+            BASE + f"/{contact.id}",
+            json={"carrier_id": target_carrier.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+
+        await db.refresh(conv)
+        assert conv.inbox_id == first_inbox.id
+
+
+# ---------------------------------------------------------------------------
+# TestAssignableCarriers
+# ---------------------------------------------------------------------------
+
+
+class TestAssignableCarriers:
+    async def test_lists_only_carriers_with_system_default_phone_inbox(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """GET /assignable-carriers returns only carriers that have an inbox
+        flagged ``phone.use_system_default``."""
+        ac, _, token = uc_client
+
+        with_default = await _make_carrier(db, usdot="8880050")
+        sd_inbox = UcInbox(
+            carrier_id=with_default.id,
+            name="System Default Inbox",
+            additional_attributes={
+                "channel_defaults": {"phone": {"use_system_default": True}}
+            },
+        )
+        await sd_inbox.save(db)
+
+        without_default = await _make_carrier(db, usdot="8880051")
+        await _make_inbox(db, carrier_id=without_default.id, name="Own Number Inbox")
+
+        response = await ac.get(
+            BASE + "/assignable-carriers",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        ids = {row["id"] for row in response.json()}
+        assert with_default.id in ids
+        assert without_default.id not in ids
+
+    async def test_honors_search_filter(self, uc_client: tuple, db: AsyncSession):
+        """The optional ``search`` query narrows results by carrier name."""
+        ac, _, token = uc_client
+
+        acme = Client(
+            name="Acme Trucking",
+            usdot_number="8880052",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await acme.save(db)
+        beta = Client(
+            name="Beta Freight",
+            usdot_number="8880053",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await beta.save(db)
+        for carrier in (acme, beta):
+            inbox = UcInbox(
+                carrier_id=carrier.id,
+                name=f"{carrier.name} SD Inbox",
+                additional_attributes={
+                    "channel_defaults": {"phone": {"use_system_default": True}}
+                },
+            )
+            await inbox.save(db)
+
+        response = await ac.get(
+            BASE + "/assignable-carriers",
+            params={"search": "Acme"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        names = {row["name"] for row in response.json()}
+        assert names == {"Acme Trucking"}
+
+    async def test_rejects_invalid_channel(self, uc_client: tuple, db: AsyncSession):
+        """An unsupported ``channel`` value is rejected with 400."""
+        ac, _, token = uc_client
+        response = await ac.get(
+            BASE + "/assignable-carriers",
+            params={"channel": "carrier-pigeon"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 400
 
 
 # ---------------------------------------------------------------------------
@@ -990,11 +1391,16 @@ async def _make_conversation(
 
 class TestDeleteContact:
     async def test_delete_contact_success_admin(
-        self, uc_client: tuple, db: AsyncSession
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
-        """DELETE /{id} returns 204, removes the contact and dispatches events."""
+        """DELETE /{id} returns 204, removes the contact and dispatches events.
+
+        Admin requires explicit `contacts.delete` permission via
+        user_carrier_roles — no admin bypass per RBAC v2.
+        """
         ac, mock_dispatcher, token = uc_client
         carrier = await _make_carrier(db, usdot="8880030")
+        await _assign_carrier_admin(db, admin_user, carrier)
         inbox = await _make_inbox(db, carrier_id=carrier.id)
         contact = await _make_contact(
             db,
@@ -1040,11 +1446,12 @@ class TestDeleteContact:
         assert events.count(UcEventType.INBOX_UPDATED) == 1
 
     async def test_delete_contact_with_no_conversations_dispatches_no_inbox_event(
-        self, uc_client: tuple, db: AsyncSession
+        self, uc_client: tuple, db: AsyncSession, admin_user: User
     ):
         """A contact without conversations skips INBOX_UPDATED but still emits CONTACT_UPDATED."""
         ac, mock_dispatcher, token = uc_client
         carrier = await _make_carrier(db, usdot="8880031")
+        await _assign_carrier_admin(db, admin_user, carrier)
         contact = await _make_contact(
             db, name="NoConvs", carrier_id=carrier.id, email="nc@example.com"
         )
@@ -1085,7 +1492,7 @@ class TestDeleteContact:
         )
 
         async def override_carrier_scope():
-            return [carrier_a.id]
+            return UcScope(carrier_ids=[carrier_a.id], include_null=False)
 
         app.dependency_overrides[get_uc_carrier_scope] = override_carrier_scope
         try:

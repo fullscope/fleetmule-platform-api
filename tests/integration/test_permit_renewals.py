@@ -457,9 +457,7 @@ class TestPatchPermitAutoRenew:
         """PATCH with auto_renew=True persists the toggle."""
         carrier = await _create_carrier(db, admin_user, "9300001")
         vehicle = await _create_vehicle(db, carrier.id, "R-400")
-        permit = await _create_permit(
-            db, carrier.id, vehicle.id, auto_renew=False
-        )
+        permit = await _create_permit(db, carrier.id, vehicle.id, auto_renew=False)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/permits/{permit.id}",
@@ -480,9 +478,7 @@ class TestPatchPermitAutoRenew:
         """PATCH with auto_renew=False persists the toggle."""
         carrier = await _create_carrier(db, admin_user, "9300002")
         vehicle = await _create_vehicle(db, carrier.id, "R-401")
-        permit = await _create_permit(
-            db, carrier.id, vehicle.id, auto_renew=True
-        )
+        permit = await _create_permit(db, carrier.id, vehicle.id, auto_renew=True)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/permits/{permit.id}",

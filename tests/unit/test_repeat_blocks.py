@@ -120,8 +120,8 @@ class TestCompileHtmlWithRepeatableFields:
         assert "INDEX" not in result
         assert "{{" not in result
 
-    def test_repeatable_with_unfilled_shows_labels(self):
-        """Unfilled repeatable sub-fields show their formatted labels as fallback."""
+    def test_repeatable_with_unfilled_leaves_blank_by_default(self):
+        """Unfilled repeatable sub-fields stay blank (no label-as-value leakage)."""
         html = """<!-- REPEAT:accidents -->
 <tr><td>{{accidents__INDEX__date}}</td><td>{{accidents__INDEX__location}}</td></tr>
 <!-- END:accidents -->"""
@@ -153,10 +153,46 @@ class TestCompileHtmlWithRepeatableFields:
         }
 
         result = _compile_esign_html_public(html, values, fields_definition)
-        assert "2024-01-15" in result
-        # The unfilled sub-field key "accidents__0__location" is not in label_lookup
-        # (which is keyed by top-level field IDs like "accidents"), so format_field_label
-        # converts underscores to spaces and title-cases the result.
+        assert "01/15/2024" in result  # date sub-field typed via nested lookup
+        assert "Accidents  0  Location" not in result
+        assert "{{" not in result
+
+    def test_repeatable_with_unfilled_can_opt_into_label_fallback(self):
+        """Opt-in label fallback still works for authoring/debug previews."""
+        html = """<!-- REPEAT:accidents -->
+<tr><td>{{accidents__INDEX__date}}</td><td>{{accidents__INDEX__location}}</td></tr>
+<!-- END:accidents -->"""
+
+        fields_definition = {
+            "sections": [
+                {
+                    "id": "s1",
+                    "title": "Section 1",
+                    "fields": [
+                        {
+                            "id": "accidents",
+                            "type": "repeatable_group",
+                            "label": "Accidents",
+                            "fields": [
+                                {"id": "date", "label": "Date", "type": "date"},
+                                {"id": "location", "label": "Location", "type": "text"},
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+
+        values = {
+            "accidents__count": "1",
+            "accidents__0__date": "2024-01-15",
+        }
+
+        result = _compile_esign_html_public(
+            html, values, fields_definition, use_label_fallback=True
+        )
+        assert "01/15/2024" in result
+        # Indexed key is not in label_lookup, so format_field_label is used
         assert "Accidents  0  Location" in result
         assert "{{" not in result
 
@@ -175,15 +211,8 @@ class TestCompileHtmlWithRepeatableFields:
         # The entire REPEAT block is removed when count is 0
         assert "Ref:" not in result
 
-    def test_checkbox_in_repeatable_group_renders_raw_value(self):
-        """Checkbox sub-fields in repeatable groups render the raw value string.
-
-        The type_lookup in _compile_esign_html_public is built from top-level
-        fields_definition entries only (not from nested sub-fields inside a
-        repeatable_group). Therefore the checkbox type lookup will not match
-        keys like "items__0__approved", and the raw value ("true"/"false") is
-        output directly. This is a known limitation.
-        """
+    def test_checkbox_in_repeatable_group_renders_yes_no(self):
+        """Checkbox sub-fields in repeatable groups render Yes/No via nested type lookup."""
         html = """<!-- REPEAT:items -->
 <p>{{items__INDEX__approved}}</p>
 <!-- END:items -->"""
@@ -218,10 +247,10 @@ class TestCompileHtmlWithRepeatableFields:
         }
 
         result = _compile_esign_html_public(html, values, fields_definition)
-        # Sub-field type lookup does not resolve for repeatable groups, so the
-        # raw string values are substituted rather than "Yes"/"No".
-        assert "true" in result
-        assert "false" in result
+        assert "Yes" in result
+        assert "No" in result
+        assert "true" not in result
+        assert "false" not in result
         assert "{{" not in result
 
 

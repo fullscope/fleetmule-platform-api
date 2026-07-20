@@ -49,7 +49,13 @@ class TestInitWorkerLogging:
 
 def mock_db() -> AsyncMock:
     db = AsyncMock()
-    db.exec = AsyncMock()
+    # ``db.exec(...)`` returns a Result whose ``.first()`` is sync. Default to
+    # "no row found" so unconfigured lookups (e.g. the staff-member resolution
+    # for Telegram group senders) don't surface mock coroutines. Tests that
+    # care about a specific row override ``db.exec.return_value``.
+    result = MagicMock()
+    result.first.return_value = None
+    db.exec = AsyncMock(return_value=result)
     return db
 
 

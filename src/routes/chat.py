@@ -31,9 +31,12 @@ the streaming generator remains isolated inside its own asyncio.Task.
 from __future__ import annotations
 
 import asyncio
+import json
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
-from uuid import UUID
+from typing import TYPE_CHECKING, Any, TypedDict, assert_never
+from uuid import UUID, uuid4
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -50,14 +53,279 @@ from sqlmodel import select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.utils.spreadsheet import (
-    MAX_SPREADSHEET_BYTES,
-    decode_data_url,
-    extract_spreadsheet,
-    is_spreadsheet_mime,
+from src.utils.extractors import (
+    ExtractBudget,
+    Extracted,
+    ExtractOutcome,
+    Rejected,
+    Summarized,
+    extract_for_chat,
+    is_extractable,
 )
 
+if TYPE_CHECKING:
+    # Runtime-only pydantic-ai types used solely as type annotations. Kept
+    # under TYPE_CHECKING so the module import cost stays low and the
+    # ``from __future__ import annotations`` stringification handles the
+    # forward reference.
+    from fleetmule_core.services.chat.chat_service import PreparedRun
+    from pydantic_ai.ui.vercel_ai.request_types import SubmitMessage
+
 logger = structlog.get_logger(__name__)
+
+# ── SSE streaming tuning knobs ────────────────────────────────────────────────
+# pydantic_ai.ui.vercel_ai.VercelAIAdapter emits the Vercel AI SDK v5
+# UIMessageStream protocol on the wire: proper SSE with JSON payloads shaped
+# ``data: {"type":"text-delta",...}\n\n``. Every custom frame we push through
+# the same StreamingResponse must be SSE-compatible; otherwise the client's
+# EventSourceParserStream misinterprets our chunks and Zod-validates the
+# adapter's real chunks against the wrong parsed line boundary.
+#
+# SSE comments (``: text\n\n``) are universally ignored by SSE parsers per
+# the HTML Living Standard's event-stream algorithm — perfect vehicle for
+# instant-ack and keepalive because they touch the wire without producing
+# a parseable event on the client.
+_INSTANT_ACK_FRAME = ": ack\n\n"
+_HEARTBEAT_FRAME = ": keepalive\n\n"
+
+# Idle timeout after which the consumer emits a keepalive. Chosen to sit well
+# below common ALB/CloudFront idle-timeout defaults (60s) without adding
+# meaningful traffic.
+_KEEPALIVE_INTERVAL_SECONDS = 10.0
+
+# Producer→consumer queue cap. Applies backpressure on the model stream if the
+# consumer stalls (e.g. slow client) so memory doesn't balloon on long runs.
+_STREAM_QUEUE_MAX = 100
+
+# Max chars per narration frame. Sub-agent text deltas can arrive as long
+# sentences; UI chip only needs a snippet. Longer buffers get truncated
+# with an ellipsis so we don't ship kilobytes over SSE for a status hint.
+_NARRATION_MAX_CHARS = 400
+
+# Hard upper bound on decoded attachment size in bytes. Protects the request
+# path from memory blow-ups on huge uploads independently of any per-format
+# extractor cap.
+_EXTRACT_HARD_BYTES_CAP = 10 * 1024 * 1024
+
+# Max files processed in parallel per request. ``StreamRequest.files``
+# caps input at 10, so worst-case fan-out without this bound would be:
+# 10 asyncio threadpool workers held by xlsx/csv parsers, 10 concurrent
+# summarizer LLM calls (provider rate limits + cost spike), and — most
+# importantly — 10 concurrent writes on the request's AsyncSession, which
+# SQLAlchemy explicitly disallows.
+_EXTRACT_CONCURRENCY = 3
+
+
+class _StreamMetrics(TypedDict):
+    """Timing counters shared between the producer and consumer.
+
+    Written by both nested coroutines and read once by the terminal
+    ``chat_stream_completed`` log line, so the fields need to be a plain
+    mutable mapping — a ``TypedDict`` keeps the assignment sites checkable
+    without pulling in a full dataclass.
+    """
+
+    first_frame_ms: int | None
+    first_model_frame_ms: int | None
+    heartbeat_count: int
+    disconnected: bool
+
+
+def _encode_ui_message_chunk(payload: dict[str, Any]) -> str:
+    """Encode a Vercel AI SDK v5 UIMessageStream chunk as an SSE ``data:`` frame.
+
+    Payload must validate against ``uiMessageChunkSchema`` in the ai@6 client;
+    otherwise the client's Zod parse throws. Known shapes we emit:
+        - ``{"type":"error","errorText":"..."}``
+        - ``{"type":"data-<name>","data":{...},"transient":bool}``
+
+    ``ensure_ascii=False`` keeps user-visible unicode (ellipsis, accents,
+    emoji, non-ASCII driver names) as real UTF-8 bytes instead of
+    ``\\uXXXX`` escapes — smaller payloads and readable in devtools /
+    tcpdump. Compact separators skip cosmetic whitespace on every frame.
+    """
+    return (
+        "data: "
+        + json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        + "\n\n"
+    )
+
+
+def _outcome_to_text(fname: str, outcome: ExtractOutcome) -> str:
+    """Format an ``ExtractOutcome`` as a text block for the SubmitMessage."""
+    if isinstance(outcome, Extracted):
+        return f'[File: "{fname}"]\n{outcome.text}'
+    if isinstance(outcome, Summarized):
+        return (
+            f'[File: "{fname}" — summarized from '
+            f"{outcome.original_chars} to {outcome.summary_chars} chars]\n"
+            f"{outcome.summary}"
+        )
+    if isinstance(outcome, Rejected):
+        return f'[File: "{fname}" — {outcome.reason}]'
+    assert_never(outcome)
+
+
+def _outcome_to_metadata(outcome: ExtractOutcome) -> dict[str, Any]:
+    """Serialize an outcome to the JSON blob persisted on ``attachments[i]``."""
+    if isinstance(outcome, Extracted):
+        return {
+            "outcome": "extracted",
+            "extractor": outcome.extractor,
+            "original_chars": outcome.original_chars,
+        }
+    if isinstance(outcome, Summarized):
+        return {
+            "outcome": "summarized",
+            "extractor": outcome.extractor,
+            "original_chars": outcome.original_chars,
+            "summary_chars": outcome.summary_chars,
+            "model": outcome.model,
+        }
+    if isinstance(outcome, Rejected):
+        return {
+            "outcome": "rejected",
+            "extractor": outcome.extractor,
+            "reason": outcome.reason,
+        }
+    assert_never(outcome)
+
+
+async def _attach_extraction_metadata(
+    db: AsyncSession,
+    user_message_id: UUID,
+    per_file_metadata: list[dict[str, Any] | None],
+) -> None:
+    """Merge per-file extraction outcomes into the persisted user message.
+
+    Index correspondence with ``attachments`` is by construction: both are
+    built from the same request-side ``files`` list. No-op when nothing was
+    extracted or the message has no attachments.
+    """
+    if not any(m is not None for m in per_file_metadata):
+        return
+
+    msg = await ChatMessage.find(db, user_message_id)
+    if msg is None or not msg.attachments:
+        return
+
+    if len(msg.attachments) != len(per_file_metadata):
+        # Invariant broken — count mismatch would silently drop extraction
+        # data. Log and skip rather than corrupt the message.
+        logger.warning(
+            "chat_extraction_metadata_length_mismatch",
+            user_message_id=str(user_message_id),
+            attachments_len=len(msg.attachments),
+            metadata_len=len(per_file_metadata),
+        )
+        return
+
+    updated: list[dict[str, Any]] = []
+    for att, extraction in zip(msg.attachments, per_file_metadata, strict=True):
+        merged = dict(att)
+        if extraction is not None:
+            merged["extraction"] = extraction
+        updated.append(merged)
+
+    msg.attachments = updated
+    await msg.save(db)
+
+
+async def _build_submit_message(
+    run: PreparedRun,
+    file_parts: list[FilePartInput] | None,
+    *,
+    on_progress: Callable[[str], Awaitable[None]] | None = None,
+    db: AsyncSession | None = None,
+    client_id: int | None = None,
+    user_id: int | None = None,
+) -> tuple[SubmitMessage, list[dict[str, Any] | None]]:
+    """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files.
+
+    Returns the message and a parallel list of per-file extraction metadata
+    dicts (``None`` when the file was passed through as a ``FileUIPart``).
+
+    ``db`` / ``client_id`` / ``user_id`` are forwarded to ``extract_for_chat``
+    so the big-file summarizer's LLM tokens land in ``usage_records`` under
+    the carrier's Molly credit budget. Global (client_id=None) conversations
+    skip the billing side-effect.
+    """
+    # pydantic_ai.ui is a heavy import chain — defer to call time so the
+    # module load cost stays out of the FastAPI startup path.
+    from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
+        FileUIPart,
+        SubmitMessage,
+        TextUIPart,
+        UIMessage,
+    )
+
+    settings = _settings_module.get_settings()
+    budget = ExtractBudget(
+        char_budget=settings.CHAT_EXTRACT_BUDGET_CHARS,
+        summary_target_chars=settings.CHAT_SUMMARY_TARGET_CHARS,
+        hard_bytes_cap=_EXTRACT_HARD_BYTES_CAP,
+    )
+
+    parts: list[Any] = []
+    if run.iter_message:
+        parts.append(TextUIPart(text=run.iter_message))
+
+    per_file_metadata: list[dict[str, Any] | None] = []
+    if file_parts:
+        extract_sem = asyncio.Semaphore(_EXTRACT_CONCURRENCY)
+
+        async def _run_one(fp: FilePartInput) -> ExtractOutcome | None:
+            # Skip semaphore for pass-through files (images, PDFs) — they
+            # return immediately without holding a slot.
+            if not is_extractable(fp.mediaType):
+                return None
+            async with extract_sem:
+                return await extract_for_chat(
+                    url=fp.url,
+                    mime=fp.mediaType,
+                    filename=fp.filename or "file",
+                    budget=budget,
+                    question_hint=run.user_message or None,
+                    on_progress=on_progress,
+                    db=db,
+                    carrier_id=client_id,
+                    user_id=user_id,
+                )
+
+        outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
+
+        for fp, outcome in zip(file_parts, outcomes, strict=True):
+            fname = fp.filename or "file"
+            if outcome is None:
+                parts.append(
+                    FileUIPart(
+                        media_type=fp.mediaType,
+                        url=fp.url,
+                        filename=fp.filename,
+                    )
+                )
+                per_file_metadata.append(None)
+                continue
+
+            parts.append(TextUIPart(text=_outcome_to_text(fname, outcome)))
+            per_file_metadata.append(_outcome_to_metadata(outcome))
+
+    # Fallback: if somehow both are empty, send empty text to avoid an
+    # empty parts list (the request validator should already prevent this).
+    if not parts:
+        parts.append(TextUIPart(text=""))
+
+    submit = SubmitMessage(
+        id=str(uuid4()),
+        messages=[
+            UIMessage(
+                id=str(uuid4()),
+                role="user",
+                parts=parts,
+            )
+        ],
+    )
+    return submit, per_file_metadata
 
 
 # ── Feature-gate dependency ───────────────────────────────────────────────────
@@ -84,7 +352,7 @@ def _require_agents_configured() -> None:
     is pure CRUD against local tables and does not need the agents package.
     """
     # Lazy import to avoid a circular dependency between routes and main.
-    from src.main import is_agents_configured  # noqa: PLC0415
+    from src.agents_setup import is_agents_configured  # noqa: PLC0415
 
     if not is_agents_configured():
         raise HTTPException(
@@ -134,7 +402,7 @@ class MessageRead(BaseModel):
     input_tokens: int | None
     output_tokens: int | None
     created_at: datetime
-    attachments: list[dict[str, str]] | None = None
+    attachments: list[dict[str, Any]] | None = None
 
 
 class FilePartInput(BaseModel):
@@ -187,6 +455,8 @@ class ModelReadItem(BaseModel):
     is_default: bool
     supports_vision: bool
     supports_thinking: bool
+    input_price_per_mtok: float | None = None
+    output_price_per_mtok: float | None = None
 
 
 class ModelsResponse(BaseModel):
@@ -355,9 +625,8 @@ async def stream_conversation(
 
     Returns ``text/event-stream`` using the Vercel AI SSE protocol so the
     frontend can consume the stream with ``@ai-sdk/react``'s ``useChat`` hook.
-
-    Set ``Cache-Control: no-cache`` and ``X-Accel-Buffering: no`` so that
-    nginx/CloudFront do not buffer the response.
+    Anti-buffering response headers are set inside
+    ``_build_streaming_response``.
 
     The orchestrator Agent is a process-global singleton — it is used directly
     without any context manager.  The producer/consumer queue pattern is
@@ -454,6 +723,8 @@ async def list_models(current_user: CurrentUser) -> Any:
                 is_default=(spec == settings.CHAT_DEFAULT_MODEL),
                 supports_vision=info.supports_vision,
                 supports_thinking=info.supports_thinking,
+                input_price_per_mtok=info.input_price_per_mtok,
+                output_price_per_mtok=info.output_price_per_mtok,
             )
         )
     return ModelsResponse(models=items, default=settings.CHAT_DEFAULT_MODEL)
@@ -641,7 +912,9 @@ async def stream_global_conversation(
         else None,
     )
 
-    return _build_streaming_response(db, service, run, file_parts=body.files)
+    return _build_streaming_response(
+        db, service, run, file_parts=body.files, user_id=current_user.id
+    )
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -707,7 +980,7 @@ async def update_chat_preferences(
 def _build_streaming_response(
     db: AsyncSession,
     service: ChatService,
-    run: Any,
+    run: PreparedRun,
     file_parts: list[FilePartInput] | None = None,
     client_id: int | None = None,
     user_id: int | None = None,
@@ -715,101 +988,192 @@ def _build_streaming_response(
     """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
 
     Uses a producer/consumer queue pattern: the producer task runs the
-    VercelAIAdapter stream and pushes SSE frames into an asyncio.Queue; the
-    Starlette ``StreamingResponse`` consumer iterates from the queue.  The
-    global orchestrator Agent does not require per-request enter/exit — it is
-    used directly without any context manager.
+    ``VercelAIAdapter`` stream and pushes SSE frames into an asyncio.Queue;
+    the Starlette ``StreamingResponse`` consumer iterates from the queue.
+    The global orchestrator Agent does not require per-request enter/exit —
+    it is used directly without any context manager.
 
     Args:
         db: Async database session (shared with the producer task).
         service: The ``ChatService`` instance for result persistence.
         run: A ``PreparedRun`` dataclass from ``ChatService.prepare_run()``.
+        file_parts: Optional user-uploaded attachments to inline into the
+            first UI message (images, PDFs, spreadsheets).
+        client_id: Owning carrier id; forwarded to ``persist_result`` so
+            the assistant message is scoped correctly. ``None`` for global
+            (non-carrier) conversations.
+        user_id: Owning user id; forwarded to ``persist_result`` for the
+            same reason.
     """
     from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
-    from pydantic_ai.ui.vercel_ai.request_types import (  # noqa: PLC0415
-        FileUIPart,
-        SubmitMessage,
-        TextUIPart,
-        UIMessage,
-    )
 
-    # Sentinel: None signals end-of-stream to the consumer.
-    queue: asyncio.Queue[str | None] = asyncio.Queue()
+    # Bounded queue: applies backpressure on the producer when the consumer
+    # stalls. Sentinel: None signals end-of-stream to the consumer.
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=_STREAM_QUEUE_MAX)
     conversation_id = run.conversation_id
 
-    async def _producer() -> None:
-        """Run the agent and push SSE frames into the queue."""
-        user_msg_persisted = True  # prepare_run() already persisted the user msg
-        try:
-            # Build a minimal Vercel AI SubmitMessage carrying the user prompt.
-            # The adapter's load_messages() will convert this into a
-            # UserPromptPart that gets appended AFTER our DB message_history
-            # inside run_stream_native().
-            import uuid as _uuid  # noqa: PLC0415
+    stream_started = time.monotonic()
+    metrics: _StreamMetrics = {
+        "first_frame_ms": None,
+        "first_model_frame_ms": None,
+        "heartbeat_count": 0,
+        "disconnected": False,
+    }
 
-            # Build the parts list: text (if non-empty) + file attachments.
-            parts: list = []
-            if run.iter_message:
-                parts.append(TextUIPart(text=run.iter_message))
-            if file_parts:
-                # Upper bound for base64-encoded size (base64 is ~4/3 of
-                # the original, plus a small margin for the data-URL header).
-                _max_encoded = MAX_SPREADSHEET_BYTES * 4 // 3 + 256
+    # Tracks the last snippet emitted so identical follow-up frames get
+    # dropped. Necessary because fleetmule_agents streams the *growing* accumulated
+    # text on every delta — once it exceeds the truncation cap, every
+    # subsequent frame produces the same truncated snippet.
+    last_narration_snippet = ""
 
-                for fp in file_parts:
-                    if is_spreadsheet_mime(fp.mediaType):
-                        # Extract spreadsheet content as text for the LLM
-                        fname = fp.filename or "file"
-                        try:
-                            if len(fp.url) > _max_encoded:
-                                text = (
-                                    f'[Spreadsheet: "{fname}" — '
-                                    f"too large. Maximum supported size is "
-                                    f"{MAX_SPREADSHEET_BYTES // (1024 * 1024)} MB.]"
-                                )
-                            else:
-                                raw_bytes = decode_data_url(fp.url)
-                                text = extract_spreadsheet(
-                                    raw_bytes, fp.mediaType, fname
-                                )
-                                text = f'[Spreadsheet: "{fname}"]\n{text}'
-                        except Exception:
-                            logger.warning(
-                                "spreadsheet_extraction_failed",
-                                filename=fp.filename,
-                                media_type=fp.mediaType,
-                                exc_info=True,
-                            )
-                            text = (
-                                f'[Spreadsheet: "{fname}" — '
-                                f"could not be read. Please check the file "
-                                f"format and try again.]"
-                            )
-                        parts.append(TextUIPart(text=text))
-                    else:
-                        parts.append(
-                            FileUIPart(
-                                media_type=fp.mediaType,
-                                url=fp.url,
-                                filename=fp.filename,
-                            )
-                        )
-            # Fallback: if somehow both are empty, send empty text to avoid
-            # an empty parts list (the validator should prevent this).
-            if not parts:
-                parts.append(TextUIPart(text=""))
+    # Merged onto the assistant message's ``attachments`` column at
+    # end-of-stream so a page reload re-renders the cards from the DB.
+    emitted_file_cards: list[dict[str, str]] = []
 
-            submit_msg = SubmitMessage(
-                id=str(_uuid.uuid4()),
-                messages=[
-                    UIMessage(
-                        id=str(_uuid.uuid4()),
-                        role="user",
-                        parts=parts,
-                    )
-                ],
+    async def _emit_narration(text: str) -> None:
+        """Push a Vercel AI v5 ``data-narration`` UIMessageStream chunk.
+
+        Payload shape matches ``uiMessageChunkSchema`` in ai@6:
+            {"type":"data-narration","data":{"text":"..."},"transient":true}
+
+        ``transient=true`` tells the client not to persist the payload onto
+        the assistant message — the frontend renders it as a compact chip
+        that dissolves when the model's real content arrives.
+
+        Propagates ``CancelledError`` from ``queue.put`` so the outer
+        sub-agent run winds down alongside a cancelled client request.
+        """
+        nonlocal last_narration_snippet
+        snippet = text.strip()
+        if not snippet:
+            return
+        if len(snippet) > _NARRATION_MAX_CHARS:
+            snippet = snippet[: _NARRATION_MAX_CHARS - 1] + "…"
+        if snippet == last_narration_snippet:
+            return
+        last_narration_snippet = snippet
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-narration",
+                    "data": {"text": snippet},
+                    "transient": True,
+                }
             )
+        )
+
+    async def _emit_file_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-file-card`` chunk with a downloadable file.
+
+        Payload must be a dict with non-empty string ``filename``, ``mime``
+        and ``signed_url``; anything else is logged and dropped so a
+        misbehaving tool can't sink the whole stream.
+
+        ``transient=True`` tells the SDK not to buffer the payload onto the
+        assistant ``UIMessage.data`` list — clients render mid-stream cards
+        from their own accumulator and reload the persisted copy from the
+        DB when the stream ends.
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_file_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        filename = payload.get("filename")
+        mime = payload.get("mime")
+        signed_url = payload.get("signed_url")
+        if not all(isinstance(v, str) and v for v in (filename, mime, signed_url)):
+            logger.warning(
+                "chat_file_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_fields",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+        card = {"filename": filename, "mime": mime, "signed_url": signed_url}
+        emitted_file_cards.append(card)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-file-card",
+                    "data": card,
+                    "transient": True,
+                }
+            )
+        )
+
+    # Wire the streaming callbacks onto PlatformDeps so fleetmule_agents can
+    # stream sub-agent narration and hand file cards back to the UI. Mutating
+    # in place is safe: prepare_run() constructs PlatformDeps with both
+    # callbacks unset and each request gets its own instance. Only overwrite
+    # when unset — respect any callback a future caller may install.
+    if run.platform_deps.progress_callback is None:
+        run.platform_deps.progress_callback = _emit_narration
+    if run.platform_deps.attachment_callback is None:
+        run.platform_deps.attachment_callback = _emit_file_card
+
+    async def _producer() -> None:
+        """Drive the ``VercelAIAdapter`` run and push SSE frames into the queue.
+
+        Runs as its own ``asyncio.Task`` so the Starlette response generator
+        can cancel it cleanly on client disconnect. All exception paths write
+        a terminal frame + persist an error tombstone (``prepare_run()`` has
+        already persisted the user message) before signalling end-of-stream
+        via the ``None`` sentinel.
+        """
+        try:
+            # Instant-ack: get a first byte on the wire before any model call
+            # so proxies flush their buffers and the browser sees activity
+            # immediately. SSE comment is silently ignored by the client's
+            # EventSourceParserStream.
+            await queue.put(_INSTANT_ACK_FRAME)
+
+            submit_msg, extraction_metadata = await _build_submit_message(
+                run,
+                file_parts,
+                on_progress=_emit_narration,
+                db=db,
+                client_id=client_id,
+                user_id=user_id,
+            )
+            # Persist extraction outcomes onto the user message's attachments
+            # column. Best-effort — a failure here must not sink the stream.
+            # On commit failure the async session is left in a faulted state,
+            # so rollback before continuing or the assistant-message persist
+            # in ``_on_complete`` would fail with the same error.
+            # Read the attribute outside the try so the except handler below
+            # can never itself raise (a handler-side AttributeError would
+            # escape and sink the whole stream — see the v0.29.6 core
+            # version-skew incident).
+            user_message_id = getattr(run, "user_message_id", None)
+            try:
+                if user_message_id is None:
+                    raise AttributeError(
+                        "PreparedRun has no user_message_id — pinned "
+                        "fleetmule-core version is missing the field"
+                    )
+                await _attach_extraction_metadata(
+                    db, user_message_id, extraction_metadata
+                )
+            except Exception:
+                logger.warning(
+                    "chat_extraction_metadata_persist_failed",
+                    conversation_id=str(conversation_id),
+                    user_message_id=str(user_message_id),
+                    exc_info=True,
+                )
+                try:
+                    await db.rollback()
+                except Exception:
+                    logger.debug(
+                        "chat_extraction_metadata_rollback_error",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
 
             adapter = VercelAIAdapter(
                 agent=run.orchestrator,
@@ -817,9 +1181,9 @@ def _build_streaming_response(
             )
 
             async def _on_complete(result: Any) -> None:
-                """Persist the assistant message once streaming completes."""
+                """Persist the assistant message + any emitted file cards."""
                 try:
-                    await service.persist_result(
+                    assistant_msg = await service.persist_result(
                         db=db,
                         conversation_id=conversation_id,
                         result=result,
@@ -829,6 +1193,28 @@ def _build_streaming_response(
                 except Exception:
                     logger.warning(
                         "chat_persist_result_failed",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+                    return
+
+                if not emitted_file_cards:
+                    return
+                # Stored shape matches the frontend ``ChatAttachment`` schema
+                # so the DB refetch replaces the in-flight cards seamlessly.
+                try:
+                    assistant_msg.attachments = [
+                        {
+                            "filename": c["filename"],
+                            "mediaType": c["mime"],
+                            "url": c["signed_url"],
+                        }
+                        for c in emitted_file_cards
+                    ]
+                    await assistant_msg.save(db)
+                except Exception:
+                    logger.warning(
+                        "chat_persist_attachments_failed",
                         conversation_id=str(conversation_id),
                         exc_info=True,
                     )
@@ -844,42 +1230,101 @@ def _build_streaming_response(
                 on_complete=_on_complete,
             )
             async for chunk in event_stream.encode_stream(transformed):
+                if metrics["first_model_frame_ms"] is None:
+                    metrics["first_model_frame_ms"] = int(
+                        (time.monotonic() - stream_started) * 1000
+                    )
                 await queue.put(chunk)
 
+        except asyncio.CancelledError:
+            # Client disconnect propagates here via consumer.finally.
+            # Re-raise so the outer task ends in CANCELLED state.
+            metrics["disconnected"] = True
+            logger.info(
+                "chat_stream_client_disconnect",
+                conversation_id=str(conversation_id),
+                elapsed_ms=int((time.monotonic() - stream_started) * 1000),
+            )
+            raise
         except UsageLimitExceeded:
             logger.warning(
                 "chat_usage_limit_exceeded",
                 conversation_id=str(conversation_id),
             )
-            # Emit a Vercel AI error frame so the frontend can surface it.
+            # v5 UIMessageStream error chunk; @ai-sdk/react surfaces the text
+            # via useChat().error / onError.
             await queue.put(
-                '3:"Usage limit reached for this session. Please start a new conversation."\n'
+                _encode_ui_message_chunk(
+                    {
+                        "type": "error",
+                        "errorText": (
+                            "Usage limit reached for this session. "
+                            "Please start a new conversation."
+                        ),
+                    }
+                )
             )
-            if user_msg_persisted:
-                await service.persist_error_tombstone(db, conversation_id)
+            await service.persist_error_tombstone(db, conversation_id)
         except Exception:
             logger.error(
                 "chat_stream_error",
                 conversation_id=str(conversation_id),
                 exc_info=True,
             )
-            await queue.put('3:"An unexpected error occurred. Please try again."\n')
-            if user_msg_persisted:
-                await service.persist_error_tombstone(db, conversation_id)
+            await queue.put(
+                _encode_ui_message_chunk(
+                    {
+                        "type": "error",
+                        "errorText": "An unexpected error occurred. Please try again.",
+                    }
+                )
+            )
+            await service.persist_error_tombstone(db, conversation_id)
         finally:
-            queue.put_nowait(None)
+            # put_nowait can fail if the queue is full AND we were cancelled
+            # mid-stream — safe to swallow; the consumer's cancellation is
+            # what ends the stream in that case.
+            try:
+                queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
     producer_task = asyncio.create_task(
         _producer(), name=f"chat-producer-{conversation_id}"
     )
 
-    async def _event_generator():
+    async def _event_generator() -> AsyncIterator[str]:
+        """Drain the queue to the client, emitting idle-keepalive SSE comments.
+
+        On client disconnect Starlette closes this generator, which triggers
+        the ``finally`` block to cancel the producer task. That cancellation
+        propagates into pydantic-ai's ``encode_stream`` iterator and thereby
+        into the orchestrator run — no leaked DB session, no burnt tokens.
+        """
         try:
             while True:
-                chunk = await queue.get()
+                # Idle keepalive: if no frame arrives within the interval,
+                # emit an SSE comment so proxies keep the connection open
+                # and the client's read loop doesn't hit a read-timeout.
+                # Comment lines are silently dropped by the client parser.
+                try:
+                    chunk = await asyncio.wait_for(
+                        queue.get(), timeout=_KEEPALIVE_INTERVAL_SECONDS
+                    )
+                except TimeoutError:
+                    metrics["heartbeat_count"] += 1
+                    yield _HEARTBEAT_FRAME
+                    continue
                 if chunk is None:
                     break
+                if metrics["first_frame_ms"] is None:
+                    metrics["first_frame_ms"] = int(
+                        (time.monotonic() - stream_started) * 1000
+                    )
                 yield chunk
+        except asyncio.CancelledError:
+            metrics["disconnected"] = True
+            raise
         finally:
             if not producer_task.done():
                 producer_task.cancel()
@@ -889,12 +1334,22 @@ def _build_streaming_response(
                 pass
             except Exception as exc:
                 logger.debug("chat_producer_cleanup_error", error=str(exc))
+            logger.info(
+                "chat_stream_completed",
+                conversation_id=str(conversation_id),
+                total_ms=int((time.monotonic() - stream_started) * 1000),
+                **metrics,
+            )
 
     return StreamingResponse(
         _event_generator(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            # ``no-transform`` tells CDNs (CloudFront, etc.) not to gzip the
+            # stream — compression breaks progressive delivery because the
+            # gzip framer buffers before flushing.  ``no-cache`` plus
+            # ``X-Accel-Buffering: no`` covers nginx / ALB buffering.
+            "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
             "Connection": "keep-alive",
         },

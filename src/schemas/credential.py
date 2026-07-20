@@ -1,7 +1,7 @@
 from datetime import datetime
 
 from fleetmule_core.models.credential import CredentialStatus
-from pydantic import ConfigDict
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 
@@ -9,6 +9,7 @@ class ClientCredentialCreate(SQLModel):
     portal_name: str
     portal_url: str | None = None
     username: str
+    secondary_identifier: str | None = None
     password: str
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
@@ -27,6 +28,7 @@ class ClientCredentialUpdate(SQLModel):
     portal_name: str | None = None
     portal_url: str | None = None
     username: str | None = None
+    secondary_identifier: str | None = None
     password: str | None = None
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
@@ -47,8 +49,9 @@ class ClientCredentialRead(SQLModel):
     portal_name: str
     portal_url: str | None = None
     username: str
+    secondary_identifier: str | None = None
     notes: str | None = None
-    status: CredentialStatus
+    status: CredentialStatus = CredentialStatus.missing
     is_system: bool = False
     submitted_by: int | None = None
     submitted_at: datetime | None = None
@@ -58,6 +61,12 @@ class ClientCredentialRead(SQLModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, v: CredentialStatus | str | None) -> CredentialStatus:
+        # DB column default is "missing"; coerce NULL legacy rows.
+        return CredentialStatus.missing if v is None else v
+
 
 class ClientCredentialDetailRead(ClientCredentialRead):
     """Detail response — includes sensitive fields."""
@@ -65,3 +74,17 @@ class ClientCredentialDetailRead(ClientCredentialRead):
     password: str
     has_totp_secret: bool = False
     mfa_backup_codes: str | None = None
+
+
+class CredentialTotpRead(SQLModel):
+    """Current TOTP code for a credential, generated server-side."""
+
+    code: str
+    period: int
+    seconds_remaining: int
+
+
+class MedStopCredentialsStatusResponse(SQLModel):
+    """Whether the carrier has usable MedStop vault credentials."""
+
+    configured: bool

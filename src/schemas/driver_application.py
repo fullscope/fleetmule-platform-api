@@ -1,7 +1,10 @@
 from datetime import date, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+_SIGNATURE_DATA_MAX_LENGTH = 500_000
+_SIGNATURE_DATA_PREFIX = "data:image/"
 
 
 def parse_flexible_date(value):
@@ -57,7 +60,7 @@ class PersonalInfoUpdate(BaseModel):
         description="Does the driver have legal right to work in the US?",
     )
     emergency_contact_info: str | None = Field(
-        default=None, description="Emergency contact info"
+        default=None, description="Emergency contact phone number or email"
     )
     emergency_contact_relationship: str | None = Field(
         default=None, description="Relationship to emergency contact", max_length=50
@@ -283,6 +286,9 @@ class ConsentsUpdate(BaseModel):
         default=None,
         description="Drug and alcohol policy certificate of receipt",
     )
+    sms_consent: bool | None = Field(
+        default=None, description="Consent for SMS/text message communications"
+    )
 
 
 class ConsentSubmission(BaseModel):
@@ -296,9 +302,26 @@ class ConsentSubmission(BaseModel):
     other_compensated_work_consent: bool | None = None
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
+    sms_consent: bool | None = None
     signature_name: str | None = Field(default=None, max_length=255)
     signature_data: str | None = None
     send_copy_email: str | None = None
+    phone: str | None = Field(default=None, max_length=20)
+
+    @field_validator("signature_data")
+    @classmethod
+    def validate_signature_data(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        if len(v) > _SIGNATURE_DATA_MAX_LENGTH:
+            raise ValueError(
+                f"signature_data exceeds maximum allowed size of {_SIGNATURE_DATA_MAX_LENGTH} characters"
+            )
+        if not v.startswith(_SIGNATURE_DATA_PREFIX):
+            raise ValueError(
+                "signature_data must be a valid image data URI starting with 'data:image/'"
+            )
+        return v
 
 
 class MilitaryUpdate(BaseModel):
@@ -470,6 +493,9 @@ class EmploymentHistoryCreate(BaseModel):
     employer_email: str | None = Field(
         default=None, description="Employer's email address"
     )
+    employer_dot: str | None = Field(
+        default=None, description="Employer USDOT number when known"
+    )
     position_held: str | None = Field(
         default=None, description="Position held by the driver"
     )
@@ -631,6 +657,56 @@ class UnemploymentPeriodUpdate(UnemploymentPeriodCreate):
 
 class EmploymentHistoryRead(EmploymentHistoryCreate):
     id: int
+    source: str | None = None
+
+
+class PspEmployerRefRead(BaseModel):
+    dot: str
+    carrier_name: str
+
+
+class PspEmploymentMismatchRead(BaseModel):
+    missing_from_application: list[PspEmployerRefRead] = Field(default_factory=list)
+    extra_on_application: list[EmploymentHistoryRead] = Field(default_factory=list)
+
+
+class PspIncompleteEmploymentEntryRead(BaseModel):
+    id: int
+    employer_name: str | None = None
+    employer_dot: str | None = None
+    missing_start_date: bool = False
+    missing_end_date: bool = False
+
+
+class PspEmploymentStatusRead(BaseModel):
+    available: bool = False
+    matches: bool | None = None
+    mismatches: PspEmploymentMismatchRead = Field(
+        default_factory=PspEmploymentMismatchRead
+    )
+    incomplete_psp_entries: list[PspIncompleteEmploymentEntryRead] = Field(
+        default_factory=list
+    )
+
+
+class PspPevMismatchRead(BaseModel):
+    missing_from_pev: list[PspEmployerRefRead] = Field(default_factory=list)
+
+
+class PspPevComparisonStatusRead(BaseModel):
+    available: bool = False
+    matches: bool | None = None
+    mismatches: PspPevMismatchRead = Field(default_factory=PspPevMismatchRead)
+
+
+class PspPevAddEmployerRequest(BaseModel):
+    dot: str = Field(min_length=1, max_length=20)
+    carrier_name: str = Field(min_length=1, max_length=255)
+
+
+class PspPevAddEmployerResponse(BaseModel):
+    employment_entry: EmploymentHistoryRead
+    message: str = "Employer added to application and PEV"
 
 
 class AddressHistoryRead(AddressHistoryCreate):
@@ -820,6 +896,9 @@ class DriverApplicationRead(BaseModel):
     other_compensated_work_consent: bool | None = None
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
+    sms_consent: bool | None = Field(
+        default=None, description="Consent for SMS/text message communications"
+    )
 
     # Submission
     signature_name: str | None = None
@@ -986,3 +1065,18 @@ class DriverApplicationUpdate(BaseModel):
     other_compensated_work_consent: bool | None = None
     investigation_release_consent: bool | None = None
     drug_alcohol_policy_receipt: bool | None = None
+    sms_consent: bool | None = None
+
+
+class ApplicationScanResult(BaseModel):
+    """Result of scanning a CDL or Medical Card on the public application.
+
+    ``fields`` maps DriverApplication field names to suggested values for the
+    applicant to review before saving — it is NOT persisted to the application.
+    """
+
+    document_id: int
+    document_type: str
+    confidence_score: float
+    quality_issues: list[str] = Field(default_factory=list)
+    fields: dict[str, Any] = Field(default_factory=dict)

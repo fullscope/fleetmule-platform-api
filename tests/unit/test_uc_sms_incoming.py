@@ -99,41 +99,6 @@ class TestSmsIncomingContactResolution:
         kwargs = contact_inbox_mock.call_args[1]
         assert kwargs["phone_number"] == "+15551234567"
 
-    async def test_uses_geo_fields_for_contact_name(self):
-        dispatcher = mock_dispatcher()
-        svc = _service(dispatcher=dispatcher)
-
-        contact = MagicMock(id=100, name="Dallas, TX")
-        contact_inbox_mock = AsyncMock(return_value=(contact, MagicMock()))
-        conv = make_conversation(carrier_id=5)
-        msg = make_message()
-
-        with (
-            patch.object(ContactInboxBuilder, "find_or_create", contact_inbox_mock),
-            patch.object(
-                ConversationBuilder,
-                "find_or_create",
-                new_callable=AsyncMock,
-                return_value=(conv, True),
-            ),
-            patch.object(
-                MessageBuilder, "create", new_callable=AsyncMock, return_value=msg
-            ),
-            patch.object(svc, "_ensure_channel_phone", new_callable=AsyncMock),
-        ):
-            await svc.process(
-                {
-                    "MessageSid": "SMabc",
-                    "From": "+15551234567",
-                    "Body": "hi",
-                    "FromCity": "Dallas",
-                    "FromState": "TX",
-                }
-            )
-
-        kwargs = contact_inbox_mock.call_args[1]
-        assert kwargs["name"] == "Dallas, TX"
-
     async def test_returns_early_with_missing_from(self):
         dispatcher = mock_dispatcher()
         svc = _service(dispatcher=dispatcher)
@@ -228,6 +193,22 @@ class TestSmsIncomingMessagePersistence:
         msg = make_message()
         create_mock = AsyncMock(return_value=msg)
 
+        # Twilio media is copied to S3 at ingest; stub the persistence so the
+        # raw Twilio URL is replaced by S3-backed attachment metadata.
+        stored_attachments = [
+            {
+                "attachment_id": "abc123",
+                "s3_key": "clients/5/unifiedchat/inbox/1/received/abc123/mms_0.jpg",
+                "content_type": "image/jpeg",
+                "mime_type": "image/jpeg",
+                "filename": "mms_0.jpg",
+                "file_name": "mms_0.jpg",
+                "size": 42,
+                "file_size": 42,
+            }
+        ]
+        persist_mock = AsyncMock(return_value=stored_attachments)
+
         with (
             patch.object(
                 ContactInboxBuilder,
@@ -243,6 +224,11 @@ class TestSmsIncomingMessagePersistence:
             ),
             patch.object(MessageBuilder, "create", create_mock),
             patch.object(svc, "_ensure_channel_phone", new_callable=AsyncMock),
+            patch(
+                "src.services.unifiedchat_service.sms.incoming."
+                "persist_inbound_mms_media",
+                persist_mock,
+            ),
         ):
             await svc.process(
                 {
@@ -255,12 +241,18 @@ class TestSmsIncomingMessagePersistence:
                 }
             )
 
+        # The raw Twilio media list was handed to the S3 persister.
+        persist_kwargs = persist_mock.call_args[1]
+        assert persist_kwargs["media"][0]["url"].endswith("abc.jpg")
+        assert persist_kwargs["media"][0]["mime_type"] == "image/jpeg"
+
         kwargs = create_mock.call_args[1]
         assert kwargs["content_type"] == ContentType.image
         attrs = kwargs["content_attributes"]
         assert attrs["num_media"] == 1
-        assert attrs["attachments"][0]["url"].endswith("abc.jpg")
-        assert attrs["attachments"][0]["mime_type"] == "image/jpeg"
+        assert attrs["attachments"] == stored_attachments
+        assert attrs["attachments"][0]["s3_key"].endswith("mms_0.jpg")
+        assert "url" not in attrs["attachments"][0]
 
 
 class TestSmsIncomingEventDispatch:

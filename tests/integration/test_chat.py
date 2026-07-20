@@ -75,9 +75,9 @@ async def _make_conversation(
 def _chat_enabled_settings(base_settings):
     """Return a copy of settings with CHAT_ENABLED=True and a test allowed list.
 
-    Also flips the ``src.main._agents_configured`` module flag to True so that
-    the stream endpoint's ``_require_agents_configured()`` guard does not
-    return 503 in tests that mock the streaming path.  The flag is
+    Also flips the ``src.agents_setup._agents_configured`` module flag to True
+    so that the stream endpoint's ``_require_agents_configured()`` guard does
+    not return 503 in tests that mock the streaming path.  The flag is
     process-global; tests that want to assert the 503-on-misconfig behaviour
     should reset it explicitly.
     """
@@ -89,9 +89,9 @@ def _chat_enabled_settings(base_settings):
     ]
     base_settings.CHAT_DEFAULT_MODEL = "anthropic:claude-sonnet-4-5"
 
-    import src.main  # noqa: PLC0415
+    import src.agents_setup  # noqa: PLC0415
 
-    src.main._agents_configured = True
+    src.agents_setup._agents_configured = True
 
     return base_settings
 
@@ -100,11 +100,13 @@ def _make_fake_prepared_run(conversation_id: uuid.UUID) -> PreparedRun:
     """Return a fake ``PreparedRun`` that bypasses agent/model construction."""
     return PreparedRun(
         iter_message="Hello",
+        user_message="Hello",
         pydantic_history=[],
         platform_deps=MagicMock(),
         orchestrator=MagicMock(),
         run_model=MagicMock(),
         conversation_id=conversation_id,
+        user_message_id=uuid.uuid4(),
     )
 
 

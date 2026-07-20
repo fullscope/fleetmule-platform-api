@@ -1,0 +1,254 @@
+name: Agent Tool Manifest
+
+# Regenerates artifacts/agent_tool_manifest.json from the app's OpenAPI schema.
+#
+# On PRs:  validates the committed manifest matches the code (fails if stale).
+# On main: regenerates and pushes directly to fleetmule-agents main so Molly
+#          picks up new/changed tools on next deploy — no PR needed there.
+#          When the manifest changed, also bumps fleetmule-agents' patch version
+#          (pyproject.toml + uv.lock via `uv version`) and pushes a vX.Y.Z tag.
+#          If this repo's committed manifest copy is stale, opens/updates an
+#          auto-PR (main is a protected branch — direct pushes are rejected).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: agent-tool-manifest-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ── PR gate: just verify the manifest is current ──────────────────────────
+  check-manifest:
+    name: Verify agent tool manifest is up-to-date
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Mint GitHub App token for private deps
+        id: deps-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
+
+      - name: Configure git auth for private deps
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
+          chmod 600 ~/.netrc
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3 # v8.3.0
+        with:
+          enable-cache: true
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+
+      - name: Install dependencies
+        run: uv sync --frozen
+        env:
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
+          GIT_CONFIG_KEY_1: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
+
+      - name: Regenerate manifest
+        run: uv run python scripts/generate_agent_tool_manifest.py
+        env:
+          APP_ENV: dev
+          APP_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          APP_SECRET_KEY: ci-placeholder-secret-key-minimum-32-bytes
+          APP_BOT_API_KEY: ci-placeholder-bot-api-key
+
+      - name: Fail if manifest has changed
+        run: |
+          if ! git diff --exit-code artifacts/agent_tool_manifest.json; then
+            echo ""
+            echo "ERROR: artifacts/agent_tool_manifest.json is out of date."
+            echo "Run 'python scripts/generate_agent_tool_manifest.py' locally and commit the result."
+            exit 1
+          fi
+
+  # ── Main: regenerate and push directly to fleetmule-agents main ───────────
+  sync-manifest:
+    name: Sync manifest to fleetmule-agents
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Mint GitHub App token for private deps + agents push
+        id: deps-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ secrets.DEPS_APP_ID }}
+          private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
+          owner: fleetmule
+          repositories: |
+            fleetmule-agents
+            fleetmule-core
+
+      - name: Configure git auth for private deps
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          echo "machine github.com login x-access-token password ${GH_APP_TOKEN}" > ~/.netrc
+          chmod 600 ~/.netrc
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3 # v8.3.0
+        with:
+          enable-cache: true
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libcairo2-dev pkg-config
+
+      - name: Install dependencies
+        run: uv sync --frozen
+        env:
+          GIT_CONFIG_COUNT: "2"
+          GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_0: "ssh://git@github.com/"
+          GIT_CONFIG_KEY_1: "url.https://github.com/.insteadOf"
+          GIT_CONFIG_VALUE_1: "git@github.com:"
+
+      - name: Regenerate manifest
+        run: uv run python scripts/generate_agent_tool_manifest.py
+        env:
+          APP_ENV: dev
+          APP_DATABASE_URL: "sqlite+aiosqlite:///:memory:"
+          APP_SECRET_KEY: ci-placeholder-secret-key-minimum-32-bytes
+          APP_BOT_API_KEY: ci-placeholder-bot-api-key
+
+      - name: Push manifest to fleetmule-agents
+        # Runs BEFORE the this-repo PR step so a problem opening the auto-PR
+        # can never block the agents sync (the part deploys depend on).
+        # This step independently diffs against fleetmule-agents' own copy and
+        # only commits when that copy is stale.
+        env:
+          GH_APP_TOKEN: ${{ steps.deps-token.outputs.token }}
+        run: |
+          MANIFEST_SRC="artifacts/agent_tool_manifest.json"
+          AGENTS_DEST="src/fleetmule_agents/data/agent_tool_manifest.json"
+
+          # Clone fleetmule-agents (shallow, just main)
+          git clone --depth 1 \
+            "https://x-access-token:${GH_APP_TOKEN}@github.com/fleetmule/fleetmule-agents.git" \
+            /tmp/fleetmule-agents
+
+          # Copy manifest
+          cp "$MANIFEST_SRC" "/tmp/fleetmule-agents/${AGENTS_DEST}"
+
+          cd /tmp/fleetmule-agents
+
+          git add "$AGENTS_DEST"
+          if git diff --cached --quiet; then
+            echo "Manifest already up-to-date in fleetmule-agents."
+          else
+            git config user.name "fleetmule-bot"
+            git config user.email "bot@fleetmule.com"
+
+            # Bump patch version. `uv version` updates pyproject.toml AND
+            # regenerates uv.lock (required: Docker builds use `uv sync
+            # --frozen`, so a stale lock would pin the old version).
+            # --no-sync skips installing the environment; the re-lock resolves
+            # private git deps via the ~/.netrc auth configured above.
+            uv version --bump patch --no-sync
+            NEW_VERSION=$(uv version --short)
+
+            ENTRY_COUNT=$(python3 -c "import json; print(len(json.load(open('${AGENTS_DEST}'))['tools']))")
+            COMMIT_SHA="${GITHUB_SHA::8}"
+
+            git add "$AGENTS_DEST" pyproject.toml uv.lock
+            git commit -m "$(cat <<EOF
+          🔧 chore: sync agent tool manifest (${ENTRY_COUNT} tools) and release v${NEW_VERSION}
+
+          Auto-synced from fleetmule-api@${COMMIT_SHA}.
+          Trigger: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}
+          EOF
+            )"
+            git tag "v${NEW_VERSION}"
+            git push origin main "v${NEW_VERSION}"
+            echo "✅ Manifest pushed to fleetmule-agents main (${ENTRY_COUNT} tools), released v${NEW_VERSION}."
+          fi
+
+      - name: Open PR with regenerated manifest for this repo
+        # main is a protected branch (changes must go through a PR), so a
+        # direct `git push` is rejected with GH006. Instead, force-push the
+        # regenerated manifest to a fixed bot branch and open (or update) an
+        # auto-PR. The PR-gate job (`check-manifest`) normally keeps main's
+        # copy fresh; this is a self-healing fallback for when it drifts.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BRANCH="bot/agent-tool-manifest"
+
+          git add artifacts/agent_tool_manifest.json
+          if git diff --cached --quiet; then
+            echo "Manifest copy in this repo is up-to-date — no PR needed."
+            exit 0
+          fi
+
+          git config user.name "fleetmule-bot"
+          git config user.email "bot@fleetmule.com"
+          git checkout -B "$BRANCH"
+          git commit -m "🔧 chore: regenerate agent tool manifest"
+          git push --force origin "$BRANCH"
+
+          OPEN_PRS=$(gh pr list --head "$BRANCH" --base main --state open --json number --jq 'length')
+          if [ "$OPEN_PRS" = "0" ]; then
+            gh pr create --head "$BRANCH" --base main \
+              --title "🔧 chore: regenerate agent tool manifest" \
+              --body "$(cat <<EOF
+          Auto-generated by the **Agent Tool Manifest** workflow.
+
+          The committed \`artifacts/agent_tool_manifest.json\` on \`main\` no longer matches what the code generates. fleetmule-agents has already been synced directly; this PR only refreshes this repo's committed copy.
+
+          Trigger: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}
+
+          > Note: PRs opened by \`GITHUB_TOKEN\` don't trigger \`pull_request\` workflows — review the manifest diff and merge manually.
+          EOF
+          )"
+            echo "✅ Opened auto-PR from ${BRANCH}."
+          else
+            echo "✅ Existing auto-PR from ${BRANCH} updated with the latest manifest."
+          fi
+
+      - name: Upload manifest as artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: agent-tool-manifest
+          path: artifacts/agent_tool_manifest.json
+          retention-days: 30

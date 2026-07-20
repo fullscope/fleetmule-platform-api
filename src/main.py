@@ -16,6 +16,7 @@ from sqlalchemy import text
 from starlette.middleware.sessions import SessionMiddleware
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from src.agents_setup import configure_agents, is_agents_configured
 from src.api.v1.api import api_router
 from src.api.v1.endpoints.auth import limiter as auth_limiter
 from src.core.observability import setup_observability
@@ -26,6 +27,10 @@ from src.middleware.security_headers import SecurityHeadersMiddleware
 from src.routes.admin_bot import router as admin_bot_router
 from src.settings import get_settings
 
+# Re-exported for backward compatibility — `is_agents_configured` used to live
+# on this module.  New code should import directly from `src.agents_setup`.
+__all__ = ["app", "is_agents_configured"]
+
 # Read the canonical version from pyproject.toml so the API, OpenAPI docs, and
 # the root health endpoint all report the same value automatically.
 _PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -34,109 +39,6 @@ try:
         _APP_VERSION: str = tomllib.load(_f)["project"]["version"]
 except (FileNotFoundError, KeyError):
     _APP_VERSION = "unknown"
-
-# Tracks whether fleetmule_agents was configured successfully at startup.
-# Chat endpoints must consult this flag and return 503 if it is False so that
-# the service does not appear healthy while serving a broken chat feature.
-_agents_configured: bool = False
-
-
-def is_agents_configured() -> bool:
-    """Return whether the fleetmule_agents package was configured at startup.
-
-    Chat endpoints use this to return 503 instead of raising RuntimeError
-    from ``_current_config()`` on every request.
-    """
-    return _agents_configured
-
-
-def _configure_agents() -> None:
-    """Configure the fleetmule_agents package from application settings.
-
-    Called once at lifespan startup.  No-op when APP_CHAT_ENABLED is False so
-    the package is never initialised (and its google_api_key requirement never
-    triggers) in deployments that don't use the chat feature.
-
-    Configuration is read from ``APP_AGENTS_CONFIG`` (a single JSON env var
-    whose keys map 1:1 to ``fleetmule_agents.AgentsConfig`` fields).  API keys
-    set as individual env vars (``APP_GOOGLE_API_KEY``, etc.) are merged in as
-    fallbacks when not present in the JSON.  Computed fields
-    (``api_base_url``, ``redis_url``) are auto-filled from other settings when
-    not specified in the JSON.
-    """
-    global _agents_configured
-
-    s = get_settings()
-    if not s.CHAT_ENABLED:
-        return
-
-    # Belt-and-suspenders guard: BOT_API_KEY must be non-empty when chat is
-    # enabled.  SecuritySettings.model_validator should have already caught
-    # this at startup, but if settings were loaded via an unusual path (e.g.
-    # in tests that bypass validation) we must not configure agents with a
-    # broken signing key.
-    if len(s.BOT_API_KEY.get_secret_value()) < 32:
-        logger.error(
-            "agents_configure_failed",
-            reason=(
-                "BOT_API_KEY must be at least 32 characters when CHAT_ENABLED=True. "
-                "Generate a secure key with: "
-                "python -c 'import secrets; print(secrets.token_urlsafe(48))'"
-            ),
-        )
-        return
-
-    try:
-        from fleetmule_agents import AgentsConfig, configure  # noqa: PLC0415
-
-        config_dict: dict[str, Any] = dict(s.AGENTS_CONFIG) if s.AGENTS_CONFIG else {}
-
-        # Merge individual API key env vars as fallbacks (secrets managers
-        # often inject keys as separate env vars rather than in a JSON blob).
-        for json_key, attr in (
-            ("google_api_key", "GOOGLE_API_KEY"),
-            ("openai_api_key", "OPENAI_API_KEY"),
-            ("anthropic_api_key", "ANTHROPIC_API_KEY"),
-            ("deepseek_api_key", "DEEPSEEK_API_KEY"),
-        ):
-            if json_key not in config_dict:
-                secret_val = getattr(s, attr, None)
-                val = secret_val.get_secret_value() if secret_val is not None else None
-                if val:
-                    config_dict[json_key] = val
-
-        # Auto-compute fields when not present in the JSON.
-        config_dict.setdefault("api_base_url", f"http://localhost:{s.API_PORT or 8000}")
-        config_dict.setdefault("frontend_base_url", s.FRONTEND_BASE_URL)
-        config_dict.setdefault("redis_url", s.REDIS_URL or None)
-
-        # Coerce empty-string API keys to None.
-        for k in ("openai_api_key", "anthropic_api_key", "deepseek_api_key"):
-            if not config_dict.get(k):
-                config_dict[k] = None
-
-        # Fail-fast: google_api_key is required.
-        if not config_dict.get("google_api_key"):
-            logger.error(
-                "agents_configure_failed",
-                reason=(
-                    "google_api_key is required when CHAT_ENABLED=True. "
-                    "Set it in APP_AGENTS_CONFIG or APP_GOOGLE_API_KEY."
-                ),
-            )
-            return
-
-        configure(AgentsConfig(**config_dict))
-        _agents_configured = True
-        logger.info(
-            "agents_configured",
-            chat_enabled=True,
-            env=s.ENV,
-            orchestrator_legs=config_dict.get("orchestrator_models"),
-            domain_legs=config_dict.get("domain_models"),
-        )
-    except Exception:
-        logger.error("agents_configure_failed", exc_info=True)
 
 
 async def _configure_unifiedchat(app: FastAPI) -> None:
@@ -179,6 +81,30 @@ async def _configure_unifiedchat(app: FastAPI) -> None:
     app.state.unifiedchat_dispatcher = _uc_dispatcher
 
 
+def _configure_medstop_session_cache(app: FastAPI) -> None:
+    """Wire a shared async Redis client for MedStop bearer session caching."""
+    from fleetmule_core.integrations.medstop.auth import (
+        configure_shared_medstop_session_cache,
+    )
+    from fleetmule_core.integrations.medstop.session_cache import MedStopSessionCache
+
+    redis_url = settings.REDIS_URL
+    if not redis_url:
+        logger.info("medstop_session_cache_disabled", reason="REDIS_URL unset")
+        return
+
+    if hasattr(app.state, "unifiedchat_redis"):
+        redis = app.state.unifiedchat_redis
+    else:
+        from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
+
+        redis = AsyncRedis.from_url(redis_url)
+        app.state.medstop_redis = redis
+
+    configure_shared_medstop_session_cache(MedStopSessionCache(redis))
+    logger.info("medstop_session_cache_configured")
+
+
 settings = get_settings()
 
 setup_observability()
@@ -186,9 +112,8 @@ logger = structlog.get_logger()
 logger.info("settings_loaded", env=settings.ENV)
 
 # Populated at module load time after `app` is created (see bottom of file).
-# _configure_agents() references this global — by the time it is *called*
-# (at server startup inside lifespan), the variable is already set to the
-# FastMCP server instance.
+# lifespan() references this global — by the time it is *called* (at server
+# startup), the variable is already set to the FastMCP server instance.
 _mcp_server: Any = None
 
 # Populated at module load time after `app` is created (see bottom of file).
@@ -211,11 +136,11 @@ async def lifespan(app: FastAPI):
     # definition time), which is why the sentinel pattern works here.
     async with _mcp_http_app.lifespan(app):
         logger.info("application_startup")
-        _configure_agents()
+        agents_ok = configure_agents()
 
         # Probe providers to seed the health tracker so build_model() ranks
         # unhealthy providers last in fallback chains (same pattern as tgbot).
-        if _agents_configured:
+        if agents_ok:
             try:
                 from fleetmule_agents.core.config import (  # noqa: PLC0415
                     _current_config,
@@ -253,6 +178,14 @@ async def lifespan(app: FastAPI):
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
+            # Backfill the document_ai_backfill system automation for
+            # carriers created before ALERT-1 (idempotent, all environments).
+            from src.bootstrap.data_seeder import (
+                ensure_document_ai_backfill_for_existing_carriers,
+            )
+
+            await ensure_document_ai_backfill_for_existing_carriers(db)
+
             if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 
@@ -272,7 +205,23 @@ async def lifespan(app: FastAPI):
 
         get_sms_service()
 
+        # Auto-register the Stripe subscription webhook endpoint (idempotent,
+        # best-effort — only when the subscription feature is enabled and
+        # Stripe + a public APP_API_BASE_URL are set).
+        if settings.SUBSCRIPTION_ENABLED:
+            from src.services.stripe_webhook_registration import (
+                ensure_stripe_webhook_registered,
+            )
+
+            await ensure_stripe_webhook_registered()
+        else:
+            logger.info(
+                "subscription_disabled",
+                reason="APP_SUBSCRIPTION_ENABLED=false",
+            )
+
         await _configure_unifiedchat(app)
+        _configure_medstop_session_cache(app)
 
         global _ready  # noqa: PLW0603
         _ready = True
@@ -282,9 +231,17 @@ async def lifespan(app: FastAPI):
 
         logger.info("application_shutdown")
 
+        from fleetmule_core.integrations.medstop.auth import (  # noqa: PLC0415
+            aclose_medstop_http_client,
+        )
+
+        await aclose_medstop_http_client()
+
         # Close UnifiedChat Redis connection
         if hasattr(app.state, "unifiedchat_redis"):
             await app.state.unifiedchat_redis.aclose()
+        elif hasattr(app.state, "medstop_redis"):
+            await app.state.medstop_redis.aclose()
 
         from fleetmule_core.services.chat.chat_service import (  # noqa: PLC0415
             reset_web_orchestrator,
@@ -369,7 +326,7 @@ app.include_router(api_router, prefix="/api/v1")
 app.include_router(
     admin_bot_router,
     prefix="/api/v1/admin/bot",
-    tags=["admin_bot", "mcp_exclude"],
+    tags=["admin_bot"],
 )
 
 
@@ -388,22 +345,22 @@ from src.routes.chat import (  # noqa: E402
 app.include_router(
     conversation_router,
     prefix="/api/v1/carriers/{client_id}/chat/conversations",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 app.include_router(
     global_chat_router,
     prefix="/api/v1/chat",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 app.include_router(
     global_conversation_router,
     prefix="/api/v1/chat",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 app.include_router(
     preferences_router,
     prefix="/api/v1/users/me",
-    tags=["chat", "mcp_exclude"],
+    tags=["chat"],
 )
 
 # Pagination: auto-injects page/size query params into all Page[T] endpoints
@@ -432,15 +389,62 @@ _mcp_auth = None
 if settings.MCP_BASE_URL:
     from fastmcp.server.auth.auth import MultiAuth  # noqa: E402
     from fastmcp.server.auth.providers.google import GoogleProvider  # noqa: E402
+    from key_value.aio.stores.redis import RedisStore  # noqa: E402
+    from redis.asyncio import Redis as AsyncRedis  # noqa: E402
+
+    # Use Redis-backed client storage so OAuth client registrations are shared
+    # across all ECS task instances.  Without this, registration lands on Task A
+    # while the browser's /authorize request may hit Task B (via ALB round-robin),
+    # which returns 400 "Unregistered" because its in-memory dict is empty.
+    #
+    # IMPORTANT: build the client ourselves via `Redis.from_url()` and inject it
+    # with `client=` rather than passing `url=` directly to `RedisStore`.
+    # RedisStore's `url=` path (`_create_redis_client_from_url`) parses out
+    # host/port/user/pass but never inspects the URL scheme, so a `rediss://`
+    # URL silently connects in plaintext and hangs forever against a TLS-only
+    # endpoint (e.g. ElastiCache with transit encryption enabled). `Redis.from_url()`
+    # handles `rediss://` correctly. Explicit socket timeouts also make
+    # `/mcp/register` and `/mcp/authorize` fail fast (5xx) instead of hanging
+    # indefinitely when Redis is unreachable.
+    #
+    # decode_responses=True is REQUIRED: py-key-value-aio's RedisStore reads
+    # via `client.get()` and does `isinstance(redis_response, str)` before
+    # deserializing (key_value/aio/stores/redis/store.py::_get_managed_entry).
+    # Without decode_responses, redis-py returns raw `bytes`, that isinstance
+    # check always fails, and RedisStore._get_managed_entry silently returns
+    # None — so get_client() never finds a client that register_client() just
+    # wrote (the write path doesn't care about str vs bytes, only the read
+    # path does), producing "Client ID '<id>' is not registered with this
+    # server" on every /mcp/authorize call even though the key exists in Redis.
+    _mcp_redis_client = AsyncRedis.from_url(
+        settings.REDIS_URL or "redis://localhost:6379/0",
+        socket_connect_timeout=5,
+        socket_timeout=5,
+        decode_responses=True,
+    )
+    _mcp_client_storage = RedisStore(
+        client=_mcp_redis_client,
+        default_collection="mcp_oauth_clients",
+    )
 
     _google_provider = GoogleProvider(
         client_id=settings.GOOGLE_CLIENT_ID,
         client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
         base_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
-        issuer_url=settings.MCP_BASE_URL,
+        # issuer_url must match base_url so that RFC 8414 §3.3 is satisfied:
+        # the protected-resource metadata advertises
+        #   authorization_servers: ["{MCP_BASE_URL}{MCP_PATH}"]
+        # and FastMCP registers the AS discovery doc at
+        #   /.well-known/oauth-authorization-server/mcp   (path-aware form)
+        # with issuer == base_url == "{MCP_BASE_URL}{MCP_PATH}".
+        # Using MCP_BASE_URL (root) here causes a mismatch — the protected-resource
+        # doc points to the root issuer but the AS metadata doc (also served at root)
+        # declares issuer = base_url (.../mcp), which strict clients (Claude.ai) reject.
+        issuer_url=f"{settings.MCP_BASE_URL}{settings.MCP_PATH}",
         required_scopes=["openid", "https://www.googleapis.com/auth/userinfo.email"],
         jwt_signing_key=settings.SECRET_KEY.get_secret_value(),
         require_authorization_consent=True,
+        client_storage=_mcp_client_storage,
     )
     _mcp_auth = MultiAuth(
         server=_google_provider,
@@ -477,8 +481,12 @@ _mcp_server = FastMCP.from_fastapi(
 from src.mcp.logging_middleware import ToolCallLoggingMiddleware  # noqa: E402
 from src.mcp.tag_filter import TagFilter  # noqa: E402
 
-_mcp_server.add_middleware(ToolCallLoggingMiddleware())
-TagFilter(deny_tags={"mcp_exclude"}).apply_to_server(_mcp_server)
+_mcp_server.add_middleware(ToolCallLoggingMiddleware(mode=settings.MCP_USAGE_TRACKING))
+# A route is exposed as an MCP tool iff at least one of its tags matches a
+# configured prefix (production: {"agent:"}). Everything else is hidden.
+TagFilter(allow_tag_prefixes=settings.MCP_ALLOW_TAG_PREFIXES).apply_to_server(
+    _mcp_server
+)
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
@@ -487,11 +495,15 @@ _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lif
 # ---------------------------------------------------------------------------
 # MCP middleware stack — correct ordering (outermost → innermost):
 #
-#   rate_limit → origin → aud → bot_auth → session_binding → mcp_app
+#   usage_tracking → rate_limit → origin → aud → bot_auth
+#                 → session_binding → mcp_app
 #
 # Rationale:
-#   rate_limit  — outermost: blocks pre-auth flooding by IP/sub before any
-#                 expensive work is done.
+#   usage_tracking — outermost so it observes every non-2xx (including 429
+#                    from rate_limit) and skips 2xx / tool-call rows that
+#                    the in-band ToolCallLoggingMiddleware already wrote.
+#   rate_limit  — blocks pre-auth flooding by IP/sub before any expensive
+#                 work is done.
 #   origin      — browsers cannot manipulate headers; reject bad Origin early.
 #   aud         — inspects the *real* incoming Authorization header before
 #                 bot_auth has had a chance to replace it with a synthetic JWT,
@@ -564,29 +576,20 @@ _mcp_http_app_with_rate_limit = MCPRateLimitMiddleware(
     limit_string=settings.MCP_RATE_LIMIT,
     redis_url=settings.REDIS_URL,
 )
-app.mount(settings.MCP_PATH, _mcp_http_app_with_rate_limit)
 
-# P5.8 — Deprecation alias: keep the old obscured path alive for one release
-# so that stale Claude Desktop / Cursor configs can still connect while ops
-# identifies them via the structured WARNING log and migrates them to /mcp.
-# Operators can disable the alias immediately by setting MCP_DEPRECATED_PATH=""
-# in their environment.
-if settings.MCP_DEPRECATED_PATH and settings.MCP_DEPRECATED_PATH != settings.MCP_PATH:
-    from src.mcp.deprecated_path_middleware import (
-        DeprecatedPathMiddleware,  # noqa: E402
-    )
+# Issue #308 — MCP usage tracking (outermost, so it observes 429s from
+# rate_limit and every other non-2xx below).  Fire-and-forget writes into
+# mcp_tool_usage; the in-band ToolCallLoggingMiddleware handles success and
+# tool_error paths and marks the scope so this middleware skips them.
+from src.mcp.usage_tracking_middleware import (  # noqa: E402
+    MCPUsageTrackingMiddleware,
+)
 
-    _deprecated_mcp_app = DeprecatedPathMiddleware(
-        _mcp_http_app_with_rate_limit,
-        canonical_path=settings.MCP_PATH,
-        sunset_date=settings.MCP_DEPRECATED_SUNSET_DATE,
-    )
-    app.mount(settings.MCP_DEPRECATED_PATH, _deprecated_mcp_app)
-    logger.info(
-        "mcp.deprecated_path.mounted",
-        deprecated_path=settings.MCP_DEPRECATED_PATH,
-        canonical_path=settings.MCP_PATH,
-    )
+_mcp_http_app_with_usage_tracking = MCPUsageTrackingMiddleware(
+    _mcp_http_app_with_rate_limit,
+    mode=settings.MCP_USAGE_TRACKING,
+)
+app.mount(settings.MCP_PATH, _mcp_http_app_with_usage_tracking)
 
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that

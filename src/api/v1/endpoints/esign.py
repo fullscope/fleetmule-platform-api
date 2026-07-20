@@ -15,6 +15,7 @@ from fastapi import (
     status,
 )
 from fleetmule_core.db.utils import escape_ilike
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models import Driver
 from fleetmule_core.models.driver import AssignmentStatus, Vehicle, VehicleAssignment
 from fleetmule_core.models.driver_application import DriverApplication
@@ -28,6 +29,7 @@ from fleetmule_core.models.esign import (
     EsignPackage,
     EsignPackageStatus,
     EsignSigner,
+    EsignSignerStatus,
     EsignStatus,
     EsignTemplate,
     EsignTemplatePackage,
@@ -43,6 +45,7 @@ from fleetmule_core.services.docs.esign import (
 )
 from fleetmule_core.services.docs.pdf.utils import format_field_label
 from sqlalchemy import delete as sa_delete
+from sqlalchemy import func
 from sqlalchemy.orm import lazyload, selectinload
 from sqlmodel import SQLModel, or_, select
 
@@ -83,6 +86,11 @@ from src.schemas.esign import (
     EsignTemplatePackageUpdate,
     EsignTemplateRead,
     EsignTemplateUpdate,
+    MyAgreementRead,
+    MyAgreementStatsRead,
+    MyPackageAgreementRead,
+    MyPackageRead,
+    OverlayAIConfigResponse,
     OverlayAIDetectRequest,
     OverlayAIDetectResponse,
 )
@@ -92,6 +100,37 @@ from src.utils.filenames import detect_content_type, sanitize_filename
 logger = structlog.get_logger()
 
 global_router = APIRouter()
+
+# "Notify Again" reminder emails are rate-limited to once per this window,
+# tracked via `last_notified_at` on EsignAgreement / EsignPackage.
+NOTIFY_RATE_LIMIT = timedelta(minutes=15)
+
+
+def _enforce_notify_rate_limit(last_notified_at: datetime | None) -> None:
+    """Raise 429 if a reminder was sent within NOTIFY_RATE_LIMIT.
+
+    No-op when ``last_notified_at`` is None (never notified). Treats
+    tz-naive datetimes (e.g. from SQLite in tests) as UTC.
+    """
+    if last_notified_at is None:
+        return
+
+    last_notified = last_notified_at
+    if last_notified.tzinfo is None:
+        last_notified = last_notified.replace(tzinfo=UTC)
+
+    elapsed = datetime.now(UTC) - last_notified
+    if elapsed < NOTIFY_RATE_LIMIT:
+        remaining = NOTIFY_RATE_LIMIT - elapsed
+        remaining_minutes = max(1, -(-int(remaining.total_seconds()) // 60))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "A reminder was already sent in the last 15 minutes. "
+                f"Please wait about {remaining_minutes} minute(s) before "
+                "notifying again."
+            ),
+        )
 
 
 class EsignTemplatePreviewRequest(SQLModel):
@@ -112,6 +151,7 @@ router = APIRouter()
 
 @global_router.post(
     "/global-templates/upload",
+    operation_id="upload_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def upload_global_template_pdf(
@@ -159,6 +199,7 @@ async def upload_global_template_pdf(
 @global_router.get(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
+    operation_id="get_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_global_template(
@@ -179,6 +220,7 @@ async def get_global_template(
     "/global-templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def create_global_template(
@@ -208,6 +250,7 @@ async def create_global_template(
 @global_router.patch(
     "/global-templates/{template_id}",
     response_model=EsignTemplateRead,
+    operation_id="update_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def update_global_template(
@@ -236,6 +279,7 @@ async def update_global_template(
 @global_router.delete(
     "/global-templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    operation_id="delete_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def delete_global_template(
@@ -257,6 +301,7 @@ async def delete_global_template(
 @global_router.post(
     "/global-templates/{template_id}/lock",
     response_model=EsignTemplateRead,
+    operation_id="lock_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def lock_global_template(
@@ -281,6 +326,7 @@ async def lock_global_template(
     "/global-templates/{template_id}/copy",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="copy_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def copy_global_template(
@@ -318,6 +364,7 @@ async def copy_global_template(
 @global_router.get(
     "/global-templates/{template_id}/download",
     response_model=DownloadUrlResponse,
+    operation_id="download_global_esign_template",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def download_global_template(
@@ -365,6 +412,7 @@ async def download_global_template(
 @global_router.get(
     "/global-templates",
     response_model=list[EsignTemplateListRead],
+    operation_id="list_global_esign_templates",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def list_global_templates(
@@ -408,9 +456,24 @@ async def list_global_templates(
     ]
 
 
+@global_router.get(
+    "/overlay-ai-config",
+    response_model=OverlayAIConfigResponse,
+    operation_id="global_get_esign_overlay_ai_config",
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    tags=["agent:esign"],
+)
+async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
+    """Return overlay AI limits for the template editor (global/admin route)."""
+    from src.services.overlay_ai_service import get_overlay_ai_config
+
+    return OverlayAIConfigResponse(**get_overlay_ai_config())
+
+
 @global_router.post(
     "/ai-detect-overlay",
     response_model=OverlayAIDetectResponse,
+    operation_id="global_ai_detect_esign_overlay",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
 )
@@ -429,6 +492,7 @@ async def global_ai_detect_overlay_fields(
 
     from src.services.overlay_ai_service import (
         MAX_AI_DETECT_PDF_BYTES,
+        OverlayAiPageLimitExceeded,
         detect_overlay_fields,
     )
 
@@ -461,10 +525,22 @@ async def global_ai_detect_overlay_fields(
         )
 
     try:
-        overlay_config, _input_tokens, _output_tokens = await detect_overlay_fields(
+        (
+            overlay_config,
+            _input_tokens,
+            _output_tokens,
+            detect_meta,
+        ) = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=request.fields_definition,
         )
+    except OverlayAiPageLimitExceeded as exc:
+        logger.warning(
+            "ai_overlay_page_limit_exceeded",
+            page_count=exc.page_count,
+            max_pages=exc.max_pages,
+        )
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
         logger.error("ai_overlay_detection_failed", error=str(exc))
         raise HTTPException(
@@ -482,11 +558,15 @@ async def global_ai_detect_overlay_fields(
         overlay_config=overlay_config,
         detected_fields_count=fields_count,
         pages_analyzed=overlay_config.get("page_count", 0),
+        field_summary=detect_meta.get("field_summary"),
+        page_dimensions=detect_meta.get("page_dimensions"),
+        field_metadata=detect_meta.get("field_metadata"),
     )
 
 
 @global_router.post(
     "/preview-pdf",
+    operation_id="preview_esign_pdf",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def preview_pdf(
@@ -728,6 +808,7 @@ async def preview_pdf(
     tags=["esign", "agent:docs_esign"],
     response_model=EsignAttachmentUploadResponse,
     status_code=status.HTTP_201_CREATED,
+    operation_id="upload_esign_attachment",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def upload_esign_attachment(
@@ -736,66 +817,83 @@ async def upload_esign_attachment(
     file: UploadFile = File(...),
 ) -> EsignAttachmentUploadResponse:
     """Upload a file to be used as an eSign template or agreement attachment."""
-    from uuid import uuid4
+    try:
+        from uuid import uuid4
 
-    from fleetmule_core.integrations.s3 import get_s3_service
+        from fleetmule_core.integrations.s3 import get_s3_service
 
-    max_size = 10 * 1024 * 1024  # 10MB
-    content = await file.read()
-    if len(content) > max_size:
-        raise HTTPException(
-            status_code=413,
-            detail="File too large. Maximum size is 10MB.",
+        max_size = 10 * 1024 * 1024  # 10MB
+        content = await file.read()
+        if len(content) > max_size:
+            raise HTTPException(
+                status_code=413,
+                detail="File too large. Maximum size is 10MB.",
+            )
+
+        # Validate file magic bytes — Content-Type header is client-controlled and
+        # cannot be trusted for security enforcement.
+        detected_type = detect_content_type(content)
+        # DOCX files have ZIP magic bytes — trust header only for known Office types
+        header_content_type = file.content_type or "application/octet-stream"
+        if detected_type == "application/zip" and header_content_type in {
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }:
+            detected_type = (
+                header_content_type  # trust header for zip-based office formats
+            )
+
+        if detected_type is None:
+            raise HTTPException(
+                status_code=400,
+                detail="File content does not match any allowed file type. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
+            )
+        # Use the server-detected type, not the client-supplied Content-Type header.
+        content_type = detected_type
+
+        s3_service = get_s3_service()
+        safe_name = sanitize_filename(file.filename or "attachment")
+        s3_key = f"esign/attachments/{client.id}/{uuid4()}/{safe_name}"
+
+        uploaded = s3_service.upload_file(
+            file_content=content,
+            object_name=s3_key,
+            content_type=detected_type,
+        )
+        if not uploaded:
+            raise HTTPException(status_code=500, detail="Failed to upload file.")
+
+        logger.info(
+            "esign_attachment_uploaded",
+            client_id=client.id,
+            user_id=current_user.id,
+            s3_key=s3_key,
+            size_bytes=len(content),
         )
 
-    # Validate file magic bytes — Content-Type header is client-controlled and
-    # cannot be trusted for security enforcement.
-    detected_type = detect_content_type(content)
-    # DOCX files have ZIP magic bytes — trust header only for known Office types
-    header_content_type = file.content_type or "application/octet-stream"
-    if detected_type == "application/zip" and header_content_type in {
-        "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    }:
-        detected_type = header_content_type  # trust header for zip-based office formats
-
-    if detected_type is None:
-        raise HTTPException(
-            status_code=400,
-            detail="File content does not match any allowed file type. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
+        return EsignAttachmentUploadResponse(
+            s3_key=s3_key,
+            filename=safe_name,
+            content_type=content_type,
+            size_bytes=len(content),
         )
-    # Use the server-detected type, not the client-supplied Content-Type header.
-    content_type = detected_type
-
-    s3_service = get_s3_service()
-    safe_name = sanitize_filename(file.filename or "attachment")
-    s3_key = f"esign/attachments/{client.id}/{uuid4()}/{safe_name}"
-
-    uploaded = s3_service.upload_file(
-        file_content=content,
-        object_name=s3_key,
-        content_type=detected_type,
-    )
-    if not uploaded:
-        raise HTTPException(status_code=500, detail="Failed to upload file.")
-
-    logger.info(
-        "esign_attachment_uploaded",
-        client_id=client.id,
-        user_id=current_user.id,
-        s3_key=s3_key,
-        size_bytes=len(content),
-    )
-
-    return EsignAttachmentUploadResponse(
-        s3_key=s3_key,
-        filename=safe_name,
-        content_type=content_type,
-        size_bytes=len(content),
-    )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("upload_esign_attachment_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to upload esign attachment: {exc}",
+        ) from exc
 
 
-@router.get("/templates", response_model=FleetPage[EsignTemplateListRead])
+@router.get(
+    "/templates",
+    response_model=FleetPage[EsignTemplateListRead],
+    operation_id="list_esign_templates",
+)
 async def list_templates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -843,10 +941,84 @@ async def list_templates(
             for t in items
         ]
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_templates_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load templates: {exc}",
+        ) from exc
 
 
-@router.get("/templates/{template_id}", response_model=EsignTemplateRead)
+@router.get(
+    "/templates/library",
+    response_model=list[EsignTemplateListRead],
+    operation_id="list_importable_esign_templates",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def list_importable_templates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List global templates available for import into this carrier."""
+    result = await db.exec(
+        select(EsignTemplate)
+        .where(
+            EsignTemplate.is_global == True,  # noqa: E712
+            EsignTemplate.is_importable == True,  # noqa: E712
+            EsignTemplate.status == EsignStatus.active,
+        )
+        .order_by(EsignTemplate.name)
+    )
+    templates = result.all()
+    return [
+        EsignTemplateListRead(
+            **{
+                k: v
+                for k, v in t.model_dump().items()
+                if k
+                not in (
+                    "content_html",
+                    "fields_definition",
+                    "attachments",
+                    "renderer_type",
+                )
+            },
+            is_form_based=bool(t.content_html),
+            signer_count=len(
+                (t.fields_definition or {}).get("signers")
+                or (t.fields_definition or {}).get("signer_roles")
+                or []
+            ),
+            signer_roles=(t.fields_definition or {}).get("signer_roles") or None,
+        )
+        for t in templates
+    ]
+
+
+@router.get(
+    "/templates/overlay-ai-config",
+    response_model=OverlayAIConfigResponse,
+    operation_id="get_esign_overlay_ai_config",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+    tags=["agent:esign"],
+)
+async def get_overlay_ai_config_endpoint() -> OverlayAIConfigResponse:
+    """Return overlay AI limits for the template editor."""
+    from src.services.overlay_ai_service import get_overlay_ai_config
+
+    return OverlayAIConfigResponse(**get_overlay_ai_config())
+
+
+@router.get(
+    "/templates/{template_id}",
+    response_model=EsignTemplateRead,
+    operation_id="get_esign_template",
+)
 async def get_template(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -854,18 +1026,28 @@ async def get_template(
     client: ClientDep,
 ) -> Any:
     """Get a single eSign template with full content (including content_html)."""
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        return template
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("get_template_failed", template_id=template_id, error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
-        )
-    return template
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load template: {exc}",
+        ) from exc
 
 
 @router.post(
     "/templates",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template(
@@ -875,27 +1057,39 @@ async def create_template(
     client: ClientDep,
 ) -> Any:
     """Create a new eSign template."""
-    if (
-        not template_in.s3_key
-        and not template_in.content_html
-        and not template_in.overlay_config
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
+    try:
+        if (
+            not template_in.s3_key
+            and not template_in.content_html
+            and not template_in.overlay_config
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Either s3_key (PDF upload), content_html (form-based), or overlay_config (PDF overlay) is required",
+            )
+        template = EsignTemplate(
+            client_id=client.id,
+            is_global=False,
+            **template_in.model_dump(exclude={"is_global"}),
         )
-    template = EsignTemplate(
-        client_id=client.id,
-        is_global=False,
-        **template_in.model_dump(exclude={"is_global"}),
-    )
-    await template.save(db)
-    return template
+        await template.save(db)
+        return template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("create_template_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create template: {exc}",
+        ) from exc
 
 
 @router.patch(
     "/templates/{template_id}",
     response_model=EsignTemplateRead,
+    operation_id="update_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template(
@@ -906,23 +1100,40 @@ async def update_template(
     client: ClientDep,
 ) -> Any:
     """Update an eSign template."""
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        if template.locked_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Template is locked and cannot be modified. Copy it first to make changes.",
+            )
+        for key, value in template_in.model_dump(exclude_unset=True).items():
+            setattr(template, key, value)
+        await template.save(db)
+        return template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_template_failed", template_id=template_id, error=str(exc)
         )
-    if template.locked_at is not None:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Template is locked and cannot be modified. Copy it first to make changes.",
-        )
-    for key, value in template_in.model_dump(exclude_unset=True).items():
-        setattr(template, key, value)
-    await template.save(db)
-    return template
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update template: {exc}",
+        ) from exc
 
 
-@router.get("/templates/{template_id}/download", response_model=DownloadUrlResponse)
+@router.get(
+    "/templates/{template_id}/download",
+    response_model=DownloadUrlResponse,
+    operation_id="download_esign_template",
+)
 async def download_template(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -969,6 +1180,7 @@ async def download_template(
 @router.post(
     "/templates/{template_id}/preview",
     response_model=EsignTemplatePreviewResponse,
+    operation_id="preview_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def preview_template(
@@ -984,37 +1196,51 @@ async def preview_template(
     on each field's type.  An optional ``custom_values`` dict in the request
     body can override individual sample values.
     """
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+
+        if not template.content_html:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Template has no HTML content for preview",
+            )
+
+        # Collect all field defs for the response
+        fields_definition = template.fields_definition or {}
+        all_fields: list[dict] = []
+        for section in fields_definition.get("sections", []):
+            all_fields.extend(section.get("fields", []))
+
+        # Build sample values, then apply any caller-supplied overrides
+        sample_values = build_sample_values(fields_definition)
+        if preview_in and preview_in.custom_values:
+            sample_values.update(preview_in.custom_values)
+
+        compiled_html = compile_esign_html(template.content_html, sample_values)
+
+        return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "preview_template_failed", template_id=template_id, error=str(exc)
         )
-
-    if not template.content_html:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Template has no HTML content for preview",
-        )
-
-    # Collect all field defs for the response
-    fields_definition = template.fields_definition or {}
-    all_fields: list[dict] = []
-    for section in fields_definition.get("sections", []):
-        all_fields.extend(section.get("fields", []))
-
-    # Build sample values, then apply any caller-supplied overrides
-    sample_values = build_sample_values(fields_definition)
-    if preview_in and preview_in.custom_values:
-        sample_values.update(preview_in.custom_values)
-
-    compiled_html = compile_esign_html(template.content_html, sample_values)
-
-    return EsignTemplatePreviewResponse(html=compiled_html, fields=all_fields)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to preview template: {exc}",
+        ) from exc
 
 
 @router.delete(
     "/templates/{template_id}",
     status_code=status.HTTP_204_NO_CONTENT,
+    operation_id="delete_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_template(
@@ -1024,19 +1250,33 @@ async def delete_template(
     client: ClientDep,
 ) -> Response:
     """Soft-delete (archive) a template."""
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        template.status = EsignStatus.archived
+        await template.save(db)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_template_failed", template_id=template_id, error=str(exc)
         )
-    template.status = EsignStatus.archived
-    await template.save(db)
-    return Response(status_code=status.HTTP_204_NO_CONTENT)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete template: {exc}",
+        ) from exc
 
 
 @router.post(
     "/templates/{template_id}/lock",
     response_model=EsignTemplateRead,
+    operation_id="lock_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def lock_template(
@@ -1049,22 +1289,36 @@ async def lock_template(
 
     Idempotent — if already locked, returns the current state without error.
     """
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or template.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or template.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
+        if template.locked_at is None:
+            template.locked_at = datetime.now(UTC)
+            template.locked_by_id = current_user.id
+            await template.save(db)
+        return template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "lock_template_failed", template_id=template_id, error=str(exc)
         )
-    if template.locked_at is None:
-        template.locked_at = datetime.now(UTC)
-        template.locked_by_id = current_user.id
-        await template.save(db)
-    return template
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to lock template: {exc}",
+        ) from exc
 
 
 @router.post(
     "/templates/{template_id}/copy",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="copy_esign_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def copy_template(
@@ -1081,39 +1335,53 @@ async def copy_template(
     another global. Creating/managing global templates is a separate
     super-admin flow and requires ESIGN_GLOBAL_MANAGE.
     """
-    template = await EsignTemplate.find(db, template_id)
-    if template is None or (template.client_id != client.id and not template.is_global):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
-        )
+    try:
+        template = await EsignTemplate.find(db, template_id)
+        if template is None or (
+            template.client_id != client.id and not template.is_global
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Template not found"
+            )
 
-    new_template = EsignTemplate(
-        client_id=client.id,
-        # Copies are always client-scoped; see docstring. Prevents a holder of
-        # ESIGN_MANAGE from minting a new global template without
-        # ESIGN_GLOBAL_MANAGE.
-        is_global=False,
-        is_importable=template.is_importable,
-        name=f"{template.name} (Copy)",
-        description=template.description,
-        category=template.category,
-        s3_key=template.s3_key,
-        status=EsignStatus.active,
-        content_html=template.content_html,
-        fields_definition=copy.deepcopy(template.fields_definition),
-        renderer_type=template.renderer_type,
-        overlay_config=copy.deepcopy(template.overlay_config),
-        # The copy is never locked
-        locked_at=None,
-        locked_by_id=None,
-    )
-    await new_template.save(db)
-    return new_template
+        new_template = EsignTemplate(
+            client_id=client.id,
+            # Copies are always client-scoped; see docstring. Prevents a holder of
+            # ESIGN_MANAGE from minting a new global template without
+            # ESIGN_GLOBAL_MANAGE.
+            is_global=False,
+            is_importable=template.is_importable,
+            name=f"{template.name} (Copy)",
+            description=template.description,
+            category=template.category,
+            s3_key=template.s3_key,
+            status=EsignStatus.active,
+            content_html=template.content_html,
+            fields_definition=copy.deepcopy(template.fields_definition),
+            renderer_type=template.renderer_type,
+            overlay_config=copy.deepcopy(template.overlay_config),
+            # The copy is never locked
+            locked_at=None,
+            locked_by_id=None,
+        )
+        await new_template.save(db)
+        return new_template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("copy_template_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to copy template: {exc}",
+        ) from exc
 
 
 @router.get(
     "/templates/{template_id}/send-preview",
     response_model=EsignSendPreview,
+    operation_id="send_esign_preview",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def send_preview(
@@ -1232,6 +1500,7 @@ async def send_preview(
                     auto_fill_value=auto_fill_value,
                     auto_fill_source=auto_fill_source,
                     signer_role=field.get("signer_role"),
+                    description=field.get("description"),
                 )
             )
             total_fields += 1
@@ -1260,6 +1529,7 @@ async def send_preview(
     "/templates/import/{global_template_id}",
     response_model=EsignTemplateRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="import_esign_global_template",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def import_global_template(
@@ -1269,34 +1539,49 @@ async def import_global_template(
     client: ClientDep,
 ) -> Any:
     """Import a global template into this client's scope."""
-    template = await EsignTemplate.find(db, global_template_id)
-    if not template or not template.is_global:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Global template not found",
-        )
-    if not template.is_importable:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Global template not found",
-        )
+    try:
+        template = await EsignTemplate.find(db, global_template_id)
+        if not template or not template.is_global:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Global template not found",
+            )
+        if not template.is_importable:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Global template not found",
+            )
 
-    new_template = EsignTemplate(
-        client_id=client.id,
-        name=template.name,
-        description=template.description,
-        category=template.category,
-        s3_key=template.s3_key,
-        content_html=template.content_html,
-        fields_definition=template.fields_definition,
-        renderer_type=template.renderer_type,
-        overlay_config=template.overlay_config,
-        status=EsignStatus.active,
-        is_global=False,
-        is_importable=False,
-    )
-    await new_template.save(db)
-    return new_template
+        new_template = EsignTemplate(
+            client_id=client.id,
+            name=template.name,
+            description=template.description,
+            category=template.category,
+            s3_key=template.s3_key,
+            content_html=template.content_html,
+            fields_definition=template.fields_definition,
+            renderer_type=template.renderer_type,
+            overlay_config=template.overlay_config,
+            status=EsignStatus.active,
+            is_global=False,
+            is_importable=False,
+        )
+        await new_template.save(db)
+        return new_template
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "import_global_template_failed",
+            global_template_id=global_template_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to import global template: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1421,6 +1706,7 @@ async def _validate_template_ids_for_client(
     "/template-packages",
     response_model=EsignTemplatePackageRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_template_package(
@@ -1430,36 +1716,48 @@ async def create_template_package(
     package_in: EsignTemplatePackageCreate,
 ) -> Any:
     """Create a reusable template package."""
-    await _validate_template_ids_for_client(db, package_in.template_ids, client.id)
+    try:
+        await _validate_template_ids_for_client(db, package_in.template_ids, client.id)
 
-    pkg = EsignTemplatePackage(
-        client_id=client.id,
-        name=package_in.name,
-        description=package_in.description,
-    )
-    await pkg.save(db)
-
-    for order_idx, template_id in enumerate(package_in.template_ids, start=1):
-        item = EsignTemplatePackageItem(
-            package_id=pkg.id,
-            template_id=template_id,
-            order=order_idx,
+        pkg = EsignTemplatePackage(
+            client_id=client.id,
+            name=package_in.name,
+            description=package_in.description,
         )
-        db.add(item)
-    await db.commit()
+        await pkg.save(db)
 
-    # Re-fetch with eager-loaded `items.template` so the response model can
-    # walk into each template without a lazy-load (MissingGreenlet).
-    loaded_pkg = await _load_template_package_for_read(
-        db, package_id=pkg.id, client_id=client.id
-    )
-    assert loaded_pkg is not None  # we just created it
-    return _build_template_package_read(loaded_pkg)
+        for order_idx, template_id in enumerate(package_in.template_ids, start=1):
+            item = EsignTemplatePackageItem(
+                package_id=pkg.id,
+                template_id=template_id,
+                order=order_idx,
+            )
+            db.add(item)
+        await db.commit()
+
+        # Re-fetch with eager-loaded `items.template` so the response model can
+        # walk into each template without a lazy-load (MissingGreenlet).
+        loaded_pkg = await _load_template_package_for_read(
+            db, package_id=pkg.id, client_id=client.id
+        )
+        assert loaded_pkg is not None  # we just created it
+        return _build_template_package_read(loaded_pkg)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("create_template_package_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create template package: {exc}",
+        ) from exc
 
 
 @router.get(
     "/template-packages",
     response_model=FleetPage[EsignTemplatePackageListRead],
+    operation_id="list_esign_template_packages",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_template_packages(
@@ -1482,12 +1780,21 @@ async def list_template_packages(
         pattern = f"%{escape_ilike(search)}%"
         stmt = stmt.where(EsignTemplatePackage.name.ilike(pattern))
 
+    # Correlated count of package items so the "Templates" column is sortable
+    # server-side (template_count = number of templates in the package).
+    template_count_expr = (
+        select(func.count(EsignTemplatePackageItem.id))
+        .where(EsignTemplatePackageItem.package_id == EsignTemplatePackage.id)
+        .correlate(EsignTemplatePackage)
+        .scalar_subquery()
+    )
     stmt = apply_sorting(
         stmt,
         sort,
         allowed_columns={
             "created_at": EsignTemplatePackage.created_at,
             "name": EsignTemplatePackage.name,
+            "template_count": template_count_expr,
         },
         default_column=EsignTemplatePackage.created_at,
     )
@@ -1495,12 +1802,24 @@ async def list_template_packages(
     async def transform(items: list) -> list:
         return [_build_template_package_list_read(pkg) for pkg in items]
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "list_template_packages_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load template packages: {exc}",
+        ) from exc
 
 
 @router.get(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
+    operation_id="get_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_template_package(
@@ -1524,6 +1843,7 @@ async def get_template_package(
 @router.patch(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
+    operation_id="update_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_template_package(
@@ -1534,51 +1854,67 @@ async def update_template_package(
     package_in: EsignTemplatePackageUpdate,
 ) -> Any:
     """Update a template package (name, description, and/or templates)."""
-    pkg = await _load_template_package_for_read(
-        db, package_id=template_package_id, client_id=client.id
-    )
-    if pkg is None:
+    try:
+        pkg = await _load_template_package_for_read(
+            db, package_id=template_package_id, client_id=client.id
+        )
+        if pkg is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Template package not found",
+            )
+
+        update_data = package_in.model_dump(exclude_unset=True)
+        template_ids = update_data.pop("template_ids", None)
+
+        for key, value in update_data.items():
+            setattr(pkg, key, value)
+
+        if template_ids is not None:
+            await _validate_template_ids_for_client(db, template_ids, client.id)
+            # Replace items in a single statement, then re-insert
+            await db.execute(
+                sa_delete(EsignTemplatePackageItem).where(
+                    EsignTemplatePackageItem.package_id == pkg.id
+                )
+            )
+            await db.flush()
+            for order_idx, template_id in enumerate(template_ids, start=1):
+                item = EsignTemplatePackageItem(
+                    package_id=pkg.id,
+                    template_id=template_id,
+                    order=order_idx,
+                )
+                db.add(item)
+
+        await db.commit()
+        # Re-fetch with nested relationships loaded so the response can serialize
+        # the new items + their templates without a lazy-load.
+        loaded_pkg = await _load_template_package_for_read(
+            db, package_id=pkg.id, client_id=client.id
+        )
+        assert loaded_pkg is not None  # we just updated it
+        return _build_template_package_read(loaded_pkg)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_template_package_failed",
+            template_package_id=template_package_id,
+            error=str(exc),
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Template package not found",
-        )
-
-    update_data = package_in.model_dump(exclude_unset=True)
-    template_ids = update_data.pop("template_ids", None)
-
-    for key, value in update_data.items():
-        setattr(pkg, key, value)
-
-    if template_ids is not None:
-        await _validate_template_ids_for_client(db, template_ids, client.id)
-        # Replace items in a single statement, then re-insert
-        await db.execute(
-            sa_delete(EsignTemplatePackageItem).where(
-                EsignTemplatePackageItem.package_id == pkg.id
-            )
-        )
-        await db.flush()
-        for order_idx, template_id in enumerate(template_ids, start=1):
-            item = EsignTemplatePackageItem(
-                package_id=pkg.id,
-                template_id=template_id,
-                order=order_idx,
-            )
-            db.add(item)
-
-    await db.commit()
-    # Re-fetch with nested relationships loaded so the response can serialize
-    # the new items + their templates without a lazy-load.
-    loaded_pkg = await _load_template_package_for_read(
-        db, package_id=pkg.id, client_id=client.id
-    )
-    assert loaded_pkg is not None  # we just updated it
-    return _build_template_package_read(loaded_pkg)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update template package: {exc}",
+        ) from exc
 
 
 @router.delete(
     "/template-packages/{template_package_id}",
     response_model=EsignTemplatePackageRead,
+    operation_id="archive_esign_template_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_template_package(
@@ -1588,27 +1924,43 @@ async def archive_template_package(
     template_package_id: int,
 ) -> Any:
     """Archive a template package (soft delete)."""
-    pkg = await _load_template_package_for_read(
-        db, package_id=template_package_id, client_id=client.id
-    )
-    if pkg is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Template package not found",
+    try:
+        pkg = await _load_template_package_for_read(
+            db, package_id=template_package_id, client_id=client.id
         )
-    pkg.status = EsignStatus.archived
-    await db.commit()
-    # Do NOT call db.refresh(pkg) here — bare refresh expires the `items`
-    # relationship, which would force a lazy-load inside
-    # `_build_template_package_read` and raise MissingGreenlet. The only
-    # thing we mutated is `status`, which is already persisted, and the
-    # already-loaded items are still valid in the session.
-    return _build_template_package_read(pkg)
+        if pkg is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Template package not found",
+            )
+        pkg.status = EsignStatus.archived
+        await db.commit()
+        # Do NOT call db.refresh(pkg) here — bare refresh expires the `items`
+        # relationship, which would force a lazy-load inside
+        # `_build_template_package_read` and raise MissingGreenlet. The only
+        # thing we mutated is `status`, which is already persisted, and the
+        # already-loaded items are still valid in the session.
+        return _build_template_package_read(pkg)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_template_package_failed",
+            template_package_id=template_package_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete template package: {exc}",
+        ) from exc
 
 
 @router.get(
     "/agreements",
     response_model=FleetPage[EsignAgreementListRead],
+    operation_id="list_esign_agreements",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_agreements(
@@ -1695,6 +2047,7 @@ async def list_agreements(
     "/agreements",
     response_model=EsignAgreementRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_agreement(
@@ -1705,240 +2058,309 @@ async def create_agreement(
     client: ClientDep,
 ) -> Any:
     """Create and send an agreement for signing."""
-    from fleetmule_core.integrations.email import get_email_service
+    try:
+        from fleetmule_core.integrations.email import get_email_service
 
-    from src.settings.settings import get_settings
+        from src.settings.settings import get_settings
 
-    # ── Throttle guard: prevent duplicate sends within 2 minutes ──
-    throttle_window = datetime.now(UTC) - timedelta(seconds=120)
-    recent_stmt = select(EsignAgreement.id).where(
-        EsignAgreement.client_id == client.id,
-        EsignAgreement.template_id == agreement_in.template_id,
-        EsignAgreement.entity_id == agreement_in.entity_id,
-        EsignAgreement.entity_type == agreement_in.entity_type,
-        EsignAgreement.created_at >= throttle_window,
-    )
-    recent_result = await db.execute(recent_stmt)
-    if recent_result.scalar_one_or_none() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="An identical agreement was sent less than 2 minutes ago. "
-            "Please wait before sending another.",
+        # ── Throttle guard: prevent duplicate sends within 2 minutes ──
+        throttle_window = datetime.now(UTC) - timedelta(seconds=120)
+        recent_stmt = select(EsignAgreement.id).where(
+            EsignAgreement.client_id == client.id,
+            EsignAgreement.template_id == agreement_in.template_id,
+            EsignAgreement.entity_id == agreement_in.entity_id,
+            EsignAgreement.entity_type == agreement_in.entity_type,
+            EsignAgreement.created_at >= throttle_window,
         )
-
-    # 1. Resolve entity data (driver) for name enrichment and auto-fill
-    driver: Driver | None = None
-    if (
-        agreement_in.entity_type == EsignAgreementEntityType.driver
-        and agreement_in.entity_id > 0
-    ):
-        result = await db.exec(
-            select(Driver).where(
-                Driver.id == agreement_in.entity_id,
-                Driver.client_id == client.id,
-            )
-        )
-        driver = result.one_or_none()
-        if driver is None:
-            logger.warning(
-                "esign_create_agreement_driver_not_found",
-                entity_id=agreement_in.entity_id,
-                client_id=client.id,
-            )
-
-    # Load driver application + vehicle for auto-fill
-    driver_application: DriverApplication | None = None
-    vehicle: Vehicle | None = None
-    if driver is not None:
-        app_result = await db.exec(
-            select(DriverApplication)
-            .where(DriverApplication.driver_id == driver.id)
-            .options(
-                lazyload(DriverApplication.employment_history),
-                lazyload(DriverApplication.address_history),
-                lazyload(DriverApplication.violations),
-                lazyload(DriverApplication.accidents),
-                lazyload(DriverApplication.unemployment_periods),
-                lazyload(DriverApplication.driving_experience),
-            )
-        )
-        driver_application = app_result.one_or_none()
-
-        assignment_result = await db.exec(
-            select(VehicleAssignment)
-            .where(
-                VehicleAssignment.driver_id == driver.id,
-                VehicleAssignment.client_id == client.id,
-                VehicleAssignment.status == AssignmentStatus.active,
-            )
-            .limit(1)
-        )
-        assignment = assignment_result.one_or_none()
-        if assignment:
-            vehicle_result = await db.exec(
-                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
-            )
-            vehicle = vehicle_result.one_or_none()
-
-    # 2. Build auto-fill context from entity data when available
-    auto_fill_context: dict = {}
-    if driver is not None or client is not None:
-        from fleetmule_core.services.docs.templates import template_service
-
-        auto_fill_context = template_service.build_context(
-            client=client,
-            driver=driver,
-            driver_application=driver_application,
-            vehicle=vehicle,
-        )
-
-    # 3. Resolve auto-fill field values from the template's fields_definition
-    template_for_autofill = await EsignTemplate.find(db, agreement_in.template_id)
-    if not template_for_autofill:
-        raise HTTPException(status_code=404, detail="Template not found")
-    if (
-        template_for_autofill.client_id != client.id
-        and not template_for_autofill.is_global
-    ):
-        raise HTTPException(status_code=404, detail="Template not found")
-    pre_filled_values: dict[str, str] = resolve_auto_fill_values(
-        template_for_autofill.fields_definition if template_for_autofill else None,
-        auto_fill_context,
-    )
-
-    # Merge sender-provided field values (override auto-fill where present)
-    if agreement_in.field_values:
-        pre_filled_values.update(agreement_in.field_values)
-
-    # Validate that all required sender fields have been supplied
-    missing = validate_sender_required_fields(
-        template_for_autofill.fields_definition if template_for_autofill else None,
-        pre_filled_values,
-    )
-    if missing:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail={
-                "message": "Required sender fields are missing",
-                "missing_fields": missing,
-            },
-        )
-
-    if pre_filled_values:
-        logger.info(
-            "esign_create_agreement_auto_fill",
-            template_id=agreement_in.template_id,
-            filled_count=len(pre_filled_values),
-        )
-
-    # 4. Create Agreement with pre-filled values
-    # Strip empty/blank values so they don't lock fields for the signer
-    pre_filled_values = {
-        k: v for k, v in pre_filled_values.items() if v and str(v).strip()
-    }
-    agreement_data = agreement_in.model_dump(
-        exclude={"signers", "field_values", "attachments"}
-    )
-    # Default name to template name when not explicitly provided
-    if not agreement_data.get("name") and template_for_autofill:
-        agreement_data["name"] = template_for_autofill.name
-
-    # Inherit template attachments, then merge with request-level attachments.
-    # template_attachments come from the DB (trusted); only request_attachments
-    # need tenant validation.
-    template_attachments: list[dict] = (
-        (template_for_autofill.attachments or []) if template_for_autofill else []
-    )
-    request_attachments: list[EsignAttachmentItem] = agreement_in.attachments or []
-
-    # Validate that every request attachment s3_key belongs to this carrier.
-    expected_prefix = f"esign/attachments/{client.id}/"
-    for att in request_attachments:
-        if not att.s3_key.startswith(expected_prefix):
+        recent_result = await db.execute(recent_stmt)
+        if recent_result.scalar_one_or_none() is not None:
             raise HTTPException(
-                status_code=400,
-                detail=f"Attachment s3_key does not belong to this carrier: {att.s3_key}",
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="An identical agreement was sent less than 2 minutes ago. "
+                "Please wait before sending another.",
             )
 
-    # Convert typed attachment items to plain dicts for JSON column storage.
-    request_attachment_dicts = [att.model_dump() for att in request_attachments]
-    merged_attachments = template_attachments + request_attachment_dicts
-
-    agreement = EsignAgreement(
-        client_id=client.id,
-        field_values=pre_filled_values if pre_filled_values else {},
-        attachments=merged_attachments if merged_attachments else None,
-        **agreement_data,
-    )
-    await agreement.save(db)
-
-    # 5. Add Signers — resolve name from driver when email matches
-    settings = get_settings()
-    email_service = get_email_service()
-
-    first_signer = None
-
-    for signer_data in sorted(agreement_in.signers, key=lambda x: x.get("order", 1)):
-        resolved_signer_data = dict(signer_data)
-
-        # Resolve signer name from driver entity when email matches
-        if driver is not None:
-            signer_email = resolved_signer_data.get("email", "")
-            if signer_email and signer_email == driver.email:
-                driver_full_name = (
-                    f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+        # 1. Resolve entity data (driver) for name enrichment and auto-fill
+        driver: Driver | None = None
+        if (
+            agreement_in.entity_type == EsignAgreementEntityType.driver
+            and agreement_in.entity_id > 0
+        ):
+            result = await db.exec(
+                select(Driver).where(
+                    Driver.id == agreement_in.entity_id,
+                    Driver.client_id == client.id,
                 )
-                if driver_full_name:
-                    resolved_signer_data["name"] = driver_full_name
-                    logger.info(
-                        "esign_create_agreement_signer_name_resolved",
-                        email=signer_email,
-                        resolved_name=driver_full_name,
+            )
+            driver = result.one_or_none()
+            if driver is None:
+                logger.warning(
+                    "esign_create_agreement_driver_not_found",
+                    entity_id=agreement_in.entity_id,
+                    client_id=client.id,
+                )
+
+        # Load driver application + vehicle for auto-fill
+        driver_application: DriverApplication | None = None
+        vehicle: Vehicle | None = None
+        if driver is not None:
+            app_result = await db.exec(
+                select(DriverApplication)
+                .where(DriverApplication.driver_id == driver.id)
+                .options(
+                    lazyload(DriverApplication.employment_history),
+                    lazyload(DriverApplication.address_history),
+                    lazyload(DriverApplication.violations),
+                    lazyload(DriverApplication.accidents),
+                    lazyload(DriverApplication.unemployment_periods),
+                    lazyload(DriverApplication.driving_experience),
+                )
+            )
+            driver_application = app_result.one_or_none()
+
+            assignment_result = await db.exec(
+                select(VehicleAssignment)
+                .where(
+                    VehicleAssignment.driver_id == driver.id,
+                    VehicleAssignment.client_id == client.id,
+                    VehicleAssignment.status == AssignmentStatus.active,
+                )
+                .limit(1)
+            )
+            assignment = assignment_result.one_or_none()
+            if assignment:
+                vehicle_result = await db.exec(
+                    select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+                )
+                vehicle = vehicle_result.one_or_none()
+
+        # 2. Build auto-fill context from entity data when available
+        auto_fill_context: dict = {}
+        if driver is not None or client is not None:
+            from fleetmule_core.services.docs.templates import template_service
+
+            auto_fill_context = template_service.build_context(
+                client=client,
+                driver=driver,
+                driver_application=driver_application,
+                vehicle=vehicle,
+            )
+
+        # 3. Resolve auto-fill field values from the template's fields_definition
+        template_for_autofill = await EsignTemplate.find(db, agreement_in.template_id)
+        if not template_for_autofill:
+            raise HTTPException(status_code=404, detail="Template not found")
+        if (
+            template_for_autofill.client_id != client.id
+            and not template_for_autofill.is_global
+        ):
+            raise HTTPException(status_code=404, detail="Template not found")
+        pre_filled_values: dict[str, str] = resolve_auto_fill_values(
+            template_for_autofill.fields_definition if template_for_autofill else None,
+            auto_fill_context,
+        )
+
+        # Merge sender-provided field values (override auto-fill where present)
+        if agreement_in.field_values:
+            pre_filled_values.update(agreement_in.field_values)
+
+        # Validate that all required sender fields have been supplied
+        missing = validate_sender_required_fields(
+            template_for_autofill.fields_definition if template_for_autofill else None,
+            pre_filled_values,
+        )
+        if missing:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "message": "Required sender fields are missing",
+                    "missing_fields": missing,
+                },
+            )
+
+        if pre_filled_values:
+            logger.info(
+                "esign_create_agreement_auto_fill",
+                template_id=agreement_in.template_id,
+                filled_count=len(pre_filled_values),
+            )
+
+        # 4. Create Agreement with pre-filled values
+        # Strip empty/blank values so they don't lock fields for the signer
+        pre_filled_values = {
+            k: v for k, v in pre_filled_values.items() if v and str(v).strip()
+        }
+        agreement_data = agreement_in.model_dump(
+            exclude={"signers", "field_values", "attachments", "signer_order_mode"}
+        )
+        # Default name to template name when not explicitly provided
+        if not agreement_data.get("name") and template_for_autofill:
+            agreement_data["name"] = template_for_autofill.name
+
+        # Resolve signer_order_mode: use request value if provided, else inherit
+        # from the template's default_signer_order_mode.
+        effective_signer_order_mode: str = agreement_in.signer_order_mode or (
+            template_for_autofill.default_signer_order_mode
+            if template_for_autofill
+            else "sequential"
+        )
+        agreement_data["signer_order_mode"] = effective_signer_order_mode
+
+        # Inherit template attachments, then merge with request-level attachments.
+        # template_attachments come from the DB (trusted); only request_attachments
+        # need tenant validation.
+        template_attachments: list[dict] = (
+            (template_for_autofill.attachments or []) if template_for_autofill else []
+        )
+        request_attachments: list[EsignAttachmentItem] = agreement_in.attachments or []
+
+        # Validate that every request attachment s3_key belongs to this carrier.
+        expected_prefix = f"esign/attachments/{client.id}/"
+        for att in request_attachments:
+            if not att.s3_key.startswith(expected_prefix):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Attachment s3_key does not belong to this carrier: {att.s3_key}",
+                )
+
+        # Convert typed attachment items to plain dicts for JSON column storage.
+        request_attachment_dicts = [att.model_dump() for att in request_attachments]
+        merged_attachments = template_attachments + request_attachment_dicts
+
+        agreement = EsignAgreement(
+            client_id=client.id,
+            field_values=pre_filled_values if pre_filled_values else {},
+            attachments=merged_attachments if merged_attachments else None,
+            **agreement_data,
+        )
+        await agreement.save(db)
+
+        # 5. Add Signers — resolve name from driver when email matches
+        settings = get_settings()
+        email_service = get_email_service()
+
+        first_signer = None
+        # Track every created signer so we can delete them on email-bounce cleanup.
+        created_signers: list[EsignSigner] = []
+
+        for signer_data in sorted(
+            agreement_in.signers, key=lambda x: x.get("order", 1)
+        ):
+            resolved_signer_data = dict(signer_data)
+
+            # Resolve signer name from driver entity when email matches
+            if driver is not None:
+                signer_email = resolved_signer_data.get("email", "")
+                if signer_email and signer_email == driver.email:
+                    driver_full_name = (
+                        f"{driver.first_name or ''} {driver.last_name or ''}".strip()
                     )
+                    if driver_full_name:
+                        resolved_signer_data["name"] = driver_full_name
+                        logger.info(
+                            "esign_create_agreement_signer_name_resolved",
+                            email=signer_email,
+                            resolved_name=driver_full_name,
+                        )
 
-        # Fallback: if name is not provided or is just the email prefix, keep as-is
-        signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
-        await signer.save(db)
-        if first_signer is None:
-            first_signer = signer
+            # Fallback: if name is not provided or is just the email prefix, keep as-is
+            signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
+            await signer.save(db)
+            created_signers.append(signer)
+            if first_signer is None:
+                first_signer = signer
 
-    # 6. Trigger email to first signer (TODO: Async task)
-    if first_signer:
-        template = await EsignTemplate.find(db, agreement.template_id)
-        agreement_title = template.name if template else "Document"
-        signing_url = (
-            f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{first_signer.token}"
-        )
-        from src.utils.email_compat import idem_kwargs
+        # 6. Trigger email(s):
+        #    - sequential: email only the first signer (current behaviour).
+        #    - parallel: email ALL signers simultaneously so they can sign in any order.
+        if created_signers:
+            template = await EsignTemplate.find(db, agreement.template_id)
+            agreement_title = template.name if template else "Document"
+            from agentmail.messages.errors.message_rejected_error import (
+                MessageRejectedError,
+            )
 
-        email_service.send_esign_request(
-            signer_name=first_signer.name,
-            signer_email=first_signer.email,
-            agreement_title=agreement_title,
-            signing_url=signing_url,
-            **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{first_signer.id}:req"),
-        )
-        email_event = EsignEvent(
-            agreement_id=agreement.id,
-            type=EsignEventType.email_sent,
-            description=f"Sent for signature to {first_signer.name} ({first_signer.email}) from {current_user.email}",
-            ip_address=request.client.host if request.client else None,
-        )
-        await email_event.save(db)
+            from src.utils.email_compat import idem_kwargs
 
-    # Refresh to load signers and template relationships
-    await db.refresh(agreement, attribute_names=["signers", "template"])
-    data = agreement.model_dump()
-    data["template_name"] = agreement.template.name if agreement.template else None
-    data["signers"] = [
-        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
-    ]
-    return data
+            signers_to_email = (
+                created_signers
+                if effective_signer_order_mode == "parallel"
+                else ([first_signer] if first_signer else [])
+            )
+
+            for signer_to_email in signers_to_email:
+                signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{signer_to_email.token}"
+                try:
+                    email_service.send_esign_request(
+                        signer_name=signer_to_email.name,
+                        signer_email=signer_to_email.email,
+                        agreement_title=agreement_title,
+                        signing_url=signing_url,
+                        client_name=client.name,
+                        **idem_kwargs(
+                            f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:req"
+                        ),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_email_bounced",
+                        signer_email=signer_to_email.email,
+                        error_body=str(exc.body),
+                    )
+                    # Clean up the already-committed signers and agreement so the
+                    # 422 response leaves no orphaned rows.  Audit events are created
+                    # AFTER the email send (below), so nothing else needs cleanup here.
+                    # Wrap cleanup in its own try/except: a cleanup failure must not
+                    # suppress the 422 — the caller still gets the actionable error.
+                    try:
+                        for s in created_signers:
+                            await s.delete(db)
+                        await agreement.delete(db)
+                    except Exception as cleanup_exc:
+                        logger.warning(
+                            "esign_email_bounce_cleanup_failed",
+                            agreement_id=agreement.id,
+                            error=str(cleanup_exc),
+                        )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {signer_to_email.email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
+                email_event = EsignEvent(
+                    agreement_id=agreement.id,
+                    type=EsignEventType.email_sent,
+                    description=f"Sent for signature to {signer_to_email.name} ({signer_to_email.email}) from {current_user.email}",
+                    ip_address=request.client.host if request.client else None,
+                )
+                await email_event.save(db)
+
+        # Refresh to load signers and template relationships
+        await db.refresh(agreement, attribute_names=["signers", "template"])
+        data = agreement.model_dump()
+        data["template_name"] = agreement.template.name if agreement.template else None
+        data["signers"] = [
+            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+        ]
+        return data
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("create_agreement_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create agreement: {exc}",
+        ) from exc
 
 
 @router.get(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
+    operation_id="get_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_agreement(
@@ -1948,31 +2370,43 @@ async def get_agreement(
     client: ClientDep,
 ) -> Any:
     """Get agreement details."""
-    stmt = (
-        select(EsignAgreement)
-        .where(EsignAgreement.id == agreement_id)
-        .options(
-            selectinload(EsignAgreement.signers),
-            selectinload(EsignAgreement.template),
+    try:
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
         )
-    )
-    result = await db.exec(stmt)
-    agreement = result.one_or_none()
-    if agreement is None or agreement.client_id != client.id:
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+        data = agreement.model_dump()
+        data["template_name"] = agreement.template.name if agreement.template else None
+        data["signers"] = [
+            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+        ]
+        return data
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "get_agreement_failed", agreement_id=agreement_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-    data = agreement.model_dump()
-    data["template_name"] = agreement.template.name if agreement.template else None
-    data["signers"] = [
-        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
-    ]
-    return data
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load agreement: {exc}",
+        ) from exc
 
 
 @router.post(
     "/agreements/{agreement_id}/void",
     response_model=EsignAgreementRead,
+    operation_id="void_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_agreement(
@@ -1982,44 +2416,213 @@ async def void_agreement(
     client: ClientDep,
 ) -> Any:
     """Void/cancel an agreement."""
-    stmt = (
-        select(EsignAgreement)
-        .where(EsignAgreement.id == agreement_id)
-        .options(
-            selectinload(EsignAgreement.signers),
-            selectinload(EsignAgreement.template),
+    try:
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
         )
-    )
-    result = await db.exec(stmt)
-    agreement = result.one_or_none()
-    if agreement is None or agreement.client_id != client.id:
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        if agreement.status in (
+            EsignAgreementStatus.completed,
+            EsignAgreementStatus.voided,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot void an agreement that is already {agreement.status.value}",
+            )
+
+        agreement.status = EsignAgreementStatus.voided
+        await agreement.save(db)
+
+        data = agreement.model_dump()
+        data["template_name"] = agreement.template.name if agreement.template else None
+        data["signers"] = [
+            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+        ]
+        return data
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("void_agreement_failed", error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to void agreement: {exc}",
+        ) from exc
+
+
+@router.post(
+    "/agreements/{agreement_id}/notify",
+    operation_id="notify_esign_agreement",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def notify_esign_agreement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    agreement_id: int,
+    client: ClientDep,
+    request: Request,
+) -> Any:
+    """Re-send the signing email to the pending signer(s) of an agreement.
+
+    Rate-limited to once per NOTIFY_RATE_LIMIT via ``last_notified_at``.
+    Sends the exact same email content/URL as agreement creation, with a
+    distinct idempotency key so the email provider does not dedupe it.
+    """
+    try:
+        from fleetmule_core.integrations.email import get_email_service
+
+        from src.settings.settings import get_settings
+
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
+        )
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        if agreement.status in (
+            EsignAgreementStatus.completed,
+            EsignAgreementStatus.voided,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot notify an agreement that is already {agreement.status.value}",
+            )
+        if agreement.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot notify an archived agreement",
+            )
+        if agreement.package_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "This agreement belongs to a package. Use the package "
+                    "notify action instead."
+                ),
+            )
+
+        pending_signers = [
+            s
+            for s in sorted(agreement.signers, key=lambda s: s.order)
+            if s.status != EsignSignerStatus.signed
+        ]
+        if not pending_signers:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No pending signers to notify",
+            )
+
+        _enforce_notify_rate_limit(agreement.last_notified_at)
+
+        settings = get_settings()
+        email_service = get_email_service()
+        agreement_title = agreement.template.name if agreement.template else "Document"
+
+        signers_to_email = (
+            pending_signers
+            if agreement.signer_order_mode == "parallel"
+            else pending_signers[:1]
         )
 
-    if agreement.status in (
-        EsignAgreementStatus.completed,
-        EsignAgreementStatus.voided,
-    ):
+        from agentmail.messages.errors.message_rejected_error import (
+            MessageRejectedError,
+        )
+
+        from src.utils.email_compat import idem_kwargs
+
+        notified_count = 0
+        for signer_to_email in signers_to_email:
+            signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{signer_to_email.token}"
+            ts = int(datetime.now(UTC).timestamp())
+            try:
+                email_service.send_esign_request(
+                    signer_name=signer_to_email.name,
+                    signer_email=signer_to_email.email,
+                    agreement_title=agreement_title,
+                    signing_url=signing_url,
+                    client_name=client.name,
+                    **idem_kwargs(
+                        f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:notify:{ts}"
+                    ),
+                )
+            except MessageRejectedError as exc:
+                logger.warning(
+                    "esign_notify_email_bounced",
+                    signer_email=signer_to_email.email,
+                    error_body=str(exc.body),
+                )
+                # Persist any reminders that already went out earlier in this
+                # batch (and the rate-limit stamp set alongside the first
+                # one) before surfacing the bounce — an immediate retry
+                # after a 422 must not re-notify signers who were already
+                # emailed.
+                if notified_count > 0:
+                    await db.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Email could not be delivered to {signer_to_email.email} — recipient "
+                        "address has bounced. Please update the driver's email address."
+                    ),
+                ) from exc
+
+            if notified_count == 0:
+                # Stamp the rate limit alongside the first successful send so
+                # a later bounce in the same batch can't leave already-
+                # notified signers without the rate-limit guard.
+                agreement.last_notified_at = datetime.now(UTC)
+                db.add(agreement)
+
+            email_event = EsignEvent(
+                agreement_id=agreement.id,
+                type=EsignEventType.email_sent,
+                description=f"Reminder sent to {signer_to_email.name} ({signer_to_email.email}) by {current_user.email}",
+                ip_address=request.client.host if request.client else None,
+            )
+            db.add(email_event)
+            notified_count += 1
+
+        await db.commit()
+        await db.refresh(agreement)
+
+        return {"detail": f"Reminder sent to {notified_count} signer(s)"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("notify_agreement_failed", error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot void an agreement that is already {agreement.status.value}",
-        )
-
-    agreement.status = EsignAgreementStatus.voided
-    await agreement.save(db)
-
-    data = agreement.model_dump()
-    data["template_name"] = agreement.template.name if agreement.template else None
-    data["signers"] = [
-        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
-    ]
-    return data
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to notify agreement: {exc}",
+        ) from exc
 
 
 @router.get(
     "/agreements/{agreement_id}/download",
     response_model=DownloadUrlResponse,
+    operation_id="download_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def download_agreement(
@@ -2198,6 +2801,7 @@ async def _create_linked_document(
 @router.post(
     "/agreements/{agreement_id}/link-to-entity",
     response_model=EsignLinkToEntityResponse,
+    operation_id="link_esign_agreement_to_entity",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_agreement_to_entity(
@@ -2212,62 +2816,76 @@ async def link_agreement_to_entity(
     Creates an EntityDocument + EntityDocumentFile record referencing the
     agreement's final PDF artifact so it appears in the entity's documents tab.
     """
-    from fleetmule_core.models.esign import EsignArtifact
+    try:
+        from fleetmule_core.models.esign import EsignArtifact
 
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        if agreement.status != EsignAgreementStatus.completed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agreement is not completed yet",
+            )
+
+        # Find the final PDF artifact
+        result = await db.exec(
+            select(EsignArtifact).where(
+                EsignArtifact.agreement_id == agreement.id,
+                EsignArtifact.type == EsignArtifactType.final_pdf,
+            )
+        )
+        artifact = result.one_or_none()
+        if not artifact:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Signed PDF artifact not found for this agreement",
+            )
+
+        # Validate target entity exists and belongs to this client
+        await _validate_link_entity(db, client, body)
+
+        # Create the EntityDocument + EntityDocumentFile records
+        document = await _create_linked_document(
+            db, client, current_user, agreement, artifact, body
+        )
+
+        logger.info(
+            "esign_agreement_linked_to_entity",
+            agreement_id=agreement.id,
+            document_id=document.id,
+            entity_type=body.entity_type.value,
+            entity_id=body.entity_id,
+        )
+
+        return {
+            "document_id": document.id,
+            "agreement_id": agreement.id,
+            "entity_type": body.entity_type.value,
+            "entity_id": body.entity_id,
+            "message": f"Agreement linked to {body.entity_type.value} #{body.entity_id}",
+        }
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "link_agreement_to_entity_failed", agreement_id=agreement_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-
-    if agreement.status != EsignAgreementStatus.completed:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is not completed yet",
-        )
-
-    # Find the final PDF artifact
-    result = await db.exec(
-        select(EsignArtifact).where(
-            EsignArtifact.agreement_id == agreement.id,
-            EsignArtifact.type == EsignArtifactType.final_pdf,
-        )
-    )
-    artifact = result.one_or_none()
-    if not artifact:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Signed PDF artifact not found for this agreement",
-        )
-
-    # Validate target entity exists and belongs to this client
-    await _validate_link_entity(db, client, body)
-
-    # Create the EntityDocument + EntityDocumentFile records
-    document = await _create_linked_document(
-        db, client, current_user, agreement, artifact, body
-    )
-
-    logger.info(
-        "esign_agreement_linked_to_entity",
-        agreement_id=agreement.id,
-        document_id=document.id,
-        entity_type=body.entity_type.value,
-        entity_id=body.entity_id,
-    )
-
-    return {
-        "document_id": document.id,
-        "agreement_id": agreement.id,
-        "entity_type": body.entity_type.value,
-        "entity_id": body.entity_id,
-        "message": f"Agreement linked to {body.entity_type.value} #{body.entity_id}",
-    }
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to link agreement to entity: {exc}",
+        ) from exc
 
 
 @router.post(
     "/packages/{package_id}/link-to-entity",
     response_model=EsignBulkLinkToEntityResponse,
+    operation_id="link_esign_package_to_entity",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def link_package_to_entity(
@@ -2284,75 +2902,91 @@ async def link_package_to_entity(
     Non-completed agreements or those without a final artifact are skipped and
     counted in `skipped_count`.
     """
-    from fleetmule_core.models.esign import EsignArtifact
+    try:
+        from fleetmule_core.models.esign import EsignArtifact
 
-    # Load the package with all agreements (and their templates for name resolution)
-    result = await db.exec(
-        select(EsignPackage)
-        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
-        .options(
-            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
-        )
-    )
-    package = result.one_or_none()
-    if package is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-
-    # Validate the target entity once up-front for all agreements
-    await _validate_link_entity(db, client, body)
-
-    agreements = package.agreements or []
-    linked_count = 0
-    skipped_count = 0
-
-    for agreement in agreements:
-        if agreement.status != EsignAgreementStatus.completed:
-            skipped_count += 1
-            continue
-
-        # Look up the final PDF artifact for this agreement
-        artifact_result = await db.exec(
-            select(EsignArtifact).where(
-                EsignArtifact.agreement_id == agreement.id,
-                EsignArtifact.type == EsignArtifactType.final_pdf,
+        # Load the package with all agreements (and their templates for name resolution)
+        result = await db.exec(
+            select(EsignPackage)
+            .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+            .options(
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.template
+                )
             )
         )
-        artifact = artifact_result.one_or_none()
-        if not artifact:
-            skipped_count += 1
-            continue
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
 
-        await _create_linked_document(
-            db, client, current_user, agreement, artifact, body
+        # Validate the target entity once up-front for all agreements
+        await _validate_link_entity(db, client, body)
+
+        agreements = package.agreements or []
+        linked_count = 0
+        skipped_count = 0
+
+        for agreement in agreements:
+            if agreement.status != EsignAgreementStatus.completed:
+                skipped_count += 1
+                continue
+
+            # Look up the final PDF artifact for this agreement
+            artifact_result = await db.exec(
+                select(EsignArtifact).where(
+                    EsignArtifact.agreement_id == agreement.id,
+                    EsignArtifact.type == EsignArtifactType.final_pdf,
+                )
+            )
+            artifact = artifact_result.one_or_none()
+            if not artifact:
+                skipped_count += 1
+                continue
+
+            await _create_linked_document(
+                db, client, current_user, agreement, artifact, body
+            )
+            linked_count += 1
+
+        total = len(agreements)
+        logger.info(
+            "esign_package_bulk_linked_to_entity",
+            package_id=package.id,
+            entity_type=body.entity_type.value,
+            entity_id=body.entity_id,
+            linked_count=linked_count,
+            skipped_count=skipped_count,
+            total=total,
         )
-        linked_count += 1
 
-    total = len(agreements)
-    logger.info(
-        "esign_package_bulk_linked_to_entity",
-        package_id=package.id,
-        entity_type=body.entity_type.value,
-        entity_id=body.entity_id,
-        linked_count=linked_count,
-        skipped_count=skipped_count,
-        total=total,
-    )
-
-    return {
-        "linked_count": linked_count,
-        "skipped_count": skipped_count,
-        "total": total,
-        "message": (
-            f"Linked {linked_count} of {total} agreements to"
-            f" {body.entity_type.value} #{body.entity_id}"
-        ),
-    }
+        return {
+            "linked_count": linked_count,
+            "skipped_count": skipped_count,
+            "total": total,
+            "message": (
+                f"Linked {linked_count} of {total} agreements to"
+                f" {body.entity_type.value} #{body.entity_id}"
+            ),
+        }
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "link_package_to_entity_failed", package_id=package_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to link package to entity: {exc}",
+        ) from exc
 
 
 @router.delete(
     "/agreements/{agreement_id}",
+    operation_id="delete_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_agreement(
@@ -2362,18 +2996,32 @@ async def delete_agreement(
     client: ClientDep,
 ) -> Any:
     """Delete an agreement permanently."""
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
+    try:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
 
-    await agreement.delete(db)
-    return {"detail": "Agreement deleted"}
+        await agreement.delete(db)
+        return {"detail": "Agreement deleted"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_agreement_failed", agreement_id=agreement_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete agreement: {exc}",
+        ) from exc
 
 
 @router.post(
     "/agreements/{agreement_id}/archive",
+    operation_id="archive_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_agreement(
@@ -2383,23 +3031,37 @@ async def archive_agreement(
     client: ClientDep,
 ) -> Any:
     """Archive an agreement."""
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+    try:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+        if agreement.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agreement is already archived",
+            )
+        agreement.archived_at = datetime.now(UTC)
+        await agreement.save(db)
+        return {"detail": "Agreement archived"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "archive_agreement_failed", agreement_id=agreement_id, error=str(exc)
         )
-    if agreement.archived_at is not None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is already archived",
-        )
-    agreement.archived_at = datetime.now(UTC)
-    await agreement.save(db)
-    return {"detail": "Agreement archived"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to archive agreement: {exc}",
+        ) from exc
 
 
 @router.post(
     "/agreements/{agreement_id}/restore",
+    operation_id="restore_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_agreement(
@@ -2409,24 +3071,38 @@ async def restore_agreement(
     client: ClientDep,
 ) -> Any:
     """Restore an archived agreement."""
-    agreement = await EsignAgreement.find(db, agreement_id)
-    if agreement is None or agreement.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+    try:
+        agreement = await EsignAgreement.find(db, agreement_id)
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+        if agreement.archived_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Agreement is not archived",
+            )
+        agreement.archived_at = None
+        await agreement.save(db)
+        return {"detail": "Agreement restored"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "restore_agreement_failed", agreement_id=agreement_id, error=str(exc)
         )
-    if agreement.archived_at is None:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Agreement is not archived",
-        )
-    agreement.archived_at = None
-    await agreement.save(db)
-    return {"detail": "Agreement restored"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to restore agreement: {exc}",
+        ) from exc
 
 
 @router.patch(
     "/agreements/{agreement_id}",
     response_model=EsignAgreementRead,
+    operation_id="update_esign_agreement",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def update_agreement(
@@ -2437,31 +3113,44 @@ async def update_agreement(
     client: ClientDep,
 ) -> Any:
     """Update an agreement's mutable fields (e.g. name)."""
-    stmt = (
-        select(EsignAgreement)
-        .where(EsignAgreement.id == agreement_id)
-        .options(
-            selectinload(EsignAgreement.signers),
-            selectinload(EsignAgreement.template),
+    try:
+        stmt = (
+            select(EsignAgreement)
+            .where(EsignAgreement.id == agreement_id)
+            .options(
+                selectinload(EsignAgreement.signers),
+                selectinload(EsignAgreement.template),
+            )
         )
-    )
-    result = await db.exec(stmt)
-    agreement = result.one_or_none()
-    if agreement is None or agreement.client_id != client.id:
+        result = await db.exec(stmt)
+        agreement = result.one_or_none()
+        if agreement is None or agreement.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
+            )
+
+        for key, value in agreement_in.model_dump(exclude_unset=True).items():
+            setattr(agreement, key, value)
+        await agreement.save(db)
+
+        data = agreement.model_dump()
+        data["template_name"] = agreement.template.name if agreement.template else None
+        data["signers"] = [
+            EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
+        ]
+        return data
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_agreement_failed", agreement_id=agreement_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Agreement not found"
-        )
-
-    for key, value in agreement_in.model_dump(exclude_unset=True).items():
-        setattr(agreement, key, value)
-    await agreement.save(db)
-
-    data = agreement.model_dump()
-    data["template_name"] = agreement.template.name if agreement.template else None
-    data["signers"] = [
-        EsignSignerRead.model_validate(s).model_dump() for s in agreement.signers
-    ]
-    return data
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update agreement: {exc}",
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -2496,6 +3185,7 @@ def _build_package_read(package: EsignPackage) -> dict:
     "/packages",
     response_model=EsignPackageRead,
     status_code=status.HTTP_201_CREATED,
+    operation_id="create_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def create_package(
@@ -2505,298 +3195,413 @@ async def create_package(
     client: ClientDep,
 ) -> Any:
     """Create and send an eSign package (multiple documents in one signing session)."""
-    from fleetmule_core.integrations.email import get_email_service
+    try:
+        from fleetmule_core.integrations.email import get_email_service
 
-    from src.settings.settings import get_settings
+        from src.settings.settings import get_settings
 
-    # Reject ambiguous input: caller must pick one input mode, not both.
-    if package_in.template_ids and package_in.template_package_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=("Provide exactly one of `template_ids` or `template_package_id`"),
-        )
-
-    # Resolve the effective template id list. We deliberately store it in a
-    # local variable instead of mutating `package_in` so the inbound DTO stays
-    # unchanged for any downstream introspection / logging.
-    resolved_template_ids: list[int] = list(package_in.template_ids or [])
-    if package_in.template_package_id:
-        result = await db.exec(
-            select(EsignTemplatePackage)
-            .where(
-                EsignTemplatePackage.id == package_in.template_package_id,
-                EsignTemplatePackage.client_id == client.id,
-                EsignTemplatePackage.status == EsignStatus.active,
-            )
-            .options(selectinload(EsignTemplatePackage.items))
-        )
-        tpl_pkg = result.one_or_none()
-        if tpl_pkg is None:
+        # Reject ambiguous input: caller must pick one input mode, not both.
+        if package_in.template_ids and package_in.template_package_id:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Template package not found",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Provide exactly one of `template_ids` or `template_package_id`"
+                ),
             )
-        resolved_template_ids = [
-            item.template_id for item in sorted(tpl_pkg.items, key=lambda i: i.order)
-        ]
 
-    if not resolved_template_ids:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Either template_ids or template_package_id is required",
-        )
+        # Resolve the effective template id list. We deliberately store it in a
+        # local variable instead of mutating `package_in` so the inbound DTO stays
+        # unchanged for any downstream introspection / logging.
+        resolved_template_ids: list[int] = list(package_in.template_ids or [])
+        if package_in.template_package_id:
+            result = await db.exec(
+                select(EsignTemplatePackage)
+                .where(
+                    EsignTemplatePackage.id == package_in.template_package_id,
+                    EsignTemplatePackage.client_id == client.id,
+                    EsignTemplatePackage.status == EsignStatus.active,
+                )
+                .options(selectinload(EsignTemplatePackage.items))
+            )
+            tpl_pkg = result.one_or_none()
+            if tpl_pkg is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Template package not found",
+                )
+            resolved_template_ids = [
+                item.template_id
+                for item in sorted(tpl_pkg.items, key=lambda i: i.order)
+            ]
 
-    if not package_in.signers:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="At least one signer is required",
-        )
-
-    # ── Throttle guard: prevent duplicate package sends within 2 minutes ──
-    sorted_signers = sorted(package_in.signers, key=lambda x: x.get("order", 1))
-    first_signer_email = sorted_signers[0].get("email", "") if sorted_signers else ""
-    if first_signer_email:
-        throttle_window = datetime.now(UTC) - timedelta(seconds=120)
-        recent_pkg_stmt = select(EsignPackage.id).where(
-            EsignPackage.client_id == client.id,
-            EsignPackage.entity_id == package_in.entity_id,
-            EsignPackage.entity_type == package_in.entity_type,
-            EsignPackage.signer_email == first_signer_email,
-            EsignPackage.created_at >= throttle_window,
-        )
-        recent_result = await db.execute(recent_pkg_stmt)
-        if recent_result.scalar_one_or_none() is not None:
+        if not resolved_template_ids:
             raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="An identical signing package was sent less than 2 minutes ago. "
-                "Please wait before sending another.",
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Either template_ids or template_package_id is required",
             )
 
-    settings = get_settings()
-    email_service = get_email_service()
+        if not package_in.signers:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="At least one signer is required",
+            )
 
-    # 1. Validate ALL templates upfront (fail fast before creating any records)
-    #    Batch-load all templates in a single query instead of N+1 individual finds.
-    template_result = await db.exec(
-        select(EsignTemplate).where(EsignTemplate.id.in_(resolved_template_ids))
-    )
-    template_map = {t.id: t for t in template_result.all()}
-    validated_templates: list[EsignTemplate] = []
-    for template_id in resolved_template_ids:
-        template_for_autofill = template_map.get(template_id)
-        if template_for_autofill is None or (
-            template_for_autofill.client_id != client.id
-            and not template_for_autofill.is_global
+        # ── Throttle guard: prevent duplicate package sends within 2 minutes ──
+        sorted_signers = sorted(package_in.signers, key=lambda x: x.get("order", 1))
+        first_signer_email = (
+            sorted_signers[0].get("email", "") if sorted_signers else ""
+        )
+        if first_signer_email:
+            throttle_window = datetime.now(UTC) - timedelta(seconds=120)
+            recent_pkg_stmt = select(EsignPackage.id).where(
+                EsignPackage.client_id == client.id,
+                EsignPackage.entity_id == package_in.entity_id,
+                EsignPackage.entity_type == package_in.entity_type,
+                EsignPackage.signer_email == first_signer_email,
+                EsignPackage.created_at >= throttle_window,
+            )
+            recent_result = await db.execute(recent_pkg_stmt)
+            if recent_result.scalar_one_or_none() is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="An identical signing package was sent less than 2 minutes ago. "
+                    "Please wait before sending another.",
+                )
+
+        settings = get_settings()
+        email_service = get_email_service()
+
+        # 1. Validate ALL templates upfront (fail fast before creating any records)
+        #    Batch-load all templates in a single query instead of N+1 individual finds.
+        template_result = await db.exec(
+            select(EsignTemplate).where(EsignTemplate.id.in_(resolved_template_ids))
+        )
+        template_map = {t.id: t for t in template_result.all()}
+        validated_templates: list[EsignTemplate] = []
+        for template_id in resolved_template_ids:
+            template_for_autofill = template_map.get(template_id)
+            if template_for_autofill is None or (
+                template_for_autofill.client_id != client.id
+                and not template_for_autofill.is_global
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Template {template_id} not found",
+                )
+            validated_templates.append(template_for_autofill)
+
+        # 2. Resolve driver entity for name enrichment and auto-fill
+        driver = None
+        if (
+            package_in.entity_type == EsignAgreementEntityType.driver
+            and package_in.entity_id > 0
         ):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Template {template_id} not found",
+            result = await db.exec(
+                select(Driver).where(
+                    Driver.id == package_in.entity_id,
+                    Driver.client_id == client.id,
+                )
             )
-        validated_templates.append(template_for_autofill)
+            driver = result.one_or_none()
+            if driver is None:
+                logger.warning(
+                    "esign_create_package_driver_not_found",
+                    entity_id=package_in.entity_id,
+                    client_id=client.id,
+                )
 
-    # 2. Resolve driver entity for name enrichment and auto-fill
-    driver = None
-    if (
-        package_in.entity_type == EsignAgreementEntityType.driver
-        and package_in.entity_id > 0
-    ):
-        result = await db.exec(
-            select(Driver).where(
-                Driver.id == package_in.entity_id,
-                Driver.client_id == client.id,
+        # Load driver application + vehicle for auto-fill
+        driver_application: DriverApplication | None = None
+        vehicle: Vehicle | None = None
+        if driver is not None:
+            app_result = await db.exec(
+                select(DriverApplication)
+                .where(DriverApplication.driver_id == driver.id)
+                .options(
+                    lazyload(DriverApplication.employment_history),
+                    lazyload(DriverApplication.address_history),
+                    lazyload(DriverApplication.violations),
+                    lazyload(DriverApplication.accidents),
+                    lazyload(DriverApplication.unemployment_periods),
+                    lazyload(DriverApplication.driving_experience),
+                )
             )
-        )
-        driver = result.one_or_none()
-        if driver is None:
-            logger.warning(
-                "esign_create_package_driver_not_found",
-                entity_id=package_in.entity_id,
-                client_id=client.id,
+            driver_application = app_result.one_or_none()
+
+            assignment_result = await db.exec(
+                select(VehicleAssignment)
+                .where(
+                    VehicleAssignment.driver_id == driver.id,
+                    VehicleAssignment.client_id == client.id,
+                    VehicleAssignment.status == AssignmentStatus.active,
+                )
+                .limit(1)
             )
+            assignment = assignment_result.one_or_none()
+            if assignment:
+                vehicle_result = await db.exec(
+                    select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
+                )
+                vehicle = vehicle_result.one_or_none()
 
-    # Load driver application + vehicle for auto-fill
-    driver_application: DriverApplication | None = None
-    vehicle: Vehicle | None = None
-    if driver is not None:
-        app_result = await db.exec(
-            select(DriverApplication)
-            .where(DriverApplication.driver_id == driver.id)
-            .options(
-                lazyload(DriverApplication.employment_history),
-                lazyload(DriverApplication.address_history),
-                lazyload(DriverApplication.violations),
-                lazyload(DriverApplication.accidents),
-                lazyload(DriverApplication.unemployment_periods),
-                lazyload(DriverApplication.driving_experience),
-            )
-        )
-        driver_application = app_result.one_or_none()
+        # 3. Build auto-fill context once
+        auto_fill_context: dict = {}
+        if driver is not None or client is not None:
+            from fleetmule_core.services.docs.templates import template_service
 
-        assignment_result = await db.exec(
-            select(VehicleAssignment)
-            .where(
-                VehicleAssignment.driver_id == driver.id,
-                VehicleAssignment.client_id == client.id,
-                VehicleAssignment.status == AssignmentStatus.active,
-            )
-            .limit(1)
-        )
-        assignment = assignment_result.one_or_none()
-        if assignment:
-            vehicle_result = await db.exec(
-                select(Vehicle).where(Vehicle.id == assignment.vehicle_id)
-            )
-            vehicle = vehicle_result.one_or_none()
-
-    # 3. Build auto-fill context once
-    auto_fill_context: dict = {}
-    if driver is not None or client is not None:
-        from fleetmule_core.services.docs.templates import template_service
-
-        auto_fill_context = template_service.build_context(
-            client=client,
-            driver=driver,
-            driver_application=driver_application,
-            vehicle=vehicle,
-        )
-
-    # 4. Determine signer info (primary signer — first signer entry)
-    first_signer_data = sorted_signers[0] if sorted_signers else {}
-    signer_name = first_signer_data.get("name", "")
-    signer_email = first_signer_data.get("email", "")
-
-    # Resolve name from driver when email matches
-    if driver is not None and signer_email and signer_email == driver.email:
-        driver_full_name = f"{driver.first_name or ''} {driver.last_name or ''}".strip()
-        if driver_full_name:
-            signer_name = driver_full_name
-
-    # 5. Create EsignPackage
-    package_name = package_in.name
-    if not package_name:
-        package_name = (
-            f"Signing Package for {signer_name}" if signer_name else "Signing Package"
-        )
-
-    package = EsignPackage(
-        client_id=client.id,
-        name=package_name,
-        entity_type=package_in.entity_type,
-        entity_id=package_in.entity_id,
-        signer_name=signer_name,
-        signer_email=signer_email,
-    )
-    await package.save(db)
-
-    # 6. Create one EsignAgreement per template_id (in order)
-    template_names: list[str] = []
-    for order_idx, template_for_autofill in enumerate(validated_templates, start=1):
-        template_id = template_for_autofill.id
-
-        # Resolve auto-fill field values for this template
-        pre_filled_values: dict[str, str] = resolve_auto_fill_values(
-            template_for_autofill.fields_definition,
-            auto_fill_context,
-        )
-
-        # Merge per-template sender-provided field values
-        if package_in.field_values:
-            template_field_vals = package_in.field_values.get(str(template_id), {})
-            if template_field_vals:
-                pre_filled_values.update(template_field_vals)
-
-        # Validate that all required sender fields have been supplied
-        missing = validate_sender_required_fields(
-            template_for_autofill.fields_definition,
-            pre_filled_values,
-        )
-        if missing:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail={
-                    "message": "Required sender fields are missing",
-                    "missing_fields": missing,
-                    "template_id": template_id,
-                },
+            auto_fill_context = template_service.build_context(
+                client=client,
+                driver=driver,
+                driver_application=driver_application,
+                vehicle=vehicle,
             )
 
-        # Strip empty/blank values so they don't lock fields for the signer
-        pre_filled_values = {
-            k: v for k, v in pre_filled_values.items() if v and str(v).strip()
-        }
+        # 4. Determine signer info (primary signer — first signer entry)
+        first_signer_data = sorted_signers[0] if sorted_signers else {}
+        signer_name = first_signer_data.get("name", "")
+        signer_email = first_signer_data.get("email", "")
 
-        # Inherit template attachments for each agreement in the package
-        template_attachments = template_for_autofill.attachments or []
-        merged_attachments = template_attachments if template_attachments else None
+        # Resolve name from driver when email matches
+        if driver is not None and signer_email and signer_email == driver.email:
+            driver_full_name = (
+                f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+            )
+            if driver_full_name:
+                signer_name = driver_full_name
 
-        agreement = EsignAgreement(
+        # 5. Create EsignPackage
+        package_name = package_in.name
+        if not package_name:
+            package_name = (
+                f"Signing Package for {signer_name}"
+                if signer_name
+                else "Signing Package"
+            )
+
+        # Use flush (not commit) for all intermediate records so the entire
+        # package + agreements + signers creation is atomic.  If any step fails
+        # (e.g. sender-field validation raises HTTP 422), the transaction rolls
+        # back and no orphaned package is left with 0 agreements.
+        package = EsignPackage(
             client_id=client.id,
-            template_id=template_id,
-            name=template_for_autofill.name,
+            name=package_name,
             entity_type=package_in.entity_type,
             entity_id=package_in.entity_id,
-            field_values=pre_filled_values if pre_filled_values else {},
-            attachments=merged_attachments,
-            package_id=package.id,
-            package_order=order_idx,
-        )
-        await agreement.save(db)
-
-        # Create signers for this agreement
-        for signer_data in sorted_signers:
-            resolved_signer_data = dict(signer_data)
-            # Resolve name from driver when email matches
-            if driver is not None:
-                s_email = resolved_signer_data.get("email", "")
-                if s_email and s_email == driver.email:
-                    driver_full_name = (
-                        f"{driver.first_name or ''} {driver.last_name or ''}".strip()
-                    )
-                    if driver_full_name:
-                        resolved_signer_data["name"] = driver_full_name
-            signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
-            await signer.save(db)
-
-        template_names.append(template_for_autofill.name)
-
-    # 7. Send ONE package email to first signer
-    signing_url = (
-        f"{settings.FRONTEND_BASE_URL}/sign/package"
-        f"/{package.uuid}/{package.signer_token}"
-    )
-    if signer_email:
-        from src.utils.email_compat import idem_kwargs
-
-        email_service.send_esign_package_request(
             signer_name=signer_name,
             signer_email=signer_email,
-            package_name=package_name,
-            document_count=len(resolved_template_ids),
-            document_names=template_names,
-            signing_url=signing_url,
-            **idem_kwargs(f"esign:pkg:{package.id}:req"),
         )
-        # Log email_sent event for each agreement in the package
-        pkg_agreements_result = await db.exec(
-            select(EsignAgreement).where(EsignAgreement.package_id == package.id)
-        )
-        for pkg_agr in pkg_agreements_result.all():
-            email_event = EsignEvent(
-                agreement_id=pkg_agr.id,
-                type=EsignEventType.email_sent,
-                description=f"Package signing request emailed to {signer_email}",
+        db.add(package)
+        await db.flush()  # assigns package.id without committing
+
+        # 6. Create one EsignAgreement per template_id (in order)
+        template_names: list[str] = []
+        for order_idx, template_for_autofill in enumerate(validated_templates, start=1):
+            template_id = template_for_autofill.id
+
+            # Resolve auto-fill field values for this template
+            pre_filled_values: dict[str, str] = resolve_auto_fill_values(
+                template_for_autofill.fields_definition,
+                auto_fill_context,
             )
-            await email_event.save(db)
 
-    # 8. Reload package with agreements (templates loaded via selectin on agreements)
-    await db.refresh(package, attribute_names=["agreements"])
+            # Merge per-template sender-provided field values
+            if package_in.field_values:
+                template_field_vals = package_in.field_values.get(str(template_id), {})
+                if template_field_vals:
+                    pre_filled_values.update(template_field_vals)
 
-    return _build_package_read(package)
+            # Validate that all required sender fields have been supplied
+            missing = validate_sender_required_fields(
+                template_for_autofill.fields_definition,
+                pre_filled_values,
+            )
+            if missing:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail={
+                        "message": "Required sender fields are missing",
+                        "missing_fields": missing,
+                        "template_id": template_id,
+                    },
+                )
+
+            # Strip empty/blank values so they don't lock fields for the signer
+            pre_filled_values = {
+                k: v for k, v in pre_filled_values.items() if v and str(v).strip()
+            }
+
+            # Inherit template attachments for each agreement in the package
+            template_attachments = template_for_autofill.attachments or []
+            merged_attachments = template_attachments if template_attachments else None
+
+            agreement = EsignAgreement(
+                client_id=client.id,
+                template_id=template_id,
+                name=template_for_autofill.name,
+                entity_type=package_in.entity_type,
+                entity_id=package_in.entity_id,
+                field_values=pre_filled_values if pre_filled_values else {},
+                attachments=merged_attachments,
+                package_id=package.id,
+                package_order=order_idx,
+                signer_order_mode=package_in.signer_order_mode,
+            )
+            db.add(agreement)
+            await db.flush()  # assigns agreement.id for signer FK
+
+            # Create signers for this agreement
+            for signer_data in sorted_signers:
+                resolved_signer_data = dict(signer_data)
+                # Resolve name from driver when email matches
+                if driver is not None:
+                    s_email = resolved_signer_data.get("email", "")
+                    if s_email and s_email == driver.email:
+                        driver_full_name = f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+                        if driver_full_name:
+                            resolved_signer_data["name"] = driver_full_name
+                signer = EsignSigner(agreement_id=agreement.id, **resolved_signer_data)
+                db.add(signer)
+
+            template_names.append(template_for_autofill.name)
+
+        # 7. Send email(s):
+        #    - sequential: one package-level email to the first signer (current behaviour).
+        #    - parallel: email EACH signer their individual per-agreement signing link so
+        #      they can all sign simultaneously without waiting for each other.
+        is_parallel = package_in.signer_order_mode == "parallel"
+
+        if is_parallel:
+            from agentmail.messages.errors.message_rejected_error import (
+                MessageRejectedError,
+            )
+
+            from src.utils.email_compat import idem_kwargs
+
+            # Flush so all agreements and signers have DB-assigned ids and tokens.
+            await db.flush()
+
+            # Reload all agreements with their signers and templates for the package.
+            pkg_agreements_result = await db.exec(
+                select(EsignAgreement)
+                .where(EsignAgreement.package_id == package.id)
+                .options(
+                    selectinload(EsignAgreement.template),
+                    selectinload(EsignAgreement.signers),
+                )
+            )
+            pkg_agreements_all = pkg_agreements_result.all()
+
+            for pkg_agr in pkg_agreements_all:
+                agr_title = pkg_agr.template.name if pkg_agr.template else package_name
+                agr_signers = pkg_agr.signers
+
+                for agr_signer in agr_signers:
+                    individual_signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{pkg_agr.uuid}/{agr_signer.token}"
+                    try:
+                        email_service.send_esign_request(
+                            signer_name=agr_signer.name,
+                            signer_email=agr_signer.email,
+                            agreement_title=agr_title,
+                            signing_url=individual_signing_url,
+                            client_name=client.name,
+                            **idem_kwargs(
+                                f"esign:agr:{pkg_agr.id}:sgn:{agr_signer.id}:req"
+                            ),
+                        )
+                    except MessageRejectedError as exc:
+                        logger.warning(
+                            "esign_package_email_bounced",
+                            signer_email=agr_signer.email,
+                            error_body=str(exc.body),
+                        )
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail=(
+                                f"Email could not be delivered to {agr_signer.email} — recipient "
+                                "address has bounced. Please update the driver's email address."
+                            ),
+                        ) from exc
+                    email_event = EsignEvent(
+                        agreement_id=pkg_agr.id,
+                        type=EsignEventType.email_sent,
+                        description=f"Package signing request (parallel) emailed to {agr_signer.email}",
+                    )
+                    db.add(email_event)
+        else:
+            # Sequential: send one package-level email to the first signer
+            signing_url = (
+                f"{settings.FRONTEND_BASE_URL}/sign/package"
+                f"/{package.uuid}/{package.signer_token}"
+            )
+            if signer_email:
+                from agentmail.messages.errors.message_rejected_error import (
+                    MessageRejectedError,
+                )
+
+                from src.utils.email_compat import idem_kwargs
+
+                try:
+                    email_service.send_esign_package_request(
+                        signer_name=signer_name,
+                        signer_email=signer_email,
+                        package_name=package_name,
+                        document_count=len(resolved_template_ids),
+                        document_names=template_names,
+                        signing_url=signing_url,
+                        client_name=client.name,
+                        **idem_kwargs(f"esign:pkg:{package.id}:req"),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_package_email_bounced",
+                        signer_email=signer_email,
+                        error_body=str(exc.body),
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {signer_email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
+                # Log email_sent event for each agreement in the package
+                await db.flush()  # ensure all agreements are visible for the query
+                pkg_agreements_result = await db.exec(
+                    select(EsignAgreement).where(
+                        EsignAgreement.package_id == package.id
+                    )
+                )
+                for pkg_agr in pkg_agreements_result.all():
+                    email_event = EsignEvent(
+                        agreement_id=pkg_agr.id,
+                        type=EsignEventType.email_sent,
+                        description=f"Package signing request emailed to {signer_email}",
+                    )
+                    db.add(email_event)
+
+        # 8. Commit the entire transaction (package + agreements + signers + events)
+        await db.commit()
+
+        # 9. Reload package with agreements (templates loaded via selectin on agreements)
+        await db.refresh(package, attribute_names=["agreements"])
+
+        return _build_package_read(package)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("create_package_failed", error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create package: {exc}",
+        ) from exc
 
 
 @router.get(
     "/packages",
     response_model=FleetPage[EsignPackageListRead],
+    operation_id="list_esign_packages",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def list_packages(
@@ -2843,12 +3648,22 @@ async def list_packages(
     async def transform(items: list) -> list:
         return [_build_package_read(package) for package in items]
 
-    return await paginate(db, stmt, transformer=transform)
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("list_packages_failed", client_id=client.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to load packages: {exc}",
+        ) from exc
 
 
 @router.get(
     "/packages/{package_id}",
     response_model=EsignPackageListRead,
+    operation_id="get_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package(
@@ -2876,6 +3691,7 @@ async def get_package(
 @router.get(
     "/packages/{package_id}/signing-link",
     response_model=EsignSigningLinkResponse,
+    operation_id="get_esign_package_signing_link",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def get_package_signing_link(
@@ -2922,8 +3738,227 @@ async def get_package_signing_link(
 
 
 @router.post(
+    "/packages/{package_id}/notify",
+    operation_id="notify_esign_package",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def notify_esign_package(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    package_id: int,
+    client: ClientDep,
+    request: Request,
+) -> Any:
+    """Re-send the signing email(s) for a pending/in-progress package.
+
+    Rate-limited to once per NOTIFY_RATE_LIMIT via ``last_notified_at``.
+    Sequential packages re-send a single package-level email to
+    ``package.signer_email``; parallel packages re-send an individual
+    email per pending signer of each non-completed/voided child agreement.
+    """
+    try:
+        from fleetmule_core.integrations.email import get_email_service
+
+        from src.settings.settings import get_settings
+
+        result = await db.exec(
+            select(EsignPackage)
+            .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+            .options(
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.template
+                ),
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.signers
+                ),
+            )
+        )
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+
+        if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot notify a package that is already {package.status.value}",
+            )
+        if package.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot notify an archived package",
+            )
+
+        pkg_agreements = sorted(
+            package.agreements or [], key=lambda a: a.package_order or 0
+        )
+        is_parallel = bool(
+            pkg_agreements and pkg_agreements[0].signer_order_mode == "parallel"
+        )
+
+        settings = get_settings()
+        email_service = get_email_service()
+
+        from agentmail.messages.errors.message_rejected_error import (
+            MessageRejectedError,
+        )
+
+        from src.utils.email_compat import idem_kwargs
+
+        notified_count = 0
+
+        if is_parallel:
+            active_agreements = [
+                a
+                for a in pkg_agreements
+                if a.status
+                not in (EsignAgreementStatus.completed, EsignAgreementStatus.voided)
+            ]
+            pending_pairs: list[tuple[EsignAgreement, EsignSigner]] = []
+            for agr in active_agreements:
+                for signer in sorted(agr.signers, key=lambda s: s.order):
+                    if signer.status != EsignSignerStatus.signed:
+                        pending_pairs.append((agr, signer))
+
+            if not pending_pairs:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No pending signers to notify",
+                )
+
+            _enforce_notify_rate_limit(package.last_notified_at)
+
+            for agr, signer in pending_pairs:
+                agr_title = agr.template.name if agr.template else package.name
+                individual_signing_url = (
+                    f"{settings.FRONTEND_BASE_URL}/sign/{agr.uuid}/{signer.token}"
+                )
+                ts = int(datetime.now(UTC).timestamp())
+                try:
+                    email_service.send_esign_request(
+                        signer_name=signer.name,
+                        signer_email=signer.email,
+                        agreement_title=agr_title,
+                        signing_url=individual_signing_url,
+                        client_name=client.name,
+                        **idem_kwargs(
+                            f"esign:agr:{agr.id}:sgn:{signer.id}:notify:{ts}"
+                        ),
+                    )
+                except MessageRejectedError as exc:
+                    logger.warning(
+                        "esign_notify_package_email_bounced",
+                        signer_email=signer.email,
+                        error_body=str(exc.body),
+                    )
+                    # Persist any reminders that already went out earlier in
+                    # this batch (and the rate-limit stamp set alongside the
+                    # first one) before surfacing the bounce — an immediate
+                    # retry after a 422 must not re-notify signers who were
+                    # already emailed.
+                    if notified_count > 0:
+                        await db.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail=(
+                            f"Email could not be delivered to {signer.email} — recipient "
+                            "address has bounced. Please update the driver's email address."
+                        ),
+                    ) from exc
+
+                if notified_count == 0:
+                    # Stamp the rate limit alongside the first successful
+                    # send so a later bounce in the same batch can't leave
+                    # already-notified signers without the rate-limit guard.
+                    package.last_notified_at = datetime.now(UTC)
+                    db.add(package)
+
+                email_event = EsignEvent(
+                    agreement_id=agr.id,
+                    type=EsignEventType.email_sent,
+                    description=f"Reminder sent to {signer.name} ({signer.email}) by {current_user.email}",
+                    ip_address=request.client.host if request.client else None,
+                )
+                db.add(email_event)
+                notified_count += 1
+        else:
+            if not package.signer_email:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="No pending signers to notify",
+                )
+
+            _enforce_notify_rate_limit(package.last_notified_at)
+
+            signing_url = (
+                f"{settings.FRONTEND_BASE_URL}/sign/package"
+                f"/{package.uuid}/{package.signer_token}"
+            )
+            document_names = [
+                a.template.name if a.template else a.name for a in pkg_agreements
+            ]
+            ts = int(datetime.now(UTC).timestamp())
+            try:
+                email_service.send_esign_package_request(
+                    signer_name=package.signer_name,
+                    signer_email=package.signer_email,
+                    package_name=package.name,
+                    document_count=len(pkg_agreements),
+                    document_names=document_names,
+                    signing_url=signing_url,
+                    client_name=client.name,
+                    **idem_kwargs(f"esign:pkg:{package.id}:notify:{ts}"),
+                )
+            except MessageRejectedError as exc:
+                logger.warning(
+                    "esign_notify_package_email_bounced",
+                    signer_email=package.signer_email,
+                    error_body=str(exc.body),
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Email could not be delivered to {package.signer_email} — recipient "
+                        "address has bounced. Please update the driver's email address."
+                    ),
+                ) from exc
+
+            # Single email covers the whole package; stamp the rate limit
+            # and log one event per child agreement now that the send has
+            # actually succeeded.
+            package.last_notified_at = datetime.now(UTC)
+            db.add(package)
+            for agr in pkg_agreements:
+                email_event = EsignEvent(
+                    agreement_id=agr.id,
+                    type=EsignEventType.email_sent,
+                    description=f"Reminder sent to {package.signer_name} ({package.signer_email}) by {current_user.email}",
+                    ip_address=request.client.host if request.client else None,
+                )
+                db.add(email_event)
+            notified_count = 1
+
+        await db.commit()
+        await db.refresh(package)
+
+        return {"detail": f"Reminder sent to {notified_count} signer(s)"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("notify_package_failed", package_id=package_id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to notify package: {exc}",
+        ) from exc
+
+
+@router.post(
     "/packages/{package_id}/void",
     response_model=EsignPackageListRead,
+    operation_id="void_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def void_package(
@@ -2933,38 +3968,52 @@ async def void_package(
     client: ClientDep,
 ) -> Any:
     """Void a package and all its non-completed child agreements."""
-    result = await db.exec(
-        select(EsignPackage)
-        .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
-        .options(
-            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+    try:
+        result = await db.exec(
+            select(EsignPackage)
+            .where(EsignPackage.id == package_id, EsignPackage.client_id == client.id)
+            .options(
+                selectinload(EsignPackage.agreements).selectinload(
+                    EsignAgreement.template
+                )
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+
+        if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Cannot void a package that is already {package.status.value}",
+            )
+
+        package.status = EsignPackageStatus.voided
+        await package.save(db)
+
+        for agreement in package.agreements or []:
+            if agreement.status != EsignAgreementStatus.completed:
+                agreement.status = EsignAgreementStatus.voided
+                await agreement.save(db)
+
+        return _build_package_read(package)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("void_package_failed", package_id=package_id, error=str(exc))
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-
-    if package.status in (EsignPackageStatus.completed, EsignPackageStatus.voided):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Cannot void a package that is already {package.status.value}",
-        )
-
-    package.status = EsignPackageStatus.voided
-    await package.save(db)
-
-    for agreement in package.agreements or []:
-        if agreement.status != EsignAgreementStatus.completed:
-            agreement.status = EsignAgreementStatus.voided
-            await agreement.save(db)
-
-    return _build_package_read(package)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to void package: {exc}",
+        ) from exc
 
 
 @router.delete(
     "/packages/{package_id}",
+    operation_id="delete_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def delete_package(
@@ -2974,23 +4023,35 @@ async def delete_package(
     client: ClientDep,
 ) -> Any:
     """Delete a package permanently."""
-    result = await db.exec(
-        select(EsignPackage).where(
-            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+    try:
+        result = await db.exec(
+            select(EsignPackage).where(
+                EsignPackage.id == package_id, EsignPackage.client_id == client.id
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
 
-    await package.delete(db)
-    return {"detail": "Package deleted"}
+        await package.delete(db)
+        return {"detail": "Package deleted"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("delete_package_failed", package_id=package_id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete package: {exc}",
+        ) from exc
 
 
 @router.post(
     "/packages/{package_id}/archive",
+    operation_id="archive_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def archive_package(
@@ -3000,36 +4061,50 @@ async def archive_package(
     client: ClientDep,
 ) -> Any:
     """Archive a package and all its child agreements."""
-    result = await db.exec(
-        select(EsignPackage).where(
-            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+    try:
+        result = await db.exec(
+            select(EsignPackage).where(
+                EsignPackage.id == package_id, EsignPackage.client_id == client.id
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+        if package.archived_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Package is already archived",
+            )
+        now = datetime.now(UTC)
+        package.archived_at = now
+        await package.save(db)
+        # Cascade archived_at to child agreements via direct query
+        child_result = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+        )
+        for agreement in child_result.all():
+            agreement.archived_at = now
+            await agreement.save(db)
+        return {"detail": "Package archived"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "archive_package_failed", package_id=package_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-    if package.archived_at is not None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Package is already archived",
-        )
-    now = datetime.now(UTC)
-    package.archived_at = now
-    await package.save(db)
-    # Cascade archived_at to child agreements via direct query
-    child_result = await db.exec(
-        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
-    )
-    for agreement in child_result.all():
-        agreement.archived_at = now
-        await agreement.save(db)
-    return {"detail": "Package archived"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to archive package: {exc}",
+        ) from exc
 
 
 @router.post(
     "/packages/{package_id}/restore",
+    operation_id="restore_esign_package",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
 )
 async def restore_package(
@@ -3039,36 +4114,50 @@ async def restore_package(
     client: ClientDep,
 ) -> Any:
     """Restore an archived package and all its child agreements."""
-    result = await db.exec(
-        select(EsignPackage).where(
-            EsignPackage.id == package_id, EsignPackage.client_id == client.id
+    try:
+        result = await db.exec(
+            select(EsignPackage).where(
+                EsignPackage.id == package_id, EsignPackage.client_id == client.id
+            )
         )
-    )
-    package = result.one_or_none()
-    if package is None:
+        package = result.one_or_none()
+        if package is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
+            )
+        if package.archived_at is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Package is not archived",
+            )
+        package.archived_at = None
+        await package.save(db)
+        # Cascade archived_at clear to child agreements via direct query
+        child_result = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.package_id == package_id)
+        )
+        for agreement in child_result.all():
+            agreement.archived_at = None
+            await agreement.save(db)
+        return {"detail": "Package restored"}
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "restore_package_failed", package_id=package_id, error=str(exc)
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Package not found"
-        )
-    if package.archived_at is None:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Package is not archived",
-        )
-    package.archived_at = None
-    await package.save(db)
-    # Cascade archived_at clear to child agreements via direct query
-    child_result = await db.exec(
-        select(EsignAgreement).where(EsignAgreement.package_id == package_id)
-    )
-    for agreement in child_result.all():
-        agreement.archived_at = None
-        await agreement.save(db)
-    return {"detail": "Package restored"}
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to restore package: {exc}",
+        ) from exc
 
 
 @router.post(
     "/templates/ai-detect-overlay",
     response_model=OverlayAIDetectResponse,
+    operation_id="ai_detect_esign_overlay_fields",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
 )
@@ -3080,133 +4169,498 @@ async def ai_detect_overlay_fields(
 ) -> Any:
     """Use AI to detect form fields in a PDF and generate an overlay config.
 
-    Downloads the PDF from S3 using the provided s3_key, sends it to Gemini
+    Downloads the PDF from S3 using the provided s3_key, sends it to Claude
     via pydantic-ai, and returns a structured overlay_config with detected
     text fields, checkboxes, and signature areas in PDF coordinate space.
 
     Optionally accepts a fields_definition dict as a semantic hint so the AI
     can map detected areas to known field IDs.
     """
-    import asyncio
-
-    from fleetmule_core.integrations.s3 import get_s3_service
-
-    from src.services.overlay_ai_service import (
-        MAX_AI_DETECT_PDF_BYTES,
-        detect_overlay_fields,
-    )
-
-    # Usage service imports — guarded because the module lands with the
-    # feat/usage-limits core branch; before that branch is merged the
-    # enforcement and recording are silently skipped.
     try:
-        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-            CATEGORY_DOCUMENT_AI,
-            SOURCE_DOC_EXTRACTION,
-        )
-        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-            check_count_limit,
-            check_credit_limit,
-            record_usage,
-        )
+        import asyncio
 
-        _usage_available = True
-    except ImportError:
-        _usage_available = False
+        from fleetmule_core.integrations.s3 import get_s3_service
 
-    # Validate S3 key to prevent path traversal and cross-tenant access
-    _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
-    if (
-        not request.s3_key
-        or ".." in request.s3_key
-        or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
-    ):
-        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
-
-    # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
-    _TENANT_PREFIXES = (f"clients/{client.id}/", f"esign/{client.id}/")
-    if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
-        raise HTTPException(
-            status_code=403,
-            detail="Access denied: S3 key does not belong to this carrier.",
+        from src.services.overlay_ai_service import (
+            MAX_AI_DETECT_PDF_BYTES,
+            OVERLAY_AI_MODEL_SPEC,
+            OverlayAiPageLimitExceeded,
+            detect_overlay_fields,
         )
 
-    # Enforce usage limits before running the AI extraction.
-    if _usage_available:
-        _credit_allowed, _, _ = await check_credit_limit(
-            db, client.id, CATEGORY_DOCUMENT_AI
-        )
-        if not _credit_allowed:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Monthly Document AI credit limit reached.",
+        # Usage service imports — guarded because the module lands with the
+        # feat/usage-limits core branch; before that branch is merged the
+        # enforcement and recording are silently skipped.
+        try:
+            from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+                CATEGORY_DOCUMENT_AI,
+                SOURCE_DOC_EXTRACTION,
+            )
+            from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+                check_count_limit,
+                check_credit_limit,
+                record_usage,
             )
 
-        _count_allowed, _, _ = await check_count_limit(
-            db, client.id, SOURCE_DOC_EXTRACTION
+            _usage_available = True
+        except ImportError:
+            _usage_available = False
+
+        # Validate S3 key to prevent path traversal and cross-tenant access
+        _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
+        if (
+            not request.s3_key
+            or ".." in request.s3_key
+            or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
+        ):
+            raise HTTPException(status_code=400, detail="Invalid PDF reference.")
+
+        # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
+        # Template PDFs are uploaded via /attachments/upload → esign/attachments/{id}/...
+        _TENANT_PREFIXES = (
+            f"clients/{client.id}/",
+            f"esign/{client.id}/",
+            f"esign/attachments/{client.id}/",
         )
-        if not _count_allowed:
+        if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
             raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="Monthly document extraction limit reached.",
+                status_code=403,
+                detail="Access denied: S3 key does not belong to this carrier.",
             )
 
-    s3_service = get_s3_service()
+        # Enforce usage limits before running the AI extraction.
+        if _usage_available:
+            _credit_allowed, _, _ = await check_credit_limit(
+                db, client.id, CATEGORY_DOCUMENT_AI
+            )
+            if not _credit_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Monthly Document AI credit limit reached.",
+                )
 
-    # Run blocking S3 download off the event loop
-    pdf_bytes = await asyncio.get_running_loop().run_in_executor(
-        None, s3_service.download_file, request.s3_key
-    )
-    if not pdf_bytes:
-        raise HTTPException(status_code=404, detail="PDF file not found in storage")
+            _count_allowed, _, _ = await check_count_limit(
+                db, client.id, SOURCE_DOC_EXTRACTION
+            )
+            if not _count_allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Monthly document extraction limit reached.",
+                )
 
-    if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
+        s3_service = get_s3_service()
+
+        # Run blocking S3 download off the event loop
+        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
+            None, s3_service.download_file, request.s3_key
+        )
+        if not pdf_bytes:
+            raise HTTPException(status_code=404, detail="PDF file not found in storage")
+
+        if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
+            )
+
+        try:
+            (
+                overlay_config,
+                input_tokens,
+                output_tokens,
+                detect_meta,
+            ) = await detect_overlay_fields(
+                pdf_bytes=pdf_bytes,
+                fields_definition=request.fields_definition,
+            )
+        except OverlayAiPageLimitExceeded as exc:
+            logger.warning(
+                "ai_overlay_page_limit_exceeded",
+                page_count=exc.page_count,
+                max_pages=exc.max_pages,
+                carrier_id=client.id,
+            )
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.error("ai_overlay_detection_failed", error=str(exc))
+            raise HTTPException(
+                status_code=503,
+                detail="AI overlay detection is temporarily unavailable",
+            ) from exc
+
+        # Record usage after a successful extraction (best-effort).
+        if _usage_available:
+            try:
+                await record_usage(
+                    db=db,
+                    carrier_id=client.id,
+                    user_id=current_user.id,
+                    category=CATEGORY_DOCUMENT_AI,
+                    source=SOURCE_DOC_EXTRACTION,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    model_spec=OVERLAY_AI_MODEL_SPEC,
+                )
+                await db.commit()
+            except Exception:
+                logger.warning(
+                    "esign_overlay_usage_record_failed",
+                    carrier_id=client.id,
+                    exc_info=True,
+                )
+
+        fields_count = (
+            len(overlay_config.get("fields", {}))
+            + len(overlay_config.get("checkboxes", {}))
+            + len(overlay_config.get("signatures", {}))
         )
 
-    try:
-        overlay_config, input_tokens, output_tokens = await detect_overlay_fields(
-            pdf_bytes=pdf_bytes,
-            fields_definition=request.fields_definition,
+        return OverlayAIDetectResponse(
+            overlay_config=overlay_config,
+            detected_fields_count=fields_count,
+            pages_analyzed=overlay_config.get("page_count", 0),
+            field_summary=detect_meta.get("field_summary"),
+            page_dimensions=detect_meta.get("page_dimensions"),
+            field_metadata=detect_meta.get("field_metadata"),
         )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
-        logger.error("ai_overlay_detection_failed", error=str(exc))
+        logger.exception("ai_detect_overlay_failed", error=str(exc))
         raise HTTPException(
-            status_code=503,
-            detail="AI overlay detection is temporarily unavailable",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to detect overlay fields: {exc}",
         ) from exc
 
-    # Record usage after a successful extraction (best-effort).
-    if _usage_available:
-        try:
-            await record_usage(
-                db=db,
-                carrier_id=client.id,
-                user_id=current_user.id,
-                category=CATEGORY_DOCUMENT_AI,
-                source=SOURCE_DOC_EXTRACTION,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                model_spec="gemini-2.5-flash",
-            )
-            await db.commit()
-        except Exception:
-            logger.warning(
-                "esign_overlay_usage_record_failed",
-                carrier_id=client.id,
-                exc_info=True,
-            )
 
-    fields_count = (
-        len(overlay_config.get("fields", {}))
-        + len(overlay_config.get("checkboxes", {}))
-        + len(overlay_config.get("signatures", {}))
+# ---------------------------------------------------------------------------
+# Cross-carrier MuleSign endpoints (not scoped to a specific carrier)
+# ---------------------------------------------------------------------------
+
+
+@global_router.get(
+    "/my-agreements",
+    response_model=FleetPage[MyAgreementRead],
+    operation_id="list_my_esign_agreements",
+    tags=["esign"],
+)
+async def list_my_agreements(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    sort: SortParams = Depends(),
+    agreement_status: EsignAgreementStatus | None = Query(default=None),
+    archived: bool = Query(default=False),
+    search: str | None = Query(None, max_length=256),
+) -> Any:
+    """List eSign agreements across ALL carriers the current user has membership in.
+
+    Requires the user to have at least one carrier role membership. Results are
+    filtered to the user's own carrier memberships so no cross-tenant data leaks.
+    Optionally filter by a free-text ``search`` query matched against the
+    agreement name, template name, carrier name, and signer name/email.
+    """
+    from fleetmule_core.models.carrier import Carrier
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    # Collect carrier IDs for this user
+    carrier_id_result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+
+    if not carrier_ids:
+        # Return a properly structured empty page consistent with FleetPage
+        return await paginate(
+            db,
+            select(EsignAgreement).where(EsignAgreement.id == -1),
+        )
+
+    stmt = (
+        select(EsignAgreement)
+        .where(EsignAgreement.client_id.in_(carrier_ids))
+        .options(
+            selectinload(EsignAgreement.template),
+        )
     )
 
-    return OverlayAIDetectResponse(
-        overlay_config=overlay_config,
-        detected_fields_count=fields_count,
-        pages_analyzed=overlay_config.get("page_count", 0),
+    if archived:
+        stmt = stmt.where(EsignAgreement.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(EsignAgreement.archived_at.is_(None))
+
+    if agreement_status is not None:
+        stmt = stmt.where(EsignAgreement.status == agreement_status)
+
+    if search:
+        pattern = f"%{escape_ilike(search)}%"
+        matching_ids = (
+            select(EsignAgreement.id)
+            .outerjoin(
+                EsignTemplate,
+                EsignTemplate.id == EsignAgreement.template_id,
+            )
+            .outerjoin(
+                EsignSigner,
+                EsignSigner.agreement_id == EsignAgreement.id,
+            )
+            .outerjoin(
+                Carrier,
+                Carrier.id == EsignAgreement.client_id,
+            )
+            .where(
+                EsignAgreement.client_id.in_(carrier_ids),
+                or_(
+                    EsignAgreement.name.ilike(pattern),
+                    EsignTemplate.name.ilike(pattern),
+                    Carrier.name.ilike(pattern),
+                    EsignSigner.name.ilike(pattern),
+                    EsignSigner.email.ilike(pattern),
+                ),
+            )
+            .distinct()
+        )
+        stmt = stmt.where(EsignAgreement.id.in_(matching_ids))
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignAgreement.created_at,
+            "status": EsignAgreement.status,
+        },
+        default_column=EsignAgreement.created_at,
     )
+
+    # Build a carrier name lookup
+    carrier_result = await db.execute(
+        select(Carrier.id, Carrier.name).where(Carrier.id.in_(carrier_ids))
+    )
+    carrier_names: dict[int, str] = {row[0]: row[1] for row in carrier_result.all()}
+
+    async def transform(items: list) -> list:
+        # Fetch primary signers for the agreements on this page in one query.
+        # We cannot rely on agreement.signers (lazy relationship) because
+        # fastapi_pagination uses session.execute() which does not trigger
+        # ORM-level lazy loading on returned instances. Instead we issue one
+        # explicit SELECT, keep only the lowest-order signer per agreement,
+        # and map agreement_id → primary EsignSigner.
+        agreement_ids = [a.id for a in items]
+        primary_signers: dict[int, EsignSigner] = {}
+        if agreement_ids:
+            signer_result = await db.execute(
+                select(EsignSigner).where(EsignSigner.agreement_id.in_(agreement_ids))
+            )
+            for row in signer_result.scalars().all():
+                existing = primary_signers.get(row.agreement_id)
+                if existing is None or row.order < existing.order:
+                    primary_signers[row.agreement_id] = row
+
+        out = []
+        for agreement in items:
+            primary_signer = primary_signers.get(agreement.id)
+            out.append(
+                MyAgreementRead(
+                    id=agreement.id,
+                    carrier_id=agreement.client_id,
+                    carrier_name=carrier_names.get(agreement.client_id),
+                    name=agreement.name,
+                    template_name=agreement.template.name
+                    if agreement.template
+                    else None,
+                    status=agreement.status,
+                    entity_type=agreement.entity_type,
+                    entity_id=agreement.entity_id,
+                    package_id=agreement.package_id,
+                    archived_at=agreement.archived_at,
+                    completed_at=agreement.completed_at,
+                    created_at=agreement.created_at,
+                    updated_at=agreement.updated_at,
+                    signer_name=primary_signer.name if primary_signer else None,
+                    signer_email=primary_signer.email if primary_signer else None,
+                )
+            )
+        return out
+
+    return await paginate(db, stmt, transformer=transform)
+
+
+@global_router.get(
+    "/my-stats",
+    response_model=MyAgreementStatsRead,
+    operation_id="get_my_esign_stats",
+    tags=["esign"],
+)
+async def get_my_agreement_stats(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+) -> Any:
+    """Return aggregate agreement counts across all of the user's carriers."""
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    # Collect carrier IDs for this user
+    carrier_id_result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+
+    if not carrier_ids:
+        return MyAgreementStatsRead()
+
+    result = await db.execute(
+        select(EsignAgreement.status, func.count(EsignAgreement.id))
+        .where(
+            EsignAgreement.client_id.in_(carrier_ids),
+            EsignAgreement.archived_at.is_(None),
+        )
+        .group_by(EsignAgreement.status)
+    )
+    rows = result.all()
+
+    stats = MyAgreementStatsRead()
+    total = 0
+    for row_status, row_count in rows:
+        total += row_count
+        if row_status == EsignAgreementStatus.pending:
+            stats.pending = row_count
+            stats.out_for_signature += row_count
+        elif row_status == EsignAgreementStatus.partially_signed:
+            stats.partially_signed = row_count
+            stats.out_for_signature += row_count
+        elif row_status == EsignAgreementStatus.completed:
+            stats.completed = row_count
+        elif row_status == EsignAgreementStatus.voided:
+            stats.voided = row_count
+            stats.dismissed = row_count
+    stats.total = total
+    # drafts is always 0 — there is no draft/unsent state in this model;
+    # every EsignAgreement is created already in "pending" (sent) state.
+    stats.drafts = 0
+
+    return stats
+
+
+@global_router.get(
+    "/my-packages",
+    response_model=FleetPage[MyPackageRead],
+    operation_id="list_my_esign_packages",
+    tags=["esign"],
+)
+async def list_my_packages(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    sort: SortParams = Depends(),
+    archived: bool = Query(default=False),
+    search: str | None = Query(None, max_length=256),
+) -> Any:
+    """List eSign packages across ALL carriers the current user has membership in.
+
+    Each package includes its agreements with per-agreement status so MuleSign can
+    render the signing progress without extra round-trips.  Results are filtered to
+    the user's own carrier memberships — no cross-tenant data ever leaks.
+    """
+    from fleetmule_core.models.carrier import Carrier
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+
+    # Collect carrier IDs for this user
+    carrier_id_result = await db.execute(
+        select(UserCarrierRole.carrier_id).where(
+            UserCarrierRole.user_id == current_user.id
+        )
+    )
+    carrier_ids = list({row[0] for row in carrier_id_result.all()})
+
+    if not carrier_ids:
+        return await paginate(
+            db,
+            select(EsignPackage).where(EsignPackage.id == -1),
+        )
+
+    stmt = (
+        select(EsignPackage)
+        .where(EsignPackage.client_id.in_(carrier_ids))
+        .options(
+            selectinload(EsignPackage.agreements).selectinload(EsignAgreement.template)
+        )
+        .execution_options(populate_existing=True)
+    )
+
+    if archived:
+        stmt = stmt.where(EsignPackage.archived_at.is_not(None))
+    else:
+        stmt = stmt.where(EsignPackage.archived_at.is_(None))
+
+    if search:
+        pattern = f"%{escape_ilike(search)}%"
+        stmt = stmt.where(
+            or_(
+                EsignPackage.name.ilike(pattern),
+                EsignPackage.signer_name.ilike(pattern),
+                EsignPackage.signer_email.ilike(pattern),
+            )
+        )
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": EsignPackage.created_at,
+            "title": EsignPackage.name,
+            "status": EsignPackage.status,
+        },
+        default_column=EsignPackage.created_at,
+    )
+
+    # Build a carrier name lookup for all the user's carriers
+    carrier_result = await db.execute(
+        select(Carrier.id, Carrier.name).where(Carrier.id.in_(carrier_ids))
+    )
+    carrier_names: dict[int, str] = {row[0]: row[1] for row in carrier_result.all()}
+
+    async def transform(items: list) -> list:
+        out = []
+        for package in items:
+            agreements_data = [
+                MyPackageAgreementRead(
+                    id=agreement.id,
+                    uuid=agreement.uuid,
+                    template_id=agreement.template_id,
+                    template_name=agreement.template.name
+                    if agreement.template
+                    else None,
+                    name=agreement.name,
+                    status=agreement.status,
+                    package_order=agreement.package_order or 0,
+                    completed_at=agreement.completed_at,
+                )
+                for agreement in sorted(
+                    package.agreements or [], key=lambda a: a.package_order or 0
+                )
+            ]
+            out.append(
+                MyPackageRead(
+                    id=package.id,
+                    uuid=package.uuid,
+                    carrier_id=package.client_id,
+                    carrier_name=carrier_names.get(package.client_id),
+                    name=package.name,
+                    entity_type=package.entity_type,
+                    entity_id=package.entity_id,
+                    signer_name=package.signer_name,
+                    signer_email=package.signer_email,
+                    status=package.status,
+                    completed_at=package.completed_at,
+                    archived_at=package.archived_at,
+                    created_at=package.created_at,
+                    updated_at=package.updated_at,
+                    agreements=agreements_data,
+                )
+            )
+        return out
+
+    return await paginate(db, stmt, transformer=transform)

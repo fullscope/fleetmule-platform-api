@@ -39,6 +39,7 @@ def fake_redis():
     redis.zadd = AsyncMock(return_value=1)
     redis.zrem = AsyncMock(return_value=1)
     redis.zrangebyscore = AsyncMock(return_value=[])
+    redis.zrevrangebyscore = AsyncMock(return_value=[])
     redis.zremrangebyscore = AsyncMock(return_value=0)
 
     async def _override():

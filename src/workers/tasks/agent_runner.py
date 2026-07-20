@@ -1,79 +1,112 @@
-"""Tier 2 — AI cron agent runner."""
+"""Tier 2 — AI cron agent runner.
+
+Runs the Molly orchestrator (``fleetmule_agents.orchestrator.build_orchestrator``,
+all 7 platform sub-agents) headlessly on a schedule, using the ``agent_prompt``
+configured on a ``cron_agent`` ``ScheduledTask``. This is the same engine used
+by Molly web chat — no bespoke tool registry, no per-task tool selection.
+"""
 
 import asyncio
 from datetime import UTC, datetime
 
 import structlog
-from fleetmule_core.models.scheduled_task import ScheduledTaskType  # noqa: F401
-from fleetmule_core.services.agents.cron_agent.tool_registry import TOOL_REGISTRY
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+from src.workers.tasks.automation_runner import _ZOMBIE_THRESHOLD_SECONDS
 
 logger = structlog.get_logger()
 
 
-def _build_system_prompt(client_name: str, tool_names: list[str]) -> str:
-    """Build a detailed system prompt tailored to the agent's configured tools."""
-    today = datetime.now(UTC).strftime("%A, %B %d, %Y")
+class _CronPreflightError(RuntimeError):
+    """Raised when a preflight check fails or the output guard rejects a run.
 
-    # Categorise the tools this agent actually has
-    data_tools = []
-    output_tools = []
-    for name in tool_names:
-        defn = TOOL_REGISTRY.get(name)
-        if not defn:
-            continue
-        entry = f"  - {name}: {defn.description}"
-        if defn.category == "output":
-            output_tools.append(entry)
-        else:
-            data_tools.append(entry)
+    Caught by the same broad ``except Exception`` handler as any other agent
+    failure — the message is written to ``run.error_message`` and the run is
+    marked ``failed`` so the scheduler retries on the next interval.
+    """
 
-    tools_section = ""
-    if data_tools:
-        tools_section += "Data tools (read-only):\n" + "\n".join(data_tools) + "\n"
-    if output_tools:
-        tools_section += "Output/delivery tools:\n" + "\n".join(output_tools) + "\n"
 
+# ── One-shot output guard ─────────────────────────────────────────────────────
+# The cron agent runs unattended — nobody is present to answer a clarifying
+# question, confirm an assumption, or reply "yes". Output that looks like it's
+# soliciting a human reply is useless junk and must never be delivered to a
+# customer's Telegram/email.
+
+_MIN_REPORT_LENGTH = 40
+
+_INTERACTIVE_PHRASES = (
+    "would you like",
+    "let me know",
+    "shall i",
+    "do you want",
+    "which company",
+    "please confirm",
+    "please clarify",
+)
+
+# Delegation sentinels emitted by fleetmule_agents when a sub-agent call could
+# not be completed (see fleetmule_agents.core.delegation) — these are internal
+# routing markers, not a finished report.
+_DELEGATION_SENTINELS = (
+    "[SUB_AGENT_NO_CLIENT",
+    "[SUB_AGENT_UNAVAILABLE",
+    "[SUB_AGENT_QUOTA",
+)
+
+_CORRECTIVE_MESSAGE = (
+    "There is no human in this conversation and nobody can reply. Do not ask "
+    "questions or offer options. Proceed with reasonable assumptions (state "
+    "them) and produce the complete final report now."
+)
+
+
+def _looks_interactive(text: str) -> bool:
+    """Heuristic: does this output look like it's waiting on a human reply?
+
+    True when the output is empty/very short, ends with a question mark,
+    contains a phrase that solicits a reply, or is mostly a delegation
+    sentinel rather than a finished report.
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < _MIN_REPORT_LENGTH:
+        return True
+    if stripped.endswith("?"):
+        return True
+    lowered = stripped.lower()
+    if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
+        return True
+    if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):
+        return True
+    return False
+
+
+def _build_cron_prompt_prefix(client_name: str, client_id: int) -> str:
+    """Surface-specific orchestrator prompt prefix for unattended cron runs.
+
+    Prepended ahead of the shared fleetmule-agents common prompt (delegation
+    routing, sentinel handling, etc.) inside ``build_orchestrator()``. Mirrors
+    the role ``WEB_CHAT_PROMPT_PREFIX`` plays for the web chat surface.
+    """
     return (
-        f"You are a fleet safety and compliance reporting agent for {client_name}.\n"
-        f"Today is {today} (UTC).\n\n"
-        "DOMAIN CONTEXT\n"
-        "You operate in the US trucking industry. You understand:\n"
-        "- DOT/FMCSA regulations, CSA BASIC categories, and SMS scoring\n"
-        "- CDL classifications, endorsements, and state-level requirements\n"
-        "- Drug & Alcohol Clearinghouse, pre-employment screening (PSP), and MVR checks\n"
-        "- Vehicle registration, annual DOT inspection, and DVIR requirements\n"
-        "- Preventive maintenance (PM) schedules and out-of-service (OOS) criteria\n"
-        "- Driver hiring pipeline stages: application → screening → onboarding → active\n\n"
-        "YOUR ROLE\n"
-        "You are a READ-ONLY analyst. You CANNOT create, update, or delete any records.\n"
-        "Gather data with the tools provided, analyze it, and produce a clear, actionable report.\n\n"
-        f"AVAILABLE TOOLS\n{tools_section}\n"
-        "EXECUTION RULES\n"
-        "1. Gather first, report second — call all relevant data tools before composing output.\n"
-        "2. Highlight urgency:\n"
-        "   🔴 CRITICAL — already expired or overdue (requires immediate action)\n"
-        "   ⚠️ WARNING — expiring/due within 14 days\n"
-        "   ℹ️ INFO — expiring within 30 days or noteworthy trends\n"
-        "3. Lead with a summary: total counts and critical items first, then details.\n"
-        "   Do NOT list every record — summarize totals, then list only items needing attention.\n"
-        "4. Be specific and actionable: include driver/vehicle names, IDs, and exact dates.\n"
-        '   Say "CDL for John Smith (ID 42) expires Jan 15" not "some CDLs are expiring."\n'
-        "5. If no issues are found, say so concisely — don't fabricate problems.\n"
-        "6. NEVER ask questions or request clarification. You run unattended on a schedule\n"
-        "   with no human in the loop. State findings and recommendations directly.\n\n"
-        "OUTPUT & DELIVERY\n"
-        "- If output tools are available, use them to deliver results.\n"
-        "- Tailor format to channel:\n"
-        "  • Telegram: plain text, ≤ 4000 chars, use line breaks and emojis for scanability.\n"
-        "  • Email: can be longer and more detailed with structured sections.\n"
-        "  • In-app notification: very short — title (≤ 80 chars) + 1-2 sentence summary.\n"
-        "- Your final text return is also stored as the run record. Make it a complete summary\n"
-        "  even if you already delivered via Telegram/email.\n"
-        "- When delivering via multiple channels, adapt the content — don't send the same\n"
-        "  wall of text to Telegram and email. Telegram gets the highlights; email gets the full report.\n"
+        f"UNATTENDED SCHEDULED RUN — the active company is client_id={client_id} "
+        f"({client_name}). Nobody is present to answer questions, confirm "
+        "actions, or reply.\n"
+        "- NEVER ask a question or request clarification — there is nobody to "
+        "reply. State any assumptions you make and proceed.\n"
+        "- Do NOT use messaging/delivery tools (e.g. send a Telegram message, "
+        "send an email) — the platform delivers your final text output "
+        "through the automation's configured channels automatically.\n"
+        "- Prefer read-only investigation unless the prompt below explicitly "
+        "instructs you to create, update, or delete records.\n"
+        "- Produce a self-contained final report, not a conversational reply. "
+        "Highlight urgency with these conventions:\n"
+        "    🔴 CRITICAL — already expired/overdue, needs immediate action\n"
+        "    ⚠️ WARNING — due/expiring within 14 days\n"
+        "    ℹ️ INFO — due/expiring within 30 days, or a noteworthy trend\n"
+        "- Lead with a summary (total counts, critical items first), then "
+        "details. If no issues are found, say so concisely — don't fabricate "
+        "problems.\n\n"
     )
 
 
@@ -82,7 +115,7 @@ _GEMINI_MAX_RETRIES = 3
 _GEMINI_BACKOFF_BASE = 3.0  # seconds — doubles each attempt: 3s, 6s, 12s
 
 
-async def _run_agent_with_retry(agent, prompt: str, *, deps):
+async def _run_agent_with_retry(agent, prompt: str, *, deps, **run_kwargs):
     """Run a pydantic-ai agent with exponential backoff on Gemini 429 errors.
 
     Retries up to _GEMINI_MAX_RETRIES times when Gemini responds with a
@@ -90,11 +123,15 @@ async def _run_agent_with_retry(agent, prompt: str, *, deps):
     (3 s, 6 s, 12 s) to spread load across Celery workers.  After all retries
     are exhausted the final exception is re-raised so the caller can decide
     how to record the failure.
+
+    ``**run_kwargs`` is forwarded verbatim to ``agent.run()`` (e.g. ``model``,
+    ``message_history``, ``usage_limits``) so this helper stays agnostic to
+    which run-time overrides the caller needs.
     """
     last_exc: Exception | None = None
     for attempt in range(_GEMINI_MAX_RETRIES):
         try:
-            return await agent.run(prompt, deps=deps)
+            return await agent.run(prompt, deps=deps, **run_kwargs)
         except Exception as exc:
             last_exc = exc
             exc_str = str(exc)
@@ -119,37 +156,118 @@ async def _run_agent_with_retry(agent, prompt: str, *, deps):
     raise last_exc  # type: ignore[misc]
 
 
+def _ensure_worker_agents_configured() -> None:
+    """Configure fleetmule_agents in this worker process if not already done.
+
+    Celery workers never run the FastAPI lifespan, so fleetmule_agents is
+    configured lazily here on first cron_agent execution rather than at
+    ``worker_process_init`` — cadence is >=720 min, so paying the
+    configuration cost once on first use is irrelevant, and workers that
+    never run an AI Agent automation never pay it at all.
+    """
+    from src.agents_setup import (  # noqa: PLC0415
+        configure_agents,
+        is_agents_configured,
+    )
+
+    if is_agents_configured():
+        return
+    if not configure_agents():
+        raise _CronPreflightError(
+            "AI agents not configured on worker — check APP_CHAT_ENABLED / "
+            "APP_AGENTS_CONFIG"
+        )
+
+
+def _build_cron_run_model(model_spec: str):
+    """Build the per-run ``FallbackModel``: smart model first, chain fallback.
+
+    ``chain`` is built fresh via ``build_chat_model_chain()`` (NOT the
+    ``lru_cache``-memoised ``get_chat_model_chain()`` accessor) because this
+    coroutine may run inside a freshly-created event loop per Celery task —
+    reusing a cached chain built on a different (possibly closed) loop would
+    strand its httpx clients.
+
+    Falls back to the chain alone (no smart leg) if the smart model fails to
+    build (missing API key, bad spec, etc.) — a degraded run beats no run.
+    """
+    import httpx
+    from fleetmule_agents.core.config import _current_config
+    from fleetmule_agents.core.model_factory import _build_single_model
+    from fleetmule_core.services.chat.model_chain import build_chat_model_chain
+    from fleetmule_core.services.chat.retrying_model import RetryingModel
+    from fleetmule_core.settings import get_settings as get_core_settings
+    from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
+    from pydantic_ai.models.fallback import FallbackModel
+
+    chain = build_chat_model_chain()
+
+    # Every leg the FallbackModel might fall through from must also appear in
+    # RetryingModel's own retry set — keep in sync with
+    # fleetmule_core.services.chat.model_chain.build_chat_model_chain().
+    fallback_on = (
+        ModelAPIError,
+        UnexpectedModelBehavior,
+        asyncio.TimeoutError,
+        httpx.TimeoutException,
+        httpx.ConnectError,
+        httpx.RemoteProtocolError,
+    )
+
+    try:
+        core_settings = get_core_settings()
+        smart = RetryingModel(
+            _build_single_model(_current_config(), "orchestrator", model_spec),
+            # Same retry knobs as the chain legs (see build_chat_model_chain)
+            # so the smart leg isn't quietly less resilient than the fallback.
+            max_attempts=core_settings.CHAT_PER_MODEL_RETRIES,
+            backoff_ms=core_settings.CHAT_RETRY_BACKOFF_MS,
+        )
+        return FallbackModel(smart, chain, fallback_on=fallback_on)
+    except Exception:
+        logger.warning(
+            "cron_agent_smart_model_build_failed",
+            model_spec=model_spec,
+            exc_info=True,
+        )
+        return chain
+
+
 @app.task(
     name="src.workers.tasks.agent_runner.execute_cron_agent",
-    soft_time_limit=240,
-    time_limit=300,
-    autoretry_for=(Exception,),
-    retry_backoff=True,
-    retry_backoff_max=600,
-    retry_jitter=True,
-    max_retries=3,
-    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    # Molly orchestrator runs (7 sub-agents, multi-delegation reports) need
+    # much more headroom than the old bespoke-tool-registry agent. 1500s/1800s
+    # mirrors the automation_runner document_ai_backfill precedent.
+    soft_time_limit=1500,
+    time_limit=1800,
+    # Same retry policy as execute_automation: no autoretry on generic exceptions.
+    # A retry with the same run_id would hit the idempotency guard (status=running)
+    # and be silently skipped, leaving the run stuck at 'running' forever.
+    # Failures are written to the run record; the scheduler creates a fresh run
+    # on the next poll interval.  Hard SIGKILL is handled by the zombie-reaper
+    # beat task (reap_zombie_runs) in automation_runner.py — agent runs share the
+    # same scheduled_task_runs table and are reaped by the same job.
+    dont_autoretry_for=(Exception,),
+    max_retries=0,
+    acks_late=True,
+    reject_on_worker_lost=True,
 )
 def execute_cron_agent(task_id: int, run_id: int):
-    """Execute an AI-powered cron agent."""
+    """Execute an AI-powered cron agent (Molly orchestrator, headless)."""
     run_async(_execute_cron_agent_async(task_id, run_id))
 
 
 async def _execute_cron_agent_async(task_id: int, run_id: int):
-    # Import tools module to trigger @register_tool decorators
-    import fleetmule_core.services.agents.cron_agent.tools  # noqa: F401
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,
         ScheduledTaskRun,
     )
-    from fleetmule_core.services.agents.cron_agent.deps import CronAgentDeps
-    from fleetmule_core.services.agents.cron_agent.tool_registry import (
-        get_tools_by_names,
-    )
-    from pydantic_ai import Agent
+    from fleetmule_core.models.user import User
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
     from sqlalchemy import text
+    from sqlmodel import select
 
     async with get_async_db() as db:
         task = await db.get(ScheduledTask, task_id)
@@ -161,10 +279,14 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         # Idempotency guard — use SELECT FOR UPDATE SKIP LOCKED to prevent
         # a redelivered Celery task from re-executing an already-running or
         # completed run (e.g. after SIGTERM on a rolling deploy).
+        # IMPORTANT: the real Postgres table is "scheduled_task_runs" (plural,
+        # snake_case).  The original code used "scheduledtaskrun" which caused
+        # UndefinedTableError on every Postgres call, triggering a rollback that
+        # expired all ORM objects and ultimately left every run stuck at "running".
         try:
             row = await db.execute(
                 text(
-                    "SELECT status FROM scheduledtaskrun "
+                    "SELECT status FROM scheduled_task_runs "
                     "WHERE id = :run_id FOR UPDATE SKIP LOCKED"
                 ),
                 {"run_id": run_id},
@@ -173,7 +295,17 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         except Exception:
             # SQLite (tests) doesn't support FOR UPDATE SKIP LOCKED — fall back
             # to a plain read so tests still exercise the rest of the function.
+            # Roll back any aborted transaction first so subsequent queries
+            # don't raise InFailedSQLTransactionError on asyncpg.
+            await db.rollback()
             run_obj = await db.get(ScheduledTaskRun, run_id)
+            # Re-fetch task because rollback() expires all in-session objects.
+            task = await db.get(ScheduledTask, task_id)
+            if task is None:
+                logger.error(
+                    "cron_agent_missing_records", task_id=task_id, run_id=run_id
+                )
+                return
             result_row = (run_obj.status,) if run_obj else None
 
         if result_row is None:
@@ -186,7 +318,9 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             return
 
         current_status = result_row[0]
-        if current_status in (RunStatus.running, RunStatus.success):
+
+        if current_status == RunStatus.success:
+            # Already completed successfully — skip.
             logger.info(
                 "cron_agent_run_already_processed",
                 task_id=task_id,
@@ -200,95 +334,308 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             logger.error("cron_agent_missing_records", task_id=task_id, run_id=run_id)
             return
 
+        if current_status == RunStatus.running:
+            # Could be a live worker or a zombie left by a killed ECS task.
+            # Reclaim the run if it has been stuck longer than the hard time limit.
+            started_at = run.started_at
+            elapsed = (
+                (
+                    datetime.now(UTC)
+                    - (
+                        started_at.replace(tzinfo=UTC)
+                        if started_at.tzinfo is None
+                        else started_at
+                    )
+                ).total_seconds()
+                if started_at
+                else _ZOMBIE_THRESHOLD_SECONDS + 1
+            )
+            if elapsed < _ZOMBIE_THRESHOLD_SECONDS:
+                logger.info(
+                    "cron_agent_run_locked_active",
+                    task_id=task_id,
+                    run_id=run_id,
+                    elapsed_s=int(elapsed),
+                )
+                return
+            logger.warning(
+                "cron_agent_run_zombie_reclaimed",
+                task_id=task_id,
+                run_id=run_id,
+                elapsed_s=int(elapsed),
+            )
+            run.status = RunStatus.failed
+            run.finished_at = datetime.now(UTC)
+            run.error_message = (
+                f"Auto-reclaimed: worker was killed after {int(elapsed)}s "
+                "(ECS task replaced or OOM). Re-executing now."
+            )
+            db.add(run)
+            await db.commit()
+            # Fall through to re-execute below
+
+        if current_status == RunStatus.failed:
+            logger.info(
+                "cron_agent_run_retrying",
+                task_id=task_id,
+                run_id=run_id,
+            )
+
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
         db.add(run)
         await db.commit()
 
         try:
-            # Get client info
+            # ── Preflight: fleetmule_agents configured on this worker ──────
+            _ensure_worker_agents_configured()
+
             client = await db.get(Client, task.client_id)
             client_name = client.name if client else "Unknown"
 
-            # Resolve tools from registry
-            tool_fns = get_tools_by_names(task.agent_tools or [])
+            # ── Preflight: run identity (task.created_by) ──────────────────
+            user = await db.get(User, task.created_by) if task.created_by else None
+            if user is None or not user.is_active:
+                raise _CronPreflightError(
+                    "This automation's creator is missing or deactivated — "
+                    "re-save the automation as an active user to run it."
+                )
+            membership_result = await db.execute(
+                select(UserCarrierRole).where(
+                    UserCarrierRole.user_id == user.id,
+                    UserCarrierRole.carrier_id == task.client_id,
+                )
+            )
+            if membership_result.first() is None:
+                raise _CronPreflightError(
+                    "This automation's creator no longer has access to this "
+                    "carrier — re-save the automation as an active member of "
+                    "this carrier."
+                )
 
-            # Build deps
-            deps = CronAgentDeps(
-                db=db,
-                client_id=task.client_id,
-                client_name=client_name,
-                telegram_chat_ids=task.telegram_chat_ids,
-                email_recipients=task.email_recipients,
+            # ── Preflight: monthly AI agent credit limit ───────────────────
+            from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+                CATEGORY_MOLLY_AGENT,
+            )
+            from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+                check_credit_limit,
             )
 
-            # Create pydantic_ai agent
-            from pydantic_ai.models.google import GoogleModel  # noqa: PLC0415
-            from pydantic_ai.providers.google import GoogleProvider  # noqa: PLC0415
+            allowed, _used, _limit = await check_credit_limit(
+                db, task.client_id, CATEGORY_MOLLY_AGENT
+            )
+            if not allowed:
+                raise _CronPreflightError(
+                    "Monthly AI agent credit limit reached for this carrier — "
+                    "contact your administrator or wait for next month's reset."
+                )
+
+            # ── Build the orchestrator + model chain for this run ──────────
+            from fleetmule_agents.core.deps import PlatformDeps  # noqa: PLC0415
+            from fleetmule_agents.core.limits import (  # noqa: PLC0415
+                default_usage_limits,
+            )
+            from fleetmule_agents.orchestrator import (  # noqa: PLC0415
+                build_orchestrator,
+            )
 
             from src.settings import get_settings  # noqa: PLC0415
 
-            s = get_settings()
-            if not s.GOOGLE_API_KEY:
-                raise RuntimeError(
-                    "APP_GOOGLE_API_KEY must be set to use Google AI agents"
-                )
-            provider = GoogleProvider(api_key=s.GOOGLE_API_KEY)
-            agent = Agent(
-                GoogleModel("gemini-3.1-pro-preview", provider=provider),
-                deps_type=CronAgentDeps,
-                output_type=str,
-                tools=tool_fns,
-                system_prompt=_build_system_prompt(client_name, task.agent_tools or []),
+            settings = get_settings()
+
+            prefix = _build_cron_prompt_prefix(client_name, task.client_id)
+            orchestrator, _sub_agents = build_orchestrator(
+                user_id=None,
+                surface_tools=None,
+                system_prompt_prefix=prefix,
+                surface="web",
+            )
+            run_model = _build_cron_run_model(settings.CRON_AGENT_MODEL)
+
+            # api_base_url/bot_api_key feed the Tier-2 auto-generated REST
+            # tools (real HTTP back to the API). Source the URL from the
+            # agents config (APP_AGENTS_CONFIG honours container networking;
+            # localhost would be wrong in a separate worker container) and
+            # authenticate with the bot API key like the tgbot surface does.
+            # The preflight guarantees configure() ran, so _current_config()
+            # only raises in unit tests that stub the preflight — fall back
+            # to localhost there.
+            from fleetmule_agents.core.config import _current_config
+
+            try:
+                api_base_url = _current_config().api_base_url
+            except Exception:
+                api_base_url = f"http://localhost:{settings.API_PORT or 8000}"
+
+            deps = PlatformDeps(
+                external_user_id=str(user.id),
+                api_base_url=api_base_url,
+                bot_api_key=settings.BOT_API_KEY.get_secret_value(),
+                client_id=task.client_id,
+                progress_callback=None,
+                metadata={
+                    "surface": "cron_agent",
+                    "scheduled_task_id": task.id,
+                    "run_id": run.id,
+                },
+                db=db,
+                user=user,
+                system_role=getattr(user, "role", None),
+                surface="web",
             )
 
-            # Run the agent with retry/backoff on Gemini 429 rate-limit errors
+            # ── Run the agent ───────────────────────────────────────────────
             result = await _run_agent_with_retry(
-                agent,
+                orchestrator,
                 task.agent_prompt or "Generate a report.",
                 deps=deps,
+                model=run_model,
+                message_history=[],
+                usage_limits=default_usage_limits(),
             )
+
+            total_input_tokens = 0
+            total_output_tokens = 0
+            usage = result.usage()
+            total_input_tokens += usage.input_tokens or 0
+            total_output_tokens += usage.output_tokens or 0
+
+            # ── One-shot output guard ────────────────────────────────────────
+            # The run is unattended — no user can reply, so interactive output
+            # (a question, a request for confirmation, an empty/junk response)
+            # is useless. Give the agent exactly one corrective turn to produce
+            # a real report before giving up.
+            if _looks_interactive(result.output or ""):
+                logger.warning(
+                    "cron_agent_corrective_turn",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                result = await _run_agent_with_retry(
+                    orchestrator,
+                    _CORRECTIVE_MESSAGE,
+                    deps=deps,
+                    model=run_model,
+                    message_history=result.all_messages(),
+                    usage_limits=default_usage_limits(),
+                )
+                usage = result.usage()
+                total_input_tokens += usage.input_tokens or 0
+                total_output_tokens += usage.output_tokens or 0
+
+                if _looks_interactive(result.output or ""):
+                    # Deliver-only-clean gate: a failed run (retried next
+                    # interval) beats sending junk to a customer's channel.
+                    raise _CronPreflightError(
+                        "Agent did not produce a final report after a "
+                        "corrective turn — the output still looked "
+                        "interactive/empty. This run will be retried on the "
+                        "next scheduled interval."
+                    )
 
             # Record success
             run.status = RunStatus.success
             run.output_text = result.output
-
-            # Track token usage
-            if hasattr(result, "usage") and result.usage:
-                usage = result.usage()
-                run.input_tokens = usage.input_tokens
-                run.output_tokens = usage.output_tokens
+            run.input_tokens = total_input_tokens
+            run.output_tokens = total_output_tokens
 
         except Exception as exc:
             logger.error(
                 "cron_agent_error", task_id=task_id, run_id=run_id, exc_info=True
             )
+            # Roll back any partial DB writes from the failed agent before
+            # writing the failure status — asyncpg leaves the session in a
+            # broken state after any error and raises InFailedSQLTransactionError
+            # on every subsequent query until an explicit ROLLBACK.
+            error_message = str(exc)
+            await db.rollback()
+            # Re-fetch run and task after rollback: rollback() expires ALL
+            # in-session objects regardless of expire_on_commit.  Reading an
+            # expired attribute in an async context raises MissingGreenlet.
+            run = await db.get(ScheduledTaskRun, run_id)
+            task = await db.get(ScheduledTask, task_id)
+            if run is None:
+                logger.error(
+                    "cron_agent_run_missing_after_rollback",
+                    task_id=task_id,
+                    run_id=run_id,
+                )
+                return
             run.status = RunStatus.failed
-            run.error_message = str(exc)
+            run.error_message = error_message
 
         run.finished_at = datetime.now(UTC)
-        if run.started_at:
+        started = run.started_at  # read once — safe on the freshly-fetched object
+        if started:
+            started_aware = (
+                started.replace(tzinfo=UTC) if started.tzinfo is None else started
+            )
             run.duration_ms = int(
-                (run.finished_at - run.started_at).total_seconds() * 1000
+                (run.finished_at - started_aware).total_seconds() * 1000
             )
 
-        db.add(run)
-        await db.commit()
+        try:
+            db.add(run)
+            await db.commit()
 
-        # Update task stats
-        task.last_run_at = run.started_at
-        task.run_count = (task.run_count or 0) + 1
-        db.add(task)
-        await db.commit()
+            # Update task stats (task may be None if re-fetch failed)
+            if task is not None:
+                task.last_run_at = started
+                task.run_count = (task.run_count or 0) + 1
+                db.add(task)
+                await db.commit()
+        except Exception:
+            logger.error(
+                "cron_agent_commit_error",
+                task_id=task_id,
+                run_id=run_id,
+                exc_info=True,
+            )
+            await db.rollback()
+            raise
 
-        # Deliver output if successful (for channels not handled by agent tools)
-        if run.status == RunStatus.success:
+        # Deliver output + record usage only on success. The one-shot output
+        # guard above guarantees run.status == success only when the final
+        # output is a clean, non-interactive report — never junk.
+        if run.status == RunStatus.success and task is not None:
             try:
-                from fleetmule_core.services.tasks_service import deliver_output
-
-                await deliver_output(
-                    db, task, run, skip_channels=deps.agent_delivered_channels
+                from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+                    CATEGORY_MOLLY_AGENT,
                 )
+                from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+                    record_usage,
+                )
+
+                from src.settings import get_settings  # noqa: PLC0415
+
+                await record_usage(
+                    db=db,
+                    carrier_id=task.client_id,
+                    user_id=task.created_by,
+                    category=CATEGORY_MOLLY_AGENT,
+                    source="cron_agent",
+                    input_tokens=run.input_tokens or 0,
+                    output_tokens=run.output_tokens or 0,
+                    model_spec=get_settings().CRON_AGENT_MODEL,
+                    metadata={
+                        "scheduled_task_id": task.id,
+                        "run_id": run.id,
+                    },
+                )
+            except Exception:
+                logger.warning(
+                    "cron_agent_usage_record_failed",
+                    task_id=task_id,
+                    run_id=run_id,
+                    exc_info=True,
+                )
+
+            try:
+                from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
+                    deliver_output,
+                )
+
+                await deliver_output(db, task, run)
             except Exception:
                 logger.error(
                     "cron_agent_delivery_error",

@@ -1,4 +1,5 @@
 import asyncio
+import secrets
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any, Never
@@ -16,8 +17,16 @@ from fastapi import (
     status,
 )
 from fastapi.responses import Response
+from fleetmule_core.constants.required_documents import (
+    MVR_REPORT_DOC_TYPE,
+    PSP_REPORT_DOC_TYPE,
+)
+from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.integrations.datatruck.datatruck_service import (
+    get_datatruck_service,
+)
 from fleetmule_core.integrations.sms import (
     SmsAuthenticationError,
     SmsDeliveryError,
@@ -26,11 +35,17 @@ from fleetmule_core.integrations.sms import (
     get_sms_service,
 )
 from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    IntegrationStatus,
+    TelematicsProvider,
+)
 from fleetmule_core.models.driver import (
     ClearinghouseQueryType,
-    ClearinghouseStatus,
     ClearinghouseSubmissionStatus,
     Driver,
+    LifecycleStage,
 )
 from fleetmule_core.models.driver_application import (
     Accident,
@@ -40,7 +55,8 @@ from fleetmule_core.models.driver_application import (
     UnemploymentPeriod,
     Violation,
 )
-from fleetmule_core.services import hiring_service
+from fleetmule_core.models.pev import PevRequest
+from fleetmule_core.services import datatruck_sync_service, hiring_service
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -51,21 +67,48 @@ from src.api.deps import (
     ClientDep,
     CurrentUser,
     DriverDep,
+    SettingsDep,
+    get_uc_dispatcher,
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
+from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
+from src.schemas.billing import BalanceAlert
 from src.schemas.candidate import (
+    AdvanceResult,
     AiReviewAcceptedResponse,
     CandidateDetailRead,
     CdlDocumentItem,
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
     ClearinghouseTaskStatusResponse,
+    DatatruckHireResult,
     DrugTestResultRequest,
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    InsuranceNotificationResponseRequest,
     MarkStepCompleteRequest,
+    MedStopBillingAddressItem,
+    MedStopBillingAddressListResponse,
+    MedStopCancelTestRequestBody,
+    MedStopCancelTestRequestResponse,
+    MedStopCreateTestRequestBody,
+    MedStopCreateTestRequestResponse,
+    MedStopFindApplicantResponse,
+    MedStopLocationDetailResponse,
+    MedStopLocationHoursRow,
+    MedStopLocationItem,
+    MedStopLocationSearchRequest,
+    MedStopLocationSearchResponse,
+    MedStopLoginTestResponse,
+    MedStopRegisterApplicantRequest,
+    MedStopRegisterApplicantResponse,
+    MedStopRegistrationPrefillResponse,
+    MedStopSchedulePrefillRequest,
+    MedStopSchedulePrefillResponse,
+    MedStopZipLookupRequest,
+    MedStopZipLookupResponse,
     OrientationResultRequest,
     OrientationScheduleRequest,
     RejectApplicationRequest,
@@ -87,6 +130,7 @@ from src.schemas.driver import (
     DriverCreate,
     DriverRead,
     DriverUpdate,
+    ScreeningRunResult,
 )
 from src.schemas.driver_application import (
     AccidentCreate,
@@ -95,11 +139,16 @@ from src.schemas.driver_application import (
     DriverApplicationUpdate,
     DrivingExperienceCreate,
     EmploymentHistoryCreate,
+    EmploymentHistoryRead,
+    PspPevAddEmployerRequest,
+    PspPevAddEmployerResponse,
+    PspPevComparisonStatusRead,
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.recruiter import resolve_recruiter_assignment
 
 router = APIRouter()
 internal_router = APIRouter()
@@ -122,6 +171,181 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     raise HTTPException(status_code=400, detail=msg) from exc
 
 
+async def _debit_screening(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    candidate,
+    kind: str,
+    actor,
+    reference: str | None = None,
+) -> BalanceAlert | None:
+    """Debit the carrier-owner's prepaid balance for a screening run.
+
+    The balance is allowed to go negative — this never blocks the screening,
+    and any failure here is logged but swallowed so a billing hiccup can't break
+    a compliance operation.  ``kind`` is ``"mvr"``, ``"psp"``, or ``"ch"``
+    (Clearinghouse limited query).
+
+    Returns a :class:`BalanceAlert` when the debit left the owner's balance
+    negative (so the caller can surface it inline to the actor), otherwise
+    ``None``.  ``can_topup`` is set only when *actor* is the billing owner whose
+    balance was debited; non-owner members instead get a "Notify owner" button.
+    """
+    from fleetmule_core.models.billing import LedgerEntryType  # noqa: PLC0415
+    from fleetmule_core.services.billing import balance_service  # noqa: PLC0415
+
+    from src.core.billing_constants import (  # noqa: PLC0415
+        CH_PRICE_CENTS,
+        PSP_PRICE_CENTS,
+        mvr_price_cents,
+    )
+
+    # MVR is priced per state (state MVRcheck price + flat TazWorks fee), so its
+    # amount is computed from the driver's license state at order time. PSP/CH
+    # are flat platform constants.
+    mvr_state = (candidate.license_state or "").strip().upper()[:2]
+    mvr_label = f"MVR screening ({mvr_state})" if mvr_state else "MVR screening"
+    _PRICING = {
+        "mvr": (
+            mvr_price_cents(candidate.license_state),
+            LedgerEntryType.mvr,
+            mvr_label,
+        ),
+        "psp": (PSP_PRICE_CENTS, LedgerEntryType.psp, "PSP screening"),
+        "ch": (
+            CH_PRICE_CENTS,
+            LedgerEntryType.clearinghouse,
+            "Clearinghouse limited query",
+        ),
+    }
+
+    try:
+        if kind not in _PRICING:
+            logger.warning("screening_debit_unknown_kind", kind=kind)
+            return None
+        amount_cents, entry_type, label = _PRICING[kind]
+        if amount_cents <= 0:
+            return None
+
+        owner = await balance_service.resolve_billing_owner(db, client_id)
+        if owner is None:
+            logger.warning("screening_debit_no_owner", client_id=client_id, kind=kind)
+            return None
+
+        name = (
+            " ".join(
+                p for p in [candidate.first_name, candidate.last_name] if p
+            ).strip()
+            or f"driver #{candidate.id}"
+        )
+        entry = await balance_service.debit(
+            db,
+            owner.id,
+            amount_cents,
+            entry_type=entry_type,
+            description=f"{label} for {name}",
+            carrier_id=client_id,
+            driver_id=candidate.id,
+            reference=reference,
+            created_by=actor.id,
+        )
+
+        # Auto top-up: if the owner has it configured and this debit dropped them
+        # to/below their threshold, charge their saved card off-session now so
+        # the balance is restored before we evaluate delinquency or alert anyone.
+        effective_balance = entry.balance_after_cents
+        from src.services import billing_service  # noqa: PLC0415
+
+        auto = await billing_service.maybe_trigger_auto_topup(
+            db, owner.id, actor_id=actor.id
+        )
+        if auto is not None:
+            refreshed = await balance_service.get_account(db, owner.id)
+            if refreshed is not None:
+                effective_balance = refreshed.balance_cents
+
+        # Re-evaluate the owner's delinquency step now that the balance moved.
+        # (Crossing into negative advances Active → Grace, which fires the
+        # owner's in-app + email "add funds" alert with a /settings/balance link.
+        # A successful auto top-up restores Active via finalize_topup_succeeded.)
+        from fleetmule_core.services.billing import (  # noqa: PLC0415
+            delinquency_service,
+        )
+
+        await delinquency_service.evaluate_for_owner(db, owner.id)
+
+        if effective_balance < 0:
+            return BalanceAlert(
+                balance_cents=effective_balance,
+                is_negative=True,
+                # Only the billing owner whose balance was debited can top it up;
+                # everyone else gets a "Notify owner" button instead.
+                can_topup=(actor.id == owner.id),
+            )
+        return None
+    except Exception:
+        logger.warning(
+            "screening_debit_failed",
+            client_id=client_id,
+            candidate_id=getattr(candidate, "id", None),
+            kind=kind,
+            exc_info=True,
+        )
+        return None
+
+
+async def ensure_can_charge(db: AsyncSession, client_id: int) -> None:
+    """Block paid screenings when the carrier-owner is in a restricted step.
+
+    Resolves *this carrier's* billing owner and their current delinquency step;
+    if that step has ``blocks_charges`` set (Restricted / Suspended by default),
+    raise **402 Payment Required** before any external order is placed.  The
+    check is scoped to the carrier being charged — an owner's delinquency locks
+    only the carriers they fund, never the caller's other carriers.  When no
+    owner / account / step applies, the charge is allowed (fail-open).
+    """
+    from fleetmule_core.services.billing import (  # noqa: PLC0415
+        delinquency_service,
+    )
+
+    status_info = await delinquency_service.evaluate_carrier_status(db, client_id)
+    if status_info["blocks_charges"]:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=(
+                "Screenings are restricted because this account's balance is "
+                f"past due ({status_info['step']}). Settle the balance to resume."
+            ),
+        )
+
+
+def _parse_mc_number(raw: str | None) -> int | None:
+    """Extract the integer MC number Datatruck requires from a stored string.
+
+    Carrier MC numbers are stored as free-form strings (e.g. "MC-123456");
+    Datatruck wants a bare integer. Returns ``None`` when no digits are present.
+    """
+    if not raw:
+        return None
+    digits = "".join(ch for ch in str(raw) if ch.isdigit())
+    return int(digits) if digits else None
+
+
+async def _get_active_datatruck_integration(
+    db: AsyncSession, client_id: int
+) -> CarrierIntegration | None:
+    """Return the carrier's active Datatruck integration, if any."""
+    result = await db.exec(
+        select(CarrierIntegration).where(
+            CarrierIntegration.client_id == client_id,
+            CarrierIntegration.provider == TelematicsProvider.datatruck,
+            CarrierIntegration.status == IntegrationStatus.active,
+        )
+    )
+    return result.one_or_none()
+
+
 async def _persist_progress(candidate, app, db: AsyncSession) -> None:
     """Recalculate application progress and persist it on the candidate."""
     progress, _, _ = app.get_progress()
@@ -139,6 +363,7 @@ class ConsentType(StrEnum):
     other_compensated_work = "other_compensated_work"
     investigation_release = "investigation_release"
     drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
+    sms_consent = "sms_consent"
     all = "all"
 
 
@@ -190,7 +415,9 @@ def format_remaining_time(seconds: int) -> str:
     return f"{secs} second{'s' if secs > 1 else ''}"
 
 
-@router.get("/", response_model=FleetPage[CandidateListItem])
+@router.get(
+    "/", response_model=FleetPage[CandidateListItem], operation_id="list_candidates"
+)
 async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -200,11 +427,13 @@ async def list_candidates(
     status_filter: str | None = None,
     search: str | None = Query(None, max_length=200),
     archived_only: bool = False,
+    recruiter_user_id: int | None = None,
 ) -> Any:
     """List candidates for a client with pagination and sorting.
 
     By default only non-archived candidates in hiring lifecycle stages are returned.
     Pass ``archived_only=true`` to return only archived candidates (all stages).
+    Pass ``recruiter_user_id`` to filter to candidates assigned to that recruiter.
     """
     stmt = await hiring_service.list_for_client(
         db,
@@ -213,6 +442,7 @@ async def list_candidates(
         status_filter=status_filter,
         search=search,
         archived_only=archived_only,
+        recruiter_user_id=recruiter_user_id,
     )
     stmt = apply_sorting(
         stmt,
@@ -222,6 +452,8 @@ async def list_candidates(
             "first_name": Driver.first_name,
             "last_name": Driver.last_name,
             "lifecycle_stage": Driver.lifecycle_stage,
+            "source": Driver.source,
+            "archived_at": Driver.archived_at,
         },
         default_column=Driver.created_at,
     )
@@ -233,6 +465,7 @@ async def list_candidates(
     response_model=DriverRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_candidate",
 )
 async def create_candidate(
     db: AsyncSessionDep,
@@ -241,15 +474,90 @@ async def create_candidate(
     client: ClientDep,
 ) -> Any:
     """Create a new candidate."""
+    data = candidate_in.model_dump()
+    await resolve_recruiter_assignment(db, client.id, data)
     return await hiring_service.create_candidate(
         db,
         actor=current_user,
         client_id=client.id,
-        data=candidate_in.model_dump(),
+        data=data,
     )
 
 
-@router.get("/{candidate_id}", response_model=CandidateDetailRead)
+# ──────────────────────────────────────────────
+# Universal application link management
+# IMPORTANT: these static /application-link routes MUST appear before any
+# /{candidate_id} dynamic routes to avoid path shadowing.
+# ──────────────────────────────────────────────
+
+
+def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
+    """Build the ApplicationLinkRead response from a carrier."""
+    settings = get_settings()
+    url = f"{settings.FRONTEND_BASE_URL}/apply/start/{carrier.public_application_token}"
+    return ApplicationLinkRead(
+        enabled=carrier.public_application_enabled,
+        token=carrier.public_application_token,
+        url=url,
+    )
+
+
+@router.get(
+    "/application-link",
+    response_model=ApplicationLinkRead,
+    dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
+    operation_id="get_application_link",
+)
+async def get_application_link(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Get the carrier's universal application link.
+
+    Lazily generates a token on first access if one does not exist yet.
+    """
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
+        await client.save(db)
+
+    return _build_application_link_read(client)
+
+
+@router.patch(
+    "/application-link",
+    response_model=ApplicationLinkRead,
+    dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
+    operation_id="update_application_link",
+)
+async def update_application_link(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: ApplicationLinkUpdate,
+) -> Any:
+    """Update the carrier's universal application link settings.
+
+    - ``enabled``: toggle the link on/off.
+    - ``regenerate``: issue a new token, invalidating the old shared URL.
+    """
+    if body.enabled is not None:
+        client.public_application_enabled = body.enabled
+
+    if body.regenerate:
+        client.public_application_token = secrets.token_urlsafe(32)
+
+    # Lazily generate a token if one doesn't exist yet
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
+
+    await client.save(db)
+    return _build_application_link_read(client)
+
+
+@router.get(
+    "/{candidate_id}", response_model=CandidateDetailRead, operation_id="get_candidate"
+)
 async def get_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -266,32 +574,55 @@ async def get_candidate(
     "/{candidate_id}",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_candidate",
 )
 async def update_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate_in: DriverUpdate,
     candidate: DriverDep,
+    dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Update a candidate."""
+    from src.services.unifiedchat_service.driver_contact_sync import (
+        driver_contact_fields_changed,
+        sync_driver_to_contact,
+    )
+
+    data = candidate_in.model_dump(exclude_unset=True)
+    await resolve_recruiter_assignment(db, candidate.client_id, data)
     try:
-        return await hiring_service.update_candidate(
+        result = await hiring_service.update_candidate(
             db,
             actor=current_user,
             client_id=candidate.client_id,
             candidate=candidate,
-            data=candidate_in.model_dump(exclude_unset=True),
+            data=data,
         )
     except DomainPermissionDenied:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
 
+    if driver_contact_fields_changed(data.keys()):
+        try:
+            await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
+        except Exception:
+            logger.warning(
+                "candidate_contact_sync_failed",
+                candidate_id=candidate.id,
+                client_id=candidate.client_id,
+                exc_info=True,
+            )
+
+    return result
+
 
 @router.delete(
     "/{candidate_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="archive_candidate",
 )
 async def archive_candidate(
     db: AsyncSessionDep,
@@ -313,6 +644,7 @@ async def archive_candidate(
     "/{candidate_id}/restore",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="restore_candidate",
 )
 async def restore_candidate(
     db: AsyncSessionDep,
@@ -336,8 +668,9 @@ async def restore_candidate(
 
 @router.post(
     "/{candidate_id}/advance",
-    response_model=DriverRead,
+    response_model=AdvanceResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="advance_stage",
 )
 async def advance_stage(
     db: AsyncSessionDep,
@@ -346,7 +679,32 @@ async def advance_stage(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Advance candidate to next stage (with gating checks)."""
+    """Advance candidate to next stage (with gating checks).
+
+    When ``stage_in.create_in_datatruck`` is set and the candidate is being
+    hired (stage=active) for a carrier with an active Datatruck integration,
+    the driver is also created in Datatruck. A missing carrier MC number blocks
+    the hire (Datatruck requires it); any other Datatruck failure is
+    non-blocking — the hire still completes and the failure is reported back.
+    """
+    # --- DataTruck pre-checks (before any writes, so a hard error blocks the
+    #     hire entirely) ---
+    datatruck_integration: CarrierIntegration | None = None
+    mc_number: int | None = None
+    if stage_in.create_in_datatruck and stage_in.stage == LifecycleStage.active:
+        datatruck_integration = await _get_active_datatruck_integration(db, client.id)
+        if datatruck_integration is not None:
+            mc_number = _parse_mc_number(client.mc_number)
+            if mc_number is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Carrier MC number is required to create a driver in "
+                        "DataTruck. Set the carrier's MC number first."
+                    ),
+                )
+
+    old_stage = candidate.lifecycle_stage
     result = await hiring_service.advance_stage(
         db,
         actor=current_user,
@@ -355,21 +713,59 @@ async def advance_stage(
         new_stage=stage_in.stage,
         notes=stage_in.notes,
     )
+
+    # --- Notification: Candidate Stage Changed ---
+    try:
+        from fleetmule_core.services.notification_service import (
+            notify_candidate_stage_changed,
+        )
+
+        await notify_candidate_stage_changed(
+            client_id=client.id,
+            candidate_id=candidate.id,
+            candidate_name=f"{candidate.first_name} {candidate.last_name or ''}".strip(),
+            old_stage=old_stage.value.replace("_", " ").title()
+            if old_stage
+            else "Unknown",
+            new_stage=stage_in.stage.value.replace("_", " ").title(),
+            db=db,
+        )
+    except Exception:
+        logger.exception(
+            "stage_changed_notification_failed",
+            candidate_id=candidate.id,
+        )
+
+    # Commit the hire first so it is durable regardless of the Datatruck push.
     await db.commit()
-    return result
+
+    # --- Best-effort Datatruck driver creation ---
+    datatruck_result: DatatruckHireResult | None = None
+    if datatruck_integration is not None and mc_number is not None:
+        push = await datatruck_sync_service.push_driver_to_datatruck(
+            db,
+            integration=datatruck_integration,
+            driver=candidate,
+            mc_number=mc_number,
+            datatruck_svc=get_datatruck_service(),
+            encryption_svc=get_encryption_service(),
+        )
+        datatruck_result = DatatruckHireResult(**push)
+
+    return AdvanceResult(driver=result, datatruck=datatruck_result)
 
 
 @router.post(
     "/{candidate_id}/send-application",
     response_model=SendApplicationResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_application",
 )
 async def send_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
     candidate: DriverDep,
-    background_tasks: BackgroundTasks,
     body: SendApplicationRequest | None = None,
 ) -> Any:
     """Send application link to candidate via email and/or SMS."""
@@ -390,23 +786,32 @@ async def send_application(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
+    # Send SMS inline so delivery errors surface as actionable 4xx responses
     if send_sms and "sms_pending" in result.get("channels", []):
         application_link = (
             f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
         )
         sms_service = get_sms_service()
         if sms_service.is_configured():
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                candidate,
-                "application_link",
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                    "applicationLink": application_link,
-                },
-            )
+            try:
+                await sms_service.send_hiring_sms(
+                    candidate,
+                    "application_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": application_link,
+                    },
+                )
+            except SmsInvalidNumberError as exc:
+                phone = candidate.phone or "unknown"
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"SMS could not be sent — the phone number {phone} appears to be "
+                        "invalid. Please update the candidate's phone number."
+                    ),
+                ) from exc
 
     warnings = result.get("warnings", [])
     return SendApplicationResponse(candidate=candidate, warnings=warnings)
@@ -416,13 +821,13 @@ async def send_application(
     "/{candidate_id}/send-consents",
     response_model=SendConsentsResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_consents",
 )
 async def send_consents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
     candidate: DriverDep,
-    background_tasks: BackgroundTasks,
     body: SendConsentsRequest | None = None,
 ) -> Any:
     """Send consent request to candidate via email and/or SMS."""
@@ -443,21 +848,30 @@ async def send_consents(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # Dispatch SMS via BackgroundTasks (FastAPI-layer concern)
+    # Send SMS inline so delivery errors surface as actionable 4xx responses
     if send_sms and "sms_pending" in result.get("channels", []):
         consent_url = result.get("consent_url", "")
         sms_service = get_sms_service()
         if sms_service.is_configured():
-            background_tasks.add_task(
-                sms_service.send_hiring_sms,
-                candidate,
-                "consent_link",
-                {
-                    "candidateName": f"{candidate.first_name} {candidate.last_name}",
-                    "clientName": client.name,
-                    "applicationLink": consent_url,
-                },
-            )
+            try:
+                await sms_service.send_hiring_sms(
+                    candidate,
+                    "consent_link",
+                    {
+                        "candidateName": f"{candidate.first_name} {candidate.last_name}",
+                        "clientName": client.name,
+                        "applicationLink": consent_url,
+                    },
+                )
+            except SmsInvalidNumberError as exc:
+                phone = candidate.phone or "unknown"
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"SMS could not be sent — the phone number {phone} appears to be "
+                        "invalid. Please update the candidate's phone number."
+                    ),
+                ) from exc
 
     warnings = result.get("warnings", [])
     return SendConsentsResponse(candidate=candidate, warnings=warnings)
@@ -467,6 +881,7 @@ async def send_consents(
     "/{candidate_id}/withdraw-application",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="withdraw_application",
 )
 async def withdraw_application(
     db: AsyncSessionDep,
@@ -496,6 +911,7 @@ async def withdraw_application(
     "/{candidate_id}/withdraw-consents",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="withdraw_consents",
 )
 async def withdraw_consents(
     db: AsyncSessionDep,
@@ -525,6 +941,7 @@ async def withdraw_consents(
     "/{candidate_id}/reject-application",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="reject_application",
 )
 async def reject_application(
     db: AsyncSessionDep,
@@ -554,6 +971,7 @@ async def reject_application(
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_candidate_application",
 )
 async def get_candidate_application(
     db: AsyncSessionDep,
@@ -577,6 +995,135 @@ async def get_candidate_application(
     return res
 
 
+async def _standalone_pev_employer_names(
+    db: AsyncSession, *, driver_id: int, client_id: int
+) -> list[str]:
+    """Employer names from PEV requests not linked to employment history."""
+    result = await db.exec(
+        select(PevRequest).where(
+            PevRequest.driver_id == driver_id,
+            PevRequest.client_id == client_id,
+            PevRequest.employment_history_id.is_(None),  # type: ignore[union-attr]
+        )
+    )
+    names: list[str] = []
+    for pev in result.all():
+        if pev.employer_name:
+            names.append(pev.employer_name)
+    return names
+
+
+@router.get(
+    "/{candidate_id}/psp-pev-comparison",
+    response_model=PspPevComparisonStatusRead,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_psp_pev_comparison",
+)
+async def get_psp_pev_comparison(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Compare PSP inspection carriers (last 3 years) to PEV employment history."""
+    from fleetmule_core.services.psp_employment_service import (
+        build_psp_pev_comparison_status,
+    )
+
+    app = await candidate.get_application(db)
+    await db.refresh(app, ["employment_history"])
+    standalone_names = await _standalone_pev_employer_names(
+        db,
+        driver_id=candidate.id,
+        client_id=client.id,  # type: ignore[arg-type]
+    )
+    return build_psp_pev_comparison_status(
+        candidate.psp_raw_response,
+        list(app.employment_history),
+        standalone_names,
+    )
+
+
+@router.post(
+    "/{candidate_id}/psp-pev-comparison/add-employer",
+    response_model=PspPevAddEmployerResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="add_psp_pev_employer",
+)
+async def add_psp_pev_employer(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: PspPevAddEmployerRequest,
+) -> Any:
+    """Add a missing PSP carrier to employment history and create a PEV request."""
+    from fleetmule_core.services.pev_service import pev_service
+    from fleetmule_core.services.psp_employment_service import (
+        PspEmployerRef,
+        add_psp_employer_to_application,
+        normalize_dot,
+    )
+
+    ref = PspEmployerRef(
+        dot=normalize_dot(body.dot),
+        carrier_name=body.carrier_name.strip(),
+    )
+    if not ref.dot:
+        raise HTTPException(status_code=422, detail="A valid DOT number is required")
+
+    entry, error = await add_psp_employer_to_application(db, driver=candidate, ref=ref)
+    if error:
+        raise HTTPException(status_code=409, detail=error)
+    assert entry is not None
+
+    try:
+        await pev_service.create_pev_request_for_entry(
+            db=db,
+            entry=entry,
+            driver_id=candidate.id,  # type: ignore[arg-type]
+            client_id=candidate.client_id,
+        )
+    except Exception:
+        logger.exception(
+            "psp_pev_add_pev_auto_create_failed",
+            entry_id=entry.id,
+            driver_id=candidate.id,
+        )
+
+    app = await candidate.get_application(db)
+    app.manager_modified = True
+    app.manager_modified_at = datetime.now(UTC)
+    app.manager_modified_by_id = current_user.id
+    await app.save(db)
+    await _persist_progress(candidate, app, db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="application_entry_added",
+        description=(
+            f"PSP employer {ref.carrier_name} (DOT {ref.dot}) added to "
+            f"employment by {current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "collection": "employment",
+            "entry_id": entry.id,
+            "source": "psp_pev_comparison",
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    await db.commit()
+    await db.refresh(entry)
+
+    return PspPevAddEmployerResponse(
+        employment_entry=EmploymentHistoryRead.model_validate(
+            entry, from_attributes=True
+        ),
+    )
+
+
 def _ssn_last_four(raw: str | None) -> str | None:
     """Return only the last 4 digits of an SSN string, or None."""
     if not raw:
@@ -598,6 +1145,7 @@ def _build_application_response(app) -> dict:
     "/{candidate_id}/application",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_candidate_application",
 )
 async def update_candidate_application(
     db: AsyncSessionDep,
@@ -620,6 +1168,7 @@ async def update_candidate_application(
         "other_compensated_work_consent",
         "investigation_release_consent",
         "drug_alcohol_policy_receipt",
+        "sms_consent",
         "signature_name",
         "signature_data",
         "submitted_at",
@@ -684,13 +1233,14 @@ async def update_candidate_application(
     "/{candidate_id}/application/{collection}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="add_candidate_application_entry",
 )
 async def add_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate: DriverDep,
     collection: CollectionName,
-    body: dict = Body(...),
+    body: dict[str, Any] = Body(...),
 ) -> Any:
     """Add a collection entry to the application."""
     model_cls, schema_cls, rel_attr = COLLECTION_MAP[collection]
@@ -702,7 +1252,7 @@ async def add_application_entry(
 
     app = await candidate.get_application(db)
     entry = model_cls(
-        driver_application_id=app.id, **validated.model_dump(exclude_none=True)
+        driver_application_id=app.id, **validated.model_dump(exclude_unset=True)
     )
     await entry.save(db)
     await db.refresh(app, [rel_attr])
@@ -767,6 +1317,7 @@ async def add_application_entry(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="update_candidate_application_entry",
 )
 async def update_application_entry(
     db: AsyncSessionDep,
@@ -774,7 +1325,7 @@ async def update_application_entry(
     candidate: DriverDep,
     collection: CollectionName,
     entry_id: int,
-    body: dict = Body(...),
+    body: dict[str, Any] = Body(...),
 ) -> Any:
     """Update a collection entry in the application."""
     model_cls, schema_cls, rel_attr = COLLECTION_MAP[collection]
@@ -817,24 +1368,6 @@ async def update_application_entry(
     )
     await activity.save(db)
 
-    # Sync PEV request when employer fields on an employment entry change
-    if collection == CollectionName.employment:
-        from fleetmule_core.services.pev_service import pev_service
-
-        try:
-            await pev_service.sync_pev_request_for_entry(
-                db=db,
-                entry=entry,
-                driver_id=candidate.id,
-                client_id=candidate.client_id,
-            )
-        except Exception:
-            logger.exception(
-                "pev_auto_sync_failed",
-                entry_id=entry_id,
-                driver_id=candidate.id,
-            )
-
     try:
         await db.refresh(app, ["driving_experience"])
         return _build_application_response(app)
@@ -859,6 +1392,7 @@ async def update_application_entry(
     "/{candidate_id}/application/{collection}/{entry_id}",
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="delete_candidate_application_entry",
 )
 async def delete_application_entry(
     db: AsyncSessionDep,
@@ -957,6 +1491,7 @@ async def delete_application_entry(
 @internal_router.get(
     "/{candidate_id}/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="export_candidate_application_pdf",
 )
 async def export_candidate_application_pdf(
     db: AsyncSessionDep,
@@ -973,7 +1508,7 @@ async def export_candidate_application_pdf(
     res["client_name"] = app.driver.client.name
     if app.driver.client:
         res["client_address"] = build_client_full_address(app.driver.client)
-        res["client_phone"] = None
+        res["client_phone"] = app.driver.client.phone
         res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
@@ -1005,6 +1540,7 @@ async def export_candidate_application_pdf(
 @internal_router.get(
     "/{candidate_id}/consents/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="export_candidate_consent_pdf",
 )
 async def export_candidate_consent_pdf(
     db: AsyncSessionDep,
@@ -1031,6 +1567,7 @@ async def export_candidate_consent_pdf(
         ConsentType.other_compensated_work: "other_compensated_work_consent",
         ConsentType.investigation_release: "investigation_release_consent",
         ConsentType.drug_alcohol_policy_receipt: "drug_alcohol_policy_receipt",
+        ConsentType.sms_consent: "sms_consent",
     }
 
     if consent_type != ConsentType.all:
@@ -1146,6 +1683,14 @@ async def export_candidate_consent_pdf(
             signed_date=signed_date,
         )
         label = "drug_alcohol_policy_receipt"
+    elif consent_type == ConsentType.sms_consent:
+        pdf_bytes = pdf_service.generate_sms_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "sms_consent"
     else:  # all
         pdf_bytes = pdf_service.generate_all_consents_pdf(
             driver_name=driver_name,
@@ -1179,8 +1724,9 @@ async def export_candidate_consent_pdf(
 
 @router.post(
     "/{candidate_id}/run-mvr",
-    response_model=DriverRead,
+    response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="run_mvr",
 )
 async def run_mvr(
     db: AsyncSessionDep,
@@ -1190,18 +1736,32 @@ async def run_mvr(
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate an MVR (Motor Vehicle Report) check."""
+    await ensure_can_charge(db, client.id)
     try:
-        return await hiring_service.run_mvr(
+        result = await hiring_service.run_mvr(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
+    # Debit the carrier-owner's prepaid balance (never blocks the run).
+    alert = await _debit_screening(
+        db,
+        client_id=client.id,
+        candidate=candidate,
+        kind="mvr",
+        actor=current_user,
+        reference=getattr(candidate, "mvr_order_id", None),
+    )
+    out = ScreeningRunResult.model_validate(result)
+    out.balance_alert = alert
+    return out
 
 
 @router.post(
     "/{candidate_id}/run-background-check",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="run_background_check",
 )
 async def run_background_check(
     db: AsyncSessionDep,
@@ -1259,6 +1819,7 @@ async def run_background_check(
 @router.post(
     "/{candidate_id}/run-clearinghouse-check",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="query_clearinghouse_check",
 )
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1271,8 +1832,6 @@ async def query_clearinghouse_check(
     Dispatches a Celery task to the dedicated clearinghouse worker queue.
     Returns 202 Accepted with a task ID that can be polled for status.
     """
-    from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
-
     missing_fields: list[str] = []
     if not candidate.license_number or not candidate.license_state:
         missing_fields.append("license number and state")
@@ -1300,42 +1859,83 @@ async def query_clearinghouse_check(
 
     query_type = body.query_type if body else ClearinghouseQueryType.limited
 
-    employer_usdot: str | None = None
-    if body and body.employer_id is not None:
-        from fleetmule_core.models.carrier import Carrier
+    # Only limited queries are billed; block them when the owner is restricted.
+    if query_type == ClearinghouseQueryType.limited:
+        await ensure_can_charge(db, candidate.client_id)
 
-        employer = await Carrier.find(db, body.employer_id)
-        if not employer:
-            raise HTTPException(status_code=404, detail="Employer carrier not found")
-        employer_usdot = employer.usdot_number
+    if query_type == ClearinghouseQueryType.limited:
+        app = await candidate.get_application(db)
+        if not app or not app.clearinghouse_consent:
+            raise HTTPException(
+                status_code=400,
+                detail="Clearinghouse consent is required from the candidate before running a Limited Query",
+            )
 
-    task = run_clearinghouse_check.delay(
-        driver_id=candidate.id,
-        query_type=str(query_type),
-        user_id=str(current_user.id),
+    # Resolve the querying employer. The FMCSA querying employer for a hire is
+    # the carrier hiring the driver (candidate.client_id); the request may pass
+    # an explicit employer_id but it should resolve to that same carrier.
+    from fleetmule_core.models.carrier import Carrier
+
+    employer_id = (
+        body.employer_id
+        if body and body.employer_id is not None
+        else candidate.client_id
+    )
+    employer = await Carrier.find(db, employer_id)
+    if not employer:
+        raise HTTPException(status_code=404, detail="Employer carrier not found")
+
+    employer_usdot = (employer.usdot_number or "").strip()
+    if not employer_usdot:
+        # Without a USDOT we cannot select the correct employer in the FMCSA
+        # dropdown, and the query would otherwise be filed under the WRONG
+        # employer (the first option in the list). Fail fast with a clear,
+        # actionable message instead.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Carrier '{employer.name}' has no USDOT number on file. "
+                "Add the carrier's USDOT number before running a Clearinghouse "
+                "query so it is filed under the correct FMCSA employer account."
+            ),
+        )
+
+    # Core sets DB status AND enqueues the Celery task in one call.
+    candidate, task_id = await hiring_service.dispatch_clearinghouse_check(
+        db,
+        actor=current_user,
+        client_id=candidate.client_id,
+        candidate=candidate,
+        query_type=query_type,
         employer_usdot=employer_usdot,
     )
 
-    # Mark as in-progress immediately so the UI updates
-    if query_type == ClearinghouseQueryType.full:
-        candidate.clearinghouse_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
+    if task_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Clearinghouse queue is unavailable, please retry shortly",
         )
-        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
-    else:
-        candidate.clearinghouse_limited_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
+
+    # Debit the carrier-owner's prepaid balance for a limited query (never
+    # blocks the dispatch). Full queries are not billed through this path.
+    alert: BalanceAlert | None = None
+    if query_type == ClearinghouseQueryType.limited:
+        alert = await _debit_screening(
+            db,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            kind="ch",
+            actor=current_user,
+            reference=task_id,
         )
-        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
-    candidate.clearinghouse_queried_at = datetime.now(UTC)
-    await candidate.save(db)
 
     return JSONResponse(
         status_code=202,
         content={
-            "task_id": task.id,
+            "task_id": task_id,
             "status": ClearinghouseSubmissionStatus.dispatched.value,
             "message": f"Clearinghouse {query_type.value} check dispatched",
+            "balance_alert": alert.model_dump() if alert else None,
         },
     )
 
@@ -1344,6 +1944,7 @@ async def query_clearinghouse_check(
     "/{candidate_id}/run-clearinghouse-check/{task_id}/status",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     response_model=ClearinghouseTaskStatusResponse,
+    operation_id="get_clearinghouse_check_status",
 )
 async def get_clearinghouse_check_status(
     current_user: CurrentUser,
@@ -1353,6 +1954,10 @@ async def get_clearinghouse_check_status(
     """Poll the status of a dispatched Clearinghouse browser check task."""
     from celery.result import AsyncResult
 
+    from src.workers.tasks.clearinghouse_browser import (
+        _sanitize_clearinghouse_error,
+    )
+
     result = AsyncResult(task_id)
     if result.state == "PENDING":
         return {"task_id": task_id, "status": "pending"}
@@ -1361,7 +1966,15 @@ async def get_clearinghouse_check_status(
     if result.state == "SUCCESS":
         return {"task_id": task_id, "status": "completed"}
     if result.state == "FAILURE":
-        return {"task_id": task_id, "status": "failed", "error": str(result.result)}
+        # Celery FAILURE state stores the raised exception as result.result —
+        # this can be a raw Playwright/automation error (selectors, call
+        # logs, URLs) that must never reach the API response. Sanitize it
+        # the same way as the persisted CandidateActivity/driver fields.
+        return {
+            "task_id": task_id,
+            "status": "failed",
+            "error": _sanitize_clearinghouse_error(str(result.result)),
+        }
     if result.state == "RETRY":
         return {"task_id": task_id, "status": "retrying"}
     return {"task_id": task_id, "status": result.state.lower()}
@@ -1370,6 +1983,7 @@ async def get_clearinghouse_check_status(
 @router.post(
     "/{candidate_id}/clearinghouse-retry",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="retry_clearinghouse_check",
 )
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
@@ -1378,51 +1992,9 @@ async def retry_clearinghouse_check(
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
-    from src.workers.tasks.clearinghouse_browser import run_clearinghouse_check
+    # --- Pre-checks (mirror the primary dispatch endpoint's order) ---
 
-    now = datetime.now(UTC)
-    stale_threshold = now - timedelta(days=7)
-
-    full_status = candidate.clearinghouse_submission_status
-    limited_status = candidate.clearinghouse_limited_submission_status
-    queried_at = candidate.clearinghouse_queried_at
-
-    stale_cutoff = stale_threshold.replace(tzinfo=None)
-    queried_at_naive = (
-        queried_at.replace(tzinfo=None) if queried_at is not None else None
-    )
-
-    stale = (
-        (
-            full_status
-            in (
-                ClearinghouseSubmissionStatus.dispatched,
-                ClearinghouseSubmissionStatus.consent_requested,
-            )
-            or limited_status == ClearinghouseSubmissionStatus.dispatched
-        )
-        and queried_at_naive is not None
-        and queried_at_naive < stale_cutoff
-    )
-
-    retryable = (
-        full_status == ClearinghouseSubmissionStatus.error
-        or limited_status == ClearinghouseSubmissionStatus.error
-        or stale
-    )
-
-    if not retryable:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "Clearinghouse check cannot be retried in its current state. "
-                f"Full query status: {full_status}, "
-                f"Limited query status: {limited_status}. "
-                "Retry is only available when status is 'error' or the check "
-                "has been stale for more than 7 days."
-            ),
-        )
-
+    # 1. Missing driver fields check (cheapest, no external deps)
     missing_fields: list[str] = []
     if not candidate.license_number or not candidate.license_state:
         missing_fields.append("license number and state")
@@ -1439,6 +2011,7 @@ async def retry_clearinghouse_check(
             ),
         )
 
+    # 2. FMCSA credential config check
     from src.settings.settings import get_settings as _get_settings
 
     ch_cfg = _get_settings().fmcsa_clearinghouse
@@ -1448,67 +2021,118 @@ async def retry_clearinghouse_check(
             detail="Clearinghouse check is not configured on this server",
         )
 
-    if body and body.query_type:
-        query_type = body.query_type
-    elif candidate.clearinghouse_query_type:
-        query_type = candidate.clearinghouse_query_type
-    else:
-        query_type = ClearinghouseQueryType.limited
+    query_type_override = body.query_type if body and body.query_type else None
 
-    if query_type == ClearinghouseQueryType.full:
-        candidate.clearinghouse_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
-        )
-        candidate.clearinghouse_status = ClearinghouseStatus.dispatched
-        candidate.clearinghouse_result = None
-        candidate.clearinghouse_completed_at = None
-        candidate.clearinghouse_screenshot_s3_key = None
-    else:
-        candidate.clearinghouse_limited_submission_status = (
-            ClearinghouseSubmissionStatus.dispatched
-        )
-        candidate.clearinghouse_limited_status = ClearinghouseStatus.dispatched
-        candidate.clearinghouse_limited_result = None
-        candidate.clearinghouse_limited_completed_at = None
-        candidate.clearinghouse_limited_screenshot_s3_key = None
-
-    candidate.clearinghouse_queried_at = now
-    await candidate.save(db)
-
-    task = run_clearinghouse_check.delay(
-        driver_id=candidate.id,
-        query_type=str(query_type),
-        user_id=str(current_user.id),
+    # 3. Consent check for limited queries only — mirror dispatch endpoint
+    effective_query_type = (
+        query_type_override
+        or candidate.clearinghouse_query_type
+        or ClearinghouseQueryType.limited
     )
+    if effective_query_type == ClearinghouseQueryType.limited:
+        app = await candidate.get_application(db)
+        if not app or not app.clearinghouse_consent:
+            raise HTTPException(
+                status_code=400,
+                detail="Clearinghouse consent is required from the candidate before running a Limited Query",
+            )
 
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="clearinghouse_retried",
-        description=(
-            f"Clearinghouse {query_type.value} check retried by "
-            f"{current_user.first_name} {current_user.last_name}"
-        ),
-        metadata_={"query_type": str(query_type), "task_id": task.id},
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
+    try:
+        (
+            candidate,
+            resolved_qt,
+            task_id,
+        ) = await hiring_service.retry_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type_override,
+        )
+    except DomainValidationError as exc:
+        # Core raises ValidationError for non-retryable state (not missing
+        # fields -- those are now caught by the pre-check above with 400).
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    if task_id is None:
+        raise HTTPException(
+            status_code=503,
+            detail="Clearinghouse queue is unavailable, please retry shortly",
+        )
 
     logger.info(
         "clearinghouse_check_retried",
         driver_id=candidate.id,
-        query_type=str(query_type),
-        task_id=task.id,
+        query_type=str(resolved_qt),
+        task_id=task_id,
         user_id=current_user.id,
     )
 
     return JSONResponse(
         status_code=202,
         content={
-            "task_id": task.id,
+            "task_id": task_id,
             "status": ClearinghouseSubmissionStatus.dispatched.value,
-            "message": f"Clearinghouse {query_type.value} check retry dispatched",
+            "message": f"Clearinghouse {resolved_qt.value} check retry dispatched",
         },
     )
+
+
+@router.post(
+    "/{candidate_id}/clearinghouse-cancel",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_clearinghouse_check",
+)
+async def cancel_clearinghouse_check(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+    body: ClearinghouseQueryRequest | None = None,
+) -> Any:
+    """Cancel an in-flight Clearinghouse check.
+
+    Revokes the running browser-automation task (best-effort) and resets the
+    cancelled query type so it can be re-run. When the query was already recorded
+    at FMCSA, a portal-side cancel runs in the background; ``portal_cancel_pending``
+    reflects whether that background task is still running. Returns 200 OK.
+    """
+    query_type_override = body.query_type if body and body.query_type else None
+
+    try:
+        (
+            candidate,
+            resolved_qt,
+            portal_cancel_pending,
+        ) = await hiring_service.cancel_clearinghouse_check(
+            db,
+            actor=current_user,
+            client_id=candidate.client_id,
+            candidate=candidate,
+            query_type=query_type_override,
+        )
+    except DomainValidationError as exc:
+        # No in-flight check to cancel.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    logger.info(
+        "clearinghouse_check_cancelled",
+        driver_id=candidate.id,
+        query_type=str(resolved_qt),
+        portal_cancel_pending=portal_cancel_pending,
+        user_id=current_user.id,
+    )
+
+    message = (
+        f"Clearinghouse {resolved_qt.value} check cancelled — "
+        "cancelling the query on the FMCSA Clearinghouse portal…"
+        if portal_cancel_pending
+        else f"Clearinghouse {resolved_qt.value} check cancelled"
+    )
+    return {
+        "status": "cancelled",
+        "portal_cancel_pending": portal_cancel_pending,
+        "message": message,
+    }
 
 
 # ──────────────────────────────────────────────
@@ -1520,6 +2144,7 @@ async def retry_clearinghouse_check(
     "/{candidate_id}/mvr",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_mvr_status",
 )
 async def get_mvr_status(
     db: AsyncSessionDep,
@@ -1541,6 +2166,7 @@ async def get_mvr_status(
     "/{candidate_id}/refresh-mvr",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="refresh_mvr_status",
 )
 async def refresh_mvr_status(
     db: AsyncSessionDep,
@@ -1616,6 +2242,31 @@ async def refresh_mvr_status(
         candidate.mvr_completed_at = datetime.now(UTC)
     await candidate.save(db)
 
+    # Credit back the MVR charge when the order failed. The debit was taken at
+    # placement time ("pending"), so an error/cancelled terminal status means the
+    # owner paid for nothing — refund it. Idempotent, so re-polling a terminal
+    # error (this endpoint keeps polling until a PDF is attached) and the
+    # concurrent TazWorks webhook never double-refund.
+    if normalized in ("error", "cancelled"):
+        from fleetmule_core.models.billing import LedgerEntryType  # noqa: PLC0415
+        from fleetmule_core.services.billing import balance_service  # noqa: PLC0415
+
+        try:
+            await balance_service.refund_screening(
+                db,
+                entry_type=LedgerEntryType.mvr,
+                reference=candidate.mvr_order_id,
+                description=f"MVR {normalized} — automatic refund",
+                created_by=current_user.id,
+            )
+        except Exception:
+            logger.warning(
+                "mvr_refund_failed",
+                driver_id=candidate.id,
+                order_guid=candidate.mvr_order_id,
+                exc_info=True,
+            )
+
     # Attempt to fetch + attach the MVR PDF report. Non-fatal on failure.
     # Guard against re-delivery: skip if a document is already attached.
     if is_complete and not candidate.mvr_report_document_id:
@@ -1633,7 +2284,7 @@ async def refresh_mvr_status(
                     db,
                     candidate,
                     pdf_bytes,
-                    document_type="MVR Report",
+                    document_type=MVR_REPORT_DOC_TYPE,
                     filename=filename,
                     uploaded_by_id=str(current_user.id),  # user-initiated poll
                 )
@@ -1654,6 +2305,7 @@ async def refresh_mvr_status(
     "/{candidate_id}/background-check",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_background_check_status",
 )
 async def get_background_check_status(
     db: AsyncSessionDep,
@@ -1680,6 +2332,7 @@ async def get_background_check_status(
     "/{candidate_id}/clearinghouse",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_clearinghouse_status",
 )
 async def get_clearinghouse_status(
     db: AsyncSessionDep,
@@ -1702,6 +2355,7 @@ async def get_clearinghouse_status(
     "/{candidate_id}/cdl-review",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cdl_review",
 )
 async def cdl_review(
     db: AsyncSessionDep,
@@ -1722,14 +2376,864 @@ async def cdl_review(
 
 
 # ──────────────────────────────────────────────
+# Insurance Notification
+# ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/send-insurance-notification",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+    operation_id="send_insurance_notification",
+)
+async def send_insurance_notification(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Send insurance notification emails for a candidate."""
+    try:
+        result = await hiring_service.send_insurance_notification(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+    await db.commit()
+    return result
+
+
+@router.post(
+    "/{candidate_id}/record-insurance-response",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:hiring"],
+    operation_id="record_insurance_response",
+)
+async def record_insurance_response(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: InsuranceNotificationResponseRequest,
+) -> Any:
+    """Record insurance company's response for a candidate."""
+    try:
+        result = await hiring_service.record_insurance_response(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            result=body.result,
+            notes=body.notes,
+        )
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+    await db.commit()
+    return result
+
+
+# ──────────────────────────────────────────────
 # Drug Test Scheduling & Results
 # ──────────────────────────────────────────────
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/login",
+    response_model=MedStopLoginTestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="test_medstop_login",
+)
+async def test_medstop_login(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+) -> MedStopLoginTestResponse:
+    """Probe MedStop login using carrier credentials.
+
+    Temporary Phase-1 wiring for the Drug Test step — confirms credentials
+    and portal reachability before later schedule/search steps.
+    """
+    from fleetmule_core.integrations.medstop.client import MedStopLoginError
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    logger = structlog.get_logger()
+    try:
+        from fleetmule_core.integrations.medstop.auth import authenticate_carrier
+
+        session_cache = medstop_session_cache_from_settings(settings)
+        auth = await authenticate_carrier(
+            db,
+            client.id,
+            session_cache=session_cache,
+            force_refresh=True,
+        )
+        message = (
+            f"MedStop login succeeded "
+            f"(source={auth.credential_source}, mid={auth.session.mid or 'n/a'})."
+        )
+        logger.info(
+            "medstop_login_probe_success",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            actor_id=current_user.id,
+            credential_source=auth.credential_source,
+            mid=auth.session.mid,
+        )
+        return MedStopLoginTestResponse(
+            success=True,
+            message=message,
+            category=None,
+            credential_source=auth.credential_source,
+            expires_at=auth.session.expires_at,
+            mid=auth.session.mid,
+        )
+    except MedStopCredentialsError as exc:
+        logger.warning(
+            "medstop_login_probe_missing_credentials",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            detail=exc.summary.detail,
+        )
+        return MedStopLoginTestResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+        )
+    except MedStopLoginError as exc:
+        logger.warning(
+            "medstop_login_probe_failed",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            category=exc.summary.category,
+            detail=exc.summary.detail,
+            evidence=exc.summary.evidence,
+        )
+        return MedStopLoginTestResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(
+            "medstop_login_probe_unexpected_error",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            error=str(exc),
+        )
+        return MedStopLoginTestResponse(
+            success=False,
+            message=f"Unexpected MedStop login error: {exc}",
+            category="unknown",
+        )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/find-applicant",
+    response_model=MedStopFindApplicantResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="find_medstop_applicant",
+)
+async def find_medstop_applicant(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+) -> MedStopFindApplicantResponse:
+    """Login to MedStop, search by last name, and resolve the applicant match.
+
+    Phase 2 of drug-test scheduling. Authenticated MedStop calls use
+    ``Authorization: Bearer <access_token>`` from the login response.
+    """
+    from fleetmule_core.services.medstop_service import find_applicant_for_candidate
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+    from src.schemas.candidate import MedStopApplicantMatchItem
+
+    logger = structlog.get_logger()
+    session_cache = medstop_session_cache_from_settings(settings)
+
+    result = await find_applicant_for_candidate(
+        db,
+        client.id,
+        candidate,
+        session_cache=session_cache,
+        force_refresh=False,
+    )
+
+    logger.info(
+        "medstop_find_applicant_endpoint",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        status=result.status,
+        category=result.category,
+        applicant_id=result.applicant_id,
+        match_count=len(result.matches),
+    )
+    if result.status in ("login_failed", "missing_credentials", "error", "ambiguous"):
+        logger.warning(
+            "medstop_find_applicant_needs_attention",
+            client_id=client.id,
+            candidate_id=candidate.id,
+            status=result.status,
+            message=result.message,
+            category=result.category,
+        )
+
+    return MedStopFindApplicantResponse(
+        status=result.status,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        applicant_id=result.applicant_id,
+        employee=result.employee,
+        license=result.license,
+        matches=[
+            MedStopApplicantMatchItem(
+                id=m.id,
+                employee=m.employee,
+                license=m.license or None,
+                city=m.city or None,
+                state=m.state or None,
+                status=m.status or None,
+            )
+            for m in result.matches
+        ],
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/registration-prefill",
+    response_model=MedStopRegistrationPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_registration_prefill",
+)
+async def get_medstop_registration_prefill(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> MedStopRegistrationPrefillResponse:
+    """Return FleetMule defaults for the MedStop New Applicant registration form."""
+    from fleetmule_core.services.medstop_service import build_registration_prefill
+
+    prefill = await build_registration_prefill(db, candidate)
+    return MedStopRegistrationPrefillResponse(
+        lname=prefill.lname,
+        fname=prefill.fname,
+        mname=prefill.mname,
+        birthdate=prefill.birthdate,
+        gender=prefill.gender if prefill.gender in ("MALE", "FEMALE") else "MALE",
+        ssn=prefill.ssn,
+        address=prefill.address,
+        address1=prefill.address1,
+        zip=prefill.zip,
+        city=prefill.city,
+        state=prefill.state,
+        country=prefill.country,
+        phone1=prefill.phone1,
+        email=prefill.email,
+        emergencycontact=prefill.emergencycontact,
+        license=prefill.license,
+        licensestate=prefill.licensestate,
+        licenseclass=prefill.licenseclass,
+        licenseexpiration=prefill.licenseexpiration,
+        medexpiration=prefill.medexpiration,
+        missing_required=prefill.missing_required,
+        field_gaps=[
+            {
+                "key": g.key,
+                "label": g.label,
+                "missing_on": g.missing_on,
+            }
+            for g in prefill.field_gaps
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/validate-zip",
+    response_model=MedStopZipLookupResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="validate_medstop_zip",
+)
+async def validate_medstop_zip(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopZipLookupRequest,
+) -> MedStopZipLookupResponse:
+    """Look up city/state for a ZIP via MedStop ``GET /location/zip/{zip}/{country}``."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import lookup_zip_for_carrier
+
+    from src.api.medstop.helpers import (
+        medstop_error_response,
+        medstop_session_cache_from_settings,
+    )
+
+    logger = structlog.get_logger()
+    try:
+        result = await lookup_zip_for_carrier(
+            db,
+            client.id,
+            body.zip,
+            country=body.country or "US",
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except (MedStopCredentialsError, MedStopLoginError, MedStopApiError) as exc:
+        if isinstance(exc, MedStopApiError):
+            logger.warning(
+                "medstop_zip_lookup_failed",
+                client_id=client.id,
+                candidate_id=candidate.id,
+                actor_id=current_user.id,
+                category=exc.summary.category,
+                detail=exc.summary.detail,
+            )
+        return medstop_error_response(exc, MedStopZipLookupResponse)
+
+    logger.info(
+        "medstop_zip_lookup_success",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        zip=result.zip,
+        city=result.city,
+        state=result.state,
+    )
+    return MedStopZipLookupResponse(
+        success=True,
+        message=f"ZIP validated: {result.city}, {result.state}",
+        zip=result.zip,
+        city=result.city,
+        state=result.state,
+        country=result.country,
+        latitude=result.latitude or None,
+        longitude=result.longitude or None,
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/register-applicant",
+    response_model=MedStopRegisterApplicantResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="register_medstop_applicant",
+)
+async def register_medstop_applicant(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopRegisterApplicantRequest,
+) -> MedStopRegisterApplicantResponse:
+    """Register a new MedStop applicant via the New Applicant wizard (Phase 3)."""
+    from fleetmule_core.integrations.medstop.registration import (
+        ApplicantRegistrationInput,
+        validate_registration_input,
+    )
+    from fleetmule_core.services.medstop_service import register_applicant_for_candidate
+
+    from src.api.medstop.helpers import (
+        medstop_session_cache_from_settings,
+        parse_iso_date,
+        parse_optional_iso_date,
+    )
+
+    logger = structlog.get_logger()
+
+    birthdate = parse_iso_date(body.birthdate, "birthdate")
+    licenseexpiration = parse_iso_date(body.licenseexpiration, "licenseexpiration")
+
+    form = ApplicantRegistrationInput(
+        lname=body.lname,
+        fname=body.fname,
+        mname=body.mname or "",
+        birthdate=birthdate,
+        gender=body.gender,
+        ssn=body.ssn or "",
+        address=body.address,
+        address1=body.address1 or "",
+        zip=body.zip,
+        city=body.city,
+        state=body.state,
+        country=body.country or "US",
+        phone1=body.phone1,
+        email=body.email or "",
+        emergencycontact=body.emergencycontact or "",
+        license=body.license,
+        licensestate=body.licensestate,
+        licenseclass=body.licenseclass,
+        licenseexpiration=licenseexpiration,
+        medexpiration=parse_optional_iso_date(body.medexpiration, "medexpiration"),
+        zip_validated=body.zip_validated,
+    )
+
+    validation = validate_registration_input(form)
+    if validation is not None:
+        raise HTTPException(status_code=400, detail=validation.detail)
+
+    result = await register_applicant_for_candidate(
+        db,
+        client.id,
+        candidate,
+        form,
+        session_cache=medstop_session_cache_from_settings(settings),
+        save_to_fleetmule=body.save_to_fleetmule,
+        actor_id=current_user.id,
+    )
+
+    logger.info(
+        "medstop_register_applicant_endpoint",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        success=result.success,
+        category=result.category,
+        applicant_id=result.applicant_id,
+    )
+    return MedStopRegisterApplicantResponse(
+        success=result.success,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        applicant_id=result.applicant_id,
+        employee_id=result.employee_id,
+        employee=result.employee,
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/schedule-prefill",
+    response_model=MedStopSchedulePrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_schedule_prefill",
+)
+async def get_medstop_schedule_prefill(
+    db: AsyncSessionDep,
+    candidate: DriverDep,
+    body: MedStopSchedulePrefillRequest,
+) -> MedStopSchedulePrefillResponse:
+    """Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."""
+    from fleetmule_core.services.medstop_service import build_schedule_prefill
+
+    prefill = await build_schedule_prefill(
+        db,
+        candidate,
+        applicant_id=body.applicant_id,
+        employee_display=body.employee or "",
+    )
+    return MedStopSchedulePrefillResponse(
+        applicant_id=prefill.applicant_id,
+        employee_display=prefill.employee_display,
+        phone=prefill.phone,
+        email=prefill.email,
+        default_zip=prefill.default_zip,
+        sendsms="Y" if prefill.sendsms == "Y" else "N",
+        sendemail="Y" if prefill.sendemail == "Y" else "N",
+        missing_required=prefill.missing_required,
+        field_gaps=[
+            {
+                "key": g.key,
+                "label": g.label,
+                "missing_on": g.missing_on,
+            }
+            for g in prefill.registration_gaps
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/search-locations",
+    response_model=MedStopLocationSearchResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="search_medstop_locations",
+)
+async def search_medstop_locations(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopLocationSearchRequest,
+) -> MedStopLocationSearchResponse:
+    """Geocode ZIP and return nearby MedStop/FormFox testing locations."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import search_locations_for_candidate
+
+    from src.api.medstop.helpers import (
+        medstop_error_response,
+        medstop_session_cache_from_settings,
+        parse_optional_iso_date,
+    )
+
+    logger = structlog.get_logger()
+    request_date = parse_optional_iso_date(body.request_date, "request_date")
+
+    try:
+        geo, locations = await search_locations_for_candidate(
+            db,
+            client.id,
+            applicant_id=body.applicant_id,
+            zip_code=body.zip,
+            request_date=request_date,
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except (MedStopCredentialsError, MedStopLoginError, MedStopApiError) as exc:
+        if isinstance(exc, MedStopApiError):
+            logger.warning(
+                "medstop_location_search_failed",
+                client_id=client.id,
+                candidate_id=candidate.id,
+                actor_id=current_user.id,
+                category=exc.summary.category,
+                detail=exc.summary.detail,
+            )
+        return medstop_error_response(exc, MedStopLocationSearchResponse)
+
+    return MedStopLocationSearchResponse(
+        success=True,
+        message=f"Found {len(locations)} location(s) near {geo.formatted_address}",
+        formatted_address=geo.formatted_address,
+        lat=geo.lat,
+        lng=geo.lng,
+        locations=[
+            MedStopLocationItem(
+                id=loc.id,
+                name=loc.name,
+                text=loc.text,
+                address=loc.address,
+                city=loc.city,
+                state=loc.state,
+                zip=loc.zip,
+                pref=loc.pref,
+                rating=loc.rating,
+                requests=loc.requests,
+            )
+            for loc in locations
+        ],
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/locations/{location_id}",
+    response_model=MedStopLocationDetailResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_medstop_location_detail",
+)
+async def get_medstop_location_detail(
+    db: AsyncSessionDep,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    location_id: str,
+) -> MedStopLocationDetailResponse:
+    """Location detail + work hours for date/time selection."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import get_location_detail_for_carrier
+
+    from src.api.medstop.helpers import (
+        medstop_error_response,
+        medstop_session_cache_from_settings,
+    )
+
+    try:
+        detail = await get_location_detail_for_carrier(
+            db,
+            client.id,
+            location_id,
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except (MedStopCredentialsError, MedStopLoginError, MedStopApiError) as exc:
+        return medstop_error_response(exc, MedStopLocationDetailResponse)
+
+    return MedStopLocationDetailResponse(
+        success=True,
+        message=detail.name or "Location loaded",
+        id=detail.id,
+        name=detail.name,
+        address=detail.address,
+        city=detail.city,
+        state=detail.state,
+        zip=detail.zip,
+        phone=detail.phone,
+        hours_html=detail.hours_html,
+        hours=[
+            MedStopLocationHoursRow(daynum=h.daynum, day=h.day, hours=h.hours)
+            for h in detail.hours
+        ],
+        company=detail.company,
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/create-test-request",
+    response_model=MedStopCreateTestRequestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_medstop_test_request",
+)
+async def create_medstop_test_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopCreateTestRequestBody,
+) -> MedStopCreateTestRequestResponse:
+    """Create a MedStop DOT drug-test request (Phase 4).
+
+    Always uses MedStop ``payment=EMPLOYER`` (COMPANY MED-STOP CREDIT).
+    While card payment is temporarily disabled
+    (``MEDSTOP_CARD_PAYMENT_ENABLED=False``), insufficient prepaid credit
+    returns ``insufficient_credit`` and fails the request. When card payment
+    is re-enabled, ``creditok=N`` returns ``payment_confirmation_required``;
+    retry with ``use_payment_card=true`` and a MedStop billing ``addressid``.
+    """
+    from fleetmule_core.integrations.medstop.driver_sync import (
+        sync_schedule_contacts_to_driver,
+    )
+    from fleetmule_core.integrations.medstop.test_request import (
+        TestRequestScheduleInput,
+    )
+    from fleetmule_core.services.medstop_service import (
+        create_test_request_for_candidate,
+    )
+
+    from src.api.medstop.helpers import (
+        medstop_session_cache_from_settings,
+        parse_iso_date,
+    )
+
+    logger = structlog.get_logger()
+
+    schedule = TestRequestScheduleInput(
+        applicant_id=body.applicant_id,
+        location_id=body.location_id,
+        request_date=parse_iso_date(body.request_date, "request_date"),
+        request_time=body.request_time,
+        search_zip=body.search_zip,
+        loc=body.loc or "",
+        employee_display=body.employee_display or "",
+        sendsms=body.sendsms,
+        tosms=body.tosms or "",
+        sendemail=body.sendemail,
+        toemail=body.toemail or "",
+    )
+
+    if body.save_to_fleetmule:
+        await sync_schedule_contacts_to_driver(
+            db,
+            candidate,
+            phone=body.tosms or None,
+            email=body.toemail or None,
+            zip_code=body.search_zip or None,
+            actor_id=current_user.id,
+        )
+
+    actor_name = f"{current_user.first_name} {current_user.last_name}".strip()
+    result = await create_test_request_for_candidate(
+        db,
+        client.id,
+        candidate,
+        schedule,
+        session_cache=medstop_session_cache_from_settings(settings),
+        actor_name=actor_name or None,
+        actor_id=str(current_user.id) if current_user.id is not None else None,
+        use_payment_card=body.use_payment_card,
+        billing_address_id=body.billing_address_id or "",
+    )
+
+    logger.info(
+        "medstop_create_test_request_endpoint",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        actor_id=current_user.id,
+        success=result.success,
+        category=result.category,
+        request_id=result.request_id,
+        payment_mode=result.payment_mode,
+        use_payment_card=body.use_payment_card,
+    )
+    return MedStopCreateTestRequestResponse(
+        success=result.success,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        request_id=result.request_id,
+        reference_id=result.reference_id,
+        location_name=result.location_name,
+        location_id=result.location_id,
+        request_date=result.request_date,
+        request_time=result.request_time,
+        drugpanel=result.drugpanel,
+        tamount=result.tamount,
+        payment_mode=result.payment_mode,
+        creditok=result.creditok,
+        creditamount=result.creditamount,
+        creditrequest=result.creditrequest,
+        employer_id=result.employer_id,
+        default_address_id=result.default_address_id,
+        has_payment_card=result.has_payment_card,
+        payment_card_label=result.payment_card_label,
+        payment_card_last_four=result.payment_card_last_four,
+        payment_card_holder=result.payment_card_holder,
+        provider=result.provider,
+        lab_reference_id=result.lab_reference_id,
+        authorization_pdf_url=result.authorization_pdf_url,
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/medstop/billing-addresses",
+    response_model=MedStopBillingAddressListResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="list_medstop_billing_addresses",
+)
+async def list_medstop_billing_addresses(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    employer_id: str = Query(..., min_length=1),
+) -> MedStopBillingAddressListResponse:
+    """List MedStop saved billing addresses for the employer (ADDRESSBILLING)."""
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.services.medstop_service import (
+        list_billing_addresses_for_carrier,
+    )
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    logger = structlog.get_logger()
+    try:
+        addresses = await list_billing_addresses_for_carrier(
+            db,
+            client.id,
+            employer_id,
+            session_cache=medstop_session_cache_from_settings(settings),
+        )
+    except MedStopCredentialsError as exc:
+        return MedStopBillingAddressListResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+            employer_id=employer_id,
+        )
+    except (MedStopLoginError, MedStopApiError) as exc:
+        return MedStopBillingAddressListResponse(
+            success=False,
+            message=exc.summary.detail,
+            category=exc.summary.category,
+            employer_id=employer_id,
+        )
+
+    logger.info(
+        "medstop_billing_addresses_listed",
+        client_id=client.id,
+        candidate_id=candidate.id,
+        employer_id=employer_id,
+        count=len(addresses),
+        actor_id=current_user.id,
+    )
+    return MedStopBillingAddressListResponse(
+        success=True,
+        message=f"Loaded {len(addresses)} billing address(es).",
+        employer_id=employer_id,
+        addresses=[
+            MedStopBillingAddressItem(id=a.id, label=a.label, is_new=a.is_new)
+            for a in addresses
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/cancel-test-request",
+    response_model=MedStopCancelTestRequestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_medstop_test_request",
+)
+async def cancel_medstop_test_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopCancelTestRequestBody,
+) -> MedStopCancelTestRequestResponse:
+    """Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."""
+    from fleetmule_core.services.medstop_service import (
+        cancel_test_request_for_candidate,
+    )
+
+    from src.api.medstop.helpers import medstop_session_cache_from_settings
+
+    result = await cancel_test_request_for_candidate(
+        db,
+        client.id,
+        candidate,
+        comment=(body.comment or "").strip(),
+        session_cache=medstop_session_cache_from_settings(settings),
+        actor_name=f"{current_user.first_name} {current_user.last_name}".strip(),
+        actor_id=str(current_user.id) if current_user.id is not None else None,
+    )
+    logger.info(
+        "medstop_cancel_test_request_endpoint",
+        actor_id=current_user.id,
+        candidate_id=candidate.id,
+        client_id=client.id,
+        success=result.success,
+        category=result.category,
+        request_id=result.request_id,
+    )
+    return MedStopCancelTestRequestResponse(
+        success=result.success,
+        message=result.message,
+        category=result.category,
+        credential_source=result.credential_source,
+        request_id=result.request_id,
+    )
 
 
 @router.post(
     "/{candidate_id}/drug-test/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_drug_test",
 )
 async def schedule_drug_test(
     db: AsyncSessionDep,
@@ -1756,6 +3260,7 @@ async def schedule_drug_test(
     "/{candidate_id}/drug-test/result",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="record_drug_test_result",
 )
 async def record_drug_test_result(
     db: AsyncSessionDep,
@@ -1777,8 +3282,9 @@ async def record_drug_test_result(
 
 @router.post(
     "/{candidate_id}/run-psp",
-    response_model=DriverRead,
+    response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="run_psp",
 )
 async def run_psp(
     db: AsyncSessionDep,
@@ -1787,13 +3293,20 @@ async def run_psp(
     candidate: DriverDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
+    await ensure_can_charge(db, client.id)
+    if candidate.psp_ordered_at is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="PSP has already been run for this candidate and cannot be re-ordered.",
+        )
+
     from fleetmule_core.services.psp_service import get_psp_service
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
     psp_svc = get_psp_service()
     try:
-        order = await psp_svc.order_psp(candidate, dot_number=client.usdot_number)
+        order = await psp_svc.order_psp(candidate)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
@@ -1830,7 +3343,9 @@ async def run_psp(
             # Prefer the original FMCSA PDF over the locally-built one.
             if order.auth_code:
                 try:
-                    pdf_bytes = await psp_svc.download_report_pdf(order.auth_code)
+                    pdf_bytes = await psp_svc.download_report_pdf(
+                        order.auth_code,
+                    )
                     if pdf_bytes:
                         logger.info(
                             "psp_fmcsa_pdf_downloaded",
@@ -1862,7 +3377,7 @@ async def run_psp(
                 db,
                 candidate,
                 pdf_bytes,
-                document_type="PSP Report",
+                document_type=PSP_REPORT_DOC_TYPE,
                 filename=filename,
                 uploaded_by_id=str(current_user.id),
             )
@@ -1876,6 +3391,25 @@ async def run_psp(
         )
 
     await candidate.save(db)
+
+    # Branch 1: audit task when application was already submitted.
+    try:
+        from fleetmule_core.services.psp_employment_service import (
+            process_psp_employment_after_check,
+        )
+
+        await process_psp_employment_after_check(
+            db,
+            driver=candidate,
+            order=order,
+            actor_id=current_user.id,
+        )
+    except Exception:
+        logger.exception(
+            "psp_employment_after_check_failed",
+            candidate_id=candidate.id,
+            order_id=order.order_id,
+        )
 
     # Audit trail
     activity = CandidateActivity(
@@ -1891,6 +3425,19 @@ async def run_psp(
     )
     await activity.save(db)
 
+    # Debit the carrier-owner's prepaid balance for the PSP run (the order
+    # was placed unless the provider returned an error). Never blocks.
+    alert: BalanceAlert | None = None
+    if order.status != "error":
+        alert = await _debit_screening(
+            db,
+            client_id=client.id,
+            candidate=candidate,
+            kind="psp",
+            actor=current_user,
+            reference=order.order_id,
+        )
+
     # Enqueue AI review + notification for terminal statuses
     if order.status in ("clear", "review", "not-found", "error"):
         from src.workers.tasks.screening_ai_review import run_screening_ai_review
@@ -1899,15 +3446,31 @@ async def run_psp(
             driver_id=candidate.id,
             screening_type="psp",
             send_notification=True,
+            document_id=getattr(candidate, "psp_report_document_id", None),
         )
 
-    return candidate
+    # Opportunistic composite score recompute after PSP result
+    try:
+        from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+        recompute_driver_score.delay(candidate.id)
+    except Exception:
+        logger.warning(
+            "composite_score_recompute_dispatch_failed_after_psp",
+            candidate_id=candidate.id,
+            exc_info=True,
+        )
+
+    out = ScreeningRunResult.model_validate(candidate)
+    out.balance_alert = alert
+    return out
 
 
 @router.post(
     "/{candidate_id}/regenerate-psp-pdf",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="regenerate_psp_pdf",
 )
 async def regenerate_psp_pdf(
     db: AsyncSessionDep,
@@ -1964,7 +3527,9 @@ async def regenerate_psp_pdf(
                 )
 
                 try:
-                    pdf_bytes = await _get_psp().download_report_pdf(auth_code)
+                    pdf_bytes = await _get_psp().download_report_pdf(
+                        auth_code,
+                    )
                     if pdf_bytes:
                         logger.info(
                             "psp_regenerate_fmcsa_pdf_downloaded",
@@ -1994,7 +3559,7 @@ async def regenerate_psp_pdf(
             db,
             candidate,
             pdf_bytes,
-            document_type="PSP Report",
+            document_type=PSP_REPORT_DOC_TYPE,
             filename=filename,
             uploaded_by_id=str(current_user.id),
         )
@@ -2034,6 +3599,7 @@ async def regenerate_psp_pdf(
     "/{candidate_id}/backfill-mvr-pdf",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="backfill_mvr_pdf",
 )
 async def backfill_mvr_pdf(
     db: AsyncSessionDep,
@@ -2075,7 +3641,7 @@ async def backfill_mvr_pdf(
         db,
         candidate,
         pdf_bytes,
-        document_type="MVR Report",
+        document_type=MVR_REPORT_DOC_TYPE,
         filename=filename,
         uploaded_by_id=str(current_user.id),
     )
@@ -2104,6 +3670,7 @@ async def backfill_mvr_pdf(
     "/{candidate_id}/psp",
     response_model=VerificationResult,
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_psp_status",
 )
 async def get_psp_status(
     db: AsyncSessionDep,
@@ -2129,6 +3696,7 @@ async def get_psp_status(
     "/{candidate_id}/refresh-psp",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="refresh_psp",
 )
 async def refresh_psp(
     candidate: DriverDep,
@@ -2151,6 +3719,7 @@ async def refresh_psp(
     "/{candidate_id}/complete-step",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="complete_step_manually",
 )
 async def complete_step_manually(
     db: AsyncSessionDep,
@@ -2160,20 +3729,28 @@ async def complete_step_manually(
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Manually mark any hiring pipeline step as complete."""
-    return await hiring_service.complete_step_manually(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        step=body.step,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.complete_step_manually(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            step=body.step,
+            notes=body.notes,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
     "/{candidate_id}/undo-step",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="undo_step_completion",
 )
 async def undo_step_completion(
     db: AsyncSessionDep,
@@ -2183,20 +3760,28 @@ async def undo_step_completion(
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Clear a hiring pipeline step's completion marker."""
-    return await hiring_service.undo_step_completion(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        candidate=candidate,
-        step=body.step,
-        notes=body.notes,
-    )
+    try:
+        return await hiring_service.undo_step_completion(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            step=body.step,
+            notes=body.notes,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
 
 
 @router.post(
     "/{candidate_id}/orientation/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_orientation",
 )
 async def schedule_orientation(
     db: AsyncSessionDep,
@@ -2220,6 +3805,7 @@ async def schedule_orientation(
     "/{candidate_id}/orientation/result",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="record_orientation_result",
 )
 async def record_orientation_result(
     db: AsyncSessionDep,
@@ -2243,6 +3829,7 @@ async def record_orientation_result(
     "/{candidate_id}/road-test/schedule",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_road_test",
 )
 async def schedule_road_test(
     db: AsyncSessionDep,
@@ -2266,6 +3853,7 @@ async def schedule_road_test(
     "/{candidate_id}/road-test/result",
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="record_road_test_result",
 )
 async def record_road_test_result(
     db: AsyncSessionDep,
@@ -2288,6 +3876,7 @@ async def record_road_test_result(
 @router.post(
     "/{candidate_id}/send-sms",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="send_sms",
 )
 async def send_sms(
     db: AsyncSessionDep,
@@ -2341,6 +3930,7 @@ async def send_sms(
     response_model=HiringFlagRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_flag",
 )
 async def create_flag(
     db: AsyncSessionDep,
@@ -2386,6 +3976,7 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
     "/scan-cdl",
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="scan_candidate_cdl",
 )
 async def scan_cdl(
     current_user: CurrentUser,
@@ -2473,6 +4064,7 @@ _CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboardi
     response_model=list[CdlDocumentItem],
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="get_cdl_documents",
 )
 async def get_cdl_documents(
     db: AsyncSessionDep,
@@ -2526,6 +4118,7 @@ async def get_cdl_documents(
     response_model=ScreeningReviewResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="ai_cdl_review",
 )
 async def ai_cdl_review(
     db: AsyncSessionDep,
@@ -2694,6 +4287,7 @@ _STEP_DOC_TYPES: dict[str, list[str]] = {
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
+    operation_id="ai_review_step",
 )
 async def ai_review_step(
     step_id: str,
@@ -2723,47 +4317,49 @@ async def ai_review_step(
         status_field and getattr(candidate, status_field, None) is not None
     )
 
-    # If no provider data, try to find an uploaded document for this step
+    # Always look up a document for this step — pass it to the task so the
+    # AI can review the actual PDF when one is available.
     document_id: int | None = None
-    if not has_screening_data:
-        # Check FK shortcut first (MVR/PSP have direct document FKs)
-        fk_field = _STEP_DOC_FK.get(step_id)
-        if fk_field:
-            document_id = getattr(candidate, fk_field, None)
 
-        # Fallback: query EntityDocument by document type
-        if not document_id:
-            doc_types = _STEP_DOC_TYPES.get(step_id, [])
-            if doc_types:
-                from fleetmule_core.models.document import EntityDocument
+    # Check FK shortcut first (MVR/PSP have direct document FKs)
+    fk_field = _STEP_DOC_FK.get(step_id)
+    if fk_field:
+        document_id = getattr(candidate, fk_field, None)
 
-                entity_type = (
-                    "candidate"
-                    if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
-                    else "driver"
-                )
-                stmt = (
-                    select(EntityDocument)
-                    .where(
-                        EntityDocument.client_id == client.id,
-                        EntityDocument.entity_type == entity_type,
-                        EntityDocument.entity_id == candidate.id,
-                        EntityDocument.document_type.in_(doc_types),
-                    )
-                    .order_by(EntityDocument.created_at.desc())
-                    .limit(1)
-                )
-                result = await db.execute(stmt)
-                doc = result.scalar_one_or_none()
-                if doc:
-                    document_id = doc.id
+    # Fallback: query EntityDocument by document type
+    if not document_id:
+        doc_types = _STEP_DOC_TYPES.get(step_id, [])
+        if doc_types:
+            from fleetmule_core.models.document import EntityDocument
 
-        if not document_id:
-            raise HTTPException(
-                status_code=400,
-                detail=f"No {step_id.upper()} screening data or uploaded report found. "
-                f"Run the {step_id.upper()} screening or upload a report document first.",
+            entity_type = (
+                "candidate"
+                if str(candidate.lifecycle_stage) in _CANDIDATE_STAGES
+                else "driver"
             )
+            stmt = (
+                select(EntityDocument)
+                .where(
+                    EntityDocument.client_id == client.id,
+                    EntityDocument.entity_type == entity_type,
+                    EntityDocument.entity_id == candidate.id,
+                    EntityDocument.document_type.in_(doc_types),
+                )
+                .order_by(EntityDocument.created_at.desc())
+                .limit(1)
+            )
+            result = await db.execute(stmt)
+            doc = result.scalar_one_or_none()
+            if doc:
+                document_id = doc.id
+
+    # Only raise 400 when NEITHER screening data NOR a document is available
+    if not has_screening_data and not document_id:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No {step_id.upper()} screening data or uploaded report found. "
+            f"Run the {step_id.upper()} screening or upload a report document first.",
+        )
 
     from src.workers.tasks.screening_ai_review import run_screening_ai_review
 

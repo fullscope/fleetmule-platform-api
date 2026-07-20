@@ -1,0 +1,198 @@
+from typing import Any
+
+import structlog
+from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.models.uc_automation_rule import UcAutomationRule
+from fleetmule_core.services.notification_preferences_service import (
+    get_event_catalog,
+)
+from sqlmodel import select
+
+from src.api.deps import (
+    AsyncSessionDep,
+    ClientDep,
+    CurrentUser,
+)
+from src.deps.rbac import require_carrier_permission
+from src.schemas.notification import NotificationEventCatalogItem
+from src.schemas.notification_automation import (
+    NotificationAutomationCreate,
+    NotificationAutomationRead,
+    NotificationAutomationUpdate,
+)
+
+router = APIRouter()
+
+logger = structlog.get_logger(__name__)
+
+
+def _build_actions(emails: list[str], telegram_chat_ids: list[str]) -> dict:
+    return {
+        "type": "notify_channels",
+        "emails": emails,
+        "telegram_chat_ids": telegram_chat_ids,
+    }
+
+
+@router.get(
+    "/events",
+    response_model=list[NotificationEventCatalogItem],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_notification_automation_events",
+)
+async def list_notification_automation_events(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List selectable notification events for the automations UI.
+
+    Carrier-scoped proxy over the global (static) event catalog — kept
+    under this resource so the automations settings UI can source its
+    event dropdown from the same base path as the rest of the CRUD.
+    """
+    return get_event_catalog()
+
+
+@router.get(
+    "/",
+    response_model=list[NotificationAutomationRead],
+    dependencies=[Depends(require_carrier_permission("automations.view"))],
+    operation_id="list_notification_automations",
+)
+async def list_notification_automations(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """List notification automation rules for this carrier."""
+    stmt = (
+        select(UcAutomationRule)
+        .where(UcAutomationRule.carrier_id == client.id)
+        .order_by(UcAutomationRule.created_at.desc())
+    )
+    result = await db.exec(stmt)
+    rules = result.all()
+    return [NotificationAutomationRead.from_model(rule) for rule in rules]
+
+
+@router.post(
+    "/",
+    response_model=NotificationAutomationRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="create_notification_automation",
+)
+async def create_notification_automation(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    automation_in: NotificationAutomationCreate,
+) -> Any:
+    """Create a new notification automation rule for this carrier."""
+    if not automation_in.emails and not automation_in.telegram_chat_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="At least one of emails or telegram_chat_ids is required",
+        )
+
+    rule = UcAutomationRule(
+        carrier_id=client.id,
+        name=automation_in.name,
+        description=automation_in.description,
+        event_name=automation_in.event_names[0],
+        event_names=automation_in.event_names,
+        conditions={},
+        actions=_build_actions(automation_in.emails, automation_in.telegram_chat_ids),
+        active=automation_in.active,
+    )
+    await rule.save(db)
+    logger.info(
+        "notification_automation_created",
+        rule_id=rule.id,
+        carrier_id=client.id,
+        event_names=rule.event_names,
+    )
+    return NotificationAutomationRead.from_model(rule)
+
+
+@router.patch(
+    "/{automation_id}",
+    response_model=NotificationAutomationRead,
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="update_notification_automation",
+)
+async def update_notification_automation(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    automation_id: int,
+    automation_in: NotificationAutomationUpdate,
+) -> Any:
+    """Update a notification automation rule."""
+    rule = await UcAutomationRule.find(db, automation_id)
+    if rule is None or rule.carrier_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Notification automation not found",
+        )
+
+    update_data = automation_in.model_dump(exclude_unset=True)
+
+    # PATCH semantics: an explicit ``null`` is meaningless for these fields
+    # (they are NOT NULL / list-typed) — drop it rather than 500 on the
+    # NOT-NULL constraint or poison the derived actions dict. ``description``
+    # is nullable, so an explicit null there is a legitimate "clear".
+    for key in ("name", "active", "event_names", "emails", "telegram_chat_ids"):
+        if key in update_data and update_data[key] is None:
+            del update_data[key]
+
+    event_names = update_data.pop("event_names", None)
+    if event_names is not None:
+        update_data["event_names"] = event_names
+        update_data["event_name"] = event_names[0]
+
+    channels_changed = "emails" in update_data or "telegram_chat_ids" in update_data
+    emails = update_data.pop(
+        "emails", rule.actions.get("emails", []) if rule.actions else []
+    )
+    telegram_chat_ids = update_data.pop(
+        "telegram_chat_ids",
+        rule.actions.get("telegram_chat_ids", []) if rule.actions else [],
+    )
+
+    if channels_changed and not emails and not telegram_chat_ids:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="At least one of emails or telegram_chat_ids is required",
+        )
+
+    for field, value in update_data.items():
+        setattr(rule, field, value)
+
+    if channels_changed:
+        rule.actions = _build_actions(emails, telegram_chat_ids)
+
+    await rule.save(db)
+    return NotificationAutomationRead.from_model(rule)
+
+
+@router.delete(
+    "/{automation_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="delete_notification_automation",
+)
+async def delete_notification_automation(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    automation_id: int,
+) -> None:
+    """Delete a notification automation rule."""
+    rule = await UcAutomationRule.find(db, automation_id)
+    if rule is None or rule.carrier_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Notification automation not found",
+        )
+    await rule.delete(db)

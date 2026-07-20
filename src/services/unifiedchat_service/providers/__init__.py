@@ -7,6 +7,18 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from src.services.unifiedchat_service.providers.agentmail_provider import (
     AgentMailEmailService,
 )
+from src.services.unifiedchat_service.providers.imap_provider import (
+    fetch_new_emails,
+    has_imap_config,
+)
+from src.services.unifiedchat_service.providers.resend_provider import (
+    ResendEmailService,
+)
+from src.services.unifiedchat_service.providers.ringcentral_provider import (
+    RingCentralService,
+    build_ringcentral_service_for_inbox,
+    has_ringcentral_phone_config,
+)
 from src.services.unifiedchat_service.providers.smtp_provider import (
     SmtpEmailService,
     has_smtp_config,
@@ -18,6 +30,7 @@ from src.services.unifiedchat_service.providers.twilio_provider import (
 
 _twilio_instance: TwilioService | None = None
 _agentmail_instance: AgentMailEmailService | None = None
+_resend_instance: ResendEmailService | None = None
 _smtp_instance: SmtpEmailService | None = None
 
 
@@ -51,6 +64,13 @@ def get_agentmail_email_service() -> AgentMailEmailService:
     return _agentmail_instance
 
 
+def get_resend_email_service() -> ResendEmailService:
+    global _resend_instance
+    if _resend_instance is None:
+        _resend_instance = ResendEmailService()
+    return _resend_instance
+
+
 def get_smtp_email_service() -> SmtpEmailService:
     global _smtp_instance
     if _smtp_instance is None:
@@ -58,11 +78,26 @@ def get_smtp_email_service() -> SmtpEmailService:
     return _smtp_instance
 
 
+def get_ringcentral_service_for_inbox(inbox: UcInbox) -> RingCentralService:
+    """RingCentral service bound to ``inbox``'s carrier credentials.
+
+    RC has no platform-level account — every call is per-inbox. Not
+    cached: credentials live on the inbox row and may be edited via the
+    settings modal.
+    """
+    return build_ringcentral_service_for_inbox(inbox)
+
+
 __all__ = [
+    "fetch_new_emails",
     "get_agentmail_email_service",
+    "get_resend_email_service",
+    "get_ringcentral_service_for_inbox",
     "get_smtp_email_service",
     "get_twilio_service",
     "get_twilio_service_for_inbox",
+    "has_imap_config",
     "has_phone_config",
+    "has_ringcentral_phone_config",
     "has_smtp_config",
 ]

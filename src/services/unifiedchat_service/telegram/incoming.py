@@ -1,3 +1,5 @@
+from dataclasses import dataclass, field
+
 import httpx
 import structlog
 from fleetmule_core.models.carrier import Carrier
@@ -5,6 +7,7 @@ from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
 from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, ContentType
+from fleetmule_core.models.user import User
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -17,12 +20,26 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.conversation_member_service import add_member
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
 from src.settings import settings as uc_settings
 
 logger = structlog.get_logger(__name__)
 
 _GROUP_CHAT_TYPES = {"group", "supergroup"}
+
+
+@dataclass
+class PreparedMessage:
+    """Pre-built message content, bypassing ``_extract_content``.
+
+    Used by the media-group finalize path to create one grouped message whose
+    ``content_attributes.attachments`` holds every album image.
+    """
+
+    content: str | None
+    content_type: str
+    content_attributes: dict = field(default_factory=dict)
 
 
 class TelegramIncomingMessageService:
@@ -45,7 +62,9 @@ class TelegramIncomingMessageService:
         self.dispatcher = dispatcher
         self.is_group = chat_type in _GROUP_CHAT_TYPES
 
-    async def process(self, message_data: dict):
+    async def process(
+        self, message_data: dict, *, prepared: PreparedMessage | None = None
+    ):
         sender = message_data.get("from", {})
         if not sender.get("id"):
             logger.warning(
@@ -108,7 +127,16 @@ class TelegramIncomingMessageService:
         await self._ensure_channel_telegram()
 
         # Step 4: create message
-        content, content_type, media_attrs = await self._extract_content(message_data)
+        if prepared is not None:
+            # Media-group finalize supplies the content + attachments array.
+            content = prepared.content
+            content_type = prepared.content_type
+            base_attrs = dict(prepared.content_attributes)
+        else:
+            content, content_type, media_attrs = await self._extract_content(
+                message_data
+            )
+            base_attrs = media_attrs or {}
         message_id = str(message_data.get("message_id", ""))
 
         # For group chats, resolve sender name and store extra info
@@ -124,9 +152,9 @@ class TelegramIncomingMessageService:
             content_attributes["sender_username"] = sender.get("username")
             content_attributes["sender_telegram_id"] = sender_id_str
 
-        # Merge media attributes (photo file_id, etc.)
-        if media_attrs:
-            content_attributes.update(media_attrs)
+        # Merge media attributes (photo file_id, album attachments, etc.)
+        if base_attrs:
+            content_attributes.update(base_attrs)
 
         # Extract reply-to and quote data from Telegram message
         reply_to = message_data.get("reply_to_message")
@@ -179,8 +207,32 @@ class TelegramIncomingMessageService:
             sender_name=sender_name,
         )
 
+        # Group/supergroup: if the Telegram sender is a linked staff user
+        # (their telegram_chat_id matches the sender's Telegram user id),
+        # assign them as a member of the conversation. Unmatched senders are
+        # external contacts and add no member.
+        if self.is_group:
+            staff_result = await self.db.exec(
+                select(User).where(User.telegram_chat_id == sender_id_str)
+            )
+            staff_user = staff_result.first()
+            if staff_user is not None:
+                await add_member(self.db, conversation.id, staff_user.id)
+
         # Step 5: dispatch events
-        preview_source = content or ("[Media]" if media_attrs else "")
+        attachments = content_attributes.get("attachments")
+        if content:
+            preview_source = content
+        elif attachments:
+            all_images = all(
+                str(a.get("mime_type", "")).startswith("image/") for a in attachments
+            )
+            label = "photos" if all_images else "items"
+            preview_source = f"[Album: {len(attachments)} {label}]"
+        elif base_attrs:
+            preview_source = "[Media]"
+        else:
+            preview_source = ""
         content_preview = (
             preview_source[:140] + "…" if len(preview_source) > 140 else preview_source
         ) or None
@@ -189,6 +241,16 @@ class TelegramIncomingMessageService:
         if self.is_group and sender_name and content_preview:
             content_preview = f"{sender_name}: {content_preview}"
         contact_display_name = self.chat_title if self.is_group else contact.name
+        # Identifier shown in toast titles when contact has no name.
+        # Groups: prefer the chat title (chat_id is meaningless to operators).
+        # 1:1 chats: @username if present, else fall back to the numeric telegram_id.
+        if self.is_group:
+            contact_identifier = self.chat_title or self.chat_id
+        else:
+            sender_username = sender.get("username")
+            contact_identifier = (
+                f"@{sender_username}" if sender_username else sender_id_str
+            )
         carrier_name: str | None = None
         if conversation.carrier_id is not None:
             carrier_obj = await Carrier.find(self.db, conversation.carrier_id)
@@ -203,6 +265,7 @@ class TelegramIncomingMessageService:
             "channel_type": ChannelType.telegram,
             "contact_id": contact.id,
             "contact_name": contact_display_name,
+            "contact_identifier": contact_identifier,
             "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }

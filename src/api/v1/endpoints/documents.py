@@ -1,7 +1,14 @@
+import html
+import secrets
+from datetime import timedelta
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fleetmule_core.constants.required_documents import (
+    global_applies_to,
+    is_global_doc_type,
+)
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import (
@@ -10,9 +17,14 @@ from fleetmule_core.models.document import (
     EntityDocumentFile,
     EntityType,
 )
+from fleetmule_core.models.document_request import (
+    DocumentRequest,
+    DocumentRequestStatus,
+)
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.services.telegram_share_service import TelegramShareService
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -42,6 +54,7 @@ from src.schemas.document import (
     PresignedUrlResponse,
     TelegramShareResponse,
 )
+from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
 from src.settings import get_settings
 from src.utils.filenames import sanitize_filename, sanitize_s3_segment
 
@@ -50,9 +63,147 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 
+def _entity_type_str(entity_type: Any) -> str:
+    """Normalize an EntityType enum member or plain string to its string value."""
+    return entity_type.value if hasattr(entity_type, "value") else str(entity_type)
+
+
+def _dispatch_compliance_rescan(client_id: int) -> None:
+    """Opportunistically dispatch a background compliance alert rescan.
+
+    Document create/upload/update/delete all change whether a required
+    document is present/expiring, but nothing was previously re-running
+    ``generate_client_alerts`` after these events. That left stale "missing
+    document" / expiry alerts active indefinitely for documents that were
+    since uploaded or deleted — the alert set only got refreshed by an
+    unrelated trigger (a CDL/compliance-field driver edit) or a manual
+    "Generate Alerts" click (SUP-94 / SUP-55 / SUP-117).
+
+    Wrapped in try/except so a Redis outage never turns a successful
+    document operation into a 500 — the next scan (manual or triggered by
+    some other event) will catch up.
+    """
+    try:
+        from src.workers.tasks.driver_post_save import run_compliance_scan
+
+        run_compliance_scan.delay(client_id)
+    except Exception:
+        logger.warning(
+            "compliance_rescan_dispatch_failed",
+            client_id=client_id,
+            exc_info=True,
+        )
+
+
+def _reject_global_type_for_entity_upload(entity_type: Any, document_type: str) -> None:
+    """Block uploading a global-prefixed document type directly on a
+    driver/candidate/vehicle entity (ENG-310).
+
+    Global documents are uploaded exactly once, from the Carrier Documents
+    tab (``entity_type == "carrier"``); the same file is then surfaced
+    read-only on every matching driver/vehicle/candidate listing (see
+    ``_fetch_global_documents_for_entity`` below). Allowing a second,
+    per-entity upload of a global type would create an out-of-band copy
+    that never gets surfaced anywhere else, so it's rejected here.
+    """
+    et = _entity_type_str(entity_type)
+    normalized_doc_type = document_type.strip() if document_type else document_type
+    if is_global_doc_type(normalized_doc_type) and et in (
+        "driver",
+        "vehicle",
+        "candidate",
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Global documents must be uploaded from the Carrier Documents tab",
+        )
+
+
+async def _fetch_global_documents_for_entity(
+    db: AsyncSession,
+    client: Client,
+    entity_type: str,
+    entity_id: int,
+) -> list[EntityDocumentRead]:
+    """Return the carrier's global-typed documents that apply to the given
+    driver/candidate/vehicle (ENG-310), pre-serialized to ``EntityDocumentRead``
+    with ``is_global=True`` / ``global_source_entity_type`` set.
+
+    Global documents are stored once at the carrier level
+    (``entity_type == "carrier"``); this surfaces the SAME row onto the
+    matching entity's listing so the frontend can render it read-only
+    alongside the entity's own documents. We build ``EntityDocumentRead``
+    instances directly (rather than mutating the ``EntityDocument`` ORM rows)
+    because ``is_global``/``global_source_entity_type`` are read-schema-only
+    fields — SQLModel table models reject assignment of undeclared attributes.
+    """
+    if entity_type not in ("driver", "candidate", "vehicle"):
+        return []
+
+    vehicle_type: str | None = None
+    if entity_type == "vehicle":
+        vehicle = await Vehicle.find(db, entity_id)
+        if vehicle is None or vehicle.client_id != client.id:
+            return []
+        vehicle_type = (
+            vehicle.type.value if hasattr(vehicle.type, "value") else vehicle.type
+        )
+
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == EntityType.carrier,
+            EntityDocument.entity_id == client.id,
+        )
+        .options(selectinload(EntityDocument.files))
+    )
+    result = await db.exec(stmt)
+    carrier_docs = list(result.all())
+
+    matches: list[EntityDocumentRead] = []
+    for doc in carrier_docs:
+        if not is_global_doc_type(doc.document_type):
+            continue
+        if not global_applies_to(
+            doc.document_type, entity_type, vehicle_type=vehicle_type
+        ):
+            continue
+        read_doc = EntityDocumentRead.model_validate(doc)
+        read_doc.is_global = True
+        read_doc.global_source_entity_type = EntityType.carrier.value
+        matches.append(read_doc)
+    return matches
+
+
+async def _resolve_entity_display_name(
+    db: AsyncSession,
+    entity_type: str,
+    entity_id: int,
+) -> str:
+    """Resolve a human-readable name for a document's parent entity."""
+    try:
+        if entity_type in ("driver", "candidate"):
+            from fleetmule_core.models.driver import Driver
+
+            drv = await Driver.find(db, entity_id)
+            if drv:
+                return f"{drv.first_name} {drv.last_name or ''}".strip()
+        elif entity_type == "vehicle":
+            from fleetmule_core.models.driver import Vehicle
+
+            veh = await Vehicle.find(db, entity_id)
+            if veh:
+                return veh.unit_number or f"Vehicle #{entity_id}"
+    except Exception:
+        pass
+    return f"{entity_type} #{entity_id}"
+
+
 @router.get(
     "/required-types",
     response_model=dict[str, list[str]],
+    operation_id="get_required_document_types",
 )
 async def get_required_document_types(
     client: ClientDep,
@@ -68,26 +219,17 @@ async def get_required_document_types(
     fleet managers, etc.) to display missing-document indicators.
     """
     from fleetmule_core.constants.required_documents import (
-        DEFAULT_REQUIRED_DOCUMENTS,
+        get_configured_required_documents,
     )
 
-    if client.settings and "required_documents" in client.settings:
-        custom = client.settings["required_documents"]
-        result = {}
-        for entity_type, default_docs in DEFAULT_REQUIRED_DOCUMENTS.items():
-            if entity_type in custom and custom[entity_type] is not None:
-                result[entity_type] = custom[entity_type]
-            else:
-                result[entity_type] = default_docs
-        return result
-
-    return DEFAULT_REQUIRED_DOCUMENTS
+    return get_configured_required_documents(client.settings)
 
 
 @router.get(
     "/",
     response_model=FleetPage[EntityDocumentRead],
     dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="list_documents",
 )
 async def list_documents(
     db: AsyncSessionDep,
@@ -118,13 +260,34 @@ async def list_documents(
         },
         default_column=EntityDocument.created_at,
     )
-    return await paginate(db, stmt)
+    page = await paginate(db, stmt)
+
+    # ENG-310: surface the carrier's matching "global" documents (uploaded
+    # once at the carrier level) onto this driver/candidate/vehicle listing,
+    # read-only. Only applies when listing a specific entity — not the
+    # unscoped/carrier listing, which already sees its own rows normally.
+    # Only prepend on the first page: with >50 entity-owned docs, prepending
+    # on every page would duplicate the same global rows across pages and
+    # make `total`/`size`/`pages` inconsistent with the actual item count.
+    if entity_type and entity_id and page.page == 1:
+        global_docs = await _fetch_global_documents_for_entity(
+            db, client, entity_type, entity_id
+        )
+        if global_docs:
+            existing_ids = {item.id for item in page.items}
+            new_globals = [d for d in global_docs if d.id not in existing_ids]
+            if new_globals:
+                page.items = [*new_globals, *page.items]
+                page.total = (page.total or 0) + len(new_globals)
+
+    return page
 
 
 @router.get(
     "/unlinked",
     response_model=FleetPage[EntityDocumentRead],
     dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="list_unlinked_documents",
 )
 async def list_unlinked_documents(
     db: AsyncSessionDep,
@@ -158,7 +321,7 @@ async def list_unlinked_documents(
     response_model=PresignedUrlResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
-    tags=["mcp_exclude"],
+    operation_id="generate_presigned_url",
 )
 async def generate_presigned_url(
     db: AsyncSessionDep,
@@ -167,6 +330,8 @@ async def generate_presigned_url(
     client: ClientDep,
 ) -> Any:
     """Generate a presigned S3 URL for upload."""
+    _reject_global_type_for_entity_upload(request.entity_type, request.document_type)
+
     s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{sanitize_s3_segment(request.document_type)}/{request.filename}"
 
     s3_service = get_s3_service()
@@ -188,6 +353,7 @@ async def generate_presigned_url(
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="create_document",
 )
 async def create_document(
     db: AsyncSessionDep,
@@ -196,6 +362,10 @@ async def create_document(
     client: ClientDep,
 ) -> Any:
     """Record a document upload in the database."""
+    _reject_global_type_for_entity_upload(
+        document_in.entity_type, document_in.document_type
+    )
+
     # Create document record
     document = EntityDocument(client_id=client.id, **document_in.model_dump())
     await document.save(db)
@@ -203,23 +373,58 @@ async def create_document(
     # In-app notification for document upload (skip for eSign template docs)
     _doc_type_lower = (document_in.document_type or "").lower()
     if not _doc_type_lower.startswith("esign"):
-        from fleetmule_core.services.notification_service import (
-            notify_document_uploaded,
-        )
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_document_uploaded,
+            )
 
-        await notify_document_uploaded(
-            client_id=client.id,
-            entity_type=document_in.entity_type.value
-            if hasattr(document_in.entity_type, "value")
-            else str(document_in.entity_type),
-            entity_id=document_in.entity_id,
-            entity_name=f"{document_in.entity_type} #{document_in.entity_id}",
-            doc_name=document_in.document_type or "Document",
-            db=db,
-        )
+            _et_str = (
+                document_in.entity_type.value
+                if hasattr(document_in.entity_type, "value")
+                else str(document_in.entity_type)
+            )
+            await notify_document_uploaded(
+                client_id=client.id,
+                entity_type=_et_str,
+                entity_id=document_in.entity_id,
+                entity_name=await _resolve_entity_display_name(
+                    db, _et_str, document_in.entity_id
+                ),
+                doc_name=document_in.document_type or "Document",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "document_uploaded_notification_failed",
+                client_id=client.id,
+            )
+
+        # Auto-close any open AI task tracking this document (best-effort).
+        try:
+            from fleetmule_core.services.task_autoclose_service import (
+                maybe_autoclose_for_entity,
+            )
+
+            await maybe_autoclose_for_entity(
+                db,
+                client_id=client.id,
+                entity_type=_et_str,
+                entity_id=document_in.entity_id,
+                signal=f"document:{(document_in.document_type or '').strip()}",
+            )
+        except Exception:
+            logger.exception(
+                "document_create_task_autoclose_failed",
+                client_id=client.id,
+            )
 
     # Trigger OCR (async)
     # ocr_service.process_document.delay(document.id)
+
+    # Opportunistic compliance rescan so a newly-recorded document that
+    # satisfies a required-document check resolves any stale "missing"/expiry
+    # alert promptly instead of waiting for an unrelated trigger (SUP-55).
+    _dispatch_compliance_rescan(client.id)
 
     # Reload with files relationship to avoid MissingGreenlet on serialization
     result = await db.exec(
@@ -235,7 +440,7 @@ async def create_document(
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
-    tags=["mcp_exclude"],
+    operation_id="upload_document",
 )
 async def upload_document(
     db: AsyncSessionDep,
@@ -244,19 +449,21 @@ async def upload_document(
     file: UploadFile = File(...),
     entity_type: str = Form(...),
     entity_id: int = Form(...),
-    document_type: str = Form("Other"),
-    use_ai: bool = Form(True),
+    document_type: str = Form("Other", max_length=50),
+    use_ai: bool = Form(False),
 ) -> Any:
     """Upload a document file directly to the backend.
 
     The backend handles S3 upload, creates document + file records, and returns
     the full document with file info.
 
-    When ``use_ai`` is ``True`` (default), AI extraction runs automatically
-    after the upload completes. Extraction is best-effort — if it fails the
-    upload still succeeds and the error is logged as a warning. The returned
-    document will include ``labels``, ``summary``, and ``extracted_data`` when
-    extraction succeeds.
+    When ``use_ai`` is ``True``, AI extraction runs automatically after the
+    upload completes. Extraction is best-effort — if it fails the upload still
+    succeeds and the error is logged as a warning. The returned document will
+    include ``labels``, ``summary``, and ``extracted_data`` when extraction
+    succeeds. Defaults to ``False``: documents uploaded without immediate
+    extraction are picked up by the daily "Document Analysis" system
+    automation (``document_ai_backfill``) within 24 hours.
     """
     # Validate entity_type
     from fleetmule_core.models.document import EntityType as ET
@@ -268,6 +475,8 @@ async def upload_document(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid entity_type: {entity_type}. Must be one of: {[e.value for e in ET]}",
         ) from e
+
+    _reject_global_type_for_entity_upload(et, document_type)
 
     # Read file content
     file_content = await file.read()
@@ -330,18 +539,46 @@ async def upload_document(
 
     # In-app notification for document upload (skip for eSign template docs)
     if not document_type.lower().startswith("esign"):
-        from fleetmule_core.services.notification_service import (
-            notify_document_uploaded,
-        )
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_document_uploaded,
+            )
 
-        await notify_document_uploaded(
-            client_id=client.id,
-            entity_type=et.value,
-            entity_id=entity_id,
-            entity_name=f"{et.value} #{entity_id}",
-            doc_name=filename,
-            db=db,
-        )
+            await notify_document_uploaded(
+                client_id=client.id,
+                entity_type=et.value,
+                entity_id=entity_id,
+                entity_name=await _resolve_entity_display_name(db, et.value, entity_id),
+                doc_name=filename,
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "document_uploaded_notification_failed",
+                client_id=client.id,
+            )
+
+        # Auto-close any open AI task tracking this document (e.g. "upload CDL").
+        # Best-effort — a task-close must never fail the upload.
+        try:
+            from fleetmule_core.services.task_autoclose_service import (
+                maybe_autoclose_for_entity,
+            )
+
+            await maybe_autoclose_for_entity(
+                db,
+                client_id=client.id,
+                entity_type=et.value,
+                entity_id=entity_id,
+                signal=f"document:{document_type.strip()}",
+            )
+        except Exception:
+            logger.exception(
+                "document_upload_task_autoclose_failed",
+                client_id=client.id,
+                entity_type=et.value,
+                entity_id=entity_id,
+            )
 
     # Auto-extract with AI when requested (best-effort, never fails the upload)
     if use_ai:
@@ -356,6 +593,11 @@ async def upload_document(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
 
+    # Opportunistic compliance rescan so a newly-uploaded document that
+    # satisfies a required-document check resolves any stale "missing"/expiry
+    # alert promptly instead of waiting for an unrelated trigger (SUP-55).
+    _dispatch_compliance_rescan(client.id)
+
     # Reload with files relationship
     result = await db.exec(
         select(EntityDocument)
@@ -369,6 +611,7 @@ async def upload_document(
     "/{document_id}/extract",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="extract_document_data_endpoint",
 )
 async def extract_document_data_endpoint(
     db: AsyncSessionDep,
@@ -420,6 +663,7 @@ async def extract_document_data_endpoint(
     "/{document_id}/labels",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="add_document_label",
 )
 async def add_document_label(
     db: AsyncSessionDep,
@@ -466,6 +710,7 @@ async def add_document_label(
     "/{document_id}/labels/{label_index}",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="update_document_label",
 )
 async def update_document_label(
     db: AsyncSessionDep,
@@ -507,6 +752,7 @@ async def update_document_label(
     "/{document_id}/labels/{label_index}",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="delete_document_label",
 )
 async def delete_document_label(
     db: AsyncSessionDep,
@@ -541,10 +787,175 @@ async def delete_document_label(
     return result.one()
 
 
+@router.post(
+    "/request",
+    response_model=DocumentRequestRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("documents.request"))],
+    operation_id="request_documents_from_driver",
+)
+async def request_documents_from_driver(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    body: DocumentRequestCreate,
+) -> Any:
+    """Request specific document types from a driver via a personalized upload link.
+
+    Creates a ``DocumentRequest`` record, generates a tokenized upload link
+    using the driver's existing ``application_token`` (the same token used in
+    the candidate application flow so the driver lands on a familiar interface),
+    and sends the link to the driver via their available contact channel.
+
+    Notification channel priority:
+    1. Email  — when ``driver.email`` is set and the email service is configured.
+    2. SMS    — when ``driver.phone`` is set and the SMS service is configured,
+                but only if email was not sent successfully.
+    3. None   — ``sent_via`` is set to ``"none"`` and the link is still returned
+                so staff can share it manually.
+
+    The endpoint always returns the created request record.  A best-effort send
+    is attempted — if the notification fails the request is still persisted
+    (``status=pending``) and ``sent_via`` is set to ``"none"``.
+    """
+    from datetime import UTC, datetime
+
+    # Validate driver belongs to this carrier
+    driver = await Driver.find(db, body.driver_id)
+    if driver is None or driver.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Driver not found",
+        )
+
+    settings = get_settings()
+    now = datetime.now(UTC)
+
+    # Ensure driver has an application_token (active drivers may not have one
+    # if they were created before the tokenized-link feature).
+    if not driver.application_token:
+        driver.application_token = secrets.token_urlsafe(32)
+
+    # Set both fields in one go, then save once
+    driver.application_token_expires_at = now + timedelta(days=30)
+    await driver.save(db)
+
+    upload_link = (
+        f"{settings.FRONTEND_BASE_URL}/apply/{driver.application_token}/documents"
+    )
+
+    # Create the request record
+    doc_request = DocumentRequest(
+        client_id=client.id,
+        driver_id=driver.id,
+        requested_by_user_id=current_user.id,
+        document_types=body.document_types,
+        token=driver.application_token,
+        expires_at=driver.application_token_expires_at,
+    )
+    await doc_request.save(db)
+
+    # ── Attempt notification — best-effort, never fails the endpoint ────────
+    sent_via = "none"
+    sent_at = None
+
+    # Try email first
+    if driver.email:
+        try:
+            from fleetmule_core.integrations.email import get_email_service
+
+            email_service = get_email_service()
+            safe_first_name = html.escape(driver.first_name or "")
+            safe_client_name = html.escape(client.name or "")
+            safe_link = html.escape(upload_link)
+            doc_list_html = "".join(
+                f"<li>{html.escape(dt)}</li>" for dt in body.document_types
+            )
+            body_html = (
+                f"<p>Hello {safe_first_name},</p>"
+                f"<p>{safe_client_name} is requesting the following document(s):</p>"
+                f"<ul>{doc_list_html}</ul>"
+                f"<p>Please upload them using the link below:</p>"
+                f"<p><a href='{safe_link}'>Upload Documents</a></p>"
+                f"<p>This link will expire in 30 days.</p>"
+            )
+            # Strip newlines/carriage-returns to prevent email header injection
+            safe_subject_name = (
+                (client.name or "").replace("\n", " ").replace("\r", " ")
+            )
+            email_service._send_email_raw(
+                to=driver.email,
+                subject=f"Action Required: Documents Requested by {safe_subject_name}",
+                html=body_html,
+                from_email=email_service.get_inbox("default"),
+            )
+            sent_via = "email"
+            sent_at = now
+        except Exception:
+            logger.warning(
+                "document_request_email_failed",
+                driver_id=driver.id,
+                client_id=client.id,
+                document_request_id=doc_request.id,
+            )
+
+    # Fall back to SMS if email was not sent
+    if sent_via == "none" and driver.phone:
+        try:
+            from fleetmule_core.integrations.sms import get_sms_service
+            from fleetmule_core.integrations.sms.base import SmsNotConfiguredError
+
+            sms_service = get_sms_service()
+            if sms_service.is_configured():
+                doc_types_str = ", ".join(body.document_types)
+                message_body = (
+                    f"Hi {driver.first_name}! {client.name} is requesting the "
+                    f"following documents: {doc_types_str}. "
+                    f"Please upload them here: {upload_link}"
+                )
+                # NOTE: _send is the private raw-send method; no suitable public
+                # single-message API exists on the SMS service base class yet.
+                await sms_service._send(driver.phone, message_body)
+                sent_via = "sms"
+                sent_at = now
+        except SmsNotConfiguredError:
+            pass
+        except Exception:
+            logger.warning(
+                "document_request_sms_failed",
+                driver_id=driver.id,
+                client_id=client.id,
+                document_request_id=doc_request.id,
+            )
+
+    # Update the request record with the send outcome
+    doc_request.sent_via = sent_via
+    doc_request.sent_at = sent_at
+    doc_request.status = (
+        DocumentRequestStatus.sent
+        if sent_via != "none"
+        else DocumentRequestStatus.pending
+    )
+    await doc_request.save(db)
+
+    logger.info(
+        "document_request_created",
+        document_request_id=doc_request.id,
+        driver_id=driver.id,
+        client_id=client.id,
+        sent_via=sent_via,
+        document_types=body.document_types,
+        requested_by=current_user.id,
+    )
+
+    return doc_request
+
+
 @router.get(
     "/{document_id}",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="get_document",
 )
 async def get_document(
     db: AsyncSessionDep,
@@ -563,6 +974,7 @@ async def get_document(
     "/{document_id}",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="update_document",
 )
 async def update_document(
     db: AsyncSessionDep,
@@ -575,6 +987,10 @@ async def update_document(
     for field, value in update_data.items():
         setattr(document, field, value)
     await document.save(db)
+
+    # Opportunistic compliance rescan: an edited expiry_date/status can
+    # resolve or reopen a document alert (SUP-94 / SUP-55 / SUP-117).
+    _dispatch_compliance_rescan(document.client_id)
 
     # Reload with files relationship
     result = await db.exec(
@@ -590,6 +1006,7 @@ async def update_document(
     response_model=EntityDocumentFileRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="create_document_file",
 )
 async def create_document_file(
     db: AsyncSessionDep,
@@ -612,6 +1029,7 @@ async def create_document_file(
     "/{document_id}/files/{file_id}/download",
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="download_document_file",
 )
 async def download_document_file(
     db: AsyncSessionDep,
@@ -680,6 +1098,7 @@ async def download_document_file(
     "/{document_id}/files/{file_id}",
     response_model=EntityDocumentFileRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="rename_document_file",
 )
 async def rename_document_file(
     db: AsyncSessionDep,
@@ -705,6 +1124,7 @@ async def rename_document_file(
     "/{document_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="delete_document",
 )
 async def delete_document(
     db: AsyncSessionDep,
@@ -721,12 +1141,18 @@ async def delete_document(
         client_id=client.id,
     )
 
+    # Opportunistic compliance rescan: deleting a document can re-trigger a
+    # "missing document" alert (or leave a stale expiry alert dangling) —
+    # nothing previously re-ran generate_client_alerts() after a delete, so
+    # deleted documents' alerts sat unresolved indefinitely (SUP-94).
+    _dispatch_compliance_rescan(client.id)
+
 
 @router.patch(
     "/{document_id}/link",
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
-    tags=["mcp_exclude"],
+    operation_id="link_document",
 )
 async def link_document(
     db: AsyncSessionDep,
@@ -824,6 +1250,11 @@ async def link_document(
     document.status = DocumentStatus.pending_review
     await document.save(db)
 
+    # Opportunistic compliance rescan: reassigning an unlinked document to a
+    # driver/vehicle/candidate/carrier can resolve a "missing document" alert
+    # for that entity (SUP-55).
+    _dispatch_compliance_rescan(document.client_id)
+
     # Reload with files relationship
     result = await db.exec(
         select(EntityDocument)
@@ -862,7 +1293,7 @@ def _validate_telegram_config(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
-    tags=["mcp_exclude"],
+    operation_id="send_documents_to_telegram",
 )
 async def send_documents_to_telegram(
     db: AsyncSessionDep,
@@ -924,7 +1355,7 @@ async def send_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
-    tags=["mcp_exclude"],
+    operation_id="send_driver_documents_to_telegram",
 )
 async def send_driver_documents_to_telegram(
     db: AsyncSessionDep,
@@ -996,7 +1427,7 @@ async def send_driver_documents_to_telegram(
     response_model=TelegramShareResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
-    tags=["mcp_exclude"],
+    operation_id="send_vehicle_documents_to_telegram",
 )
 async def send_vehicle_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1066,7 +1497,7 @@ async def send_vehicle_documents_to_telegram(
     response_model=BulkIntakeResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.bulk_intake"))],
-    tags=["mcp_exclude"],
+    operation_id="bulk_document_intake",
 )
 async def bulk_document_intake(
     db: AsyncSessionDep,

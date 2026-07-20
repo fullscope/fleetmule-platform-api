@@ -34,6 +34,7 @@ logger = structlog.get_logger()
     "/",
     response_model=FleetPage[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_permits",
 )
 async def list_permits(
     db: AsyncSessionDep,
@@ -69,6 +70,7 @@ async def list_permits(
     "/vehicles/{vehicle_id}",
     response_model=FleetPage[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_permits_by_vehicle",
 )
 async def list_permits_by_vehicle(
     vehicle_id: int,
@@ -104,6 +106,7 @@ async def list_permits_by_vehicle(
     response_model=VehiclePermitRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="create_permit",
 )
 async def create_permit(
     vehicle_id: int,
@@ -148,6 +151,7 @@ async def create_permit(
     "/{permit_id}",
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="update_permit",
 )
 async def update_permit(
     db: AsyncSessionDep,
@@ -171,10 +175,37 @@ async def update_permit(
     return permit
 
 
+@router.delete(
+    "/{permit_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="delete_permit",
+)
+async def delete_permit(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    permit: PermitDep,
+) -> None:
+    """Delete a permit record.
+
+    The permit must belong to the requesting carrier — tenant isolation is
+    enforced by PermitDep (raises 404 if not found or belongs to another
+    carrier).
+    """
+    await permit.delete(db)
+    logger.info(
+        "permit_deleted",
+        permit_id=permit.id,
+        client_id=permit.client_id,
+        user_id=current_user.id,
+    )
+
+
 @router.get(
     "/failed",
     response_model=FleetPage[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_failed_permits",
 )
 async def list_failed_permits(
     db: AsyncSessionDep,
@@ -205,6 +236,7 @@ async def list_failed_permits(
     "/{permit_id}/retry",
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="retry_permit",
 )
 async def retry_permit(
     db: AsyncSessionDep,
@@ -242,6 +274,7 @@ async def retry_permit(
     "/upcoming-renewals",
     response_model=list[VehiclePermitRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_upcoming_renewals",
 )
 async def list_upcoming_renewals(
     db: AsyncSessionDep,
@@ -274,6 +307,7 @@ async def list_upcoming_renewals(
     response_model=VehiclePermitRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="renew_permit",
 )
 async def renew_permit(
     db: AsyncSessionDep,
@@ -308,6 +342,7 @@ async def renew_permit(
     "/summary",
     response_model=PermitsSummary,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_permits_summary",
 )
 async def get_permits_summary(
     db: AsyncSessionDep,
@@ -349,6 +384,7 @@ async def get_permits_summary(
     "/vehicles/{vehicle_id}/irp",
     response_model=VehicleIrpDataRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="get_vehicle_irp_data",
 )
 async def get_vehicle_irp_data(
     vehicle_id: int,
@@ -378,6 +414,7 @@ async def get_vehicle_irp_data(
     "/vehicles/{vehicle_id}/irp",
     response_model=VehicleIrpDataRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="update_vehicle_irp_data",
 )
 async def update_vehicle_irp_data(
     vehicle_id: int,
@@ -421,6 +458,7 @@ async def update_vehicle_irp_data(
     response_model=VehicleIrpDataRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="trigger_irp_extraction",
 )
 async def trigger_irp_extraction(
     vehicle_id: int,

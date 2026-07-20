@@ -187,6 +187,191 @@ class TestSendSmsHappyPath:
         assert call_kwargs["from_phone"] is None
 
 
+class TestSendSmsTransportContent:
+    """``transport_content`` (the signed text) is sent; plain ``content`` is
+    persisted."""
+
+    async def test_signed_text_sent_but_plain_content_persisted(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="SMx"))
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.send_text(
+                content="hi",
+                sender_id=1,
+                transport_content="hi\n\nAlice\nRecruiter",
+            )
+
+        # The signed body goes over the wire...
+        assert twilio_svc.send_sms.call_args.kwargs["body"] == "hi\n\nAlice\nRecruiter"
+        # ...the persisted message stays plain.
+        assert create_mock.call_args[1]["content"] == "hi"
+
+    async def test_falls_back_to_content_when_no_transport_content(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="SMy"))
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(
+                MessageBuilder,
+                "create",
+                new_callable=AsyncMock,
+                return_value=make_message(),
+            ),
+        ):
+            await svc.send_text(content="hi", sender_id=1)
+
+        assert twilio_svc.send_sms.call_args.kwargs["body"] == "hi"
+
+
+def mock_upload_file(
+    filename: str = "photo.jpg",
+    content_type: str = "image/jpeg",
+    content: bytes = b"bytes",
+) -> MagicMock:
+    f = MagicMock()
+    f.filename = filename
+    f.content_type = content_type
+    f.read = AsyncMock(return_value=content)
+    return f
+
+
+class TestSendMms:
+    async def test_uploads_media_and_persists_image_message(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+
+        twilio_msg = MagicMock(sid="MMsent1")
+        twilio_svc = _twilio_service(send_sms_return=twilio_msg)
+
+        stored_meta = {
+            "attachment_id": "att1",
+            "s3_key": "clients/5/unifiedchat/inbox/10/sent/att1/photo.jpg",
+            "content_type": "image/jpeg",
+            "mime_type": "image/jpeg",
+            "filename": "photo.jpg",
+            "file_name": "photo.jpg",
+            "size": 5,
+            "file_size": 5,
+        }
+        upload_mock = MagicMock(return_value=(stored_meta, "https://s3/presigned"))
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(send_module, "upload_outbound_mms_file", upload_mock),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.send_media(
+                files=[mock_upload_file()],
+                caption="look",
+                sender_id=7,
+                sender_name="Alice",
+                sender_email="alice@test.com",
+            )
+
+        # Twilio received the presigned media URL as MMS media.
+        call_kwargs = twilio_svc.send_sms.call_args.kwargs
+        assert call_kwargs["to_phone"] == "+15551234567"
+        assert call_kwargs["body"] == "look"
+        assert call_kwargs["media_urls"] == ["https://s3/presigned"]
+
+        # The persisted message is an image carrying S3-backed attachment meta.
+        kwargs = create_mock.call_args[1]
+        assert kwargs["content"] == "look"
+        assert kwargs["content_type"] == ContentType.image
+        assert kwargs["message_type"] == MessageType.outgoing
+        assert kwargs["source_id"] == "MMsent1"
+        assert kwargs["channel_type"] == ChannelType.sms
+        assert kwargs["content_attributes"]["num_media"] == 1
+        assert kwargs["content_attributes"]["attachments"] == [stored_meta]
+
+    async def test_non_image_mime_persists_file_content_type(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service(send_sms_return=MagicMock(sid="MMpdf"))
+
+        pdf_meta = {
+            "attachment_id": "att2",
+            "s3_key": "clients/5/unifiedchat/inbox/10/sent/att2/doc.pdf",
+            "content_type": "application/pdf",
+            "mime_type": "application/pdf",
+            "filename": "doc.pdf",
+        }
+        upload_mock = MagicMock(return_value=(pdf_meta, "https://s3/pdf"))
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(send_module, "upload_outbound_mms_file", upload_mock),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.send_media(
+                files=[mock_upload_file("doc.pdf", "application/pdf")],
+                caption="",
+                sender_id=1,
+            )
+
+        assert create_mock.call_args[1]["content_type"] == ContentType.file
+        # Empty caption persists as ``None`` (no text bubble).
+        assert create_mock.call_args[1]["content"] is None
+
+    async def test_raises_502_when_s3_upload_fails(self):
+        svc = _service()
+        contact = MagicMock()
+        contact.phone_number = "+15551234567"
+        twilio_svc = _twilio_service()
+        upload_mock = MagicMock(return_value=None)
+
+        with (
+            patch.object(
+                UcContact, "find", new_callable=AsyncMock, return_value=contact
+            ),
+            patch.object(
+                send_module, "get_twilio_service_for_inbox", return_value=twilio_svc
+            ),
+            patch.object(send_module, "upload_outbound_mms_file", upload_mock),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                await svc.send_media(
+                    files=[mock_upload_file()], caption="x", sender_id=1
+                )
+        assert exc.value.status_code == 502
+        # Twilio is never called when media can't be stored.
+        twilio_svc.send_sms.assert_not_awaited()
+
+
 class TestSendSmsTwilioErrors:
     async def test_maps_auth_failure_to_502(self):
         svc = _service()

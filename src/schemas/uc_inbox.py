@@ -7,27 +7,52 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 class ChannelDefaults(BaseModel):
     """Per-channel preferences stored alongside the channel config.
 
-    Currently only ``use_system_default`` — when ``True`` (the default for
-    a freshly-created inbox) the carrier inherits the platform-wide channel
-    settings; flipping to ``False`` is the operator's signal that the form
-    fields under ``additional_attributes.channels[<channel>]`` should be
-    treated as the source of truth.
+    Currently only ``use_system_default`` — when ``True`` the carrier routes
+    this channel through the platform-wide (primary inbox) transport;
+    ``False`` (the default) is the operator's signal that the form fields
+    under ``additional_attributes.channels[<channel>]`` are the source of
+    truth and the inbox sends through its own configured server.
+
+    The default is ``False`` to match ``resolve_transport_inbox``, which
+    treats an absent flag as "use this inbox's own transport" — every
+    runtime routing decision reads the raw stored value, so the Pydantic
+    default exists only to keep the API/serialised view honest about that
+    behaviour.
     """
 
     model_config = ConfigDict(extra="ignore")
 
-    use_system_default: bool = True
+    use_system_default: bool = False
 
 
 class ChannelDefaultsMap(BaseModel):
     """Aggregate of per-channel default preferences.  Each entry is optional;
-    a missing key implies ``ChannelDefaults()`` (system default = True)."""
+    a missing key implies ``ChannelDefaults()`` (system default = False, i.e.
+    the inbox sends through its own configured transport)."""
 
     model_config = ConfigDict(extra="ignore")
 
     email: ChannelDefaults | None = None
     telegram: ChannelDefaults | None = None
     phone: ChannelDefaults | None = None
+
+
+class ChannelRolePermissions(BaseModel):
+    """Per-channel, per-role send+view access for non-owner/admin roles.
+
+    Each channel maps a carrier *role name* (built-in or custom) to a
+    boolean: ``True`` grants that role send + view access on the channel.
+    Roles absent from a channel's map — and every role on a channel with no
+    map — are denied.  Channels are disabled by default for every role
+    except carrier owner/admin, who always have full access via the
+    ``inboxes.manage`` permission and are never listed here.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    email: dict[str, bool] | None = None
+    telegram: dict[str, bool] | None = None
+    phone: dict[str, bool] | None = None
 
 
 class InboxRead(BaseModel):
@@ -44,29 +69,36 @@ class InboxRead(BaseModel):
     phone_number: str | None = None
     telegram_id: str | None = None
     channel_defaults: ChannelDefaultsMap | None = None
+    channel_role_permissions: ChannelRolePermissions | None = None
 
     @model_validator(mode="before")
     @classmethod
-    def _extract_channel_defaults(cls, value: Any) -> Any:
+    def _extract_json_fields(cls, value: Any) -> Any:
         # When validating a SQLModel row (``from_attributes=True``), pull the
-        # per-channel defaults out of the JSON ``additional_attributes`` blob
-        # so callers see a typed, narrow surface instead of the raw bag (which
-        # also holds the encrypted channel config).
+        # per-channel defaults and role permissions out of the JSON
+        # ``additional_attributes`` blob so callers see a typed, narrow surface
+        # instead of the raw bag (which also holds the encrypted channel config).
         if not hasattr(value, "additional_attributes"):
             return value
         attrs = getattr(value, "additional_attributes", None) or {}
-        defaults = attrs.get("channel_defaults") if isinstance(attrs, dict) else None
-        if not defaults:
+        if not isinstance(attrs, dict):
+            return value
+        defaults = attrs.get("channel_defaults")
+        role_perms = attrs.get("channel_role_permissions")
+        if not defaults and not role_perms:
             return value
         # Return a dict so Pydantic continues populating the rest of the
-        # fields from the model attributes; the synthesised ``channel_defaults``
-        # entry overrides the absent default.
+        # fields from the model attributes; the synthesised entries override
+        # the absent defaults.
         data = {
             field: getattr(value, field, None)
             for field in cls.model_fields
-            if field != "channel_defaults"
+            if field not in ("channel_defaults", "channel_role_permissions")
         }
-        data["channel_defaults"] = defaults
+        if defaults:
+            data["channel_defaults"] = defaults
+        if role_perms:
+            data["channel_role_permissions"] = role_perms
         return data
 
 
@@ -79,50 +111,51 @@ class InboxRead(BaseModel):
 # masked on read; see ``services/unifiedchat_service/inbox_channels.py``.
 
 
-class EmailSmtpConfig(BaseModel):
-    """Outgoing SMTP settings used when sending mail from this inbox."""
+class EmailServerConfig(BaseModel):
+    """Combined IMAP (incoming) + SMTP (outgoing) settings for an inbox.
+
+    Reading mail uses IMAP and sending uses SMTP, but both share one
+    username/password.  ``server_type`` selects a known provider
+    (``gmail``/``outlook``) whose hosts+ports are resolved server-side, or
+    ``custom`` in which case the operator supplies the IMAP and SMTP
+    host/port explicitly.  The SMTP endpoint stays under the legacy
+    ``host``/``port`` keys for backwards compatibility.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
-    # Carrier's source mailbox that forwards into the unique forwarding
-    # address.  Used as a fallback identifier when a forwarded message
-    # doesn't preserve our ``+<carrier_uid>`` tag in its To: header.
-    forwarded_from_address: str | None = None
+    # "gmail" | "outlook" | "custom" — drives preset endpoint resolution.
+    server_type: str | None = None
+    # Incoming (IMAP) — only used when ``server_type == "custom"``.
+    imap_host: str | None = None
+    imap_port: int | None = None
+    # Outgoing (SMTP) — only used when ``server_type == "custom"``.
     host: str | None = None
     port: int | None = None
+    # Shared IMAP + SMTP credential.
     username: str | None = None
     # Plaintext on the wire; encrypted before persisting. The mask placeholder
     # ``"********"`` may be sent unchanged to indicate "keep current secret".
     smtp_password: str | None = None
     use_tls: bool = True
-    from_address: str | None = None
-    from_name: str | None = None
 
 
 class EmailChannelRead(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    carrier_uid: str | None = None
-    forwarding_address: str | None = None
-    forwarded_from_address: str | None = None
+    server_type: str | None = None
+    imap_host: str | None = None
+    imap_port: int | None = None
     # SMTP block fields are flattened on the wire for editing convenience.
     host: str | None = None
     port: int | None = None
     username: str | None = None
     smtp_password: str | None = None  # always masked on read
     use_tls: bool = True
-    from_address: str | None = None
-    from_name: str | None = None
 
 
-class EmailChannelUpdate(EmailSmtpConfig):
-    """Inbound payload for ``PUT /inboxes/{id}/channels/email``.
-
-    Only the SMTP-related (outgoing) fields can be set by the operator —
-    ``carrier_uid`` and ``forwarding_address`` are derived server-side from
-    ``APP_UNIFIEDCHAT__AGENTMAIL__INBOXES`` so the inbound webhook keeps
-    routing to the correct UcInbox row.
-    """
+class EmailChannelUpdate(EmailServerConfig):
+    """Inbound payload for ``PUT /inboxes/{id}/channels/email``."""
 
 
 class TelegramChannelRead(BaseModel):
@@ -139,24 +172,61 @@ class TelegramChannelUpdate(BaseModel):
     secret_key: str | None = None
 
 
+PhoneProvider = Literal["twilio", "ringcentral"]
+
+
 class PhoneChannelRead(BaseModel):
+    """Masked read view of the phone channel.
+
+    ``provider`` is the discriminator the modal uses to pick which provider
+    form to render. Both providers' fields are present on the type so the
+    same response shape covers either configuration — only the ones for the
+    active provider will be populated.
+    """
+
     model_config = ConfigDict(extra="ignore")
 
+    provider: PhoneProvider = "twilio"
+
+    # Twilio
     twilio_account_sid: str | None = None
     twilio_phone_number: str | None = None
     twilio_api_key_sid: str | None = None
     twilio_api_key_secret: str | None = None  # masked
     twilio_auth_token: str | None = None  # masked
 
+    # RingCentral
+    ringcentral_server_url: str | None = None
+    ringcentral_client_id: str | None = None
+    ringcentral_client_secret: str | None = None  # masked
+    ringcentral_jwt: str | None = None  # masked
+    ringcentral_phone_number: str | None = None
+    ringcentral_extension: str | None = None
+    ringcentral_webhook_verification_token: str | None = None  # masked
+    # Read-only: populated server-side after the first webhook auto-subscribe.
+    ringcentral_subscription_id: str | None = None
+
 
 class PhoneChannelUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
+    provider: PhoneProvider | None = None
+
+    # Twilio
     twilio_account_sid: str | None = None
     twilio_phone_number: str | None = None
     twilio_api_key_sid: str | None = None
     twilio_api_key_secret: str | None = None
     twilio_auth_token: str | None = None
+
+    # RingCentral
+    ringcentral_server_url: str | None = None
+    ringcentral_client_id: str | None = None
+    ringcentral_client_secret: str | None = None
+    ringcentral_jwt: str | None = None
+    ringcentral_phone_number: str | None = None
+    ringcentral_extension: str | None = None
+    ringcentral_webhook_verification_token: str | None = None
 
 
 ChannelName = Literal["email", "telegram", "phone"]

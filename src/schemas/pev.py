@@ -4,6 +4,15 @@ from pydantic import ConfigDict, EmailStr, Field
 from sqlmodel import SQLModel
 
 
+class PevCreateRequest(SQLModel):
+    """Create a standalone PEV request not linked to an employment history entry."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    employer_name: str = Field(min_length=1, max_length=255)
+    employer_email: EmailStr | None = None
+
+
 class PevAttemptRead(SQLModel):
     id: int
     email_sent_to: str | None = None

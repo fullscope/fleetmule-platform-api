@@ -19,16 +19,58 @@ from src.schemas.credential import (
     ClientCredentialDetailRead,
     ClientCredentialRead,
     ClientCredentialUpdate,
+    CredentialTotpRead,
+    MedStopCredentialsStatusResponse,
 )
 
 router = APIRouter()
 logger = structlog.get_logger()
+
+_BASE32_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+
+def _sanitize_base32_secret(secret: str | None) -> str | None:
+    """Normalise a TOTP secret into a pyotp-safe Base32 string.
+
+    Authenticator secrets are commonly copied with spaces/dashes and in mixed
+    case (e.g. ``"szi4 ii2s gm3o 5qhl"``). pyotp's Base32 decoder rejects
+    anything outside ``A-Z2-7``. Strips whitespace/dashes/``=`` padding,
+    upper-cases, and returns ``None`` if anything invalid remains.
+    """
+    if not secret:
+        return None
+    cleaned = secret.strip().replace(" ", "").replace("-", "").replace("=", "").upper()
+    if not cleaned or any(ch not in _BASE32_ALPHABET for ch in cleaned):
+        return None
+    return cleaned
+
+
+@router.get(
+    "/medstop-status",
+    response_model=MedStopCredentialsStatusResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:compliance"],
+    operation_id="get_medstop_credentials_status",
+)
+async def get_medstop_credentials_status(
+    db: AsyncSessionDep,
+    client: ClientDep,
+) -> MedStopCredentialsStatusResponse:
+    """Return whether this carrier has MedStop login credentials in the vault."""
+    from fleetmule_core.integrations.medstop.credentials import (
+        medstop_credentials_configured,
+    )
+
+    configured = await medstop_credentials_configured(db, client.id)
+    return MedStopCredentialsStatusResponse(configured=configured)
 
 
 @router.get(
     "/",
     response_model=FleetPage[ClientCredentialRead],
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    tags=["agent:compliance"],
+    operation_id="list_credentials",
 )
 async def list_credentials(
     db: AsyncSessionDep,
@@ -61,6 +103,7 @@ async def list_credentials(
     response_model=ClientCredentialDetailRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("credentials.manage"))],
+    operation_id="create_credential",
 )
 async def create_credential(
     db: AsyncSessionDep,
@@ -97,6 +140,7 @@ async def create_credential(
     "/{credential_id}",
     response_model=ClientCredentialDetailRead,
     dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    operation_id="get_credential",
 )
 async def get_credential(
     db: AsyncSessionDep,
@@ -109,10 +153,56 @@ async def get_credential(
     return response_data
 
 
+@router.get(
+    "/{credential_id}/totp",
+    response_model=CredentialTotpRead,
+    dependencies=[Depends(require_carrier_permission("credentials.view"))],
+    operation_id="get_credential_totp",
+)
+async def get_credential_totp(
+    current_user: CurrentUser,
+    credential: CredentialDep,
+) -> Any:
+    """Generate the current TOTP code for a credential's stored 2FA secret.
+
+    The secret never leaves the server — only the time-limited 6-digit code is
+    returned, along with how long the current window lasts so the client can
+    show a countdown and refetch.
+    """
+    import time
+
+    import pyotp
+
+    if not credential.totp_secret:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No TOTP secret is configured for this credential.",
+        )
+
+    secret = _sanitize_base32_secret(credential.totp_secret)
+    if secret is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Stored TOTP secret is not a valid Base32 value. "
+                "Re-enter the authenticator secret (A-Z and 2-7 only)."
+            ),
+        )
+
+    totp = pyotp.TOTP(secret)
+    seconds_remaining = int(totp.interval - (time.time() % totp.interval))
+    return CredentialTotpRead(
+        code=totp.now(),
+        period=totp.interval,
+        seconds_remaining=seconds_remaining,
+    )
+
+
 @router.patch(
     "/{credential_id}",
     response_model=ClientCredentialDetailRead,
     dependencies=[Depends(require_carrier_permission("credentials.manage"))],
+    operation_id="update_credential",
 )
 async def update_credential(
     db: AsyncSessionDep,
@@ -125,6 +215,14 @@ async def update_credential(
 
     old_status = credential.status
     old_password = credential.password
+    # Snapshot the login-secret fields so we can tell whether the credentials
+    # actually used to log into a portal have changed (below).
+    old_login_fields = {
+        "username": credential.username,
+        "password": credential.password,
+        "totp_secret": credential.totp_secret,
+        "secondary_identifier": credential.secondary_identifier,
+    }
 
     for field, value in update_data.items():
         setattr(credential, field, value)
@@ -144,7 +242,36 @@ async def update_credential(
     if new_password is not None and new_password != old_password:
         credential.last_rotated_at = datetime.now(UTC)
 
+    # If any login secret changed, any prior portal verification no longer
+    # holds — reset credential_verified on every permit config using this
+    # credential so the "Verify Credentials" button re-appears for the carrier.
+    login_changed = any(
+        field in update_data and update_data[field] != old_value
+        for field, old_value in old_login_fields.items()
+    )
+
     await credential.save(db)
+
+    if login_changed:
+        from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+
+        stmt = select(CarrierPermitConfig).where(
+            CarrierPermitConfig.credential_id == credential.id,
+            CarrierPermitConfig.credential_verified == True,  # noqa: E712
+        )
+        result = await db.execute(stmt)
+        reset_configs = result.scalars().all()
+        for cfg in reset_configs:
+            cfg.credential_verified = False
+            await cfg.save(db)
+        if reset_configs:
+            logger.info(
+                "credential_verification_reset_on_secret_change",
+                credential_id=credential.id,
+                client_id=credential.client_id,
+                config_ids=[c.id for c in reset_configs],
+                user_id=current_user.id,
+            )
     logger.info(
         "credential_updated",
         credential_id=credential.id,
@@ -160,6 +287,7 @@ async def update_credential(
     "/{credential_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("credentials.manage"))],
+    operation_id="delete_credential",
 )
 async def delete_credential(
     db: AsyncSessionDep,

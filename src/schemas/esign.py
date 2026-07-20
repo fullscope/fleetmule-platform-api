@@ -8,13 +8,133 @@ from fleetmule_core.models.esign import (
     EsignAgreementStatus,
     EsignCategory,
     EsignPackageStatus,
+    EsignSignerOrderMode,
     EsignSignerRole,
     EsignSignerStatus,
+    EsignSigningMode,
     EsignStatus,
     RendererType,
 )
-from pydantic import ConfigDict, EmailStr, field_validator
+from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
+
+# ---------------------------------------------------------------------------
+# Cross-carrier "my agreements" schemas
+# ---------------------------------------------------------------------------
+
+
+class MyPackageAgreementRead(SQLModel):
+    """Per-agreement row nested inside MyPackageRead.
+
+    Carries enough information for MuleSign's package table to show each
+    document's signing status without a separate detail fetch.
+    """
+
+    id: int
+    uuid: UUID
+    template_id: int
+    template_name: str | None = None
+    name: str | None = None
+    status: EsignAgreementStatus
+    package_order: int
+    completed_at: datetime | None = None
+
+
+class MyPackageRead(SQLModel):
+    """Cross-carrier package read schema enriched with carrier context.
+
+    Returned by GET /esign/my-packages.  Mirrors EsignPackageListRead but adds
+    carrier_id + carrier_name and replaces agreements with MyPackageAgreementRead
+    so per-agreement status is always present.
+    """
+
+    id: int
+    uuid: UUID
+    carrier_id: int
+    carrier_name: str | None = None
+    name: str
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    signer_name: str
+    signer_email: str
+    status: EsignPackageStatus
+    completed_at: datetime | None = None
+    archived_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    agreements: list[MyPackageAgreementRead] = []
+
+
+class MyAgreementRead(SQLModel):
+    """Lightweight agreement read schema enriched with carrier context.
+
+    Table columns (Pencil frame 11.1):
+      - Document  → ``name``
+      - Agreement → ``template_name`` (agreement/document type)
+      - Status    → ``status``
+      - Updated   → ``updated_at``
+      - Signer    → ``signer_name`` / ``signer_email`` (primary signer, lowest order)
+    """
+
+    id: int
+    carrier_id: int
+    carrier_name: str | None = None
+    name: str | None = None
+    template_name: str | None = None
+    status: EsignAgreementStatus
+    entity_type: EsignAgreementEntityType
+    entity_id: int
+    package_id: int | None = None
+    archived_at: datetime | None = None
+    completed_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    signer_name: str | None = None
+    signer_email: str | None = None
+
+
+class MyAgreementStatsRead(SQLModel):
+    """Aggregate agreement counts across all of the user's carriers.
+
+    KPI card mapping (Pencil frame 11.1):
+      - "Out for signature" → ``out_for_signature``  (pending + partially_signed)
+      - "Completed"        → ``completed``
+      - "Drafts"           → ``drafts``              (always 0 — no draft state exists)
+      - "Dismissed"        → ``dismissed``           (voided)
+
+    Legacy fields (``pending``, ``partially_signed``, ``voided``) are kept for
+    backward compatibility with any existing consumers.
+    """
+
+    # Design KPI card fields
+    out_for_signature: int = 0
+    completed: int = 0
+    drafts: int = 0
+    dismissed: int = 0
+    total: int = 0
+
+    # Legacy / backward-compat fields
+    pending: int = 0
+    partially_signed: int = 0
+    voided: int = 0
+
+    @field_validator(
+        "out_for_signature",
+        "completed",
+        "drafts",
+        "dismissed",
+        "total",
+        "pending",
+        "partially_signed",
+        "voided",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_counts(cls, v: int | None) -> int:
+        # All count fields default to 0; coerce NULL to 0 so aggregate queries
+        # that return NULL (e.g. COUNT over empty sets) don't crash serialisation.
+        return 0 if v is None else v
+
 
 # ---------------------------------------------------------------------------
 # Attachment schemas
@@ -111,6 +231,7 @@ class EsignFieldDef(SQLModel):
     filled_by: str | None = (
         None  # "sender" | "signer" | None (None = legacy, treated as "signer")
     )
+    description: str | None = None  # per-field helper/description text
 
 
 class EsignRepeatableSubFieldDef(SQLModel):
@@ -190,6 +311,8 @@ class EsignTemplateCreate(SQLModel):
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
     attachments: list[EsignAttachmentItem] | None = None
+    signing_mode: EsignSigningMode = EsignSigningMode.guided
+    default_signer_order_mode: EsignSignerOrderMode = EsignSignerOrderMode.sequential
 
 
 class EsignTemplateUpdate(SQLModel):
@@ -206,6 +329,8 @@ class EsignTemplateUpdate(SQLModel):
     renderer_type: RendererType | None = None
     overlay_config: dict | None = None
     attachments: list[EsignAttachmentItem] | None = None
+    signing_mode: EsignSigningMode | None = None
+    default_signer_order_mode: EsignSignerOrderMode | None = None
 
 
 class EsignTemplateListRead(SQLModel):
@@ -232,6 +357,7 @@ class EsignTemplateListRead(SQLModel):
     locked_at: datetime | None = None
     created_at: datetime
     updated_at: datetime | None = None
+    default_signer_order_mode: str = "sequential"
 
 
 class EsignTemplateRead(SQLModel):
@@ -248,6 +374,8 @@ class EsignTemplateRead(SQLModel):
     fields_definition: dict | None = None
     renderer_type: RendererType = RendererType.html
     overlay_config: dict | None = None
+    signing_mode: EsignSigningMode = EsignSigningMode.guided
+    default_signer_order_mode: str = "sequential"
     locked_at: datetime | None = None
     locked_by_id: int | None = None
     created_at: datetime
@@ -270,6 +398,8 @@ class EsignAgreementCreate(SQLModel):
     attachments: list[EsignAttachmentItem] | None = (
         None  # Additional attachments shown to signer
     )
+    # None = inherit from template's default_signer_order_mode; explicit value overrides.
+    signer_order_mode: EsignSignerOrderMode | None = None
 
 
 class EsignAgreementUpdate(SQLModel):
@@ -326,6 +456,7 @@ class EsignAgreementRead(SQLModel):
     signers: list[EsignSignerRead] = []
     template_name: str | None = None
     package_id: int | None = None
+    signer_order_mode: str = "sequential"
 
 
 class EsignSignerBrief(SQLModel):
@@ -354,6 +485,7 @@ class EsignAgreementListRead(SQLModel):
     signers: list[EsignSignerBrief] = []
     template_name: str | None = None
     package_id: int | None = None
+    signer_order_mode: str = "sequential"
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +502,18 @@ class EsignSignatureCreate(SQLModel):
     signature_data: str
     user_agent: str
     field_values: dict | None = None
-    send_copy_email: EmailStr | None = None
+    send_copy_email: str | None = None
+
+    @field_validator("send_copy_email", mode="before")
+    @classmethod
+    def validate_send_copy_email(cls, v: str | None) -> str | None:
+        if not v or not v.strip():
+            return None
+        v = v.strip()
+        # Basic format check — @ present and domain part contains a dot
+        if "@" not in v or "." not in v.split("@")[-1]:
+            raise ValueError("Invalid email format")
+        return v
 
     @field_validator("signature_data")
     @classmethod
@@ -428,6 +571,7 @@ class EsignSendPreviewField(SQLModel):
     auto_fill_value: str | None = None
     auto_fill_source: str | None = None
     signer_role: str | None = None
+    description: str | None = None  # per-field helper/description text
 
 
 class EsignSendPreviewSection(SQLModel):
@@ -460,6 +604,7 @@ class EsignPackageCreate(SQLModel):
     field_values: dict[str, dict[str, str]] | None = (
         None  # {template_id_str: {field_id: value}}
     )
+    signer_order_mode: EsignSignerOrderMode = EsignSignerOrderMode.sequential
 
 
 class EsignPackageDocumentInfo(SQLModel):
@@ -596,3 +741,12 @@ class OverlayAIDetectResponse(SQLModel):
     overlay_config: dict
     detected_fields_count: int
     pages_analyzed: int
+    field_summary: dict[str, int] | None = None
+    page_dimensions: list[dict[str, float]] | None = None
+    field_metadata: dict[str, dict[str, str]] | None = None
+
+
+class OverlayAIConfigResponse(SQLModel):
+    """Runtime overlay AI limits (from APP_MAX_AI_DETECT_PAGES)."""
+
+    max_ai_detect_pages: int

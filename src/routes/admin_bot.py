@@ -5,7 +5,7 @@ verify whether a DM sender or a group is authorised to interact with the bot.
 
 Both endpoints are protected by a signed MCP JWT (surface="tgbot").
 
-Mounted at /api/v1/admin/bot — tagged mcp_exclude so FastMCP does not expose
+Mounted at /api/v1/admin/bot — no ``agent:*`` tag, so FastMCP does not expose
 them as agent tools.
 """
 

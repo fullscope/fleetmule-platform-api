@@ -1,15 +1,17 @@
 from datetime import date, datetime
+from typing import Literal
 
 from fleetmule_core.models.carrier import AlertSeverity, AlertStatus
-from pydantic import BaseModel, ConfigDict
+from fleetmule_core.schemas.compliance import BasicScoreItem
+from pydantic import BaseModel, ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 
 class AlertRead(SQLModel):
     id: int
     client_id: int
-    severity: AlertSeverity
-    status: AlertStatus
+    severity: AlertSeverity = AlertSeverity.warning
+    status: AlertStatus = AlertStatus.active
     category: str
     title: str
     message: str
@@ -22,6 +24,18 @@ class AlertRead(SQLModel):
     metadata_: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _coerce_severity(cls, v: AlertSeverity | str | None) -> AlertSeverity:
+        # DB column has a server default (warning); coerce NULL legacy rows.
+        return AlertSeverity.warning if v is None else v
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, v: AlertStatus | str | None) -> AlertStatus:
+        # DB column has a server default (active); coerce NULL legacy rows.
+        return AlertStatus.active if v is None else v
 
 
 class AlertSummary(SQLModel):
@@ -36,17 +50,6 @@ class AlertGenerateResponse(SQLModel):
     updated: int
     total_active: int
     auto_resolved: int = 0
-
-
-class BasicScoreItem(BaseModel):
-    category: str
-    category_key: str
-    measure: float | None = None
-    percentile: float | None = None
-    exceeds_threshold: bool = False
-    threshold: int = 65
-    road_side_inspections: int | None = None
-    road_side_violations: int | None = None
 
 
 class CarrierSafetyOverview(BaseModel):
@@ -76,6 +79,7 @@ class ComplianceBasicsResponse(BaseModel):
     crashes_injury: int | None = None
     crashes_tow: int | None = None
     carrier_overview: CarrierSafetyOverview | None = None
+    source: Literal["fmcsa", "socrata_sms", "computed", "mixed"] | None = None
 
 
 class InspectionRead(SQLModel):
@@ -97,6 +101,25 @@ class InspectionRead(SQLModel):
     driver_violations_count: int = 0
     oos_total: int = 0
     fmcsa_inspection_id: str | None = None
+
+    @field_validator("oos_vehicle", "oos_driver", "hazmat", mode="before")
+    @classmethod
+    def _coerce_bool_flags(cls, v: bool | None) -> bool:
+        # DB columns may have NULL in legacy rows; coerce to False.
+        return False if v is None else v
+
+    @field_validator(
+        "total_violations_count",
+        "vehicle_violations_count",
+        "driver_violations_count",
+        "oos_total",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_violation_counts(cls, v: int | None) -> int:
+        # DB columns have server defaults of 0; coerce NULL legacy rows.
+        return 0 if v is None else v
+
     created_at: datetime | None = None
     # Fields enriched from raw_payload
     # NOTE: license_number/license_state are always None with current FMCSA
@@ -139,6 +162,13 @@ class InspectionRead(SQLModel):
     # Denormalized display fields (populated via JOIN)
     driver_name: str | None = None
     vehicle_unit_number: str | None = None
+    # True if this inspection has an associated dispute, keyed off the
+    # dispute's durable snapshot inspection_id (survives violation pruning).
+    has_dispute: bool = False
+    # True if at least one document is attached to this inspection.
+    has_documents: bool = False
+    # Number of documents attached to this inspection.
+    document_count: int = 0
 
 
 class InspectionUpdate(SQLModel):
@@ -174,12 +204,18 @@ class ViolationRead(SQLModel):
     inspection_id: int
     violation_code: str
     violation_description: str | None = None
-    violation_type: str  # "driver" or "vehicle"
+    violation_type: str = ""  # "driver" or "vehicle"
     oos_status: bool = False
     basic_category: str | None = None
     severity: int | None = None
     citation_number: str | None = None
     unit_number: str | None = None  # "Driver", "Tractor", or "Trailer"
+
+    @field_validator("violation_type", mode="before")
+    @classmethod
+    def _coerce_violation_type(cls, v: str | None) -> str:
+        # Column is a plain str; coerce NULL to empty string on legacy rows.
+        return "" if v is None else v
 
 
 class CrashRead(SQLModel):
@@ -192,6 +228,13 @@ class CrashRead(SQLModel):
     tow_away: bool = False
     hazmat_released: bool = False
     vehicle_vin: str | None = None
+
+    @field_validator("tow_away", "hazmat_released", mode="before")
+    @classmethod
+    def _coerce_crash_bools(cls, v: bool | None) -> bool:
+        # DB columns have server defaults of False; coerce NULL legacy rows.
+        return False if v is None else v
+
     vehicle_make: str | None = None
     created_at: datetime | None = None
     # Fields enriched from raw_payload
@@ -278,3 +321,200 @@ class SyncResponse(SQLModel):
     insurance: dict | None = None
     linking: dict | None = None
     sync_statuses: list[SyncStatusRead] = []
+
+
+# ---------------------------------------------------------------------------
+# #6 — Manual inspection entry
+# ---------------------------------------------------------------------------
+
+
+class ManualViolationCreate(BaseModel):
+    """A single violation to include with a manually-entered inspection."""
+
+    violation_code: str
+    violation_description: str | None = None
+    violation_type: Literal["driver", "vehicle"] = "vehicle"
+    oos_status: bool = False
+    basic_category: str | None = None
+    severity: int | None = None
+    citation_number: str | None = None
+    unit_number: str | None = None
+
+
+class ManualInspectionCreate(BaseModel):
+    """Payload for creating a manual (non-FMCSA-synced) inspection record.
+
+    The ``report_number`` field acts as the de-dup key: if the same
+    report_number already exists for this carrier (even one created by an
+    FMCSA sync), the endpoint returns 409 Conflict instead of creating a
+    duplicate.
+    """
+
+    report_number: str
+    inspection_date: date
+    state: str | None = None
+    level: int | None = None
+    level_description: str | None = None
+    vin: str | None = None
+    vehicle_make: str | None = None
+    vehicle_type: str | None = None
+    oos_vehicle: bool = False
+    oos_driver: bool = False
+    hazmat: bool = False
+    driver_id: int | None = None
+    vehicle_id: int | None = None
+    notes: str | None = None
+    violations: list[ManualViolationCreate] = []
+
+
+# ---------------------------------------------------------------------------
+# #8 — Inspection CSA impact detail
+# ---------------------------------------------------------------------------
+
+
+class ViolationWithBasic(BaseModel):
+    """Violation enriched with its BASIC category and OOS indicator."""
+
+    id: int
+    violation_code: str
+    violation_description: str | None = None
+    violation_type: str
+    oos_status: bool = False
+    basic_category: str | None = None
+    severity: int | None = None
+    citation_number: str | None = None
+    unit_number: str | None = None
+
+
+class InspectionCsaImpact(BaseModel):
+    """CSA impact summary for a single inspection.
+
+    Surfaces which BASIC categories are affected, OOS indicators, and
+    the linked driver so the frontend can show "this inspection affects
+    BASIC X" without extra round-trips.
+    """
+
+    inspection_id: int
+    inspection_date: date
+    report_number: str
+    state: str | None = None
+    oos_driver: bool = False
+    oos_vehicle: bool = False
+    driver_id: int | None = None
+    driver_name: str | None = None
+    vehicle_id: int | None = None
+    vehicle_unit_number: str | None = None
+    violations: list[ViolationWithBasic] = []
+    # Distinct BASIC categories affected by this inspection (derived from violations)
+    affected_basics: list[str] = []
+    # True if any violation is OOS
+    has_oos_violation: bool = False
+    # Total OOS violations count
+    oos_violation_count: int = 0
+    is_manual: bool = False
+
+
+# ---------------------------------------------------------------------------
+# #9 — CSA score prediction / trend
+# ---------------------------------------------------------------------------
+
+
+class BasicTrendWindow(BaseModel):
+    """Time-weighted score for one BASIC category in a given look-back window.
+
+    The full algorithm is in ``_compute_basic_trend`` (compliance.py).
+    Summary:
+      1. Filter violations whose inspection_date falls within the window.
+      2. Linear recency weight per violation:
+           weight = max(0.01, 1.0 - days_ago / window_days)
+         (most-recent ~1.0; oldest in window floored at 0.01).
+      3. weighted_score = sum(effective_severity * weight) / window_months
+         (normalised to a monthly rate for comparability across window sizes).
+      4. Trend: compare first-half vs second-half weighted sums.
+         second_half / first_half >= 1.10 → "worsening";
+         <= 0.90 → "improving"; else → "stable".
+    """
+
+    window_months: int  # 6, 9, or 12
+    weighted_score: float
+    raw_violation_count: int
+    oos_count: int
+    trend: Literal["improving", "stable", "worsening"]
+    projected_score: (
+        float  # simple linear extrapolation: score + (slope * window_months/2)
+    )
+
+
+class BasicCsaTrend(BaseModel):
+    """Per-BASIC trend summary across multiple look-back windows."""
+
+    basic_category: str
+    windows: list[BasicTrendWindow] = []
+
+
+class CsaTrendResponse(BaseModel):
+    """Response for GET /compliance/csa-trend.
+
+    Returns per-BASIC time-weighted scores and projections for 6/9/12-month
+    windows.  Data is computed on-the-fly from stored violations; no ML model
+    or extra tables are needed.
+    """
+
+    carrier_id: int
+    computed_at: datetime
+    basics: list[BasicCsaTrend] = []
+
+
+# ---------------------------------------------------------------------------
+# BASIC measure monthly prediction (SMS aging + clean Level-1 inspections)
+# ---------------------------------------------------------------------------
+
+
+class BasicPredictionAssumptions(BaseModel):
+    """Assumptions used for the local SMS BASIC trajectory forecast."""
+
+    no_new_violations: bool = True
+    power_units_unchanged: bool = True
+    clean_level1_inspection_per_month: bool = True
+    months_ahead: int = 12
+
+
+class BasicPredictionMonth(BaseModel):
+    """One monthly SMS snapshot in the BASIC prediction timeline."""
+
+    offset_months: int
+    snap_date: date
+    basics: list[BasicScoreItem] = []
+
+
+class BasicPredictionResponse(BaseModel):
+    """Response for POST /compliance/basics/predict."""
+
+    carrier_id: int
+    computed_at: datetime
+    assumptions: BasicPredictionAssumptions
+    months: list[BasicPredictionMonth] = []
+
+
+# ---------------------------------------------------------------------------
+# Per-VIN BASIC impact (CAB VINS-style numerator contribution)
+# ---------------------------------------------------------------------------
+
+
+class VinBasicImpactItem(BaseModel):
+    """Weighted severity contribution of one VIN across BASIC categories."""
+
+    vin: str
+    vehicle_id: int | None = None
+    impacts: dict[str, float] = {}
+    total: float = 0.0
+    inspection_count: int = 0
+
+
+class BasicsByVinResponse(BaseModel):
+    """Response for GET /compliance/basics/by-vin."""
+
+    carrier_id: int
+    snap_date: date
+    window_months: int = 24
+    vins: list[VinBasicImpactItem] = []

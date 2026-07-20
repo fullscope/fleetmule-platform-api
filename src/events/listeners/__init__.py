@@ -1,6 +1,7 @@
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
 
+from .conversation_analysis import on_message_event_for_analysis
 from .uc_realtime_listener import on_realtime_event
 
 
@@ -15,3 +16,9 @@ def register_listeners(dispatcher: UcEventDispatcher):
     dispatcher.register(UcEventType.INBOX_UPDATED, on_realtime_event)
     dispatcher.register(UcEventType.MESSAGE_UPDATED, on_realtime_event)
     dispatcher.register(UcEventType.CALL_STATUS_UPDATED, on_realtime_event)
+
+    # AI conversation-analysis trigger: schedule a single debounced Celery task
+    # (summary + task creation in one pass) whenever new message content appears
+    # in a conversation with a carrier or a linked driver.
+    dispatcher.register(UcEventType.MESSAGE_CREATED, on_message_event_for_analysis)
+    dispatcher.register(UcEventType.MESSAGE_UPDATED, on_message_event_for_analysis)

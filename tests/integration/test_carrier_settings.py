@@ -400,3 +400,361 @@ class TestCarrierSettingsPipelinePatch:
         assert data["hiring_pipeline"] is not None
         step_ids = {s["id"] for s in data["hiring_pipeline"]["steps"]}
         assert step_ids == {"psp", "contracts"}
+
+
+# ---------------------------------------------------------------------------
+# Class: PATCH /carriers/{carrier_id}/settings — auto_advance config
+# ---------------------------------------------------------------------------
+
+
+class TestAutoAdvanceSettingsRoundTrip:
+    """Tests for auto_advance block within hiring_pipeline settings."""
+
+    @pytest.mark.asyncio
+    async def test_patch_auto_advance_enabled_false_roundtrips(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with auto_advance.enabled=False persists and round-trips via GET."""
+        carrier = await _make_carrier(db, usdot="7900001")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        payload = {
+            "steps": [
+                {"id": "mvr", "enabled": True, "position": 0},
+                {"id": "drug_test", "enabled": True, "position": 1},
+            ],
+            "enforce_order": True,
+            "auto_advance": {"enabled": False},
+        }
+
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"hiring_pipeline": payload},
+        )
+        assert patch_resp.status_code == 200
+        data = patch_resp.json()
+        aa = data["hiring_pipeline"]["auto_advance"]
+        assert aa is not None
+        assert aa["enabled"] is False
+
+        # Also verify via GET
+        get_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_resp.status_code == 200
+        aa_get = get_resp.json()["hiring_pipeline"]["auto_advance"]
+        assert aa_get["enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_patch_auto_advance_with_custom_rules_roundtrips(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with custom rules dict persists and round-trips."""
+        carrier = await _make_carrier(db, usdot="7900002")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        payload = {
+            "steps": [
+                {"id": "mvr", "enabled": True, "position": 0},
+            ],
+            "enforce_order": False,
+            "auto_advance": {
+                "enabled": True,
+                "rules": {"mvr": "offer"},
+            },
+        }
+
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"hiring_pipeline": payload},
+        )
+        assert patch_resp.status_code == 200
+        aa = patch_resp.json()["hiring_pipeline"]["auto_advance"]
+        assert aa["enabled"] is True
+        assert aa["rules"] == {"mvr": "offer"}
+
+    @pytest.mark.asyncio
+    async def test_patch_auto_advance_invalid_target_stage_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH with a rules value that is not a valid LifecycleStage returns 422."""
+        carrier = await _make_carrier(db, usdot="7900003")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        payload = {
+            "steps": [{"id": "mvr", "enabled": True, "position": 0}],
+            "enforce_order": True,
+            "auto_advance": {
+                "enabled": True,
+                "rules": {"mvr": "not_a_real_stage"},
+            },
+        }
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"hiring_pipeline": payload},
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_patch_auto_advance_omitted_defaults_to_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH without auto_advance key leaves it null in the response."""
+        carrier = await _make_carrier(db, usdot="7900004")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        payload = {
+            "steps": [{"id": "mvr", "enabled": True, "position": 0}],
+            "enforce_order": True,
+        }
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"hiring_pipeline": payload},
+        )
+        assert resp.status_code == 200
+        aa = resp.json()["hiring_pipeline"].get("auto_advance")
+        assert aa is None
+
+
+# ---------------------------------------------------------------------------
+# BLOCKER 2 — DriverScoreWeights backward-compatibility
+# ---------------------------------------------------------------------------
+
+
+class TestDriverScoreWeightsBackwardCompat:
+    """Regression tests for BLOCKER 2: DriverScoreWeights backward-compat.
+
+    An existing carrier whose stored settings contain the pre-F2 three-weight
+    config (samsara_weight, mvr_weight, psp_weight — no roadside_weight) must
+    load without raising a validation error.  A brand-new carrier with no
+    driver_score_weights key must still get the 60/10/10/20 defaults.
+    A full four-weight config must continue to work normally.
+    """
+
+    @pytest.mark.asyncio
+    async def test_get_settings_old_3weight_config_loads_without_error(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """BLOCKER 2 regression: old 3-weight stored config (no roadside) loads via GET.
+
+        A carrier whose settings include samsara/mvr/psp but NOT roadside_weight
+        (e.g. {'samsara_weight':70,'mvr_weight':15,'psp_weight':15}) must NOT
+        cause a 500 — roadside_weight should be back-filled to 0.
+        """
+        # Directly seed the carrier with a legacy 3-weight config.
+        carrier = await _make_carrier(db, usdot="8800001")
+        await _give_carrier_access(db, admin_user, carrier)
+        carrier.settings = {
+            "driver_score_weights": {
+                "samsara_weight": 70,
+                "mvr_weight": 15,
+                "psp_weight": 15,
+                # roadside_weight deliberately absent — legacy format
+            }
+        }
+        await carrier.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200, (
+            f"Expected 200, got {response.status_code}: {response.text}"
+        )
+        data = response.json()
+        weights = data.get("driver_score_weights")
+        assert weights is not None
+        # roadside should be back-filled to 0 (not 20) so the sum stays 100
+        assert weights["samsara_weight"] == 70
+        assert weights["mvr_weight"] == 15
+        assert weights["psp_weight"] == 15
+        assert weights["roadside_weight"] == 0
+
+    @pytest.mark.asyncio
+    async def test_get_settings_no_weights_stored_returns_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier with no driver_score_weights key stored returns null (not the defaults).
+
+        The 60/10/10/20 defaults are used only when constructing DriverScoreWeights()
+        directly; the GET endpoint returns null when the key is absent from settings.
+        """
+        carrier = await _make_carrier(db, usdot="8800002")
+        await _give_carrier_access(db, admin_user, carrier)
+        # No driver_score_weights in settings
+        carrier.settings = {}
+        await carrier.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data.get("driver_score_weights") is None
+
+    @pytest.mark.asyncio
+    async def test_patch_and_get_full_4weight_config_roundtrips(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A full 4-weight config (samsara/mvr/psp/roadside) round-trips correctly."""
+        carrier = await _make_carrier(db, usdot="8800003")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        weights_payload = {
+            "samsara_weight": 60,
+            "mvr_weight": 10,
+            "psp_weight": 10,
+            "roadside_weight": 20,
+        }
+
+        patch_resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"driver_score_weights": weights_payload},
+        )
+        assert patch_resp.status_code == 200, patch_resp.text
+
+        get_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_resp.status_code == 200
+        weights = get_resp.json()["driver_score_weights"]
+        assert weights["samsara_weight"] == 60
+        assert weights["mvr_weight"] == 10
+        assert weights["psp_weight"] == 10
+        assert weights["roadside_weight"] == 20
+
+    @pytest.mark.asyncio
+    async def test_patch_old_3weight_roundtrips_without_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH a 3-weight config where roadside is absent must return 422 (sum != 100).
+
+        The before-validator only backfills when the input already has other weight
+        keys — so a PATCH with 70/15/15 and no roadside sums to 100 and is accepted
+        IF roadside is omitted from the payload (backfilled to 0).
+        """
+        carrier = await _make_carrier(db, usdot="8800004")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        # A legacy-style 3-weight PATCH (no roadside_weight): backfilled to 0 → sum=100
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "driver_score_weights": {
+                    "samsara_weight": 70,
+                    "mvr_weight": 15,
+                    "psp_weight": 15,
+                    # roadside_weight absent — backfilled to 0
+                }
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        weights = resp.json()["driver_score_weights"]
+        assert weights["roadside_weight"] == 0
+
+
+# ---------------------------------------------------------------------------
+# HIGH 3 — per-carrier weights unit test (DriverScoreWeights schema)
+# ---------------------------------------------------------------------------
+
+
+class TestDriverScoreWeightsSchema:
+    """Unit-level tests for the DriverScoreWeights Pydantic schema."""
+
+    def test_default_construction_gives_60_10_10_20(self):
+        """DriverScoreWeights() with no args yields the 60/10/10/20 spec defaults."""
+        from src.schemas.client import DriverScoreWeights
+
+        w = DriverScoreWeights()
+        assert w.samsara_weight == 60
+        assert w.mvr_weight == 10
+        assert w.psp_weight == 10
+        assert w.roadside_weight == 20
+
+    def test_old_3weight_dict_backfills_roadside_to_0(self):
+        """Legacy 3-weight stored dict is back-filled with roadside_weight=0."""
+        from src.schemas.client import DriverScoreWeights
+
+        w = DriverScoreWeights.model_validate(
+            {"samsara_weight": 70, "mvr_weight": 15, "psp_weight": 15}
+        )
+        assert w.samsara_weight == 70
+        assert w.mvr_weight == 15
+        assert w.psp_weight == 15
+        assert w.roadside_weight == 0  # back-filled
+
+    def test_full_4weight_dict_validates(self):
+        """Full 4-weight dict passes validate_weights_sum."""
+        from src.schemas.client import DriverScoreWeights
+
+        w = DriverScoreWeights.model_validate(
+            {
+                "samsara_weight": 60,
+                "mvr_weight": 10,
+                "psp_weight": 10,
+                "roadside_weight": 20,
+            }
+        )
+        assert w.roadside_weight == 20
+
+    def test_invalid_sum_raises(self):
+        """A dict where weights sum != 100 raises ValidationError."""
+        import pytest
+        from pydantic import ValidationError
+
+        from src.schemas.client import DriverScoreWeights
+
+        with pytest.raises(ValidationError, match="sum to 100"):
+            DriverScoreWeights.model_validate(
+                {
+                    "samsara_weight": 70,
+                    "mvr_weight": 15,
+                    "psp_weight": 15,
+                    "roadside_weight": 20,  # sum = 120
+                }
+            )

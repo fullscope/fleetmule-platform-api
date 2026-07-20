@@ -222,6 +222,49 @@ class TestSendTextHappyPath:
         assert exc.value.status_code == 502
 
 
+class TestSendTextTransportContent:
+    """``transport_content`` (the signed text) is transmitted; plain ``content``
+    is persisted."""
+
+    async def _run(self, *, content, transport_content):
+        svc = _service()
+        share_service = MagicMock()
+        share_service.send_and_get_message_id = AsyncMock(return_value=999)
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                send_module.settings.unifiedchat.telegram, "bot_token", _BOT_TOKEN
+            ),
+            patch.object(
+                send_module, "TelegramShareService", return_value=share_service
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.send_text(
+                content=content,
+                sender_id=1,
+                transport_content=transport_content,
+            )
+        return share_service.send_and_get_message_id.await_args, create_mock.call_args[
+            1
+        ]
+
+    async def test_signed_text_sent_but_plain_content_persisted(self):
+        send_call, persisted = await self._run(
+            content="hi", transport_content="Alice wrote:\n\nhi"
+        )
+        # Positional text arg to Telegram is the signed version...
+        assert send_call.args[2] == "Alice wrote:\n\nhi"
+        # ...while the DB row keeps just the body.
+        assert persisted["content"] == "hi"
+
+    async def test_falls_back_to_content_when_no_transport_content(self):
+        send_call, persisted = await self._run(content="hi", transport_content=None)
+        assert send_call.args[2] == "hi"
+        assert persisted["content"] == "hi"
+
+
 class TestSendFile:
     async def test_image_file_records_image_dimensions(self):
         svc = _service()

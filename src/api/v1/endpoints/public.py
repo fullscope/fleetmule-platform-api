@@ -1,9 +1,9 @@
 import html as html_module
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
-from typing import Any
-from uuid import UUID
+from typing import TYPE_CHECKING, Any
+from uuid import UUID, uuid4
 
 import httpx
 import structlog
@@ -23,7 +23,7 @@ from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
-from fleetmule_core.models.carrier import Activity, AlertSeverity
+from fleetmule_core.models.carrier import Activity, AlertSeverity, Carrier
 from fleetmule_core.models.document import (
     DocumentStatus,
     EntityDocument,
@@ -34,6 +34,7 @@ from fleetmule_core.models.driver import (
     ApplicationConsentStatus,
     ApplicationStatus,
     Driver,
+    HiringSource,
     LifecycleStage,
 )
 from fleetmule_core.models.esign import (
@@ -55,6 +56,19 @@ from fleetmule_core.services.docs.esign import (
 from fleetmule_core.services.docs.esign import (
     preprocess_overlay_field_values as _core_preprocess_overlay,
 )
+from fleetmule_core.services.docs.pdf import normalize_signature_image
+from fleetmule_core.services.employment_validation import (
+    compute_employment_validation,
+    employment_effective_end,
+)
+from fleetmule_core.services.psp_employment_service import (
+    compare_employers,
+    extract_psp_employers,
+    psp_employment_has_submit_blockers,
+    psp_employment_incomplete_entries_payload,
+    psp_employment_submit_blocker_message,
+    sync_psp_employment_to_application,
+)
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,9 +79,11 @@ from starlette.responses import StreamingResponse
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
+from src.schemas.application_link import UniversalApplicationStart, UniversalLandingInfo
 from src.schemas.driver_application import (
     AccidentCreate,
     AddressHistoryCreate,
+    ApplicationScanResult,
     ConsentSubmission,
     DriverApplicationUpdate,
     DrivingExperienceCreate,
@@ -81,10 +97,19 @@ from src.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import sanitize_filename
 
+if TYPE_CHECKING:
+    from fleetmule_core.services.docs.documents import (
+        ExtractedCDLData,
+        ExtractedMedicalCardData,
+    )
+
 router = APIRouter()
 logger = structlog.get_logger()
 
 MAX_MEDIA_SIZE = 25 * 1024 * 1024  # 25 MB
+
+# Matches ISO 8601 date strings produced by HTML date inputs (YYYY-MM-DD).
+_ISO_DATE_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 
 
 def _token_is_expired(expires_at: datetime | None) -> bool:
@@ -106,6 +131,21 @@ def _token_is_expired(expires_at: datetime | None) -> bool:
 
 MAX_CHAT_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
+# Log-only guardrail for signed/final PDFs (ENG-387). No hard cap — a
+# legally-completed signature must never be blocked by this check.
+_SIGNED_PDF_WARN_BYTES = 10 * 1024 * 1024
+
+
+def _warn_if_pdf_large(pdf_bytes: bytes, *, agreement_id: int, s3_key: str) -> None:
+    """Log a warning (never raise) when a signed/final PDF exceeds 10 MB."""
+    if len(pdf_bytes) > _SIGNED_PDF_WARN_BYTES:
+        logger.warning(
+            "signed_pdf_size_exceeds_threshold",
+            agreement_id=agreement_id,
+            s3_key=s3_key,
+            size_bytes=len(pdf_bytes),
+        )
+
 
 class ConsentType(StrEnum):
     fcra = "fcra"
@@ -117,11 +157,206 @@ class ConsentType(StrEnum):
     other_compensated_work = "other_compensated_work"
     investigation_release = "investigation_release"
     drug_alcohol_policy_receipt = "drug_alcohol_policy_receipt"
+    sms_consent = "sms_consent"
     all = "all"
 
 
+# ──────────────────────────────────────────────
+# Universal application link — public intake
+# ──────────────────────────────────────────────
+
+
+async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> Carrier:
+    """Look up a carrier by its public_application_token.
+
+    Raises 404 if not found, 403 if the link is disabled.
+    """
+    result = await db.exec(
+        select(Carrier).where(Carrier.public_application_token == carrier_token)
+    )
+    carrier = result.one_or_none()
+    if not carrier:
+        raise HTTPException(status_code=404, detail="Application link not found")
+    if not carrier.public_application_enabled:
+        raise HTTPException(
+            status_code=403,
+            detail="This application link is not currently active.",
+        )
+    return carrier
+
+
+@router.get("/apply/start/{carrier_token}", response_model=UniversalLandingInfo)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def get_universal_application_landing(
+    request: Request,
+    db: AsyncSessionDep,
+    carrier_token: str,
+) -> Any:
+    """Public landing page info for the universal application link.
+
+    Returns the carrier name so the frontend can render a branded intake form.
+    """
+    carrier = await _get_carrier_by_public_token(db, carrier_token)
+    return UniversalLandingInfo(client_name=carrier.name)
+
+
+@router.post("/apply/start/{carrier_token}", status_code=status.HTTP_201_CREATED)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+async def start_universal_application(
+    request: Request,
+    db: AsyncSessionDep,
+    carrier_token: str,
+    body: UniversalApplicationStart,
+) -> Any:
+    """Create a new lead via the universal application link.
+
+    Creates a Driver in the ``lead`` stage tagged ``source=universal_link``,
+    sets the fields required for the existing ``GET /apply/{token}`` gate to
+    pass, checks for duplicates, and returns the driver's application_token
+    so the frontend can redirect into the standard application flow.
+    """
+    carrier = await _get_carrier_by_public_token(db, carrier_token)
+
+    now = datetime.now(UTC)
+    notes_lines: list[str] = []
+
+    # ── Duplicate detection ──────────────────────────────────────────────
+    active_hiring_stages = {
+        LifecycleStage.lead,
+        LifecycleStage.screening,
+        LifecycleStage.background_check,
+        LifecycleStage.offer,
+        LifecycleStage.onboarding,
+    }
+
+    duplicate_ids: list[int] = []
+    if body.email:
+        result = await db.exec(
+            select(Driver).where(
+                Driver.client_id == carrier.id,
+                Driver.email == body.email,
+                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+            )
+        )
+        for dup in result.all():
+            if dup.id not in duplicate_ids:
+                duplicate_ids.append(dup.id)
+
+    if body.phone:
+        result = await db.exec(
+            select(Driver).where(
+                Driver.client_id == carrier.id,
+                Driver.phone == body.phone,
+                Driver.lifecycle_stage.in_(active_hiring_stages),  # type: ignore[attr-defined]
+            )
+        )
+        for dup in result.all():
+            if dup.id not in duplicate_ids:
+                duplicate_ids.append(dup.id)
+
+    if duplicate_ids:
+        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
+        notes_lines.append(
+            f"Possible duplicate of candidate {ids_str} (email/phone match)"
+        )
+
+    # ── Create the new lead ──────────────────────────────────────────────
+    driver = Driver(
+        client_id=carrier.id,
+        first_name=body.first_name,
+        last_name=body.last_name,
+        email=body.email,
+        phone=body.phone,
+        lifecycle_stage=LifecycleStage.lead,
+        source=HiringSource.universal_link,
+        application_status=ApplicationStatus.not_started,
+        application_token_expires_at=now + timedelta(days=30),
+        application_link_last_sent_at=now,
+        application_link_sent_count=1,
+        application_link_last_sent_via="universal_link",
+        notes="\n".join(notes_lines) if notes_lines else None,
+    )
+
+    # Handle IntegrityError on the unique application_token defensively:
+    # regenerate and retry once.
+    import secrets
+
+    for attempt in range(2):
+        try:
+            await driver.save(db)
+            break
+        except IntegrityError:
+            await db.rollback()
+            if attempt == 0:
+                driver.application_token = secrets.token_urlsafe(32)
+            else:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Failed to generate a unique application token. Please try again.",
+                ) from None
+
+    # ── Activity: applied via universal link ──────────────────────────────
+    safe_first = html_module.escape(driver.first_name)
+    safe_last = html_module.escape(driver.last_name)
+
+    candidate_activity = CandidateActivity(
+        driver_id=driver.id,
+        type="applied_via_universal_link",
+        description=(
+            f"Applied via universal application link: <b>{safe_first} {safe_last}</b>"
+        ),
+        metadata_={
+            "source": "universal_link",
+            "carrier_token": carrier_token,
+            "email": body.email,
+            "phone": body.phone,
+            "sms_consent": body.sms_consent,
+        },
+    )
+    await candidate_activity.save(db)
+
+    # Client-wide activity
+    client_activity = Activity(
+        client_id=carrier.id,
+        text=(f"New application via universal link: {safe_first} {safe_last}"),
+        type="universal_link_application",
+        category="hiring",
+        severity=AlertSeverity.info,
+        entity_type="driver",
+        entity_id=driver.id,
+        entity_name=f"{safe_first} {safe_last}",
+        metadata_={
+            "source": "universal_link",
+            "email": body.email,
+            "phone": body.phone,
+        },
+    )
+    await client_activity.save(db)
+
+    # ── Duplicate flag activity ──────────────────────────────────────────
+    if duplicate_ids:
+        ids_str = ", ".join(f"#{did}" for did in duplicate_ids)
+        dup_activity = CandidateActivity(
+            driver_id=driver.id,
+            type="possible_duplicate_detected",
+            description=(
+                f"Possible duplicate of candidate {ids_str} "
+                f"(email/phone match via universal link)"
+            ),
+            metadata_={
+                "duplicate_candidate_ids": duplicate_ids,
+                "match_type": "email/phone",
+            },
+        )
+        await dup_activity.save(db)
+
+    return {"application_token": driver.application_token}
+
+
 @router.get("/apply/{token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -235,6 +470,123 @@ async def _get_app_by_token(db: AsyncSessionDep, token):
     return driver, app
 
 
+def _validate_employment_no_overlap(all_entries, entry_being_saved) -> None:
+    """Validate that the entry being saved does not overlap any other entry.
+
+    Checks both end_date >= start_date sanity and pairwise overlap against all
+    other entries that have complete date ranges.  Raises HTTPException(422) on
+    any violation so the caller can short-circuit before persisting.
+
+    Only entries with BOTH start_date AND (end_date OR is_current=True) are
+    considered — incomplete entries are skipped to avoid false positives during
+    incremental form saves.
+    """
+    today = date.today()
+
+    # Validate the entry itself first: end_date must not precede start_date.
+    if entry_being_saved.start_date and entry_being_saved.end_date:
+        if entry_being_saved.end_date < entry_being_saved.start_date:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Employment entry for '{entry_being_saved.employer_name or 'unknown'}': "
+                    f"end_date ({entry_being_saved.end_date}) cannot be before "
+                    f"start_date ({entry_being_saved.start_date})"
+                ),
+            )
+
+    # The entry being saved must have a complete range to check overlaps.
+    saved_start = entry_being_saved.start_date
+    saved_end = employment_effective_end(entry_being_saved, today)
+    if not saved_start or not saved_end:
+        return  # Incomplete entry — nothing to check yet.
+
+    for other in all_entries:
+        # Skip the entry itself (identified by id, if already persisted).
+        if entry_being_saved.id is not None and other.id == entry_being_saved.id:
+            continue
+
+        other_start = other.start_date
+        other_end = employment_effective_end(other, today)
+        if not other_start or not other_end:
+            continue  # Other entry is incomplete — skip.
+
+        # Two ranges [a, b] and [c, d] overlap when a <= d AND c <= b.
+        if saved_start <= other_end and other_start <= saved_end:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Employment date ranges overlap: "
+                    f"'{entry_being_saved.employer_name or 'unknown'}' "
+                    f"({saved_start} – {saved_end}) overlaps with "
+                    f"'{other.employer_name or 'unknown'}' "
+                    f"({other_start} – {other_end})"
+                ),
+            )
+
+
+def _build_psp_employment_status(driver: Driver, app) -> dict:
+    """Build PSP employment comparison block for apply UI (Branch 2)."""
+    entries = list(app.employment_history)
+    incomplete_psp_entries = psp_employment_incomplete_entries_payload(entries)
+    psp_refs = extract_psp_employers(driver.psp_raw_response)
+    if not psp_refs:
+        return {
+            "available": False,
+            "matches": None,
+            "mismatches": {
+                "missing_from_application": [],
+                "extra_on_application": [],
+            },
+            "incomplete_psp_entries": incomplete_psp_entries,
+        }
+
+    comparison = compare_employers(psp_refs, entries)
+    return {
+        "available": True,
+        "matches": comparison.matches,
+        "mismatches": {
+            "missing_from_application": [
+                {"dot": ref.dot, "carrier_name": ref.carrier_name}
+                for ref in comparison.missing_from_application
+            ],
+            "extra_on_application": [
+                {
+                    "id": e.id,
+                    "employer_name": e.employer_name,
+                    "employer_dot": e.employer_dot,
+                }
+                for e in comparison.extra_on_application
+            ],
+        },
+        "incomplete_psp_entries": incomplete_psp_entries,
+    }
+
+
+def _validate_psp_employment_for_submit(driver: Driver, app) -> None:
+    """Block submit when PSP employers are missing or PSP rows lack dates."""
+    entries = list(app.employment_history)
+    psp_refs = extract_psp_employers(driver.psp_raw_response)
+    missing_psp, incomplete_dates = psp_employment_has_submit_blockers(
+        psp_refs=psp_refs,
+        entries=entries,
+    )
+    if not missing_psp and not incomplete_dates:
+        return
+
+    status = _build_psp_employment_status(driver, app)
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "message": psp_employment_submit_blocker_message(
+                missing_psp=missing_psp,
+                incomplete_dates=incomplete_dates,
+            ),
+            "psp_employment": status,
+        },
+    )
+
+
 def _build_app_response(driver, app):
     progress, _, missing_fields = app.get_progress()
     res = app.model_dump(exclude={"ssn_encrypted", "messages_history"})
@@ -253,6 +605,10 @@ def _build_app_response(driver, app):
     res["accidents"] = [x.model_dump() for x in app.accidents]
     res["unemployment_periods"] = [x.model_dump() for x in app.unemployment_periods]
     res["driving_experience"] = [x.model_dump() for x in app.driving_experience]
+    res["employment_validation"] = compute_employment_validation(
+        app.employment_history, app.unemployment_periods
+    )
+    res["psp_employment"] = _build_psp_employment_status(driver, app)
     return res
 
 
@@ -264,7 +620,9 @@ async def _persist_progress(driver, app, db: AsyncSession) -> None:
 
 
 @router.get("/apply/{token}/consents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_consent_info(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -302,7 +660,9 @@ async def get_consent_info(
 
 
 @router.get("/apply/{token}/consents/values")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_consent_values(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
@@ -343,8 +703,10 @@ async def get_consent_values(
             "other_compensated_work_consent": None,
             "investigation_release_consent": None,
             "drug_alcohol_policy_receipt": None,
+            "sms_consent": None,
             "signature_name": None,
             "email": None,
+            "phone": driver.phone,
         }
 
     return {
@@ -358,8 +720,10 @@ async def get_consent_values(
         "other_compensated_work_consent": app.other_compensated_work_consent,
         "investigation_release_consent": app.investigation_release_consent,
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
+        "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
         "email": app.email,
+        "phone": driver.phone or app.phone,
     }
 
 
@@ -406,9 +770,26 @@ async def patch_consents(
         "other_compensated_work_consent",
         "investigation_release_consent",
         "drug_alcohol_policy_receipt",
+        "sms_consent",
     }
 
-    data = body.model_dump(exclude_unset=True, exclude={"send_copy_email"})
+    # Handle phone explicitly — it is a plain string, not subject to the
+    # irrevocable-consent rule, and must not be processed by the consent loop.
+    if body.phone:
+        app.phone = body.phone
+        driver.phone = body.phone
+
+    data = body.model_dump(exclude_unset=True, exclude={"send_copy_email", "phone"})
+
+    if data.get("signature_data"):
+        import asyncio
+
+        # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent
+        # the ~48 MB signed-document bug (ENG-387). Pillow work is CPU-bound.
+        data["signature_data"] = await asyncio.get_running_loop().run_in_executor(
+            None, normalize_signature_image, data["signature_data"]
+        )
+
     for field, value in data.items():
         if field in CONSENT_FIELDS and getattr(app, field) is True and value is False:
             continue  # irrevocable: True cannot go back to False
@@ -416,8 +797,47 @@ async def patch_consents(
 
     await app.save(db)
 
+    _was_consents_submitted = (
+        driver.application_consent_status == ApplicationConsentStatus.submitted
+    )
     driver.application_consent_status = ApplicationConsentStatus.submitted
     await _persist_progress(driver, app, db)
+
+    # --- Notification: Consents Completed (only on first submission) ---
+    if not _was_consents_submitted:
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_consents_completed,
+            )
+
+            await notify_consents_completed(
+                client_id=driver.client_id,
+                candidate_id=driver.id,
+                candidate_name=f"{driver.first_name} {driver.last_name or ''}".strip(),
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "consents_completed_notification_failed",
+                driver_id=driver.id,
+            )
+
+    # Auto-advance stage after consent submitted (only on first submission)
+    if not _was_consents_submitted:
+        try:
+            from fleetmule_core.services import hiring_service as _hiring_service
+
+            await _hiring_service.maybe_auto_advance(
+                db,
+                candidate=driver,
+                trigger_step="consent",
+            )
+        except Exception:
+            logger.warning(
+                "auto_advance_failed_after_consent_submitted",
+                driver_id=driver.id,
+                exc_info=True,
+            )
 
     # Send consent confirmation email with PDF in background
     async def _send_consent_email() -> None:
@@ -465,6 +885,78 @@ async def patch_consents(
 
     background_tasks.add_task(_send_consent_email)
 
+    # Auto-upload MVR and PSP consent PDFs to driver's Documents tab (fire-and-forget)
+    async def _upload_consent_documents() -> None:
+        try:
+            from fleetmule_core.models.document import EntityType as DocEntityType
+            from fleetmule_core.services.docs.documents import upload_system_document
+            from fleetmule_core.services.docs.pdf import pdf_service
+
+            try:
+                await db.refresh(driver, ["client"])
+                client_name = driver.client.name if driver.client else "your carrier"
+            except Exception:
+                logger.debug("client_name_lookup_failed", exc_info=True)
+                client_name = "your carrier"
+            driver_name = f"{driver.first_name} {driver.last_name}"
+            signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
+            signature_name = app.signature_name or driver_name
+            signature_data = app.signature_data
+            safe_name = driver_name.replace(" ", "_")
+        except Exception:
+            logger.exception("consent_doc_upload_init_failed", driver_id=driver.id)
+            return
+
+        if app.mvr_release_consent is True:
+            try:
+                mvr_pdf = pdf_service.generate_mvr_release_consent_pdf(
+                    driver_name=driver_name,
+                    signature_name=signature_name,
+                    signature_data=signature_data,
+                    signed_date=signed_date,
+                    company_name=client_name,
+                    license_number=driver.license_number,
+                    license_state=driver.license_state,
+                )
+                await upload_system_document(
+                    db,
+                    client_id=driver.client_id,
+                    entity_type=DocEntityType.candidate,
+                    entity_id=driver.id,
+                    document_type="MVR consent form",
+                    pdf_bytes=mvr_pdf,
+                    filename=f"{safe_name}_mvr_consent.pdf",
+                    skip_if_exists=True,
+                    notes="Auto-generated on consent submission",
+                )
+            except Exception:
+                logger.exception("mvr_consent_doc_upload_failed", driver_id=driver.id)
+
+        if app.psp_consent is True:
+            try:
+                psp_pdf = pdf_service.generate_psp_consent_pdf(
+                    driver_name=driver_name,
+                    signature_name=signature_name,
+                    signature_data=signature_data,
+                    signed_date=signed_date,
+                    company_name=client_name,
+                )
+                await upload_system_document(
+                    db,
+                    client_id=driver.client_id,
+                    entity_type=DocEntityType.candidate,
+                    entity_id=driver.id,
+                    document_type="PSP consent form",
+                    pdf_bytes=psp_pdf,
+                    filename=f"{safe_name}_psp_consent.pdf",
+                    skip_if_exists=True,
+                    notes="Auto-generated on consent submission",
+                )
+            except Exception:
+                logger.exception("psp_consent_doc_upload_failed", driver_id=driver.id)
+
+    background_tasks.add_task(_upload_consent_documents)
+
     return {
         "fcra_consent": app.fcra_consent,
         "psp_consent": app.psp_consent,
@@ -476,7 +968,9 @@ async def patch_consents(
         "other_compensated_work_consent": app.other_compensated_work_consent,
         "investigation_release_consent": app.investigation_release_consent,
         "drug_alcohol_policy_receipt": app.drug_alcohol_policy_receipt,
+        "sms_consent": app.sms_consent,
         "signature_name": app.signature_name,
+        "phone": driver.phone or app.phone,
     }
 
 
@@ -503,6 +997,7 @@ async def patch_application(
         "other_compensated_work_consent",
         "investigation_release_consent",
         "drug_alcohol_policy_receipt",
+        "sms_consent",
     }
 
     data = body.model_dump(exclude_none=True)
@@ -523,7 +1018,9 @@ async def patch_application(
 
 
 @router.get("/apply/{token}/carriers/search", response_model=list[CarrierSuggestion])
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def search_carriers_for_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     q: str = Query(
@@ -569,10 +1066,34 @@ async def add_employment(
     from fleetmule_core.models.driver_application import EmploymentHistory
 
     driver, app = await _get_app_by_token(db, token)
+    await db.refresh(app, ["employment_history"])
     entry = EmploymentHistory(
         driver_application_id=app.id, **body.model_dump(exclude_none=True)
     )
+    _validate_employment_no_overlap(app.employment_history, entry)
     await entry.save(db)
+    await db.refresh(app, ["employment_history"])
+
+    await _persist_progress(driver, app, db)
+
+    return _build_app_response(driver, app)
+
+
+@router.post("/apply/{token}/application/employment/from-psp")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+async def sync_employment_from_psp(
+    request: Request,
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """Pre-fill employment history from stored PSP inspection data (Branch 2).
+
+    Idempotent: skips rows when a matching DOT already exists on the application.
+    """
+    driver, app = await _get_app_by_token(db, token)
+    await sync_psp_employment_to_application(
+        db, driver=driver, raw=driver.psp_raw_response
+    )
     await db.refresh(app, ["employment_history"])
 
     await _persist_progress(driver, app, db)
@@ -607,6 +1128,8 @@ async def update_employment(
     for field, value in data.items():
         setattr(entry, field, value)
 
+    await db.refresh(app, ["employment_history"])
+    _validate_employment_no_overlap(app.employment_history, entry)
     await entry.save(db)
     await db.refresh(app, ["employment_history"])
 
@@ -1105,12 +1628,25 @@ async def delete_driving_experience(
 
 
 @router.get("/apply/{token}/application")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_driver_application(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> Any:
     """Get full driver application by token."""
     driver, app = await _get_app_by_token(db, token)
+    await db.refresh(
+        app,
+        [
+            "employment_history",
+            "unemployment_periods",
+            "address_history",
+            "violations",
+            "accidents",
+            "driving_experience",
+        ],
+    )
     return _build_app_response(driver, app)
 
 
@@ -1134,17 +1670,34 @@ async def sign_application(
             detail=f"Application incomplete. Missing fields: {missing_fields_str}",
         )
 
+    await db.refresh(app_obj, ["employment_history"])
+    _validate_psp_employment_for_submit(driver, app_obj)
+
+    # Normalize the signature image once (trim/downscale/re-encode as
+    # grayscale PNG) to prevent the ~48 MB signed-document bug (ENG-387),
+    # then reuse the normalized value for both persistence sites below.
+    # Pillow work is CPU-bound; run via executor.
+    signature_payload = signature_in.model_dump()
+    if signature_payload.get("signature_data"):
+        import asyncio
+
+        signature_payload[
+            "signature_data"
+        ] = await asyncio.get_running_loop().run_in_executor(
+            None, normalize_signature_image, signature_payload["signature_data"]
+        )
+
     # Save signature (old behavior)
     signature = ApplicationSignature(
         driver_id=driver.id,
-        **signature_in.model_dump(),
+        **signature_payload,
         ip_address=request.client.host,  # real IP from FastAPI Request
     )
     await signature.save(db)
 
     # Save logic to DriverApplication
     app_obj.signature_name = signature_in.signer_name
-    app_obj.signature_data = signature_in.signature_data
+    app_obj.signature_data = signature_payload["signature_data"]
     app_obj.submitted_at = datetime.now(UTC)
     app_obj.submission_ip = request.client.host
     await app_obj.save(db)
@@ -1200,6 +1753,22 @@ async def sign_application(
             "failed to send application-completed notification",
             driver_id=driver.id,
             client_id=driver.client_id,
+            exc_info=True,
+        )
+
+    # Auto-advance stage after application submitted
+    try:
+        from fleetmule_core.services import hiring_service as _hiring_service
+
+        await _hiring_service.maybe_auto_advance(
+            db,
+            candidate=driver,
+            trigger_step="application",
+        )
+    except Exception:
+        logger.warning(
+            "auto_advance_failed_after_application_submitted",
+            driver_id=driver.id,
             exc_info=True,
         )
 
@@ -1267,7 +1836,7 @@ async def sign_application(
             res["client_name"] = client_name
             if driver.client:
                 res["client_address"] = build_client_full_address(driver.client)
-                res["client_phone"] = None
+                res["client_phone"] = driver.client.phone
                 res["client_email"] = None
             if app_obj.ssn_decrypted:
                 res["ssn"] = app_obj.ssn_decrypted
@@ -1333,7 +1902,7 @@ async def sign_application(
             res["client_name"] = client_name
             if driver.client:
                 res["client_address"] = build_client_full_address(driver.client)
-                res["client_phone"] = None
+                res["client_phone"] = driver.client.phone
                 res["client_email"] = None
             if app_obj.ssn_decrypted:
                 res["ssn"] = app_obj.ssn_decrypted
@@ -1384,12 +1953,50 @@ def _get_signer_role(signer: "EsignSigner", fields_definition: dict | None) -> s
     return "signer"
 
 
+def _build_overlay_roles(overlay_config: dict | None) -> dict[str, str]:
+    """Build a field_id -> signer_role map from overlay_config placements.
+
+    For pdf_overlay templates the authoritative role lives on the overlay_config
+    placement (``fields``, ``checkboxes``, ``signatures`` sub-dicts), NOT on the
+    fields_definition field def.  This helper extracts those roles so callers can
+    fall back to them when the def lacks ``signer_role``.
+
+    Radio composite keys use the format ``radio_1::Yes``; we also store the bare
+    prefix (``radio_1``) so it matches the field def's ``id``.
+    """
+    if not overlay_config:
+        return {}
+    overlay_roles: dict[str, str] = {}
+    for section_key in ("fields", "checkboxes", "signatures"):
+        for fid, cfg in (overlay_config.get(section_key) or {}).items():
+            if not isinstance(cfg, dict):
+                continue
+            role = cfg.get("signer_role")
+            if not role:
+                continue
+            overlay_roles[fid] = role
+            # Strip composite key suffix so radio_1::Yes maps to radio_1 too
+            bare = fid.split("::", 1)[0]
+            if bare != fid:
+                overlay_roles[bare] = role
+    return overlay_roles
+
+
 def _filter_sections_for_signer(
-    fields_definition: dict | None, signer_role: str, existing_values: dict
+    fields_definition: dict | None,
+    signer_role: str,
+    existing_values: dict,
+    overlay_config: dict | None = None,
 ) -> list[dict]:
-    """Filter template sections to only include fields for this signer's role."""
+    """Filter template sections to only include fields for this signer's role.
+
+    For pdf_overlay templates the authoritative role lives on overlay_config, not
+    on the field def.  Pass ``overlay_config`` so role-less defs are resolved
+    correctly and not leaked to every signer.
+    """
     if not fields_definition:
         return []
+    overlay_roles = _build_overlay_roles(overlay_config)
     sections = fields_definition.get("sections", [])
     filtered = []
     for section in sections:
@@ -1398,6 +2005,9 @@ def _filter_sections_for_signer(
             # Handle repeatable groups separately — they carry their own role info
             if field.get("type") == "repeatable_group":
                 group_role = field.get("signer_role") or field.get("filled_by")
+                # Resolve via overlay_config when def lacks the role
+                if not group_role:
+                    group_role = overlay_roles.get(field.get("id", ""))
                 if group_role == signer_role or (
                     not group_role and field.get("id") not in existing_values
                 ):
@@ -1416,9 +2026,12 @@ def _filter_sections_for_signer(
             if field.get("auto_filled") and field.get("filled_by") != "sender":
                 continue
 
-            field_role = field.get("signer_role")
+            # Resolve role: prefer def's own signer_role, fall back to overlay_config
+            field_role = field.get("signer_role") or overlay_roles.get(
+                field.get("id", "")
+            )
             # Include if: field is assigned to this signer's role,
-            # OR field has no role and hasn't been filled yet
+            # OR field has no role (on def AND overlay) and hasn't been filled yet
             if field_role == signer_role or (
                 not field_role and field.get("id") not in existing_values
             ):
@@ -1437,9 +2050,15 @@ def _compile_esign_html_public(
     content_html: str,
     values: dict,
     fields_definition: dict | None = None,
-    use_label_fallback: bool = True,
+    use_label_fallback: bool = False,
 ) -> str:
-    """Replace {{field_id}} placeholders with values (leave unfilled ones as-is)."""
+    """Replace {{field_id}} placeholders with values.
+
+    Unfilled placeholders become empty strings by default so PDF preview and
+    final documents never show field labels as if they were answers. Pass
+    ``use_label_fallback=True`` only for debug/authoring previews that want
+    human-readable hints for missing fields.
+    """
     from fleetmule_core.services.docs.pdf.utils import format_field_label
 
     # Phase 1: Expand repeatable group blocks
@@ -1455,11 +2074,24 @@ def _compile_esign_html_public(
                 if fid:
                     label_lookup[fid] = field.get("label", "")
                     type_lookup[fid] = field.get("type", "text")
+                # Index nested sub-fields from repeatable groups too
+                if field.get("type") == "repeatable_group":
+                    for sub in field.get("fields", []) or []:
+                        sid = sub.get("id", "")
+                        if sid:
+                            # Keys are expanded as group__INDEX__sub — type/label
+                            # lookups still use the bare sub-id for non-indexed
+                            # refs; indexed keys fall through to format_field_label.
+                            label_lookup.setdefault(sid, sub.get("label", ""))
+                            type_lookup.setdefault(sid, sub.get("type", "text"))
+
+    def _is_blank(value: object) -> bool:
+        return value is None or (isinstance(value, str) and value.strip() == "")
 
     def replacer(match: re.Match) -> str:
         key = match.group(1)
         value = values.get(key)
-        if value is None:
+        if _is_blank(value):
             if use_label_fallback:
                 label = label_lookup.get(key)
                 if label:
@@ -1467,8 +2099,19 @@ def _compile_esign_html_public(
                 return format_field_label(key)
             return ""
         # Render checkbox values as human-readable text
-        if type_lookup.get(key) == "checkbox":
+        field_type = type_lookup.get(key)
+        # Indexed repeatable keys: accidents__0__date → look up "date" type
+        if field_type is None and "__" in key:
+            field_type = type_lookup.get(key.rsplit("__", 1)[-1])
+        if field_type == "checkbox":
             return "Yes" if str(value).lower() in ("true", "1", "yes") else "No"
+        # Render ISO dates as human-readable MM/DD/YYYY
+        if field_type == "date":
+            _val = str(value)
+            iso_m = _ISO_DATE_RE.match(_val)
+            if iso_m:
+                y, mo, d = iso_m.groups()
+                return html_module.escape(f"{mo}/{d}/{y}")
         val_str = str(value)
         if val_str.startswith("<img"):
             return val_str
@@ -1624,7 +2267,13 @@ def _inject_overlay_signature_values(
     first_sig = next((s.signature_data for s in signers if s.signature_data), None)
 
     for field_id, sig_config in sig_fields.items():
-        if field_values.get(field_id):
+        # Resolve the effective key: value_key when present, otherwise placement id
+        target = (
+            sig_config.get("value_key") if isinstance(sig_config, dict) else None
+        ) or field_id
+
+        # Skip if a value (e.g. sender-provided image) is already stored under target
+        if field_values.get(target):
             continue
 
         signer_role = (
@@ -1637,7 +2286,7 @@ def _inject_overlay_signature_values(
             sig_data = first_sig
 
         if sig_data:
-            field_values[field_id] = sig_data
+            field_values[target] = sig_data
 
 
 async def _generate_signed_document_pdf(
@@ -1830,6 +2479,7 @@ async def _generate_pdf_type_signed_document(
 
 
 @router.get("/sign/{agreement_uuid}/{signer_token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_esign_document(
     request: Request,
     db: AsyncSessionDep,
@@ -1887,6 +2537,23 @@ async def get_esign_document(
         )
         await event.save(db)
 
+        # --- Notification: Agreement Viewed ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_agreement_viewed,
+            )
+
+            await notify_agreement_viewed(
+                client_id=agreement.client_id,
+                agreement_name=template.name,
+                signer_name=signer.name or "A signer",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "agreement_viewed_notification_failed", agreement_id=agreement.id
+            )
+
     from fleetmule_core.integrations.s3 import get_s3_service
 
     s3_service = get_s3_service()
@@ -1928,13 +2595,19 @@ async def get_esign_document(
     existing_values = agreement.field_values or {}
     signer_role = _get_signer_role(signer, template.fields_definition)
     sections_for_signer = _filter_sections_for_signer(
-        template.fields_definition, signer_role, existing_values
+        template.fields_definition,
+        signer_role,
+        existing_values,
+        template.overlay_config,
     )
 
     compiled_html_preview: str | None = None
     if template.content_html:
         compiled_html_preview = _compile_esign_html_public(
-            template.content_html, existing_values, template.fields_definition
+            template.content_html,
+            existing_values,
+            template.fields_definition,
+            use_label_fallback=False,
         )
 
     return {
@@ -1954,6 +2627,13 @@ async def get_esign_document(
         "content_html": compiled_html_preview,
         "signer_role": signer_role,
         "attachments": attachment_urls,
+        # Inline signing: per-template signing mode + overlay positions.
+        # The c9f1a2b3d4e5 migration runs via the CI migrate job BEFORE the deploy
+        # job switches traffic, so the signing_mode column always exists here.
+        "signing_mode": template.signing_mode,
+        "overlay_config": template.overlay_config
+        if template.renderer_type == RendererType.pdf_overlay
+        else None,
     }
 
 
@@ -2099,9 +2779,12 @@ async def preview_esign_pdf(
                 detail="Unable to generate document preview. Please contact support.",
             ) from None
     elif template.renderer_type == RendererType.weasyprint:
-        # 5. Compile HTML and replace remaining placeholders
+        # 5. Compile HTML — never substitute labels for empty answers (matches final PDF)
         compiled_html = _compile_esign_html_public(
-            template.content_html, merged, template.fields_definition
+            template.content_html,
+            merged,
+            template.fields_definition,
+            use_label_fallback=False,
         )
         # WeasyPrint: render full HTML+CSS document directly
         pdf_bytes = await asyncio.get_running_loop().run_in_executor(
@@ -2110,9 +2793,12 @@ async def preview_esign_pdf(
             compiled_html,
         )
     else:
-        # 5. Compile HTML and replace remaining placeholders
+        # 5. Compile HTML — never substitute labels for empty answers (matches final PDF)
         compiled_html = _compile_esign_html_public(
-            template.content_html, merged, template.fields_definition
+            template.content_html,
+            merged,
+            template.fields_definition,
+            use_label_fallback=False,
         )
         # Default: ReportLab pipeline with appended mock signatures
         pdf_bytes = await asyncio.get_running_loop().run_in_executor(
@@ -2126,7 +2812,9 @@ async def preview_esign_pdf(
 
 
 @router.get("/sign/package/{package_uuid}/{signer_token}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def get_esign_package(
+    request: Request,
     db: AsyncSessionDep,
     package_uuid: str,
     signer_token: str,
@@ -2303,17 +2991,19 @@ async def sign_esign_document(
     if signature_in.signer_name.strip().lower() != signer.name.strip().lower():
         raise HTTPException(status_code=400, detail="Signer name mismatch")
 
-    # Validate turn - all lower order signers must be signed
-    result = await db.exec(
-        select(EsignSigner).where(
-            EsignSigner.agreement_id == agreement.id,
-            EsignSigner.order < signer.order,
-            EsignSigner.status != EsignSignerStatus.signed,
+    # Validate turn - in sequential mode, all lower-order signers must have signed first.
+    # In parallel mode this check is skipped: all signers can sign simultaneously.
+    if agreement.signer_order_mode != "parallel":
+        result = await db.exec(
+            select(EsignSigner).where(
+                EsignSigner.agreement_id == agreement.id,
+                EsignSigner.order < signer.order,
+                EsignSigner.status != EsignSignerStatus.signed,
+            )
         )
-    )
-    pending_lower_signers = result.all()
-    if pending_lower_signers:
-        raise HTTPException(status_code=400, detail="Not your turn to sign")
+        pending_lower_signers = result.all()
+        if pending_lower_signers:
+            raise HTTPException(status_code=400, detail="Not your turn to sign")
 
     # 2b. Process field values (for form-based templates)
     if signature_in.field_values:
@@ -2333,6 +3023,9 @@ async def sign_esign_document(
         # Validate required fields for this signer's role
         if form_template and form_template.fields_definition:
             signer_role = _get_signer_role(signer, form_template.fields_definition)
+            # Resolve roles from overlay_config for pdf_overlay templates whose
+            # field defs lack signer_role (overlay_config is authoritative)
+            submit_overlay_roles = _build_overlay_roles(form_template.overlay_config)
             sections = form_template.fields_definition.get("sections", [])
             for section in sections:
                 for field_def in section.get("fields", []):
@@ -2373,7 +3066,11 @@ async def sign_esign_document(
                                         )
                         continue  # Skip normal field validation
 
-                    field_role = field_def.get("signer_role")
+                    # Resolve role: prefer def's own signer_role, fall back to
+                    # overlay_config (authoritative for pdf_overlay templates)
+                    field_role = field_def.get(
+                        "signer_role"
+                    ) or submit_overlay_roles.get(field_def.get("id", ""))
                     if field_role and field_role != signer_role:
                         continue  # Skip fields for other signers
                     if field_def.get("filled_by") == "sender":
@@ -2406,7 +3103,14 @@ async def sign_esign_document(
     signer.status = EsignSignerStatus.signed
     signer.signed_at = datetime.now(UTC)
     signer.ip_address = request.client.host if request.client else None
-    signer.signature_data = signature_in.signature_data
+    if signature_in.signature_data:
+        # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent
+        # the ~48 MB signed-document bug (ENG-387). Pillow work is CPU-bound.
+        signer.signature_data = await asyncio.get_running_loop().run_in_executor(
+            None, normalize_signature_image, signature_in.signature_data
+        )
+    else:
+        signer.signature_data = signature_in.signature_data
     if signature_in.send_copy_email:
         signer.send_copy_email = signature_in.send_copy_email
     db.add(signer)
@@ -2493,6 +3197,9 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                document_pdf_bytes, agreement_id=agreement.id, s3_key=doc_s3_key
+            )
             doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
@@ -2526,6 +3233,9 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                document_pdf_bytes, agreement_id=agreement.id, s3_key=doc_s3_key
+            )
             doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
@@ -2559,6 +3269,9 @@ async def sign_esign_document(
             )
 
             doc_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                document_pdf_bytes, agreement_id=agreement.id, s3_key=doc_s3_key
+            )
             doc_upload_ok = s3_service.upload_file(
                 file_content=document_pdf_bytes,
                 object_name=doc_s3_key,
@@ -2593,6 +3306,7 @@ async def sign_esign_document(
             )
 
             s3_key = f"esign/agreements/{agreement.uuid}/signed.pdf"
+            _warn_if_pdf_large(pdf_bytes, agreement_id=agreement.id, s3_key=s3_key)
             legacy_upload_ok = s3_service.upload_file(
                 file_content=pdf_bytes,
                 object_name=s3_key,
@@ -2709,6 +3423,9 @@ async def sign_esign_document(
 
             # Re-upload the combined PDF to the same S3 key
             final_s3_key = f"esign/agreements/{agreement.uuid}/document.pdf"
+            _warn_if_pdf_large(
+                combined_pdf_bytes, agreement_id=agreement.id, s3_key=final_s3_key
+            )
             combined_upload_ok = s3_service.upload_file(
                 file_content=combined_pdf_bytes,
                 object_name=final_s3_key,
@@ -2796,6 +3513,97 @@ async def sign_esign_document(
                     db.add(pkg)
                     await db.flush()
 
+        # --- Notification: Agreement Signed ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_agreement_signed,
+            )
+
+            _candidate_id = None
+            _candidate_name = None
+            from fleetmule_core.models.esign import EsignAgreementEntityType
+
+            if agreement.entity_type in (
+                EsignAgreementEntityType.candidate,
+                EsignAgreementEntityType.driver,
+            ):
+                _candidate_id = agreement.entity_id
+                _drv = await Driver.find(db, agreement.entity_id)
+                if _drv:
+                    _candidate_name = (
+                        f"{_drv.first_name} {_drv.last_name or ''}".strip()
+                    )
+
+            await notify_agreement_signed(
+                client_id=agreement.client_id,
+                agreement_id=agreement.id,
+                agreement_name=agreement_title,
+                signer_name=signer.name or "a signer",
+                candidate_id=_candidate_id,
+                candidate_name=_candidate_name,
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "agreement_signed_notification_failed", agreement_id=agreement.id
+            )
+
+        # --- Notification: PEV Completed ---
+        try:
+            from fleetmule_core.models.pev import PevRequest, PevRequestStatus
+            from fleetmule_core.services.notification_service import (
+                notify_pev_completed,
+            )
+
+            _pev_result2 = await db.exec(
+                select(PevRequest).where(PevRequest.esign_agreement_id == agreement.id)
+            )
+            _pev_req = _pev_result2.first()
+            if _pev_req and _pev_req.status == PevRequestStatus.completed:
+                _pev_driver = await Driver.find(db, _pev_req.driver_id)
+                if _pev_driver:
+                    await notify_pev_completed(
+                        client_id=agreement.client_id,
+                        candidate_id=_pev_req.driver_id,
+                        candidate_name=f"{_pev_driver.first_name} {_pev_driver.last_name or ''}".strip(),
+                        employer_name=_pev_req.employer_name or "previous employer",
+                        db=db,
+                    )
+        except Exception:
+            logger.exception(
+                "pev_completed_notification_failed", agreement_id=agreement.id
+            )
+
+        # Auto-advance stage after contract signed (agreement fully completed)
+        try:
+            from fleetmule_core.models.esign import EsignAgreementEntityType
+
+            if (
+                agreement.entity_type
+                in (
+                    EsignAgreementEntityType.candidate,
+                    EsignAgreementEntityType.driver,
+                )
+                and agreement.entity_id
+            ):
+                _contract_driver = await Driver.find(db, agreement.entity_id)
+                if (
+                    _contract_driver
+                    and _contract_driver.client_id == agreement.client_id
+                ):
+                    from fleetmule_core.services import hiring_service as _hs
+
+                    await _hs.maybe_auto_advance(
+                        db,
+                        candidate=_contract_driver,
+                        trigger_step="contracts",
+                    )
+        except Exception:
+            logger.exception(
+                "auto_advance_failed_after_contract_signed",
+                agreement_id=agreement.id,
+            )
+
         # === ATOMIC COMMIT ===
         await db.commit()
 
@@ -2828,55 +3636,67 @@ async def sign_esign_document(
                         )
 
     else:
-        # More signers left -> mark partially signed and email the next one
+        # More signers left -> mark partially signed.
+        # Sequential: email the next signer to notify them it's their turn.
+        # Parallel: skip re-notification — all signers already received their
+        #           individual signing links when the agreement was created.
         agreement.status = EsignAgreementStatus.partially_signed
         db.add(agreement)
         await db.flush()
 
-        next_signer = remaining_signers[0]
-        template = await EsignTemplate.find(db, agreement.template_id)
-        agreement_title = template.name if template else "Document"
+        is_parallel_agreement = agreement.signer_order_mode == "parallel"
 
-        # Extract values before commit (safety against attribute expiration)
-        next_signer_name = next_signer.name
-        next_signer_email = next_signer.email
-        signing_url = (
-            f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
-        )
+        if not is_parallel_agreement:
+            next_signer = remaining_signers[0]
+            template = await EsignTemplate.find(db, agreement.template_id)
+            agreement_title = template.name if template else "Document"
 
-        next_signer_email_event = EsignEvent(
-            agreement_id=agreement.id,
-            type=EsignEventType.email_sent,
-            description=f"Sent for signature to {next_signer.name} ({next_signer.email})",
-            ip_address=request.client.host if request.client else None,
-        )
-        db.add(next_signer_email_event)
-        await db.flush()
+            # Extract values before commit (safety against attribute expiration)
+            next_signer_name = next_signer.name
+            next_signer_email = next_signer.email
+            signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{next_signer.token}"
+            next_signer_carrier = await Carrier.find(db, agreement.client_id)
+            next_signer_carrier_name = (
+                next_signer_carrier.name if next_signer_carrier else None
+            )
+
+            next_signer_email_event = EsignEvent(
+                agreement_id=agreement.id,
+                type=EsignEventType.email_sent,
+                description=f"Sent for signature to {next_signer.name} ({next_signer.email})",
+                ip_address=request.client.host if request.client else None,
+            )
+            db.add(next_signer_email_event)
+            await db.flush()
 
         # === ATOMIC COMMIT ===
         await db.commit()
 
-        # Send next-signer email (non-blocking). Wrap in try/except so that
-        # an email failure after commit does not return a 500 to the signer.
-        try:
-            from src.utils.email_compat import idem_kwargs
+        if not is_parallel_agreement:
+            # Send next-signer email (non-blocking). Wrap in try/except so that
+            # an email failure after commit does not return a 500 to the signer.
+            try:
+                from src.utils.email_compat import idem_kwargs
 
-            await asyncio.get_running_loop().run_in_executor(
-                None,
-                partial(
-                    email_service.send_esign_request,
-                    signer_name=next_signer_name,
-                    signer_email=next_signer_email,
-                    agreement_title=agreement_title,
-                    signing_url=signing_url,
-                    **idem_kwargs(f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"),
-                ),
-            )
-        except Exception:
-            logger.exception(
-                "send_next_signer_email_failed",
-                agreement_id=agreement.id,
-            )
+                await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    partial(
+                        email_service.send_esign_request,
+                        signer_name=next_signer_name,
+                        signer_email=next_signer_email,
+                        agreement_title=agreement_title,
+                        signing_url=signing_url,
+                        client_name=next_signer_carrier_name,
+                        **idem_kwargs(
+                            f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"
+                        ),
+                    ),
+                )
+            except Exception:
+                logger.exception(
+                    "send_next_signer_email_failed",
+                    agreement_id=agreement.id,
+                )
 
     return {"status": "success"}
 
@@ -3143,7 +3963,9 @@ async def link_telegram_account(
 
 
 @router.get("/telegram/session/{telegram_chat_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def get_telegram_session(
+    request: Request,
     db: AsyncSessionDep,
     telegram_chat_id: int,
 ) -> Any:
@@ -3173,7 +3995,9 @@ async def get_telegram_session(
 
 
 @router.get("/apply/{token}/consents/export-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def export_public_consent_pdf(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
     consent_type: ConsentType = Query(..., description="Consent form type to export"),
@@ -3215,6 +4039,7 @@ async def export_public_consent_pdf(
         ConsentType.other_compensated_work: "other_compensated_work_consent",
         ConsentType.investigation_release: "investigation_release_consent",
         ConsentType.drug_alcohol_policy_receipt: "drug_alcohol_policy_receipt",
+        ConsentType.sms_consent: "sms_consent",
     }
 
     if consent_type != ConsentType.all:
@@ -3331,6 +4156,14 @@ async def export_public_consent_pdf(
             signed_date=signed_date,
         )
         label = "drug_alcohol_policy_receipt"
+    elif consent_type == ConsentType.sms_consent:
+        pdf_bytes = pdf_service.generate_sms_consent_pdf(
+            driver_name=driver_name,
+            signature_name=signature_name,
+            signature_data=signature_data,
+            signed_date=signed_date,
+        )
+        label = "sms_consent"
     else:  # all
         pdf_bytes = pdf_service.generate_all_consents_pdf(
             driver_name=driver_name,
@@ -3358,7 +4191,9 @@ async def export_public_consent_pdf(
 
 
 @router.get("/apply/{token}/application/export-pdf")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def export_public_application_pdf(
+    request: Request,
     db: AsyncSessionDep,
     token: str,
 ) -> StreamingResponse:
@@ -3385,7 +4220,7 @@ async def export_public_application_pdf(
     res["client_name"] = driver.client.name if driver.client else ""
     if driver.client:
         res["client_address"] = build_client_full_address(driver.client)
-        res["client_phone"] = None
+        res["client_phone"] = driver.client.phone
         res["client_email"] = None
     res["ssn_decrypted"] = app.ssn_decrypted
     res["employment_history"] = [x.model_dump() for x in app.employment_history]
@@ -3413,7 +4248,9 @@ async def export_public_application_pdf(
 
 
 @router.get("/apply/{token}/documents")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
 async def list_application_documents(
+    request: Request,
     token: str,
     db: AsyncSessionDep,
 ) -> list[dict]:
@@ -3443,6 +4280,69 @@ async def list_application_documents(
     ]
 
 
+async def _store_application_document(
+    db: AsyncSession,
+    driver: Driver,
+    file_content: bytes,
+    filename: str,
+    content_type: str,
+    document_type: str,
+    extracted_data: dict | None = None,
+) -> EntityDocument:
+    """Persist an applicant-uploaded file to S3 and record it as a candidate
+    document. Returns the created EntityDocument (with its file)."""
+    from fleetmule_core.constants.required_documents import APPLICATION_DOC_TYPE_MAP
+
+    # Translate the application form's short codes (mvr/psp/clearinghouse_query)
+    # into the canonical required-document type names so the file lands in its
+    # proper tab on the driver/candidate profile instead of "Other". Unknown
+    # values (e.g. "other") pass through unchanged.
+    document_type = APPLICATION_DOC_TYPE_MAP.get(document_type, document_type)
+
+    safe_filename = sanitize_filename(filename or "upload")
+    safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
+    # Unique path segment so re-uploads (same doc_type + filename) don't
+    # overwrite a prior applicant document's S3 object — each call inserts a
+    # new EntityDocument row, so a shared key would corrupt the earlier row.
+    s3_key = (
+        f"clients/{driver.client_id}/candidate/{driver.id}"
+        f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
+    )
+
+    s3 = get_s3_service()
+    if not s3.upload_file(
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=content_type,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="File upload failed",
+        )
+
+    doc = EntityDocument(
+        client_id=driver.client_id,
+        entity_type=EntityType.candidate,
+        entity_id=driver.id,
+        document_type=document_type,
+        status=DocumentStatus.pending_review,
+        extracted_data=extracted_data,
+    )
+    await doc.save(db)
+
+    doc_file = EntityDocumentFile(
+        document_id=doc.id,
+        s3_key=s3_key,
+        filename=safe_filename,
+        mime_type=content_type,
+        size_bytes=len(file_content),
+        is_primary=True,
+        uploaded_by_id=None,  # unauthenticated applicant
+    )
+    await doc_file.save(db)
+    return doc
+
+
 @router.post("/apply/{token}/documents", status_code=201)
 @limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def upload_application_document(
@@ -3463,59 +4363,220 @@ async def upload_application_document(
             detail="File too large (max 25 MB)",
         )
 
-    safe_filename = sanitize_filename(file.filename or "upload")
-    safe_doc_type = re.sub(r"[^\w-]", "_", document_type.strip().lower())
-    s3_key = (
-        f"clients/{driver.client_id}/candidate/{driver.id}"
-        f"/{safe_doc_type}/{safe_filename}"
-    )
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
         file_content, file.content_type or "application/octet-stream"
     )
 
-    s3 = get_s3_service()
-    if not s3.upload_file(
-        file_content=file_content,
-        object_name=s3_key,
-        content_type=content_type,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="File upload failed",
-        )
-
-    doc = EntityDocument(
-        client_id=driver.client_id,
-        entity_type=EntityType.candidate,
-        entity_id=driver.id,
-        document_type=document_type,
-        status=DocumentStatus.pending_review,
+    doc = await _store_application_document(
+        db,
+        driver,
+        file_content,
+        file.filename or "upload",
+        content_type,
+        document_type,
     )
-    await doc.save(db)
-
-    doc_file = EntityDocumentFile(
-        document_id=doc.id,
-        s3_key=s3_key,
-        filename=safe_filename,
-        mime_type=content_type,
-        size_bytes=len(file_content),
-        is_primary=True,
-        uploaded_by_id=None,  # unauthenticated applicant
-    )
-    await doc_file.save(db)
 
     return {
         "id": doc.id,
         "document_type": doc.document_type,
-        "filename": safe_filename,
+        "filename": sanitize_filename(file.filename or "upload"),
         "size_bytes": len(file_content),
     }
 
 
+# Endorsement letter codes (as printed on a CDL) → the human-readable labels the
+# application form's endorsement checkboxes use. Codes not listed here are dropped.
+_CDL_ENDORSEMENT_LABELS: dict[str, list[str]] = {
+    "H": ["HazMat"],
+    "N": ["Tanker"],
+    "T": ["Doubles/Triples"],
+    "P": ["Passenger"],
+    "S": ["School Bus"],
+    "X": ["HazMat", "Tanker"],  # combined tank vehicle + hazmat
+}
+
+
+def _map_cdl_to_fields(cdl: "ExtractedCDLData") -> dict[str, Any]:
+    """Map extracted CDL data to DriverApplication field names (review payload)."""
+    fields: dict[str, Any] = {}
+    if cdl.first_name:
+        fields["first_name"] = cdl.first_name
+    if cdl.middle_name:
+        fields["middle_name"] = cdl.middle_name
+    if cdl.last_name:
+        fields["last_name"] = cdl.last_name
+    if cdl.date_of_birth:
+        fields["date_of_birth"] = cdl.date_of_birth.isoformat()
+    if cdl.license_number:
+        fields["license_number"] = cdl.license_number
+    if cdl.state:
+        fields["license_state"] = cdl.state
+    if cdl.cdl_class:
+        fields["license_class"] = cdl.cdl_class
+    if cdl.expiration_date:
+        fields["license_expiration"] = cdl.expiration_date.isoformat()
+
+    labels: list[str] = []
+    for code in cdl.endorsements or []:
+        for label in _CDL_ENDORSEMENT_LABELS.get(code.strip().upper(), []):
+            if label not in labels:
+                labels.append(label)
+    if labels:
+        fields["endorsements"] = ",".join(labels)
+
+    # The presence of a CDL implies a commercial license.
+    fields["is_commercial_license"] = True
+    return fields
+
+
+def _map_medical_card_to_fields(med: "ExtractedMedicalCardData") -> dict[str, Any]:
+    """Map extracted Medical Card data to DriverApplication field names."""
+    fields: dict[str, Any] = {}
+    if med.expiration_date:
+        fields["dot_medical_expiration"] = med.expiration_date.isoformat()
+    if med.examiner_name:
+        fields["medical_examiner_name"] = med.examiner_name
+    if med.date_of_birth:
+        fields["date_of_birth"] = med.date_of_birth.isoformat()
+    return fields
+
+
+@router.post("/apply/{token}/scan/{doc_kind}", status_code=201)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
+async def scan_application_document(
+    request: Request,
+    token: str,
+    doc_kind: str,
+    db: AsyncSessionDep,
+    file: UploadFile = File(..., description="CDL/Medical Card image or PDF"),
+    back: UploadFile | None = File(None, description="Back of CDL (optional)"),
+) -> ApplicationScanResult:
+    """Upload a CDL or Medical Card, store it as a candidate document, and
+    extract its data so the applicant can review and apply it to the form.
+
+    The extracted ``fields`` are NOT saved to the application — the frontend
+    pre-fills them for the applicant to confirm.
+    """
+    driver = await _get_driver_by_token(db, token)
+
+    if doc_kind not in ("cdl", "medical_card"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="doc_kind must be 'cdl' or 'medical_card'",
+        )
+
+    from fleetmule_core.services.docs.documents import (
+        detect_document_type,
+        extract_cdl_data,
+        extract_medical_card_data,
+        preprocess_image,
+    )
+
+    from src.utils.filenames import resolve_content_type
+
+    MAX_SCAN_BYTES = 10 * 1024 * 1024  # 10 MB
+    front_bytes = await file.read()
+    if not front_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(front_bytes) > MAX_SCAN_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="File too large (max 10 MB)",
+        )
+    content_type = resolve_content_type(
+        front_bytes, file.content_type or "application/octet-stream"
+    )
+
+    processed_front = preprocess_image(front_bytes)
+    doc_validation = await detect_document_type(processed_front)
+    quality_issues = list(doc_validation.quality_issues)
+
+    # Document type strings must match the canonical required-document names
+    # (fleetmule_core.constants.required_documents) so the documents tab files
+    # them under the right slot instead of "Other".
+    back_bytes: bytes | None = None
+    back_content_type: str | None = None
+
+    if doc_kind == "cdl":
+        front_doc_type = "CDL Front"
+        extracted = await extract_cdl_data(processed_front)
+        if back is not None:
+            raw_back = await back.read()
+            if len(raw_back) > MAX_SCAN_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail="File too large (max 10 MB)",
+                )
+            if raw_back:
+                back_bytes = raw_back
+                back_content_type = resolve_content_type(
+                    raw_back, back.content_type or "application/octet-stream"
+                )
+                processed_back = preprocess_image(raw_back)
+                back_validation = await detect_document_type(processed_back)
+                quality_issues.extend(back_validation.quality_issues)
+                try:
+                    back_data = await extract_cdl_data(processed_back)
+                    if back_data.endorsements:
+                        merged = set(extracted.endorsements) | set(
+                            back_data.endorsements
+                        )
+                        extracted.endorsements = sorted(merged)
+                    for attr in (
+                        "first_name",
+                        "middle_name",
+                        "last_name",
+                        "date_of_birth",
+                        "license_number",
+                        "state",
+                        "expiration_date",
+                        "cdl_class",
+                    ):
+                        if not getattr(extracted, attr) and getattr(back_data, attr):
+                            setattr(extracted, attr, getattr(back_data, attr))
+                except Exception:
+                    logger.warning("cdl_back_extraction_failed", exc_info=True)
+        mapped = _map_cdl_to_fields(extracted)
+    else:
+        front_doc_type = "Medical card"
+        extracted = await extract_medical_card_data(processed_front)
+        mapped = _map_medical_card_to_fields(extracted)
+
+    doc = await _store_application_document(
+        db,
+        driver,
+        front_bytes,
+        file.filename or f"{doc_kind}_front.jpg",
+        content_type,
+        front_doc_type,
+        extracted_data=extracted.model_dump(mode="json", exclude_none=True),
+    )
+
+    if back_bytes is not None:
+        await _store_application_document(
+            db,
+            driver,
+            back_bytes,
+            (back.filename if back else None) or "cdl_back.jpg",
+            back_content_type or "application/octet-stream",
+            "CDL Back",
+        )
+
+    return ApplicationScanResult(
+        document_id=doc.id,
+        document_type=front_doc_type,
+        confidence_score=extracted.confidence_score,
+        quality_issues=quality_issues,
+        fields=mapped,
+    )
+
+
 @router.delete("/apply/{token}/documents/{document_id}")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_SUBMIT)
 async def delete_application_document(
+    request: Request,
     token: str,
     document_id: int,
     db: AsyncSessionDep,

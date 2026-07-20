@@ -1,8 +1,10 @@
+import asyncio
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.integrations.fmcsa import (
@@ -12,6 +14,8 @@ from fleetmule_core.integrations.fmcsa import (
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
+from fleetmule_core.models.dispute import Dispute
+from fleetmule_core.models.document import EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCarrierProfile,
@@ -19,6 +23,7 @@ from fleetmule_core.models.fmcsa import (
     FmcsaInspection,
     FmcsaInsurance,
     FmcsaViolation,
+    ViolationType,
 )
 from fleetmule_core.services.compliance_service import generate_client_alerts
 from sqlmodel import func, select
@@ -34,18 +39,27 @@ from src.schemas.compliance import (
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
+    BasicCsaTrend,
+    BasicPredictionAssumptions,
+    BasicPredictionMonth,
+    BasicPredictionResponse,
+    BasicsByVinResponse,
+    BasicTrendWindow,
     CarrierProfileRead,
     CarrierSafetyOverview,
     ComplianceBasicsResponse,
     CrashRead,
+    CsaTrendResponse,
     InspectionDriverAssign,
     InspectionRead,
     InspectionUpdate,
     InspectionVehicleAssign,
     InsuranceRecordRead,
     LinkingResultRead,
+    ManualInspectionCreate,
     SyncResponse,
     SyncStatusRead,
+    VinBasicImpactItem,
     ViolationRead,
 )
 
@@ -62,11 +76,34 @@ alerts_router = APIRouter()
 class _CachedBasics:
     data: "ComplianceBasicsResponse"
     expires_at: float  # time.monotonic() deadline
+    shape_version: int = 1
 
 
-# DOT number → cached response; single-process, no locking needed.
+# DOT number → cached response; single-process.
 _basics_cache: dict[str, _CachedBasics] = {}
-_BASICS_CACHE_TTL_SECONDS: int = 30 * 60  # 30 minutes
+_BASICS_CACHE_TTL_SECONDS: int = 30 * 60  # 30 minutes; cleared on Sync
+# Bump when BASIC response enrichment shape changes (forces rebuild).
+_BASICS_CACHE_SHAPE_VERSION: int = 3  # perf: parallel fetch + SMS TTL + lean enrich
+# Per-DOT locks prevent stampede on cold cache misses.
+_basics_locks: dict[str, asyncio.Lock] = {}
+
+
+def _basics_lock_for(dot: str) -> asyncio.Lock:
+    lock = _basics_locks.get(dot)
+    if lock is None:
+        lock = asyncio.Lock()
+        _basics_locks[dot] = lock
+    return lock
+
+
+def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | None:
+    cached = _basics_cache.get(dot)
+    if cached is None or cached.expires_at <= now:
+        return None
+    if cached.shape_version != _BASICS_CACHE_SHAPE_VERSION:
+        _basics_cache.pop(dot, None)
+        return None
+    return cached.data
 
 
 # ---------- Alerts ----------
@@ -86,7 +123,13 @@ async def list_alerts(
     severity: AlertSeverity | None = None,
     category: str | None = None,
 ) -> Any:
-    """List alerts for a client, with optional filters."""
+    """List alerts for a client, with optional filters.
+
+    Default ordering is severity (critical → warning → info) then newest
+    first, so the most urgent alerts always appear on page 1 even when
+    there are thousands.  Callers can override via ``?sort_by=created_at``
+    to get pure chronological order.
+    """
     stmt = select(Alert).where(Alert.client_id == client.id)
 
     if status_filter is not None:
@@ -96,16 +139,29 @@ async def list_alerts(
     if category is not None:
         stmt = stmt.where(Alert.category == category)
 
-    stmt = apply_sorting(
-        stmt,
-        sort,
-        allowed_columns={
-            "created_at": Alert.created_at,
-            "severity": Alert.severity,
-            "category": Alert.category,
-        },
-        default_column=Alert.created_at,
-    )
+    if sort.sort_by:
+        # Explicit caller-requested sort — honour it as before.
+        stmt = apply_sorting(
+            stmt,
+            sort,
+            allowed_columns={
+                "created_at": Alert.created_at,
+                "severity": Alert.severity,
+                "category": Alert.category,
+            },
+            default_column=Alert.created_at,
+        )
+    else:
+        # Default: severity rank (critical=0, warning=1, info=2, NULL=3)
+        # then newest first within each severity band.
+        severity_rank = sa.case(
+            (Alert.severity == AlertSeverity.critical, 0),
+            (Alert.severity == AlertSeverity.warning, 1),
+            (Alert.severity == AlertSeverity.info, 2),
+            else_=3,
+        )
+        stmt = stmt.order_by(severity_rank.asc(), Alert.created_at.desc())
+
     return await paginate(db, stmt)
 
 
@@ -123,56 +179,6 @@ async def trigger_alert_generation(
     counts = await generate_client_alerts(client.id, db)
     await db.commit()
     return AlertGenerateResponse(**counts)
-
-
-@alerts_router.post(
-    "/alerts/{alert_id}/resolve",
-    response_model=AlertRead,
-    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
-)
-async def resolve_alert(
-    alert_id: int,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Mark an alert as resolved."""
-    alert = await Alert.find(db, alert_id)
-    if alert is None or alert.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
-        )
-
-    alert.status = AlertStatus.resolved
-    alert.resolved_at = datetime.now(UTC)
-    alert.resolved_by = str(current_user.id)
-    await alert.save(db)
-    return alert
-
-
-@alerts_router.post(
-    "/alerts/{alert_id}/dismiss",
-    response_model=AlertRead,
-    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
-)
-async def dismiss_alert(
-    alert_id: int,
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-) -> Any:
-    """Dismiss an alert."""
-    alert = await Alert.find(db, alert_id)
-    if alert is None or alert.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
-        )
-
-    alert.status = AlertStatus.dismissed
-    alert.resolved_at = datetime.now(UTC)
-    alert.resolved_by = str(current_user.id)
-    await alert.save(db)
-    return alert
 
 
 @alerts_router.get(
@@ -212,16 +218,21 @@ async def alerts_summary(
     "/basics",
     response_model=ComplianceBasicsResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_basic_scores",
 )
 async def get_basic_scores(
     current_user: CurrentUser,
     client: ClientDep,
+    db: AsyncSessionDep,
 ) -> Any:
     """Get BASIC scores for this client from FMCSA SMS.
 
     Results are cached in-process for 30 minutes — FMCSA data changes at most
-    daily, so this eliminates the 1-1.3 s cold-path cost for repeat callers.
+    daily, so this eliminates the cold-path cost for repeat callers.
     Stale cache is returned as a fallback when FMCSA is unreachable.
+
+    Cold path: QCMobile + SMS Output fetch in parallel, then local BASIC
+    measures from synced inspections. Per-DOT singleflight avoids stampedes.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -232,61 +243,310 @@ async def get_basic_scores(
     dot = client.usdot_number
     now = time.monotonic()
 
-    # Return cached response if still fresh.
-    cached = _basics_cache.get(dot)
-    if cached and cached.expires_at > now:
-        return cached.data
+    hit = _get_fresh_basics_cache(dot, now)
+    if hit is not None:
+        return hit
+
+    async with _basics_lock_for(dot):
+        # Another waiter may have filled the cache while we awaited the lock.
+        now = time.monotonic()
+        hit = _get_fresh_basics_cache(dot, now)
+        if hit is not None:
+            return hit
+
+        stale = _basics_cache.get(dot)
+        try:
+            from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
+                fetch_sms_output_scores,
+            )
+            from fleetmule_core.models.fmcsa import FmcsaCarrierProfile
+            from fleetmule_core.services.basic_scores_service import (
+                resolve_basic_scores,
+            )
+
+            fmcsa_service = get_fmcsa_service()
+
+            # QCMobile (often cached 1h) + SMS Output (30m TTL) in parallel.
+            # Do not share the DB session across concurrent awaits.
+            carrier_res, sms_res = await asyncio.gather(
+                fmcsa_service.get_carrier_by_dot(dot),
+                fetch_sms_output_scores(dot, is_passenger_carrier=False),
+                return_exceptions=True,
+            )
+
+            if isinstance(carrier_res, BaseException):
+                if stale:
+                    logger.warning(
+                        "fmcsa_fetch_failed_returning_stale",
+                        dot=dot,
+                        error=str(carrier_res),
+                    )
+                    return stale.data
+                logger.error("Failed to fetch BASIC scores", error=str(carrier_res))
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail="Failed to fetch data from FMCSA",
+                ) from carrier_res
+
+            carrier = carrier_res
+            sms_scores: list = []
+            if isinstance(sms_res, BaseException):
+                logger.warning(
+                    "sms_output_parallel_fetch_failed",
+                    dot=dot,
+                    error=str(sms_res),
+                )
+            else:
+                sms_scores = sms_res
+
+            # Passenger carriers use a different SMS Output dataset.
+            if carrier.is_passenger_carrier:
+                try:
+                    sms_scores = await fetch_sms_output_scores(
+                        dot, is_passenger_carrier=True
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "sms_output_passenger_fetch_failed",
+                        dot=dot,
+                        error=str(exc),
+                    )
+                    sms_scores = []
+
+            profile_result = await db.execute(
+                select(FmcsaCarrierProfile).where(
+                    FmcsaCarrierProfile.client_id == client.id
+                )
+            )
+            profile = profile_result.scalar_one_or_none()
+
+            pu = carrier.total_power_units
+            if pu is None and profile is not None:
+                pu = profile.total_power_units
+            mileage = carrier.mcs150_mileage
+            if mileage is None and profile is not None:
+                mileage = profile.mcs150_mileage
+
+            basic_scores, source = await resolve_basic_scores(
+                db,
+                client_id=client.id,
+                dot_number=dot,
+                qcmobile_basics=carrier.basics,
+                is_passenger_carrier=carrier.is_passenger_carrier or False,
+                fmcsa_service=fmcsa_service,
+                total_power_units=pu,
+                mcs150_mileage=mileage,
+                sms_scores=sms_scores,
+            )
+
+            carrier_overview = CarrierSafetyOverview(
+                safety_rating=carrier.safety_rating,
+                safety_rating_date=carrier.safety_rating_date,
+                entity_status=carrier.entity_status,
+                authority_status=carrier.authority_status,
+                operation_classification=carrier.operation_classification,
+                total_drivers=carrier.total_drivers,
+                total_power_units=carrier.total_power_units,
+                iss_score=carrier.iss_score,
+                mcs150_date=carrier.mcs150_date,
+                mcs150_mileage=carrier.mcs150_mileage,
+                mcs150_outdated=carrier.mcs150_outdated,
+                out_of_service_date=carrier.out_of_service_date,
+                driver_oos_rate_national_average=carrier.driver_oos_rate_national_average,
+                vehicle_oos_rate_national_average=carrier.vehicle_oos_rate_national_average,
+            )
+            response = ComplianceBasicsResponse(
+                basic_scores=basic_scores,
+                inspections_total=carrier.inspections_total,
+                inspections_vehicle_oos_rate=carrier.inspections_vehicle_oos_rate,
+                inspections_driver_oos_rate=carrier.inspections_driver_oos_rate,
+                crashes_total=carrier.crashes_total,
+                crashes_fatal=carrier.crashes_fatal,
+                crashes_injury=carrier.crashes_injury,
+                crashes_tow=carrier.crashes_tow,
+                carrier_overview=carrier_overview,
+                source=source,
+            )
+
+            _basics_cache[dot] = _CachedBasics(
+                data=response,
+                expires_at=time.monotonic() + _BASICS_CACHE_TTL_SECONDS,
+                shape_version=_BASICS_CACHE_SHAPE_VERSION,
+            )
+            return response
+        except HTTPException:
+            raise
+        except Exception as e:
+            if stale:
+                logger.warning(
+                    "fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e)
+                )
+                return stale.data
+            logger.error("Failed to fetch BASIC scores", error=str(e))
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Failed to fetch data from FMCSA",
+            ) from e
+
+
+@router.post(
+    "/basics/predict",
+    response_model=BasicPredictionResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="predict_basic_scores",
+)
+async def predict_basic_scores(
+    current_user: CurrentUser,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    months_ahead: int = 12,
+) -> BasicPredictionResponse:
+    """Project local SMS BASIC measures for the next N months.
+
+    Assumptions:
+    - No new violations
+    - Power units / mileage unchanged
+    - One clean Level-1 inspection each future month (driver + vehicle relevant)
+
+    Uses local SMS Methodology equations (not published SMS Output percentiles).
+    Computation can take a few seconds; intended to be user-triggered.
+    """
+    if months_ahead < 0 or months_ahead > 24:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="months_ahead must be between 0 and 24",
+        )
+
+    from fleetmule_core.services.basic_measure_service import (
+        project_basic_measures_monthly,
+    )
+
+    profile_result = await db.execute(
+        select(FmcsaCarrierProfile).where(FmcsaCarrierProfile.client_id == client.id)
+    )
+    profile = profile_result.scalar_one_or_none()
+    pu = profile.total_power_units if profile is not None else None
+    mileage = profile.mcs150_mileage if profile is not None else None
 
     try:
-        carrier = await get_fmcsa_service().get_carrier_by_dot(dot)
-        basic_scores = get_fmcsa_service().parse_basics_array(
-            carrier.basics,
-            is_passenger_carrier=carrier.is_passenger_carrier or False,
+        projections = await project_basic_measures_monthly(
+            db,
+            client_id=client.id,
+            months_ahead=months_ahead,
+            total_power_units=pu,
+            mcs150_mileage=mileage,
         )
-        carrier_overview = CarrierSafetyOverview(
-            safety_rating=carrier.safety_rating,
-            safety_rating_date=carrier.safety_rating_date,
-            entity_status=carrier.entity_status,
-            authority_status=carrier.authority_status,
-            operation_classification=carrier.operation_classification,
-            total_drivers=carrier.total_drivers,
-            total_power_units=carrier.total_power_units,
-            iss_score=carrier.iss_score,
-            mcs150_date=carrier.mcs150_date,
-            mcs150_mileage=carrier.mcs150_mileage,
-            mcs150_outdated=carrier.mcs150_outdated,
-            out_of_service_date=carrier.out_of_service_date,
-            driver_oos_rate_national_average=carrier.driver_oos_rate_national_average,
-            vehicle_oos_rate_national_average=carrier.vehicle_oos_rate_national_average,
-        )
-        response = ComplianceBasicsResponse(
-            basic_scores=basic_scores,
-            inspections_total=carrier.inspections_total,
-            inspections_vehicle_oos_rate=carrier.inspections_vehicle_oos_rate,
-            inspections_driver_oos_rate=carrier.inspections_driver_oos_rate,
-            crashes_total=carrier.crashes_total,
-            crashes_fatal=carrier.crashes_fatal,
-            crashes_injury=carrier.crashes_injury,
-            crashes_tow=carrier.crashes_tow,
-            carrier_overview=carrier_overview,
-        )
-
-        # Store in cache for 30 minutes.
-        _basics_cache[dot] = _CachedBasics(
-            data=response,
-            expires_at=now + _BASICS_CACHE_TTL_SECONDS,
-        )
-        return response
-    except Exception as e:
-        # On FMCSA failure return stale cache if we have one (graceful degradation).
-        if cached:
-            logger.warning("fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e))
-            return cached.data
-        logger.error("Failed to fetch BASIC scores", error=str(e))
+    except ValueError as exc:
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Failed to fetch data from FMCSA",
-        ) from e
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        logger.error(
+            "basic_prediction_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to compute BASIC score prediction",
+        ) from exc
+
+    return BasicPredictionResponse(
+        carrier_id=client.id,
+        computed_at=datetime.now(UTC),
+        assumptions=BasicPredictionAssumptions(
+            no_new_violations=True,
+            power_units_unchanged=True,
+            clean_level1_inspection_per_month=True,
+            months_ahead=months_ahead,
+        ),
+        months=[
+            BasicPredictionMonth(
+                offset_months=p.offset_months,
+                snap_date=p.snap_date,
+                basics=p.basics,
+            )
+            for p in projections
+        ],
+    )
+
+
+@router.get(
+    "/basics/by-vin",
+    response_model=BasicsByVinResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_basics_by_vin",
+)
+async def get_basics_by_vin(
+    current_user: CurrentUser,
+    client: ClientDep,
+    db: AsyncSessionDep,
+) -> BasicsByVinResponse:
+    """CAB-style per-VIN BASIC impact (weighted severity contribution).
+
+    Returns SMS numerator points per VIN × BASIC for the current 24-month
+    window — not full BASIC measures.
+    """
+    from fleetmule_core.services.basic_measure_service import (
+        compute_basic_impacts_by_vin,
+    )
+
+    snap_date = datetime.now(UTC).date()
+    try:
+        rows = await compute_basic_impacts_by_vin(
+            db, client_id=client.id, snap_date=snap_date
+        )
+    except Exception as exc:
+        logger.error(
+            "basics_by_vin_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to compute per-VIN BASIC impacts",
+        ) from exc
+
+    return BasicsByVinResponse(
+        carrier_id=client.id,
+        snap_date=snap_date,
+        window_months=24,
+        vins=[
+            VinBasicImpactItem(
+                vin=r.vin,
+                vehicle_id=r.vehicle_id,
+                impacts=r.impacts,
+                total=r.total,
+                inspection_count=r.inspection_count,
+            )
+            for r in rows
+        ],
+    )
+
+
+def _inspection_document_exprs():
+    """EXISTS + COUNT subqueries for documents attached to an inspection."""
+    docs_for_inspection = (
+        EntityDocument.entity_type == EntityType.inspection,
+        EntityDocument.entity_id == FmcsaInspection.id,
+    )
+    has_documents_expr = (
+        select(1)
+        .select_from(EntityDocument)
+        .where(*docs_for_inspection)
+        .exists()
+        .label("has_documents")
+    )
+    document_count_expr = (
+        select(func.count())
+        .select_from(EntityDocument)
+        .where(*docs_for_inspection)
+        .correlate(FmcsaInspection)
+        .scalar_subquery()
+        .label("document_count")
+    )
+    return has_documents_expr, document_count_expr
 
 
 def _enrich_inspection(
@@ -294,6 +554,9 @@ def _enrich_inspection(
     first_name: str | None = None,
     last_name: str | None = None,
     unit_number: str | None = None,
+    has_dispute: bool = False,
+    has_documents: bool = False,
+    document_count: int = 0,
 ) -> InspectionRead:
     """Build an enriched InspectionRead from a model + optional JOIN columns."""
     data = InspectionRead.model_validate(insp, from_attributes=True)
@@ -364,6 +627,9 @@ def _enrich_inspection(
     # Denormalized driver/vehicle names from JOIN
     data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
     data.vehicle_unit_number = unit_number
+    data.has_dispute = has_dispute
+    data.has_documents = has_documents
+    data.document_count = document_count
 
     return data
 
@@ -372,6 +638,7 @@ def _enrich_inspection(
     "/inspections",
     response_model=list[InspectionRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspections",
 )
 async def get_inspections(
     db: AsyncSessionDep,
@@ -387,12 +654,24 @@ async def get_inspections(
             detail="Client has no DOT number configured",
         )
 
+    has_dispute_expr = (
+        select(1)
+        .select_from(Dispute)
+        .where(Dispute.inspection_id == FmcsaInspection.id)
+        .exists()
+        .label("has_dispute")
+    )
+    has_documents_expr, document_count_expr = _inspection_document_exprs()
+
     stmt = (
         select(
             FmcsaInspection,
             Driver.first_name,
             Driver.last_name,
             Vehicle.unit_number,
+            has_dispute_expr,
+            has_documents_expr,
+            document_count_expr,
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
@@ -409,16 +688,182 @@ async def get_inspections(
     rows = result.all()
 
     enriched: list[InspectionRead] = []
-    for insp, first_name, last_name, unit_number in rows:
-        enriched.append(_enrich_inspection(insp, first_name, last_name, unit_number))
+    for (
+        insp,
+        first_name,
+        last_name,
+        unit_number,
+        has_dispute,
+        has_documents,
+        document_count,
+    ) in rows:
+        enriched.append(
+            _enrich_inspection(
+                insp,
+                first_name,
+                last_name,
+                unit_number,
+                bool(has_dispute),
+                bool(has_documents),
+                int(document_count or 0),
+            )
+        )
 
     return enriched
+
+
+@router.post(
+    "/inspections",
+    response_model=InspectionRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="create_manual_inspection",
+)
+async def create_manual_inspection(
+    body: ManualInspectionCreate,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Create a manually-entered (non-FMCSA-synced) inspection record.
+
+    ``report_number`` is the de-dup key: if an inspection with the same
+    report_number already exists for this carrier (including one created by an
+    FMCSA sync), returns 409 Conflict instead of creating a duplicate.
+    """
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    # De-dup on report_number (scoped to this carrier).
+    existing_result = await db.exec(
+        select(FmcsaInspection).where(
+            FmcsaInspection.client_id == client.id,
+            FmcsaInspection.report_number == body.report_number,
+        )
+    )
+    if existing_result.one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"An inspection with report number {body.report_number} "
+                "already exists for this carrier"
+            ),
+        )
+
+    # Validate any linked driver/vehicle belongs to this carrier (tenant guard).
+    driver: Driver | None = None
+    if body.driver_id is not None:
+        driver_result = await db.exec(
+            select(Driver).where(
+                Driver.id == body.driver_id,
+                Driver.client_id == client.id,
+            )
+        )
+        driver = driver_result.one_or_none()
+        if not driver:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Driver not found"
+            )
+
+    vehicle: Vehicle | None = None
+    if body.vehicle_id is not None:
+        vehicle_result = await db.exec(
+            select(Vehicle).where(
+                Vehicle.id == body.vehicle_id,
+                Vehicle.client_id == client.id,
+            )
+        )
+        vehicle = vehicle_result.one_or_none()
+        if not vehicle:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+            )
+
+    # Derive violation counts from the supplied violations.
+    driver_count = sum(1 for v in body.violations if v.violation_type == "driver")
+    vehicle_count = sum(1 for v in body.violations if v.violation_type == "vehicle")
+    oos_total = sum(1 for v in body.violations if v.oos_status)
+
+    linked = body.driver_id is not None or body.vehicle_id is not None
+    inspection = FmcsaInspection(
+        client_id=client.id,
+        carrier_usdot=client.usdot_number,
+        report_number=body.report_number,
+        inspection_date=body.inspection_date,
+        state=body.state,
+        level=body.level,
+        level_description=body.level_description,
+        vin=body.vin,
+        vehicle_make=body.vehicle_make,
+        vehicle_type=body.vehicle_type,
+        oos_vehicle=body.oos_vehicle,
+        oos_driver=body.oos_driver,
+        hazmat=body.hazmat,
+        total_violations_count=len(body.violations),
+        vehicle_violations_count=vehicle_count,
+        driver_violations_count=driver_count,
+        oos_total=oos_total,
+        notes=body.notes,
+        driver_id=body.driver_id,
+        vehicle_id=body.vehicle_id,
+        link_method="manual" if linked else None,
+        linked_by_user_id=current_user.id if linked else None,
+        linked_at=datetime.now(UTC) if linked else None,
+        # Marks the record as manually entered so de-dup and CSA-impact can
+        # distinguish it from FMCSA-synced inspections.
+        raw_payload={"source": "manual"},
+    )
+    await inspection.save(db)
+
+    # Persist any violations supplied with the inspection. ``sequence_no`` is
+    # the enumerate index so the (inspection_id, violation_code, unit_code,
+    # sequence_no) natural key stays unique even for repeated codes.
+    for idx, v in enumerate(body.violations):
+        violation = FmcsaViolation(
+            inspection_id=inspection.id,
+            violation_code=v.violation_code,
+            violation_description=v.violation_description,
+            violation_type=ViolationType(v.violation_type),
+            oos_status=v.oos_status,
+            basic_category=v.basic_category,
+            severity=v.severity,
+            citation_number=v.citation_number,
+            unit_number=v.unit_number,
+            sequence_no=idx,
+        )
+        await violation.save(db)
+
+    # Opportunistic composite score recompute when linked to a driver on
+    # creation, mirroring link_driver_to_inspection.
+    if body.driver_id is not None:
+        try:
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            recompute_driver_score.delay(body.driver_id)
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed_after_manual_inspection",
+                driver_id=body.driver_id,
+                inspection_id=inspection.id,
+                exc_info=True,
+            )
+
+    return _enrich_inspection(
+        inspection,
+        first_name=driver.first_name if driver else None,
+        last_name=driver.last_name if driver else None,
+        unit_number=vehicle.unit_number if vehicle else None,
+    )
 
 
 @router.get(
     "/inspections/{inspection_id}",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_detail",
 )
 async def get_inspection_detail(
     inspection_id: int,
@@ -427,12 +872,23 @@ async def get_inspection_detail(
     client: ClientDep,
 ) -> Any:
     """Get a single inspection record with driver/vehicle denormalization."""
+    has_dispute_expr = (
+        select(1)
+        .select_from(Dispute)
+        .where(Dispute.inspection_id == FmcsaInspection.id)
+        .exists()
+        .label("has_dispute")
+    )
+    has_documents_expr, document_count_expr = _inspection_document_exprs()
     stmt = (
         select(
             FmcsaInspection,
             Driver.first_name,
             Driver.last_name,
             Vehicle.unit_number,
+            has_dispute_expr,
+            has_documents_expr,
+            document_count_expr,
         )
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
@@ -447,14 +903,31 @@ async def get_inspection_detail(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
-    insp, first_name, last_name, unit_number = row
-    return _enrich_inspection(insp, first_name, last_name, unit_number)
+    (
+        insp,
+        first_name,
+        last_name,
+        unit_number,
+        has_dispute,
+        has_documents,
+        document_count,
+    ) = row
+    return _enrich_inspection(
+        insp,
+        first_name,
+        last_name,
+        unit_number,
+        bool(has_dispute),
+        bool(has_documents),
+        int(document_count or 0),
+    )
 
 
 @router.patch(
     "/inspections/{inspection_id}",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="update_inspection",
 )
 async def update_inspection(
     inspection_id: int,
@@ -503,6 +976,7 @@ async def update_inspection(
     "/inspections/{inspection_id}/link-driver",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="link_driver_to_inspection",
 )
 async def link_driver_to_inspection(
     inspection_id: int,
@@ -542,6 +1016,19 @@ async def link_driver_to_inspection(
     inspection.linked_at = datetime.now(UTC)
     await inspection.save(db)
 
+    # Opportunistic composite score recompute after inspection linked to a driver
+    try:
+        from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+        recompute_driver_score.delay(body.driver_id)
+    except Exception:
+        logger.warning(
+            "composite_score_recompute_dispatch_failed_after_inspection_link",
+            driver_id=body.driver_id,
+            inspection_id=inspection_id,
+            exc_info=True,
+        )
+
     return _enrich_inspection(
         inspection,
         first_name=driver.first_name,
@@ -553,6 +1040,7 @@ async def link_driver_to_inspection(
     "/inspections/{inspection_id}/link-driver",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="unlink_driver_from_inspection",
 )
 async def unlink_driver_from_inspection(
     inspection_id: int,
@@ -573,12 +1061,30 @@ async def unlink_driver_from_inspection(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
+    previously_linked_driver_id = inspection.driver_id
+
     inspection.driver_id = None
     if inspection.vehicle_id is None:
         inspection.link_method = None
         inspection.linked_by_user_id = None
         inspection.linked_at = None
     await inspection.save(db)
+
+    # Opportunistic composite score recompute so the previously-linked driver's
+    # roadside/overall score no longer reflects violations from an inspection
+    # that is no longer attributed to them (SUP-119).
+    if previously_linked_driver_id is not None:
+        try:
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            recompute_driver_score.delay(previously_linked_driver_id)
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed_after_inspection_unlink",
+                driver_id=previously_linked_driver_id,
+                inspection_id=inspection_id,
+                exc_info=True,
+            )
 
     return _enrich_inspection(inspection)
 
@@ -587,6 +1093,7 @@ async def unlink_driver_from_inspection(
     "/inspections/{inspection_id}/link-vehicle",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="link_vehicle_to_inspection",
 )
 async def link_vehicle_to_inspection(
     inspection_id: int,
@@ -636,6 +1143,7 @@ async def link_vehicle_to_inspection(
     "/inspections/{inspection_id}/link-vehicle",
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="unlink_vehicle_from_inspection",
 )
 async def unlink_vehicle_from_inspection(
     inspection_id: int,
@@ -670,6 +1178,7 @@ async def unlink_vehicle_from_inspection(
     "/inspections/{inspection_id}/relink",
     response_model=LinkingResultRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="relink_inspection",
 )
 async def relink_inspection(
     inspection_id: int,
@@ -702,6 +1211,7 @@ async def relink_inspection(
     "/inspections/{inspection_id}/violations",
     response_model=list[ViolationRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_violations",
 )
 async def get_inspection_violations(
     inspection_id: int,
@@ -731,6 +1241,7 @@ async def get_inspection_violations(
     "/crashes",
     response_model=list[CrashRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_crashes",
 )
 async def get_crashes(
     db: AsyncSessionDep,
@@ -819,6 +1330,7 @@ async def get_crashes(
     "/violations",
     response_model=list[ViolationRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_violations",
 )
 async def get_violations(
     db: AsyncSessionDep,
@@ -845,10 +1357,134 @@ async def get_violations(
     return result.all()
 
 
+# ---------- #9 — CSA score prediction / time-weighted trend ----------
+
+_TREND_WINDOW_MONTHS = (6, 9, 12)
+
+
+def _compute_basic_trend(
+    entries: list[tuple[FmcsaViolation, date]],
+    window_months: int,
+    today: date,
+) -> BasicTrendWindow:
+    """Time-weighted trend for one BASIC category over a look-back window.
+
+    See ``BasicTrendWindow`` docstring in ``src/schemas/compliance.py`` for
+    the algorithm spec.
+    """
+    window_days = window_months * 30
+    half_window_days = window_days / 2
+
+    raw_count = 0
+    oos_count = 0
+    first_half_sum = 0.0
+    second_half_sum = 0.0
+
+    for violation, inspection_date in entries:
+        days_ago = (today - inspection_date).days
+        if days_ago < 0 or days_ago > window_days:
+            continue
+
+        raw_count += 1
+        if violation.oos_status:
+            oos_count += 1
+
+        effective_severity = (violation.severity or 1) + (
+            2 if violation.oos_status else 0
+        )
+        weight = max(0.01, 1.0 - days_ago / window_days)
+        contribution = effective_severity * weight
+
+        if days_ago > half_window_days:
+            first_half_sum += contribution
+        else:
+            second_half_sum += contribution
+
+    weighted_score = (first_half_sum + second_half_sum) / window_months
+
+    if first_half_sum == 0 and second_half_sum == 0:
+        trend: str = "stable"
+    elif first_half_sum == 0:
+        trend = "worsening"
+    else:
+        ratio = second_half_sum / first_half_sum
+        if ratio >= 1.10:
+            trend = "worsening"
+        elif ratio <= 0.90:
+            trend = "improving"
+        else:
+            trend = "stable"
+
+    slope = (second_half_sum - first_half_sum) / (window_months / 2)
+    projected_score = weighted_score + slope * (window_months / 2)
+
+    return BasicTrendWindow(
+        window_months=window_months,
+        weighted_score=round(weighted_score, 2),
+        raw_violation_count=raw_count,
+        oos_count=oos_count,
+        trend=trend,  # type: ignore[arg-type]
+        projected_score=round(projected_score, 2),
+    )
+
+
+@router.get(
+    "/csa-trend",
+    response_model=CsaTrendResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_csa_trend",
+)
+async def get_csa_trend(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Per-BASIC time-weighted CSA trend across 6/9/12-month windows.
+
+    Computed on-the-fly from stored violations; returns an empty ``basics``
+    list (200) when the carrier has no violations in range, rather than 404.
+    """
+    today = datetime.now(UTC).date()
+    cutoff = today - timedelta(days=max(_TREND_WINDOW_MONTHS) * 30)
+
+    stmt = (
+        select(FmcsaViolation, FmcsaInspection.inspection_date)
+        .join(FmcsaInspection, FmcsaViolation.inspection_id == FmcsaInspection.id)
+        .where(
+            FmcsaInspection.client_id == client.id,
+            FmcsaInspection.inspection_date >= cutoff,
+            FmcsaViolation.basic_category.is_not(None),
+        )
+    )
+    result = await db.exec(stmt)
+
+    by_category: dict[str, list[tuple[FmcsaViolation, date]]] = {}
+    for violation, inspection_date in result.all():
+        by_category.setdefault(violation.basic_category, []).append(
+            (violation, inspection_date)
+        )
+
+    basics: list[BasicCsaTrend] = []
+    for category in sorted(by_category):
+        windows = [
+            _compute_basic_trend(by_category[category], months, today)
+            for months in _TREND_WINDOW_MONTHS
+        ]
+        if any(w.raw_violation_count > 0 for w in windows):
+            basics.append(BasicCsaTrend(basic_category=category, windows=windows))
+
+    return CsaTrendResponse(
+        carrier_id=client.id,
+        computed_at=datetime.now(UTC),
+        basics=basics,
+    )
+
+
 @router.get(
     "/carrier-profile",
     response_model=CarrierProfileRead | None,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_carrier_profile",
 )
 async def get_carrier_profile(
     db: AsyncSessionDep,
@@ -866,6 +1502,7 @@ async def get_carrier_profile(
     "/insurance",
     response_model=list[InsuranceRecordRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_insurance_records",
 )
 async def get_insurance_records(
     db: AsyncSessionDep,
@@ -885,6 +1522,7 @@ async def get_insurance_records(
     "/sync-status",
     response_model=list[SyncStatusRead],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_sync_status",
 )
 async def get_sync_status(
     db: AsyncSessionDep,
@@ -907,6 +1545,7 @@ async def get_sync_status(
     "/sync",
     response_model=SyncResponse,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
+    operation_id="sync_compliance_data",
 )
 async def sync_compliance_data(
     db: AsyncSessionDep,
@@ -971,6 +1610,13 @@ async def sync_compliance_data(
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
     try:
+        # Drop in-process basics + SMS Output caches so next GET recomputes.
+        _basics_cache.pop(client.usdot_number, None)
+        from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
+            clear_sms_output_cache,
+        )
+
+        clear_sms_output_cache(client.usdot_number)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )

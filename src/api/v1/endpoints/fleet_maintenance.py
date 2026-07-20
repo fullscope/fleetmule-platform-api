@@ -4,10 +4,10 @@ from datetime import UTC, datetime
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import (
     DVIRDefect,
     DVIRDefectStatus,
@@ -108,6 +108,7 @@ DEFAULT_DVIR_CHECKLIST = [
 @vehicle_router.post(
     "/{vehicle_id}/odometer",
     response_model=OdometerEventRead,
+    operation_id="record_odometer_event",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def record_odometer(
@@ -128,13 +129,24 @@ async def record_odometer(
         await db.commit()
         await db.refresh(event)
         return event
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "record_odometer_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to record odometer event: {exc}",
+        ) from exc
 
 
 @vehicle_router.get(
     "/{vehicle_id}/odometer-history",
     response_model=list[OdometerEventRead],
+    operation_id="list_odometer_events",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_odometer_events(
@@ -158,6 +170,7 @@ async def list_odometer_events(
 @client_router.get(
     "/maintenance/service-types",
     response_model=list[ServiceTypeRead],
+    operation_id="list_service_types",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_service_types(
@@ -177,6 +190,7 @@ async def list_service_types(
 @client_router.post(
     "/maintenance/service-types",
     response_model=ServiceTypeRead,
+    operation_id="create_service_type",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_service_type(
@@ -184,11 +198,22 @@ async def create_service_type(
     db: AsyncSessionDep,
     data: ServiceTypeCreate,
 ):
-    st = MaintenanceServiceType(client_id=client.id, **data.model_dump())
-    db.add(st)
-    await db.commit()
-    await db.refresh(st)
-    return st
+    try:
+        st = MaintenanceServiceType(client_id=client.id, **data.model_dump())
+        db.add(st)
+        await db.commit()
+        await db.refresh(st)
+        return st
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "create_service_type_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create service type: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -199,6 +224,7 @@ async def create_service_type(
 @vehicle_router.get(
     "/{vehicle_id}/pm-schedules",
     response_model=list[PMScheduleRead],
+    operation_id="list_pm_schedules",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_pm_schedules(
@@ -212,6 +238,7 @@ async def list_pm_schedules(
 @vehicle_router.post(
     "/{vehicle_id}/pm-schedules",
     response_model=PMScheduleRead,
+    operation_id="create_pm_schedule",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_pm_schedule(
@@ -221,21 +248,35 @@ async def create_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleCreate,
 ):
-    schedule = await fleet_service.create_pm_schedule(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        client_id=client.id,
-        data=data.model_dump(),
-    )
-    await db.commit()
-    await db.refresh(schedule)
-    return schedule
+    try:
+        schedule = await fleet_service.create_pm_schedule(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            client_id=client.id,
+            data=data.model_dump(),
+        )
+        await db.commit()
+        await db.refresh(schedule)
+        return schedule
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_pm_schedule_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create PM schedule: {exc}",
+        ) from exc
 
 
 @vehicle_router.put(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     response_model=PMScheduleRead,
+    operation_id="update_pm_schedule",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_pm_schedule(
@@ -244,28 +285,53 @@ async def update_pm_schedule(
     db: AsyncSessionDep,
     data: PMScheduleUpdate,
 ):
-    updated = await fleet_service.update_pm_schedule(
-        db,
-        actor=current_user,
-        schedule=schedule,
-        data=data.model_dump(exclude_unset=True),
-    )
-    await db.commit()
-    await db.refresh(updated)
-    return updated
+    try:
+        updated = await fleet_service.update_pm_schedule(
+            db,
+            actor=current_user,
+            schedule=schedule,
+            data=data.model_dump(exclude_unset=True),
+        )
+        await db.commit()
+        await db.refresh(updated)
+        return updated
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_pm_schedule_failed", schedule_id=schedule.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update PM schedule: {exc}",
+        ) from exc
 
 
 @vehicle_router.delete(
     "/{vehicle_id}/pm-schedules/{pm_schedule_id}",
     status_code=204,
+    operation_id="delete_pm_schedule",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_pm_schedule(
     schedule: PMScheduleDep,
     db: AsyncSessionDep,
 ):
-    await db.delete(schedule)
-    await db.commit()
+    try:
+        await db.delete(schedule)
+        await db.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "delete_pm_schedule_failed", schedule_id=schedule.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete PM schedule: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -276,6 +342,7 @@ async def delete_pm_schedule(
 @vehicle_router.get(
     "/{vehicle_id}/maintenance-records",
     response_model=list[MaintenanceRecordRead],
+    operation_id="list_maintenance_records",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_records(
@@ -289,6 +356,7 @@ async def list_maintenance_records(
 @vehicle_router.post(
     "/{vehicle_id}/maintenance-records",
     response_model=MaintenanceRecordRead,
+    operation_id="create_maintenance_record",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_maintenance_record(
@@ -297,15 +365,28 @@ async def create_maintenance_record(
     db: AsyncSessionDep,
     data: MaintenanceRecordCreate,
 ):
-    record = await fleet_service.create_maintenance_record(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        data=data.model_dump(),
-    )
-    await db.commit()
-    await db.refresh(record)
-    return record
+    try:
+        record = await fleet_service.create_maintenance_record(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            data=data.model_dump(),
+        )
+        await db.commit()
+        await db.refresh(record)
+        return record
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_maintenance_record_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create maintenance record: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -316,6 +397,7 @@ async def create_maintenance_record(
 @client_router.get(
     "/work-orders",
     response_model=FleetPage[WorkOrderRead],
+    operation_id="list_work_orders",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_orders(
@@ -344,20 +426,26 @@ async def list_work_orders(
         stmt,
         sort,
         allowed_columns={
+            "id": WorkOrder.id,
             "created_at": WorkOrder.created_at,
+            "title": WorkOrder.title,
             "status": WorkOrder.status,
             "priority": WorkOrder.priority,
+            "assigned_to": WorkOrder.assigned_to,
+            "estimated_cost": WorkOrder.estimated_cost,
         },
         default_column=WorkOrder.created_at,
     )
 
     async def transform(items: list) -> list:
         # Batch vehicle lookup — one query instead of one per work order (PGFU-002)
+        # Scope by client.id to prevent cross-tenant unit_number leakage.
         vehicle_ids = list({wo.vehicle_id for wo in items if wo.vehicle_id is not None})
         unit_map: dict[int, str | None] = {}
         if vehicle_ids:
             v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
-                Vehicle.id.in_(vehicle_ids)
+                Vehicle.id.in_(vehicle_ids),
+                Vehicle.client_id == client.id,
             )
             v_result = await db.exec(v_stmt)
             unit_map = {row[0]: row[1] for row in v_result.all()}
@@ -375,6 +463,7 @@ async def list_work_orders(
 @vehicle_router.get(
     "/{vehicle_id}/work-orders",
     response_model=list[WorkOrderRead],
+    operation_id="list_vehicle_work_orders",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_work_orders(
@@ -398,6 +487,7 @@ async def list_vehicle_work_orders(
 @vehicle_router.post(
     "/{vehicle_id}/work-orders",
     response_model=WorkOrderRead,
+    operation_id="create_work_order",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order(
@@ -407,20 +497,55 @@ async def create_work_order(
     db: AsyncSessionDep,
     data: WorkOrderCreate,
 ):
-    wo_data = await fleet_service.create_work_order(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        client_id=client.id,
-        data=data.model_dump(),
-    )
-    await db.commit()
-    return WorkOrderRead.model_validate(wo_data)
+    try:
+        wo_data = await fleet_service.create_work_order(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            client_id=client.id,
+            data=data.model_dump(),
+        )
+
+        # --- Notification: Work Order Created (best-effort, swallowed) ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_work_order_created,
+            )
+
+            await notify_work_order_created(
+                client_id=client.id,
+                work_order_id=wo_data["id"],
+                vehicle_unit=vehicle.unit_number or f"Vehicle #{vehicle.id}",
+                description=wo_data.get("description")
+                or wo_data.get("title")
+                or "Maintenance",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "work_order_notification_failed", work_order_id=wo_data.get("id")
+            )
+
+        await db.commit()
+        return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_work_order_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create work order: {exc}",
+        ) from exc
 
 
 @client_router.get(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
+    operation_id="get_work_order",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_work_order_detail(
@@ -436,6 +561,7 @@ async def get_work_order_detail(
 @client_router.put(
     "/work-orders/{work_order_id}",
     response_model=WorkOrderRead,
+    operation_id="update_work_order",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_work_order(
@@ -443,21 +569,35 @@ async def update_work_order(
     db: AsyncSessionDep,
     data: WorkOrderUpdate,
 ):
-    update_data = data.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(wo, key, value)
-    db.add(wo)
-    await db.commit()
-    await db.refresh(wo)
-    v = await Vehicle.find(db, wo.vehicle_id)
-    return WorkOrderRead.model_validate(
-        fleet_service.enrich_work_order(wo, v.unit_number if v else None)
-    )
+    try:
+        update_data = data.model_dump(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(wo, key, value)
+        db.add(wo)
+        await db.commit()
+        await db.refresh(wo)
+        v = await Vehicle.find(db, wo.vehicle_id)
+        return WorkOrderRead.model_validate(
+            fleet_service.enrich_work_order(wo, v.unit_number if v else None)
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_work_order_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update work order: {exc}",
+        ) from exc
 
 
 @client_router.post(
     "/work-orders/{work_order_id}/status",
     response_model=WorkOrderRead,
+    operation_id="change_work_order_status",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def change_work_order_status(
@@ -476,13 +616,24 @@ async def change_work_order_status(
         )
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "change_work_order_status_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to change work order status: {exc}",
+        ) from exc
 
 
 @client_router.post(
     "/work-orders/{work_order_id}/complete",
     response_model=WorkOrderRead,
+    operation_id="complete_work_order",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def complete_work_order(
@@ -501,13 +652,24 @@ async def complete_work_order(
         )
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "complete_work_order_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to complete work order: {exc}",
+        ) from exc
 
 
 @client_router.get(
     "/work-orders/{work_order_id}/status-events",
     response_model=list[WorkOrderStatusEventRead],
+    operation_id="list_work_order_status_events",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_work_order_status_events(
@@ -526,14 +688,26 @@ async def list_work_order_status_events(
 @client_router.delete(
     "/work-orders/{work_order_id}",
     status_code=204,
+    operation_id="delete_work_order",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def delete_work_order(
     wo: WorkOrderDep,
     db: AsyncSessionDep,
 ):
-    await db.delete(wo)
-    await db.commit()
+    try:
+        await db.delete(wo)
+        await db.commit()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "delete_work_order_failed", work_order_id=wo.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to delete work order: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -544,6 +718,7 @@ async def delete_work_order(
 @client_router.get(
     "/maintenance-alerts",
     response_model=list[MaintenanceAlertRead],
+    operation_id="list_maintenance_alerts",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_maintenance_alerts(
@@ -568,6 +743,7 @@ async def list_maintenance_alerts(
 @client_router.patch(
     "/maintenance-alerts/{alert_id}",
     response_model=MaintenanceAlertRead,
+    operation_id="update_maintenance_alert",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_maintenance_alert(
@@ -576,18 +752,30 @@ async def update_maintenance_alert(
     alert_id: int,
     data: MaintenanceAlertUpdate,
 ):
-    alert = await MaintenanceAlert.find(db, alert_id)
-    if alert is None or alert.client_id != client.id:
-        raise HTTPException(status_code=404, detail="Alert not found")
-    alert.is_read = data.is_read
-    db.add(alert)
-    await db.commit()
-    await db.refresh(alert)
-    return alert
+    try:
+        alert = await MaintenanceAlert.find(db, alert_id)
+        if alert is None or alert.client_id != client.id:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        alert.is_read = data.is_read
+        db.add(alert)
+        await db.commit()
+        await db.refresh(alert)
+        return alert
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "update_maintenance_alert_failed", alert_id=alert_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update maintenance alert: {exc}",
+        ) from exc
 
 
 @client_router.post(
     "/maintenance-alerts/recompute",
+    operation_id="recompute_maintenance_alerts",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def recompute_maintenance_alerts(
@@ -595,13 +783,24 @@ async def recompute_maintenance_alerts(
     current_user: CurrentUser,
     db: AsyncSessionDep,
 ):
-    result = await fleet_service.recompute_maintenance_alerts(
-        db,
-        actor=current_user,
-        client_id=client.id,
-    )
-    await db.commit()
-    return result
+    try:
+        result = await fleet_service.recompute_maintenance_alerts(
+            db,
+            actor=current_user,
+            client_id=client.id,
+        )
+        await db.commit()
+        return result
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "recompute_maintenance_alerts_failed", client_id=client.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to recompute maintenance alerts: {exc}",
+        ) from exc
 
 
 # ══════════════════════════════════════════════
@@ -611,6 +810,7 @@ async def recompute_maintenance_alerts(
 
 @client_router.get(
     "/dvir/templates",
+    operation_id="get_dvir_template",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_template():
@@ -620,6 +820,7 @@ async def get_dvir_template():
 @client_router.get(
     "/dvir",
     response_model=FleetPage[DVIRReportRead],
+    operation_id="list_dvir_reports",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_reports(
@@ -646,14 +847,30 @@ async def list_dvir_reports(
 
     async def transform(items: list) -> list:
         # Batch vehicle lookup — one query instead of one per report (PGFU-003)
+        # Scope by client.id to prevent cross-tenant unit_number leakage.
         vehicle_ids = list({r.vehicle_id for r in items if r.vehicle_id is not None})
         unit_map: dict[int, str | None] = {}
         if vehicle_ids:
             v_stmt = select(Vehicle.id, Vehicle.unit_number).where(
-                Vehicle.id.in_(vehicle_ids)
+                Vehicle.id.in_(vehicle_ids),
+                Vehicle.client_id == client.id,
             )
             v_result = await db.exec(v_stmt)
             unit_map = {row[0]: row[1] for row in v_result.all()}
+
+        # Batch driver lookup — one query instead of one per report.
+        # Scope by client.id to prevent cross-tenant driver_name leakage.
+        driver_ids = list({r.driver_id for r in items if r.driver_id is not None})
+        driver_name_map: dict[int, str] = {}
+        if driver_ids:
+            d_stmt = select(Driver.id, Driver.first_name, Driver.last_name).where(
+                Driver.id.in_(driver_ids),
+                Driver.client_id == client.id,
+            )
+            d_result = await db.exec(d_stmt)
+            driver_name_map = {
+                row[0]: f"{row[1]} {row[2]}".strip() for row in d_result.all()
+            }
 
         # Batch defect counts — one GROUP BY query instead of one COUNT per report (PGFU-003)
         report_ids = [r.id for r in items if r.id is not None]
@@ -671,6 +888,7 @@ async def list_dvir_reports(
         for r in items:
             data = DVIRReportRead.model_validate(r)
             data.vehicle_unit_number = unit_map.get(r.vehicle_id)
+            data.driver_name = driver_name_map.get(r.driver_id) if r.driver_id else None
             data.defect_count = defect_map.get(r.id, 0)
             enriched.append(data)
         return enriched
@@ -681,6 +899,7 @@ async def list_dvir_reports(
 @vehicle_router.get(
     "/{vehicle_id}/dvir",
     response_model=list[DVIRReportRead],
+    operation_id="list_vehicle_dvir_reports",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_reports(
@@ -699,6 +918,7 @@ async def list_vehicle_dvir_reports(
 @vehicle_router.post(
     "/{vehicle_id}/dvir",
     response_model=DVIRReportRead,
+    operation_id="create_dvir_report",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_dvir_report(
@@ -708,35 +928,64 @@ async def create_dvir_report(
     db: AsyncSessionDep,
     data: DVIRReportCreate,
 ):
-    result_data = await fleet_service.create_dvir_report(
-        db,
-        actor=current_user,
-        vehicle=vehicle,
-        client_id=client.id,
-        inspection_type=data.inspection_type,
-        driver_id=data.driver_id,
-        odometer=data.odometer,
-        location=data.location,
-        notes=data.notes,
-        driver_signature=data.driver_signature,
-        items=data.items,
-    )
-    await db.commit()
-    return DVIRReportRead.model_validate(result_data)
+    try:
+        result_data = await fleet_service.create_dvir_report(
+            db,
+            actor=current_user,
+            vehicle=vehicle,
+            client_id=client.id,
+            inspection_type=data.inspection_type,
+            driver_id=data.driver_id,
+            odometer=data.odometer,
+            location=data.location,
+            notes=data.notes,
+            driver_signature=data.driver_signature,
+            items=data.items,
+        )
+        await db.commit()
+        return DVIRReportRead.model_validate(result_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_dvir_report_failed", vehicle_id=vehicle.id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create DVIR report: {exc}",
+        ) from exc
 
 
 @client_router.get(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
+    operation_id="get_dvir_report",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def get_dvir_detail(
     dvir: DVIRReportDep,
     db: AsyncSessionDep,
 ):
-    v = await Vehicle.find(db, dvir.vehicle_id)
+    # Scope by dvir.client_id (== validated client.id) to prevent
+    # cross-tenant vehicle and driver name leakage.
+    v_stmt = select(Vehicle).where(
+        Vehicle.id == dvir.vehicle_id,
+        Vehicle.client_id == dvir.client_id,
+    )
+    v_result = await db.exec(v_stmt)
+    v = v_result.first()
     resp = DVIRReportRead.model_validate(dvir)
     resp.vehicle_unit_number = v.unit_number if v else None
+    if dvir.driver_id is not None:
+        d_stmt = select(Driver).where(
+            Driver.id == dvir.driver_id,
+            Driver.client_id == dvir.client_id,
+        )
+        d_result = await db.exec(d_stmt)
+        d = d_result.first()
+        resp.driver_name = f"{d.first_name} {d.last_name}".strip() if d else None
     cnt_stmt = (
         select(func.count())
         .select_from(DVIRDefect)
@@ -750,6 +999,7 @@ async def get_dvir_detail(
 @client_router.put(
     "/dvir/{dvir_id}",
     response_model=DVIRReportRead,
+    operation_id="update_dvir_report",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_report(
@@ -757,18 +1007,30 @@ async def update_dvir_report(
     db: AsyncSessionDep,
     data: DVIRReportUpdate,
 ):
-    update_data = data.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(dvir, key, value)
-    db.add(dvir)
-    await db.commit()
-    await db.refresh(dvir)
-    return dvir
+    try:
+        update_data = data.model_dump(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(dvir, key, value)
+        db.add(dvir)
+        await db.commit()
+        await db.refresh(dvir)
+        return dvir
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("update_dvir_report_failed", dvir_id=dvir.id, error=str(exc))
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update DVIR report: {exc}",
+        ) from exc
 
 
 @client_router.get(
     "/dvir/{dvir_id}/items",
     response_model=list[DVIRItemRead],
+    operation_id="list_dvir_items",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_items(
@@ -787,6 +1049,7 @@ async def list_dvir_items(
 @client_router.get(
     "/dvir/{dvir_id}/defects",
     response_model=list[DVIRDefectRead],
+    operation_id="list_dvir_defects_by_inspection",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects_by_inspection(
@@ -805,6 +1068,7 @@ async def list_dvir_defects_by_inspection(
 @client_router.get(
     "/dvir-defects",
     response_model=list[DVIRDefectRead],
+    operation_id="list_dvir_defects",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_dvir_defects(
@@ -843,6 +1107,7 @@ async def list_dvir_defects(
 @client_router.patch(
     "/dvir-defects/{defect_id}",
     response_model=DVIRDefectRead,
+    operation_id="update_dvir_defect",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def update_dvir_defect(
@@ -851,42 +1116,54 @@ async def update_dvir_defect(
     defect_id: int,
     data: DVIRDefectUpdate,
 ):
-    defect = await DVIRDefect.find(db, defect_id)
-    if defect is None or defect.client_id != client.id:
-        raise HTTPException(status_code=404, detail="Defect not found")
+    try:
+        defect = await DVIRDefect.find(db, defect_id)
+        if defect is None or defect.client_id != client.id:
+            raise HTTPException(status_code=404, detail="Defect not found")
 
-    if data.status is not None:
-        valid_transitions: dict[str, list[str]] = {
-            "open": ["acknowledged"],
-            "acknowledged": ["work_order_created", "resolved"],
-            "work_order_created": ["resolved"],
-            "resolved": [],
-        }
-        allowed = valid_transitions.get(defect.status.value, [])
-        if data.status.value not in allowed:
+        if data.status is not None:
+            valid_transitions: dict[str, list[str]] = {
+                "open": ["acknowledged"],
+                "acknowledged": ["work_order_created", "resolved"],
+                "work_order_created": ["resolved"],
+                "resolved": [],
+            }
+            allowed = valid_transitions.get(defect.status.value, [])
+            if data.status.value not in allowed:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid status transition from {defect.status.value} to {data.status.value}",
+                )
+
+        if data.requires_repair is not None and defect.work_order_id:
             raise HTTPException(
                 status_code=400,
-                detail=f"Invalid status transition from {defect.status.value} to {data.status.value}",
+                detail="Cannot change requires_repair after work order is created",
             )
 
-    if data.requires_repair is not None and defect.work_order_id:
-        raise HTTPException(
-            status_code=400,
-            detail="Cannot change requires_repair after work order is created",
+        update_data = data.model_dump(exclude_unset=True)
+        for key, value in update_data.items():
+            setattr(defect, key, value)
+        db.add(defect)
+        await db.commit()
+        await db.refresh(defect)
+        return defect
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "update_dvir_defect_failed", defect_id=defect_id, error=str(exc)
         )
-
-    update_data = data.model_dump(exclude_unset=True)
-    for key, value in update_data.items():
-        setattr(defect, key, value)
-    db.add(defect)
-    await db.commit()
-    await db.refresh(defect)
-    return defect
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to update DVIR defect: {exc}",
+        ) from exc
 
 
 @client_router.post(
     "/dvir-defects/{defect_id}/create-work-order",
     response_model=WorkOrderRead,
+    operation_id="create_work_order_from_defect",
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
 )
 async def create_work_order_from_defect(
@@ -905,15 +1182,51 @@ async def create_work_order_from_defect(
             client_id=client.id,
             defect=defect,
         )
+
+        # --- Notification: Work Order Created (best-effort, swallowed) ---
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_work_order_created,
+            )
+
+            _vehicle = (
+                await Vehicle.find(db, defect.vehicle_id) if defect.vehicle_id else None
+            )
+            await notify_work_order_created(
+                client_id=client.id,
+                work_order_id=wo_data["id"],
+                vehicle_unit=(_vehicle.unit_number if _vehicle else None)
+                or f"Vehicle #{defect.vehicle_id}",
+                description=wo_data.get("description")
+                or wo_data.get("title")
+                or "Maintenance",
+                db=db,
+            )
+        except Exception:
+            logger.exception(
+                "work_order_notification_failed", work_order_id=wo_data.get("id")
+            )
+
         await db.commit()
         return WorkOrderRead.model_validate(wo_data)
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_work_order_from_defect_failed", defect_id=defect_id, error=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to create work order from defect: {exc}",
+        ) from exc
 
 
 @vehicle_router.get(
     "/{vehicle_id}/dvir-defects",
     response_model=list[DVIRDefectRead],
+    operation_id="list_vehicle_dvir_defects",
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
 )
 async def list_vehicle_dvir_defects(
@@ -939,6 +1252,7 @@ async def list_vehicle_dvir_defects(
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
+    operation_id="vin_decode",
 )
 async def vin_decode(
     current_user: CurrentUser,

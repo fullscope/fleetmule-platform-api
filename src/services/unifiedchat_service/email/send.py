@@ -1,8 +1,11 @@
+import asyncio
 import base64
+import uuid
 from typing import Any
 
 import structlog
 from fastapi import HTTPException, UploadFile, status
+from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -18,10 +21,13 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.providers import (
     get_agentmail_email_service,
+    get_resend_email_service,
     get_smtp_email_service,
     has_smtp_config,
 )
 from src.services.unifiedchat_service.usage_tracking import track_email_outgoing
+from src.settings import get_settings
+from src.utils.filename import sanitize_filename
 
 logger = structlog.get_logger(__name__)
 
@@ -35,6 +41,55 @@ def _resolve_content_type(mime_type: str) -> str:
     if mime_type.startswith("video/"):
         return ContentType.video
     return ContentType.file
+
+
+def _persist_outbound_attachments(
+    attachments: list[dict] | None,
+    *,
+    carrier_id: int | None,
+    inbox_id: int | None,
+) -> list[dict]:
+    """Upload outbound attachments to S3 and return their stored metadata.
+
+    Provider send payloads carry the raw bytes (base64 ``content``) only to
+    transmit them — nothing is persisted, so a sent attachment can't be
+    re-fetched afterwards. This mirrors the inbound IMAP path
+    (``imap_provider._extract_attachments``): each attachment gets an
+    ``attachment_id`` and is uploaded to S3, and the returned metadata carries
+    ``attachment_id`` + ``s3_key`` so the ``/attachments/email/{id}`` proxy can
+    serve it back (the proxy checks ``s3_key`` first).
+
+    S3 failures are non-fatal — the email has already been sent, so the
+    affected attachment is recorded without an ``s3_key`` (staying
+    non-viewable) instead of failing the whole message.
+    """
+    out: list[dict] = []
+    for a in attachments or []:
+        raw = a.get("content")
+        content = base64.b64decode(raw) if isinstance(raw, str) else (raw or b"")
+        filename = a.get("filename") or "attachment"
+        content_type = a.get("content_type") or "application/octet-stream"
+        meta: dict = {
+            "filename": filename,
+            "content_type": content_type,
+            "size": len(content),
+        }
+        attachment_id = uuid.uuid4().hex
+        s3_key = (
+            f"clients/{carrier_id}/unifiedchat/inbox/{inbox_id}"
+            f"/sent/{attachment_id}/{sanitize_filename(filename)}"
+        )
+        if content and get_s3_service().upload_file(content, s3_key, content_type):
+            meta["attachment_id"] = attachment_id
+            meta["s3_key"] = s3_key
+        else:
+            logger.warning(
+                "outbound_attachment_not_persisted",
+                filename=filename,
+                inbox_id=inbox_id,
+            )
+        out.append(meta)
+    return out
 
 
 class SendEmailService:
@@ -71,8 +126,16 @@ class SendEmailService:
         private: bool = False,
         sender_name: str | None = None,
         sender_email: str | None = None,
+        attachments: list[dict] | None = None,
+        signature_html: str | None = None,
     ) -> UcMessage:
-        """Send an email and persist the outgoing message."""
+        """Send an email and persist the outgoing message.
+
+        ``attachments`` is an optional list of ``{"content": b64, "filename":
+        str, "content_type": str}`` dicts matching the provider payload
+        produced by :meth:`send_files`. When provided, the attachments ride
+        along with the text body in a single outbound message.
+        """
         to_email = await self._resolve_to_email()
 
         request_attrs = content_attributes or {}
@@ -82,7 +145,13 @@ class SendEmailService:
             or conv_attrs.get("last_subject")
             or "(no subject)"
         )
+        # ``body_html`` is the body that gets persisted and displayed (rich HTML
+        # when the composer sends it, otherwise the plain ``content``).
+        # ``outbound_html`` appends the sender's signature (when "include me" is
+        # on) and is sent to the email provider only — appending rather than
+        # replacing keeps a rich HTML body intact.
         body_html = request_attrs.get("body_html") or content or ""
+        outbound_html = f"{body_html}{signature_html}" if signature_html else body_html
 
         last_msg_attrs = conv_attrs.get("last_message_attributes") or {}
         in_reply_to = (
@@ -92,11 +161,11 @@ class SendEmailService:
         )
 
         try:
-            result, _, transport_attrs = await self._dispatch_send(
+            result, _sent, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
-                body_html=body_html,
-                attachments=None,
+                body_html=outbound_html,
+                attachments=attachments,
                 in_reply_to=in_reply_to,
             )
             source_id = getattr(result, "message_id", None) or getattr(
@@ -115,12 +184,24 @@ class SendEmailService:
                 "Failed to send email",
             ) from None
 
+        # Persist sent attachments to S3 so they stay viewable via the proxy.
+        attachments_meta: list[dict] | None = None
+        if attachments:
+            attachments_meta = await asyncio.to_thread(
+                _persist_outbound_attachments,
+                attachments,
+                carrier_id=self.conversation.carrier_id,
+                inbox_id=self.inbox.id,
+            )
+
         merged_attributes = {
             **request_attrs,
             "subject": subject,
             "body_html": body_html,
             **transport_attrs,
         }
+        if attachments_meta:
+            merged_attributes["attachments"] = attachments_meta
 
         builder = MessageBuilder(
             db=self.db,
@@ -205,7 +286,7 @@ class SendEmailService:
         )
 
         try:
-            result, sent_attachments, transport_attrs = await self._dispatch_send(
+            result, _sent, transport_attrs = await self._dispatch_send(
                 to=to_email,
                 subject=subject,
                 body_html=caption or "",
@@ -228,17 +309,14 @@ class SendEmailService:
                 "Failed to send email with attachment",
             ) from None
 
-        if sent_attachments:
-            attachments_meta = sent_attachments
-        else:
-            attachments_meta = [
-                {
-                    "filename": info["file_name"],
-                    "content_type": info["mime_type"],
-                    "size": info["size"],
-                }
-                for info in file_infos
-            ]
+        # Persist sent files to S3 so they stay viewable/downloadable via the
+        # attachment proxy (provider send payloads aren't retained anywhere).
+        attachments_meta = await asyncio.to_thread(
+            _persist_outbound_attachments,
+            attachment_payload,
+            carrier_id=self.conversation.carrier_id,
+            inbox_id=self.inbox.id,
+        )
 
         first_file = file_infos[0]
         content_attributes: dict = {
@@ -329,6 +407,30 @@ class SendEmailService:
                 },
             )
 
+        if get_settings().unifiedchat.email_provider == "resend":
+            from_email = self._require_from_email()
+            result, sent = await get_resend_email_service().send_unifiedchat_email(
+                from_email=from_email,
+                to=to,
+                subject=subject,
+                body_html=body_html,
+                attachments=attachments,
+                in_reply_to=in_reply_to,
+            )
+            source_id = getattr(result, "message_id", None) or getattr(
+                result, "id", None
+            )
+            return (
+                result,
+                sent,
+                {
+                    "transport": "resend",
+                    "resend_message_id": str(source_id) if source_id else "",
+                    "agentmail_inbox_id": "",
+                    "agentmail_message_id": "",
+                },
+            )
+
         mailbox_id = self._require_mailbox_id()
         result, sent = await get_agentmail_email_service().send_unifiedchat_email(
             mailbox_id=mailbox_id,
@@ -358,6 +460,26 @@ class SendEmailService:
                 "Email inbox is not configured",
             )
         return mailbox_id
+
+    def _require_from_email(self) -> str:
+        """Return the Resend sender address for this inbox or raise 503.
+
+        Resend addresses outbound mail by ``from`` (vs AgentMail's mailbox
+        id). The inbox's own ``email`` is the sender; the configured default
+        ``settings.unifiedchat.resend.inboxes`` is the platform fallback.
+        Either way it must be on a Resend-verified domain.
+        """
+        from_email = (
+            self.transport_inbox.email
+            or get_settings().unifiedchat.resend.inboxes
+            or ""
+        )
+        if not from_email:
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Email inbox is not configured",
+            )
+        return from_email
 
     async def _resolve_to_email(self) -> str:
         """Resolve the recipient email for this conversation."""

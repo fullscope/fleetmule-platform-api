@@ -74,7 +74,7 @@ jobs:
           fi
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@ec61189d14ec14c8efccab744f656cffd0e33f37 # v6.1.0
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -93,7 +93,7 @@ jobs:
   # Runs in parallel with build-browser-worker.
   build-api:
     needs: check
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-22.04-arm
     timeout-minutes: 20
     environment: ${{ github.ref_name == 'production' && 'production' || 'staging' }}
 
@@ -104,7 +104,7 @@ jobs:
       # clone private fleetmule-agents / fleetmule-core during `uv sync`.
       - name: Mint GitHub App token for private deps
         id: deps-token
-        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.DEPS_APP_ID }}
           private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
@@ -114,20 +114,20 @@ jobs:
             fleetmule-core
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@ec61189d14ec14c8efccab744f656cffd0e33f37 # v6.1.0
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@19d944daaa35f0fa1d3f7f8af1d3f2e5de25c5b7 # v2
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Build and push API image
-        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           file: Dockerfile
@@ -146,7 +146,7 @@ jobs:
   build-browser-worker:
     needs: check
     if: needs.check.outputs.has_browser_worker_changes == 'true' && github.ref_name == 'production'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-22.04-arm
     timeout-minutes: 25
     environment: production
 
@@ -157,7 +157,7 @@ jobs:
       # clone private fleetmule-agents / fleetmule-core during `uv sync`.
       - name: Mint GitHub App token for private deps
         id: deps-token
-        uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
           client-id: ${{ secrets.DEPS_APP_ID }}
           private-key: ${{ secrets.DEPS_APP_PRIVATE_KEY }}
@@ -167,20 +167,20 @@ jobs:
             fleetmule-core
 
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@ec61189d14ec14c8efccab744f656cffd0e33f37 # v6.1.0
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@19d944daaa35f0fa1d3f7f8af1d3f2e5de25c5b7 # v2
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
 
       - name: Build and push browser-worker image
-        uses: docker/build-push-action@bcafcacb16a39f128d818304e6c9c0c18556b85f # v7.1.0
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           file: Dockerfile.browser-worker
@@ -203,14 +203,14 @@ jobs:
 
     steps:
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@ec61189d14ec14c8efccab744f656cffd0e33f37 # v6.1.0
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@19d944daaa35f0fa1d3f7f8af1d3f2e5de25c5b7 # v2
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2
 
       - name: Get current task definition and container config
         run: |
@@ -222,6 +222,7 @@ jobs:
           # Fetch canonical env var config from SSM (written by Terraform)
           aws ssm get-parameter \
             --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config" \
+            --with-decryption \
             --query 'Parameter.Value' \
             --output text > container-config.json
 
@@ -310,14 +311,14 @@ jobs:
 
     steps:
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@ec61189d14ec14c8efccab744f656cffd0e33f37 # v6.1.0
+        uses: aws-actions/configure-aws-credentials@e7f100cf4c008499ea8adda475de1042d6975c7b # v6.2.0
         with:
           role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Login to ECR
         id: ecr-login
-        uses: aws-actions/amazon-ecr-login@19d944daaa35f0fa1d3f7f8af1d3f2e5de25c5b7 # v2
+        uses: aws-actions/amazon-ecr-login@d539f0932e70871a027e9d5a9d8fc38589180a64 # v2
 
       - name: Deploy API + Celery + browser-worker services (parallel)
         run: |
@@ -337,8 +338,23 @@ jobs:
           # --- Fetch canonical env var config from SSM (written by Terraform) ---
           aws ssm get-parameter \
             --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config" \
+            --with-decryption \
             --query 'Parameter.Value' \
             --output text > container-config.json
+
+          # Subscription-feature extra secrets (APP_STRIPE__WEBHOOK_SECRET,
+          # APP_SUBSCRIPTION_ENABLED). Kept in a separate, small SSM parameter because
+          # the main container-config is near/at the 8192-char Advanced-tier ceiling
+          # in production and cannot absorb more entries — see
+          # infrastructure/terraform/environments/{staging,production}/main.tf
+          # (`subscription_extra_secrets` local). Merged into BOTH the api and celery
+          # task definitions below (unlike browser-worker-extra-config, which is
+          # browser-worker-only).
+          aws ssm get-parameter \
+            --name "/fleetmule-platform-api/${DEPLOY_ENV}/subscription-extra-config" \
+            --with-decryption \
+            --query 'Parameter.Value' \
+            --output text > subscription-extra-config.json
 
           # --- Register API task definition ---
           aws ecs describe-task-definition \
@@ -347,8 +363,9 @@ jobs:
 
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
+             --slurpfile SUB_EXTRA subscription-extra-config.json \
             '.containerDefinitions[0].image = $IMAGE |
-             .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+             .containerDefinitions[0].secrets = ($CONFIG[0].secrets + $SUB_EXTRA[0].secrets) |
              .containerDefinitions[0].environment = $CONFIG[0].environment |
              del(.containerDefinitions[0].command) |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
@@ -367,8 +384,9 @@ jobs:
 
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
+             --slurpfile SUB_EXTRA subscription-extra-config.json \
             '(.containerDefinitions[].image) = $IMAGE |
-             (.containerDefinitions[].secrets) = $CONFIG[0].secrets |
+             (.containerDefinitions[].secrets) = ($CONFIG[0].secrets + $SUB_EXTRA[0].secrets) |
              (.containerDefinitions[].environment) = $CONFIG[0].environment |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             celery-task-def.json > new-celery-task-def.json
@@ -388,10 +406,24 @@ jobs:
               --task-definition $BROWSER_WORKER_TASK_DEF \
               --query taskDefinition > browser-worker-task-def.json
 
+            # Browser-worker-only additional secrets (e.g. IPRoyal Clearinghouse
+            # proxy vars). Kept in a separate, small SSM parameter because
+            # container-config is already near the 8192-char Advanced-tier
+            # ceiling and cannot absorb more entries — see
+            # infrastructure/terraform/environments/production/main.tf
+            # (`browser_worker_extra_secrets` local). Merged in ONLY here —
+            # api and celery task definitions above are unaffected.
+            aws ssm get-parameter \
+              --name "/fleetmule-platform-api/${DEPLOY_ENV}/browser-worker-extra-config" \
+              --with-decryption \
+              --query 'Parameter.Value' \
+              --output text > browser-worker-extra-config.json
+
             jq --arg IMAGE "$BROWSER_WORKER_IMAGE" \
                --slurpfile CONFIG container-config.json \
+               --slurpfile EXTRA browser-worker-extra-config.json \
               '.containerDefinitions[0].image = $IMAGE |
-               .containerDefinitions[0].secrets = $CONFIG[0].secrets |
+               .containerDefinitions[0].secrets = ($CONFIG[0].secrets + $EXTRA[0].secrets) |
                .containerDefinitions[0].environment = $CONFIG[0].environment |
                del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
               browser-worker-task-def.json > new-browser-worker-task-def.json

@@ -1,0 +1,529 @@
+"""Integration tests for the driver list medical and screening fields.
+
+Covers:
+  GET /api/v1/carriers/{client_id}/drivers/
+
+Medical-card assertions (dot_medical_expiration / medical_card_status):
+  - Source is the driver's uploaded "Medical card" EntityDocument.expiry_date,
+    NOT driver_applications.dot_medical_expiration.
+  - Driver with a Medical-card document → expiry date + status surfaced.
+  - Driver with NO such document → both fields null (application date NOT used).
+  - Driver with MULTIPLE medical-card docs → latest expiry wins.
+  - document_type match is case-insensitive ("Medical Card" == "medical card").
+  - A non-medical document is ignored.
+
+Screening-field assertions:
+  - drug_test_status / clearinghouse_status / mvr_status surface on list items.
+"""
+
+from datetime import UTC, date, datetime, timedelta
+
+import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.document import EntityDocument, EntityType
+from fleetmule_core.models.driver import (
+    ClearinghouseStatus,
+    Driver,
+    DrugTestStatus,
+    LifecycleStage,
+)
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+async def _make_carrier(
+    db: AsyncSession, usdot: str, name: str = "Medical Test Co"
+) -> Client:
+    carrier = Client(name=name, usdot_number=usdot, driver_count=0, vehicle_count=0)
+    await carrier.save(db)
+    return carrier
+
+
+async def _give_access(db: AsyncSession, user: User, carrier: Client) -> None:
+    from fleetmule_core.models.carrier import UserClientMembership
+
+    m = UserClientMembership(user_id=user.id, client_id=carrier.id, access_scope="full")
+    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+
+
+async def _make_active_driver(
+    db: AsyncSession,
+    carrier: Client,
+    *,
+    suffix: str = "",
+    drug_test_status: DrugTestStatus | None = None,
+    clearinghouse_status: ClearinghouseStatus | None = None,
+    mvr_status: str | None = None,
+) -> Driver:
+    driver = Driver(
+        client_id=carrier.id,
+        first_name=f"Med{suffix}",
+        last_name="Driver",
+        email=f"med{suffix}@example.com",
+        status="active",
+        driver_type="company",
+        lifecycle_stage=LifecycleStage.active,
+        drug_test_status=drug_test_status,
+        clearinghouse_status=clearinghouse_status,
+        mvr_status=mvr_status,
+    )
+    await driver.save(db)
+    return driver
+
+
+async def _attach_medical_card_document(
+    db: AsyncSession,
+    carrier: Client,
+    driver: Driver,
+    expiry: date | None,
+    *,
+    document_type: str = "Medical card",
+) -> EntityDocument:
+    """Create an EntityDocument of the given document_type for the driver."""
+    expiry_dt = (
+        datetime(expiry.year, expiry.month, expiry.day, tzinfo=UTC) if expiry else None
+    )
+    doc = EntityDocument(
+        client_id=carrier.id,
+        entity_type=EntityType.driver,
+        entity_id=driver.id,
+        document_type=document_type,
+        expiry_date=expiry_dt,
+    )
+    await doc.save(db)
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Medical card status derivation — document-sourced
+# ---------------------------------------------------------------------------
+
+
+class TestDriverListMedicalStatus:
+    """Tests that medical_card_status is correctly derived from EntityDocument."""
+
+    @pytest.mark.asyncio
+    async def test_medical_status_valid(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Medical-card document with far-future expiry → medical_card_status='valid'."""
+        carrier = await _make_carrier(db, usdot="8810001")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="v1")
+        future_expiry = date.today() + timedelta(days=90)
+        await _attach_medical_card_document(db, carrier, driver, future_expiry)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        items = resp.json()["items"]
+        assert len(items) == 1
+        item = items[0]
+        assert item["dot_medical_expiration"] == future_expiry.isoformat()
+        assert item["medical_card_status"] == "valid"
+
+    @pytest.mark.asyncio
+    async def test_medical_status_expiring_soon(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Medical-card document expiring within 30 days → 'expiring_soon'."""
+        carrier = await _make_carrier(db, usdot="8810002")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="e1")
+        soon_expiry = date.today() + timedelta(days=15)
+        await _attach_medical_card_document(db, carrier, driver, soon_expiry)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["medical_card_status"] == "expiring_soon"
+
+    @pytest.mark.asyncio
+    async def test_medical_status_expired(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Medical-card document with past expiry → 'expired'."""
+        carrier = await _make_carrier(db, usdot="8810003")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="x1")
+        past_expiry = date.today() - timedelta(days=10)
+        await _attach_medical_card_document(db, carrier, driver, past_expiry)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["medical_card_status"] == "expired"
+
+    @pytest.mark.asyncio
+    async def test_medical_status_null_when_no_document(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Driver with no Medical-card EntityDocument → both fields null (not from
+        application)."""
+        carrier = await _make_carrier(db, usdot="8810004")
+        await _give_access(db, admin_user, carrier)
+
+        await _make_active_driver(db, carrier, suffix="n1")
+        # Deliberately no EntityDocument attached.
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] is None
+        assert item["medical_card_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_medical_status_null_when_document_has_no_expiry(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Medical-card EntityDocument exists but expiry_date is null → both null."""
+        carrier = await _make_carrier(db, usdot="8810005")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="n2")
+        await _attach_medical_card_document(db, carrier, driver, expiry=None)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] is None
+        assert item["medical_card_status"] is None
+
+
+# ---------------------------------------------------------------------------
+# New: document-specific scenarios
+# ---------------------------------------------------------------------------
+
+
+class TestDriverListMedicalDocumentSource:
+    """Tests that the correct document is used as the medical expiry source."""
+
+    @pytest.mark.asyncio
+    async def test_application_date_not_used_as_fallback(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A DriverApplication with dot_medical_expiration must NOT be surfaced when
+        there is no corresponding Medical-card EntityDocument."""
+        from fleetmule_core.models.driver_application import DriverApplication
+
+        carrier = await _make_carrier(db, usdot="8830001")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="nofb")
+        # Attach application with a non-null expiry.
+        app_expiry = date.today() + timedelta(days=60)
+        app = DriverApplication(
+            driver_id=driver.id,
+            dot_medical_expiration=app_expiry,
+        )
+        await app.save(db)
+        # No EntityDocument attached.
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        # Must be null — application date must NOT leak through.
+        assert item["dot_medical_expiration"] is None
+        assert item["medical_card_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_multiple_medical_card_documents_latest_expiry_wins(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Driver with multiple Medical-card documents → latest expiry_date wins."""
+        carrier = await _make_carrier(db, usdot="8830002")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="multi")
+        older_expiry = date.today() + timedelta(days=30)
+        newer_expiry = date.today() + timedelta(days=365)
+
+        await _attach_medical_card_document(db, carrier, driver, older_expiry)
+        await _attach_medical_card_document(db, carrier, driver, newer_expiry)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        # The later expiry must win.
+        assert item["dot_medical_expiration"] == newer_expiry.isoformat()
+        assert item["medical_card_status"] == "valid"
+
+    @pytest.mark.asyncio
+    async def test_case_insensitive_document_type_match_upper(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """document_type='Medical Card' (capital C) is matched case-insensitively."""
+        carrier = await _make_carrier(db, usdot="8830003")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="upper")
+        future_expiry = date.today() + timedelta(days=90)
+        # Intentionally use "Medical Card" (capital C) to verify case-insensitivity.
+        await _attach_medical_card_document(
+            db, carrier, driver, future_expiry, document_type="Medical Card"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] == future_expiry.isoformat()
+        assert item["medical_card_status"] == "valid"
+
+    @pytest.mark.asyncio
+    async def test_case_insensitive_document_type_match_lower(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """document_type='medical card' (all lower) is matched case-insensitively."""
+        carrier = await _make_carrier(db, usdot="8830004")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="lower")
+        future_expiry = date.today() + timedelta(days=120)
+        await _attach_medical_card_document(
+            db, carrier, driver, future_expiry, document_type="medical card"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] == future_expiry.isoformat()
+
+    @pytest.mark.asyncio
+    async def test_non_medical_document_is_ignored(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A CDL document (non-medical) must not populate dot_medical_expiration."""
+        carrier = await _make_carrier(db, usdot="8830005")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="cdl")
+        future_expiry = date.today() + timedelta(days=90)
+        # Attach a CDL document instead of a medical card.
+        await _attach_medical_card_document(
+            db, carrier, driver, future_expiry, document_type="CDL"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] is None
+        assert item["medical_card_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_batch_medical_load_multiple_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Medical data is batch-loaded correctly for multiple drivers (no N+1)."""
+        carrier = await _make_carrier(db, usdot="8830006")
+        await _give_access(db, admin_user, carrier)
+
+        future = date.today() + timedelta(days=90)
+        past = date.today() - timedelta(days=5)
+
+        d1 = await _make_active_driver(db, carrier, suffix="b1")
+        d2 = await _make_active_driver(db, carrier, suffix="b2")
+        d3 = await _make_active_driver(db, carrier, suffix="b3")
+
+        await _attach_medical_card_document(db, carrier, d1, future)
+        await _attach_medical_card_document(db, carrier, d2, past)
+        # d3 has no Medical-card document → null
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        items_by_id = {i["id"]: i for i in resp.json()["items"]}
+
+        assert items_by_id[d1.id]["medical_card_status"] == "valid"
+        assert items_by_id[d2.id]["medical_card_status"] == "expired"
+        assert items_by_id[d3.id]["medical_card_status"] is None
+
+
+# ---------------------------------------------------------------------------
+# Screening fields surface on list items (unchanged logic)
+# ---------------------------------------------------------------------------
+
+
+class TestDriverListScreeningFields:
+    """Tests that screening status fields are present on list items."""
+
+    @pytest.mark.asyncio
+    async def test_drug_test_status_surfaces(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """drug_test_status from Driver model surfaces on the list item."""
+        carrier = await _make_carrier(db, usdot="8820001")
+        await _give_access(db, admin_user, carrier)
+
+        await _make_active_driver(
+            db, carrier, suffix="d1", drug_test_status=DrugTestStatus.passed
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["drug_test_status"] == "passed"
+
+    @pytest.mark.asyncio
+    async def test_clearinghouse_status_surfaces(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """clearinghouse_status from Driver model surfaces on the list item."""
+        carrier = await _make_carrier(db, usdot="8820002")
+        await _give_access(db, admin_user, carrier)
+
+        await _make_active_driver(
+            db,
+            carrier,
+            suffix="c1",
+            clearinghouse_status=ClearinghouseStatus.not_prohibited,
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["clearinghouse_status"] == "not_prohibited"
+
+    @pytest.mark.asyncio
+    async def test_mvr_status_surfaces(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """mvr_status from Driver model surfaces on the list item."""
+        carrier = await _make_carrier(db, usdot="8820003")
+        await _give_access(db, admin_user, carrier)
+
+        await _make_active_driver(db, carrier, suffix="m1", mvr_status="clear")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["mvr_status"] == "clear"
+
+    @pytest.mark.asyncio
+    async def test_screening_fields_null_when_not_set(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """All screening fields default to null for a new driver with no screening."""
+        carrier = await _make_carrier(db, usdot="8820004")
+        await _give_access(db, admin_user, carrier)
+
+        await _make_active_driver(db, carrier, suffix="ns1")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["drug_test_status"] is None
+        assert item["clearinghouse_status"] is None
+        assert item["mvr_status"] is None

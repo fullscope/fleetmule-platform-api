@@ -27,6 +27,7 @@ logger = structlog.get_logger()
     "/",
     response_model=FleetPage[InsuranceContactRead],
     dependencies=[Depends(require_carrier_permission("settings.view"))],
+    operation_id="list_insurance_contacts",
 )
 async def list_insurance_contacts(
     db: AsyncSessionDep,
@@ -52,6 +53,7 @@ async def list_insurance_contacts(
     response_model=InsuranceContactRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    operation_id="create_insurance_contact",
 )
 async def create_insurance_contact(
     db: AsyncSessionDep,
@@ -78,6 +80,7 @@ async def create_insurance_contact(
     "/{contact_id}",
     response_model=InsuranceContactRead,
     dependencies=[Depends(require_carrier_permission("settings.view"))],
+    operation_id="get_insurance_contact",
 )
 async def get_insurance_contact(
     db: AsyncSessionDep,
@@ -92,6 +95,7 @@ async def get_insurance_contact(
     "/{contact_id}",
     response_model=InsuranceContactRead,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    operation_id="update_insurance_contact",
 )
 async def update_insurance_contact(
     db: AsyncSessionDep,
@@ -117,6 +121,7 @@ async def update_insurance_contact(
     "/{contact_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
+    operation_id="delete_insurance_contact",
 )
 async def delete_insurance_contact(
     db: AsyncSessionDep,

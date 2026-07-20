@@ -14,11 +14,12 @@ Test groups:
 - TestIdempotencyGuard       — SELECT FOR UPDATE / SKIP LOCKED path and fallback
 - TestHandlerDispatch        — AUTOMATION_HANDLERS registry and unknown-type error
 - TestComplianceScanHandler  — _handle_compliance_scan() branching
-- TestExpirationReminder     — _handle_expiration_reminder() urgency classification
 - TestInactiveCandidateFollowup — _handle_inactive_candidate_followup()
 - TestWeeklyKpiReport        — _handle_weekly_kpi_report() output shape
-- TestMissingDocumentsCheck  — _handle_missing_documents_check() output shape
 - TestFmcsaAutoSync          — _handle_fmcsa_auto_sync() skip/success paths
+
+_handle_document_ai_backfill() batch/credit/failure paths are covered in
+tests/integration/test_automation_document_ai_backfill.py.
 """
 
 from __future__ import annotations
@@ -141,38 +142,51 @@ class TestExecuteAutomation:
 
         mock_run_async.assert_called_once()
 
-    def test_execute_automation_has_autoretry_for_exception(self):
-        """The Celery task must declare autoretry_for=(Exception,)."""
+    def test_execute_automation_has_no_autoretry_for_generic_exception(self):
+        """The Celery task must NOT autoretry on generic exceptions.
+
+        A retry with the same run_id would hit the idempotency guard
+        (status=running) and be silently skipped, leaving the run stuck forever.
+        Failures are written to the run record instead; the scheduler creates a
+        fresh run on the next poll.
+        """
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert Exception in getattr(execute_automation, "autoretry_for", ())
-
-    def test_execute_automation_has_max_retries_3(self):
-        from src.workers.tasks.automation_runner import execute_automation
-
-        assert getattr(execute_automation, "max_retries", None) == 3
-
-    def test_execute_automation_has_retry_backoff(self):
-        from src.workers.tasks.automation_runner import execute_automation
-
-        assert getattr(execute_automation, "retry_backoff", False) is True
-
-    def test_execute_automation_does_not_autoretry_for_system_exit(self):
-        from src.workers.tasks.automation_runner import execute_automation
-
+        # dont_autoretry_for=(Exception,) combined with max_retries=0 means no
+        # retries are issued on generic exceptions.
         dont_retry = getattr(execute_automation, "dont_autoretry_for", ())
-        assert SystemExit in dont_retry
-        assert KeyboardInterrupt in dont_retry
+        assert Exception in dont_retry
+
+    def test_execute_automation_has_max_retries_0(self):
+        """max_retries must be 0 — retries are deliberately disabled."""
+        from src.workers.tasks.automation_runner import execute_automation
+
+        assert getattr(execute_automation, "max_retries", None) == 0
+
+    def test_execute_automation_acks_late(self):
+        """acks_late=True so the message is not acked until the task completes."""
+        from src.workers.tasks.automation_runner import execute_automation
+
+        assert getattr(execute_automation, "acks_late", False) is True
+
+    def test_execute_automation_reject_on_worker_lost(self):
+        """reject_on_worker_lost=True so SIGKILL'd tasks are requeued by the broker."""
+        from src.workers.tasks.automation_runner import execute_automation
+
+        assert getattr(execute_automation, "reject_on_worker_lost", False) is True
 
     def test_execute_automation_soft_time_limit(self):
+        """1800s per-task override — document_ai_backfill runs take ~1030-1290s
+        in production, well past the global 240s default."""
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert getattr(execute_automation, "soft_time_limit", None) == 240
+        assert getattr(execute_automation, "soft_time_limit", None) == 1800
 
     def test_execute_automation_time_limit(self):
+        """2100s per-task override — headroom above the 1800s soft limit."""
         from src.workers.tasks.automation_runner import execute_automation
 
-        assert getattr(execute_automation, "time_limit", None) == 300
+        assert getattr(execute_automation, "time_limit", None) == 2100
 
 
 # ---------------------------------------------------------------------------
@@ -225,17 +239,35 @@ class TestExecuteAutomationAsync:
 
         mock_db.commit.assert_not_called()
 
-    async def test_skips_already_running_run(self):
-        """If run.status is already RunStatus.running, exit without re-executing."""
+    async def test_skips_already_running_run_within_zombie_threshold(self):
+        """If run.status is running and started_at is recent, skip silently (live worker)."""
         from fleetmule_core.models.scheduled_task import RunStatus
 
         mock_task = _make_task()
-        mock_db = AsyncMock()
-        mock_db.get = AsyncMock(return_value=mock_task)
+        # Simulate a run that started only 10 seconds ago (well within the 2400s threshold)
+        recent_start = datetime.now(UTC) - timedelta(seconds=10)
+        mock_run = _make_run(status=RunStatus.running, started_at=recent_start)
 
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
         mock_result = MagicMock()
         mock_result.fetchone.return_value = (RunStatus.running,)
         mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
 
         with (
             patch(
@@ -247,6 +279,7 @@ class TestExecuteAutomationAsync:
 
             await _execute_automation_async(task_id=1, run_id=100)
 
+        # No commit — we bailed out without taking over the run
         mock_db.commit.assert_not_called()
 
     async def test_skips_already_succeeded_run(self):
@@ -432,7 +465,8 @@ class TestExecuteAutomationAsync:
         assert mock_task.last_run_at is not None
 
     async def test_sqlite_fallback_for_skip_locked(self):
-        """When FOR UPDATE SKIP LOCKED raises (SQLite), falls back to plain db.get()."""
+        """When FOR UPDATE SKIP LOCKED raises (SQLite), falls back to plain db.get()
+        and re-fetches both task and run after rollback clears the broken transaction."""
         from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
 
         mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
@@ -440,6 +474,9 @@ class TestExecuteAutomationAsync:
         # Create a real run-like object with a .status attribute
         mock_run_obj = MagicMock()
         mock_run_obj.status = RunStatus.pending
+        mock_run_obj.started_at = None
+        mock_run_obj.finished_at = None
+        mock_run_obj.duration_ms = None
 
         mock_db = AsyncMock()
 
@@ -487,10 +524,9 @@ class TestExecuteAutomationAsync:
 
             await _execute_automation_async(task_id=1, run_id=100)
 
-        # At least 2 get() calls: one for ScheduledTask, one for fallback ScheduledTaskRun
+        # Multiple get() calls: initial ScheduledTask fetch + fallback fetches after rollback
         assert call_count["get"] >= 2
-        # rollback() must be called before the fallback db.get() to clear the
-        # broken transaction that asyncpg leaves behind after a DB error.
+        # rollback() must be called to clear the broken transaction before fallback reads
         mock_db.rollback.assert_called()
 
     async def test_skip_locked_fallback_rolls_back_before_get(self):
@@ -657,6 +693,276 @@ class TestExecuteAutomationAsync:
             await _execute_automation_async(task_id=1, run_id=100)
 
         mock_db.commit.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# TestZombieRunReclaim — stuck-run reclaim and re-fetch-after-rollback
+# ---------------------------------------------------------------------------
+
+
+class TestZombieRunReclaim:
+    """Tests for the core stuck-run bug fix.
+
+    Root cause: the idempotency guard used the wrong table name, causing
+    UndefinedTableError on every Postgres call.  The except branch called
+    db.rollback() which expired all ORM objects, then the code accessed
+    task.task_type (expired) → MissingGreenlet → second uncaught exception →
+    Celery re-delivered with autoretry → idempotency guard saw status=running
+    → silently skipped → run stuck at 'running' forever.
+
+    The fix: correct table name + re-fetch run/task after any rollback.
+    """
+
+    async def test_zombie_run_is_reclaimed_and_re_executed(self):
+        """A run stuck in 'running' beyond the zombie threshold is reclaimed
+        (set to failed) and then re-executed in the same dispatch."""
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        # Run started 2500 seconds ago — well beyond the 2400s zombie threshold
+        old_start = datetime.now(UTC) - timedelta(seconds=2500)
+        mock_run = _make_run(status=RunStatus.running, started_at=old_start)
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+        mock_result = MagicMock()
+        mock_result.fetchone.return_value = (RunStatus.running,)
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        mock_handler = AsyncMock(
+            return_value={"output_text": "reclaimed and done", "output_data": None}
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        # The handler must have been called (run was reclaimed and re-executed)
+        mock_handler.assert_called_once()
+        # Run ends as success after handler completes
+        assert mock_run.status == RunStatus.success
+
+    async def test_handler_exception_ends_run_as_failed_not_running(self):
+        """Core bug fix: when the handler raises, the run must end as 'failed',
+        never remain stuck at 'running'.
+
+        This is the production scenario: handler raises → rollback → re-fetch
+        run from DB → set status=failed → commit.  Without the re-fetch, the
+        rollback expires 'run' and accessing run.started_at triggers
+        MissingGreenlet, leaving status=running in the DB.
+        """
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run = _make_run()
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+        mock_result = MagicMock()
+        mock_result.fetchone.return_value = (RunStatus.pending,)
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+        mock_db.rollback = AsyncMock()
+
+        mock_handler = AsyncMock(side_effect=RuntimeError("db constraint violated"))
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        # CRITICAL: run must be failed, not running
+        assert mock_run.status == RunStatus.failed
+        assert mock_run.error_message is not None
+        assert "db constraint violated" in mock_run.error_message
+        # rollback must have been called to clear asyncpg broken-transaction state
+        mock_db.rollback.assert_called()
+        # run must have been re-fetched after rollback (get called more than once
+        # for ScheduledTaskRun)
+        run_fetch_calls = [
+            call
+            for call in mock_db.get.call_args_list
+            if call.args
+            and hasattr(call.args[0], "__name__")
+            and call.args[0].__name__ == "ScheduledTaskRun"
+        ]
+        assert len(run_fetch_calls) >= 2, (
+            "run must be re-fetched after rollback to avoid MissingGreenlet on expired attrs"
+        )
+
+    async def test_failed_run_is_retried_on_re_dispatch(self):
+        """A run with status=failed is treated as a retry (re-executed).
+        This covers the 'Trigger Now' button on a previously-failed automation."""
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run = _make_run(status=RunStatus.failed)
+        mock_run.started_at = datetime.now(UTC) - timedelta(minutes=5)
+
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+        mock_result = MagicMock()
+        mock_result.fetchone.return_value = (RunStatus.failed,)
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        mock_handler = AsyncMock(
+            return_value={"output_text": "retry succeeded", "output_data": None}
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        mock_handler.assert_called_once()
+        assert mock_run.status == RunStatus.success
+
+    async def test_sqlite_fallback_refetches_task_after_rollback(self):
+        """After the SQLite SKIP LOCKED fallback triggers rollback(), both
+        task and the run object must be re-fetched before use.
+
+        rollback() expires ALL in-session objects regardless of expire_on_commit.
+        Accessing an expired attribute (task.task_type) in an async context
+        raises MissingGreenlet — the same root cause as the production bug.
+        """
+        from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskType
+
+        mock_task = _make_task(task_type=ScheduledTaskType.compliance_scan)
+        mock_run_obj = MagicMock()
+        mock_run_obj.status = RunStatus.pending
+        mock_run_obj.started_at = None
+        mock_run_obj.finished_at = None
+        mock_run_obj.duration_ms = None
+
+        task_get_count = {"n": 0}
+        mock_db = AsyncMock()
+
+        def _get_side_effect(model_class, obj_id):
+            from fleetmule_core.models.scheduled_task import (
+                ScheduledTask,
+                ScheduledTaskRun,
+            )
+
+            if model_class is ScheduledTask:
+                task_get_count["n"] += 1
+                return mock_task
+            if model_class is ScheduledTaskRun:
+                return mock_run_obj
+            return None
+
+        mock_db.get = AsyncMock(side_effect=_get_side_effect)
+        mock_db.execute = AsyncMock(side_effect=Exception("SKIP LOCKED not supported"))
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+        mock_db.rollback = AsyncMock()
+
+        mock_handler = AsyncMock(
+            return_value={"output_text": "ok", "output_data": None}
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch(
+                "src.workers.tasks.automation_runner.AUTOMATION_HANDLERS",
+                {ScheduledTaskType.compliance_scan: mock_handler},
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import _execute_automation_async
+
+            await _execute_automation_async(task_id=1, run_id=100)
+
+        # task must be fetched at least twice: once before the guard, once after rollback
+        assert task_get_count["n"] >= 2, (
+            f"ScheduledTask must be re-fetched after rollback; got {task_get_count['n']} fetch(es)"
+        )
+        mock_db.rollback.assert_called()
 
 
 # ---------------------------------------------------------------------------
@@ -847,10 +1153,9 @@ class TestHandlerDispatch:
         expected = {
             ScheduledTaskType.compliance_scan,
             ScheduledTaskType.fmcsa_auto_sync,
-            ScheduledTaskType.expiration_reminder,
             ScheduledTaskType.inactive_candidate_followup,
             ScheduledTaskType.weekly_kpi_report,
-            ScheduledTaskType.missing_documents_check,
+            ScheduledTaskType.document_ai_backfill,
         }
         assert expected.issubset(set(AUTOMATION_HANDLERS.keys()))
 
@@ -951,71 +1256,6 @@ class TestComplianceScanHandler:
         assert "output_text" in result
         assert "output_data" in result
         assert result["output_data"]["active_alerts"] == 0
-
-
-# ---------------------------------------------------------------------------
-# TestExpirationReminder
-# ---------------------------------------------------------------------------
-
-
-class TestExpirationReminder:
-    async def test_expired_item_urgency_is_expired(self):
-        """Items whose expiry < now should be labelled 'expired'."""
-        from src.workers.tasks.automation_runner import _ensure_utc
-
-        now = datetime.now(UTC)
-        expiry = now - timedelta(days=5)  # already past
-
-        # _ensure_utc should work and the function should classify correctly
-        assert _ensure_utc(expiry).tzinfo is not None
-
-    async def test_critical_item_urgency_within_7_days(self):
-        """Items expiring in < 7 days (but not yet expired) → 'critical'."""
-        now = datetime.now(UTC)
-        expiry = now + timedelta(days=3)
-
-        # Within warning_cutoff (7d) but not expired
-        urgency = "critical" if expiry < now + timedelta(days=7) else "warning"
-        assert urgency == "critical"
-
-    async def test_expiration_reminder_returns_correct_keys(self):
-        """_handle_expiration_reminder must return output_text and output_data keys."""
-        mock_task = _make_task(client_id=10, config={"days_ahead": 30})
-        mock_db = AsyncMock()
-
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-        mock_db.exec = AsyncMock(return_value=empty_result)
-        mock_db.get = AsyncMock(return_value=None)
-        mock_db.commit = AsyncMock()
-
-        from src.workers.tasks.automation_runner import _handle_expiration_reminder
-
-        result = await _handle_expiration_reminder(mock_db, mock_task, None)
-
-        assert "output_text" in result
-        assert "output_data" in result
-        assert "expired" in result["output_data"]
-        assert "critical" in result["output_data"]
-        assert "warning" in result["output_data"]
-        assert "items" in result["output_data"]
-
-    async def test_expiration_reminder_no_items_message(self):
-        """When no expiring items are found, output says 'No expiring items found'."""
-        mock_task = _make_task(client_id=10, config={"days_ahead": 30})
-        mock_db = AsyncMock()
-
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-        mock_db.exec = AsyncMock(return_value=empty_result)
-        mock_db.get = AsyncMock(return_value=None)
-        mock_db.commit = AsyncMock()
-
-        from src.workers.tasks.automation_runner import _handle_expiration_reminder
-
-        result = await _handle_expiration_reminder(mock_db, mock_task, None)
-
-        assert "No expiring items found" in result["output_text"]
 
 
 # ---------------------------------------------------------------------------
@@ -1177,59 +1417,148 @@ class TestWeeklyKpiReport:
 
 
 # ---------------------------------------------------------------------------
-# TestMissingDocumentsCheck
+# TestPersistBackfillExtractionError — Bug 1 fix: error-blob persistence
 # ---------------------------------------------------------------------------
 
 
-class TestMissingDocumentsCheck:
-    async def test_no_active_drivers_or_vehicles_produces_clean_report(self):
-        """When there are no active drivers or vehicles, report says no gaps."""
-        mock_task = _make_task(client_id=10)
+class TestPersistBackfillExtractionError:
+    """Unit tests for _persist_backfill_extraction_error(), the helper added
+    to fix the production bug where a failed extraction (e.g. document_id=287,
+    a deleted S3 object) never wrote its {"error": ...} blob, so it was
+    re-attempted on every subsequent daily run, and the follow-on
+    PendingRollbackError that could kill the whole carrier run.
+
+    Full end-to-end coverage (real DB, the query actually excluding the
+    document on a second run) lives in
+    tests/integration/test_automation_document_ai_backfill.py.
+    """
+
+    async def test_rolls_back_before_refetching_the_document(self):
+        """rollback() must happen before EntityDocument.find() — asyncpg
+        rejects any further query on a broken transaction until an explicit
+        ROLLBACK."""
+        from fleetmule_core.models.document import EntityDocument
+
         mock_db = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock()
 
-        empty_result = MagicMock()
-        empty_result.all.return_value = []
-        mock_db.exec = AsyncMock(return_value=empty_result)
+        call_order: list[str] = []
 
-        from src.workers.tasks.automation_runner import _handle_missing_documents_check
+        async def _rollback():
+            call_order.append("rollback")
 
-        result = await _handle_missing_documents_check(mock_db, mock_task, None)
+        async def _find(session, document_id):
+            call_order.append("find")
+            return mock_doc
 
-        assert result["output_data"]["total_with_gaps"] == 0
-        assert "All active drivers" in result["output_text"]
+        mock_db.rollback = AsyncMock(side_effect=_rollback)
 
-    async def test_driver_missing_documents_appear_in_report(self):
-        """A driver missing required docs should appear in the missing_report."""
-        mock_task = _make_task(client_id=10)
+        with patch.object(EntityDocument, "find", AsyncMock(side_effect=_find)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            await _persist_backfill_extraction_error(
+                mock_db, document_id=42, error_message="boom", client_id=10
+            )
+
+        assert call_order == ["rollback", "find"]
+        mock_doc.save.assert_awaited_once_with(mock_db)
+
+    async def test_sets_error_blob_on_the_document(self):
+        """extracted_data must be set to {"error": <message>} so the next
+        run's `extracted_data IS NULL` filter excludes this document."""
+        from fleetmule_core.models.document import EntityDocument
+
         mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock()
 
-        mock_driver = MagicMock()
-        mock_driver.id = 1
-        mock_driver.first_name = "Bob"
-        mock_driver.last_name = "Builder"
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=mock_doc)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
 
-        drivers_result = MagicMock()
-        drivers_result.all.return_value = [mock_driver]
+            await _persist_backfill_extraction_error(
+                mock_db,
+                document_id=42,
+                error_message="Failed to download file from S3 (NoSuchKey)",
+                client_id=10,
+            )
 
-        # Driver has NO uploaded documents
-        uploaded_result = MagicMock()
-        uploaded_result.all.return_value = []
+        assert mock_doc.extracted_data == {
+            "error": "Failed to download file from S3 (NoSuchKey)"
+        }
 
-        # No vehicles
-        vehicles_result = MagicMock()
-        vehicles_result.all.return_value = []
+    async def test_noop_when_document_no_longer_exists(self):
+        """If the document vanished (e.g. deleted mid-run), do nothing —
+        must not raise."""
+        from fleetmule_core.models.document import EntityDocument
 
-        mock_db.exec = AsyncMock(
-            side_effect=[drivers_result, uploaded_result, vehicles_result]
-        )
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
 
-        from src.workers.tasks.automation_runner import _handle_missing_documents_check
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=None)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
 
-        result = await _handle_missing_documents_check(mock_db, mock_task, None)
+            await _persist_backfill_extraction_error(
+                mock_db, document_id=42, error_message="boom", client_id=10
+            )
 
-        assert result["output_data"]["total_with_gaps"] == 1
-        assert result["output_data"]["missing"][0]["entity"] == "Driver: Bob Builder"
-        assert len(result["output_data"]["missing"][0]["missing_documents"]) == 2
+        mock_db.rollback.assert_awaited_once()
+
+    async def test_soft_time_limit_exceeded_propagates_without_second_rollback(self):
+        """SoftTimeLimitExceeded raised while persisting the error blob must
+        propagate — not be treated as a generic secondary failure."""
+        from celery.exceptions import SoftTimeLimitExceeded
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock(side_effect=SoftTimeLimitExceeded())
+
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=mock_doc)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            with pytest.raises(SoftTimeLimitExceeded):
+                await _persist_backfill_extraction_error(
+                    mock_db, document_id=42, error_message="boom", client_id=10
+                )
+
+        # Only the initial rollback (before the re-fetch) — the secondary
+        # "swallow and roll back again" path must not run for a timeout.
+        assert mock_db.rollback.await_count == 1
+
+    async def test_secondary_failure_is_swallowed_and_rolled_back_again(self):
+        """If persisting the error blob itself fails (e.g. a dropped
+        connection), the exception must be swallowed — not propagated — and
+        the session rolled back again so the caller's per-document loop can
+        continue to the next document instead of aborting the whole run."""
+        from fleetmule_core.models.document import EntityDocument
+
+        mock_db = AsyncMock()
+        mock_db.rollback = AsyncMock()
+        mock_doc = MagicMock()
+        mock_doc.save = AsyncMock(side_effect=RuntimeError("connection lost"))
+
+        with patch.object(EntityDocument, "find", AsyncMock(return_value=mock_doc)):
+            from src.workers.tasks.automation_runner import (
+                _persist_backfill_extraction_error,
+            )
+
+            # Must NOT raise
+            await _persist_backfill_extraction_error(
+                mock_db, document_id=42, error_message="boom", client_id=10
+            )
+
+        assert mock_db.rollback.await_count == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1355,3 +1684,312 @@ class TestFmcsaAutoSync:
 
         assert "partial" in result["output_text"]
         assert "violations" in result["output_text"]
+
+
+# ---------------------------------------------------------------------------
+# TestReapZombieRuns — periodic beat task that clears stuck 'running' rows
+# ---------------------------------------------------------------------------
+
+
+class TestReapZombieRuns:
+    """Tests for reap_zombie_runs() and _reap_zombie_runs_async().
+
+    The beat task runs raw SQL against the real Postgres table.  These tests
+    mock the DB session so they work on SQLite / in CI without a live Postgres.
+    """
+
+    async def test_reap_zombie_runs_async_updates_stuck_rows(self):
+        """_reap_zombie_runs_async executes an UPDATE against scheduled_task_runs
+        and commits when there are matching zombie rows."""
+        mock_db = AsyncMock()
+
+        # Simulate UPDATE returning two reaped IDs
+        mock_result = MagicMock()
+        mock_result.fetchall.return_value = [(101,), (102,)]
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.commit = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _reap_zombie_runs_async
+
+            await _reap_zombie_runs_async()
+
+        # Must execute the UPDATE
+        mock_db.execute.assert_called_once()
+        sql_text = str(mock_db.execute.call_args[0][0])
+        assert "scheduled_task_runs" in sql_text
+        assert "running" in sql_text
+        assert "failed" in sql_text
+
+        # Must commit when rows were reaped
+        mock_db.commit.assert_called_once()
+
+    async def test_reap_zombie_runs_async_no_commit_when_no_rows(self):
+        """_reap_zombie_runs_async does NOT commit when no zombie rows are found."""
+        mock_db = AsyncMock()
+
+        # Simulate UPDATE returning no rows (nothing to reap)
+        mock_result = MagicMock()
+        mock_result.fetchall.return_value = []
+        mock_db.execute = AsyncMock(return_value=mock_result)
+        mock_db.commit = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _reap_zombie_runs_async
+
+            await _reap_zombie_runs_async()
+
+        # Execute must still be called
+        mock_db.execute.assert_called_once()
+        # No commit needed when nothing was reaped
+        mock_db.commit.assert_not_called()
+
+    async def test_reap_zombie_runs_async_uses_correct_table_name(self):
+        """The UPDATE SQL must reference 'scheduled_task_runs', not the old wrong name."""
+        mock_db = AsyncMock()
+
+        mock_result = MagicMock()
+        mock_result.fetchall.return_value = []
+        mock_db.execute = AsyncMock(return_value=mock_result)
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _reap_zombie_runs_async
+
+            await _reap_zombie_runs_async()
+
+        sql_text = str(mock_db.execute.call_args[0][0])
+        # Must use the correct Postgres table name (plural snake_case)
+        assert "scheduled_task_runs" in sql_text
+        # Must NOT use the old wrong table name
+        assert "scheduledtaskrun" not in sql_text.replace("scheduled_task_runs", "")
+
+    def test_reap_zombie_runs_celery_task_has_correct_name(self):
+        """reap_zombie_runs Celery task must be registered under the expected name."""
+        from src.workers.tasks.automation_runner import reap_zombie_runs
+
+        assert (
+            reap_zombie_runs.name
+            == "src.workers.tasks.automation_runner.reap_zombie_runs"
+        )
+
+    def test_reap_zombie_runs_has_max_retries_0(self):
+        """reap_zombie_runs must not autoretry — failed reaps are retried on the next beat."""
+        from src.workers.tasks.automation_runner import reap_zombie_runs
+
+        assert getattr(reap_zombie_runs, "max_retries", None) == 0
+
+    async def test_reap_zombie_runs_async_cutoff_uses_zombie_threshold(self):
+        """The UPDATE cutoff must be at least _ZOMBIE_THRESHOLD_SECONDS ago."""
+        from src.workers.tasks.automation_runner import _ZOMBIE_THRESHOLD_SECONDS
+
+        call_params: list[dict] = []
+
+        mock_db = AsyncMock()
+        mock_result = MagicMock()
+        mock_result.fetchall.return_value = []
+
+        async def _capture_execute(stmt, params=None):
+            call_params.append(params or {})
+            return mock_result
+
+        mock_db.execute = AsyncMock(side_effect=_capture_execute)
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _reap_zombie_runs_async
+
+            before = datetime.now(UTC)
+            await _reap_zombie_runs_async()
+            after = datetime.now(UTC)
+
+        assert len(call_params) == 1
+        cutoff = call_params[0]["cutoff"]
+        # cutoff is now() - threshold, evaluated between `before` and `after`,
+        # so it falls in [before - threshold, after - threshold].
+        cutoff_aware = cutoff.replace(tzinfo=UTC) if cutoff.tzinfo is None else cutoff
+        earliest_cutoff = before - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
+        latest_cutoff = after - timedelta(seconds=_ZOMBIE_THRESHOLD_SECONDS)
+        assert earliest_cutoff <= cutoff_aware <= latest_cutoff
+
+
+# ---------------------------------------------------------------------------
+# TestMarkRunTimeout — SoftTimeLimitExceeded handling
+# ---------------------------------------------------------------------------
+
+
+class TestMarkRunTimeout:
+    """Tests for _mark_run_timeout() — best-effort timeout status write after
+    SoftTimeLimitExceeded interrupts run_until_complete in the sync wrapper."""
+
+    async def test_mark_run_timeout_sets_status_to_timeout(self):
+        """A running run's status is set to RunStatus.timeout after SoftTimeLimitExceeded."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        mock_run = _make_run(
+            run_id=77,
+            status=RunStatus.running,
+            started_at=datetime.now(UTC) - timedelta(seconds=250),
+        )
+
+        mock_db = AsyncMock()
+        mock_db.get = AsyncMock(return_value=mock_run)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _mark_run_timeout
+
+            await _mark_run_timeout(run_id=77)
+
+        assert mock_run.status == RunStatus.timeout
+        assert mock_run.finished_at is not None
+        assert "1800s" in mock_run.error_message
+        mock_db.commit.assert_called_once()
+
+    async def test_mark_run_timeout_skips_non_running_run(self):
+        """If the run is already in a terminal state, _mark_run_timeout does nothing."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        mock_run = _make_run(run_id=78, status=RunStatus.success)
+
+        mock_db = AsyncMock()
+        mock_db.get = AsyncMock(return_value=mock_run)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _mark_run_timeout
+
+            await _mark_run_timeout(run_id=78)
+
+        # Status must remain success — do not overwrite terminal states
+        assert mock_run.status == RunStatus.success
+        mock_db.commit.assert_not_called()
+
+    async def test_mark_run_timeout_swallows_exceptions(self):
+        """Exceptions in _mark_run_timeout are caught and logged — never re-raised.
+
+        This is a best-effort write; if the DB is down, we don't want to shadow
+        the SoftTimeLimitExceeded that the Celery worker already re-raised.
+        """
+        mock_db = AsyncMock()
+        mock_db.get = AsyncMock(side_effect=RuntimeError("connection lost"))
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _mark_run_timeout
+
+            # Must NOT raise
+            await _mark_run_timeout(run_id=99)
+
+    async def test_mark_run_timeout_sets_duration_ms_when_started_at_set(self):
+        """duration_ms is computed when started_at is available."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        start = datetime.now(UTC) - timedelta(seconds=250)
+        mock_run = _make_run(run_id=80, status=RunStatus.running, started_at=start)
+
+        mock_db = AsyncMock()
+        mock_db.get = AsyncMock(return_value=mock_run)
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        with patch(
+            "src.workers.tasks.automation_runner.get_async_db",
+            return_value=_async_db_ctx(mock_db),
+        ):
+            from src.workers.tasks.automation_runner import _mark_run_timeout
+
+            await _mark_run_timeout(run_id=80)
+
+        assert mock_run.duration_ms is not None
+        assert mock_run.duration_ms > 0
+
+
+# ---------------------------------------------------------------------------
+# TestExecuteAutomationSoftTimeout — SoftTimeLimitExceeded in entry point
+# ---------------------------------------------------------------------------
+
+
+class TestExecuteAutomationSoftTimeout:
+    """Tests for the SoftTimeLimitExceeded path in execute_automation()."""
+
+    def test_soft_time_limit_exceeded_calls_mark_run_timeout_and_reraises(self):
+        """When run_async raises SoftTimeLimitExceeded, execute_automation
+        calls run_async again with _mark_run_timeout(run_id) then re-raises."""
+        from celery.exceptions import SoftTimeLimitExceeded
+
+        call_count = {"n": 0}
+
+        def _fake_run_async(coro):
+            call_count["n"] += 1
+            # Always close/consume the coroutine to avoid 'never awaited' warnings
+            coro.close()
+            if call_count["n"] == 1:
+                # First call: executing the main async — simulate SoftTimeLimitExceeded
+                raise SoftTimeLimitExceeded()
+            # Second call: executing _mark_run_timeout — return normally
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.run_async",
+                side_effect=_fake_run_async,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import execute_automation
+
+            with pytest.raises(SoftTimeLimitExceeded):
+                execute_automation(task_id=1, run_id=42)
+
+        # run_async must have been called twice: once for the main task, once for timeout mark
+        assert call_count["n"] == 2
+
+    def test_generic_exception_from_async_propagates_without_timeout_mark(self):
+        """When _execute_automation_async raises a non-timeout exception,
+        _mark_run_timeout is NOT called (the async handler already wrote failed status)."""
+        timeout_called: list[int] = []
+
+        def _fake_run_async(coro):
+            coro.close()
+            raise RuntimeError("unexpected sync error")
+
+        async def _fake_mark_timeout(run_id: int) -> None:  # pragma: no cover
+            timeout_called.append(run_id)
+
+        with (
+            patch(
+                "src.workers.tasks.automation_runner.run_async",
+                side_effect=_fake_run_async,
+            ),
+            patch(
+                "src.workers.tasks.automation_runner._mark_run_timeout",
+                side_effect=_fake_mark_timeout,
+            ),
+        ):
+            from src.workers.tasks.automation_runner import execute_automation
+
+            # Generic errors propagate straight through
+            with pytest.raises(RuntimeError, match="unexpected sync error"):
+                execute_automation(task_id=1, run_id=42)
+
+        # _mark_run_timeout must NOT be called for non-timeout errors
+        assert timeout_called == []

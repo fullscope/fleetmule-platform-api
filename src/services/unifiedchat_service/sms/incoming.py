@@ -18,6 +18,7 @@ from src.services.unifiedchat_service.builders.conversation_builder import (
 )
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
 from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
+from src.services.unifiedchat_service.sms.media import persist_inbound_mms_media
 from src.services.unifiedchat_service.usage_tracking import track_sms_incoming
 
 logger = structlog.get_logger(__name__)
@@ -50,10 +51,7 @@ class SmsIncomingMessageService:
 
         message_sid = payload.get("MessageSid") or payload.get("SmsMessageSid") or ""
 
-        name_parts = [payload.get("FromCity"), payload.get("FromState")]
-        geo_label = ", ".join(p for p in name_parts if p) or None
-
-        contact, _ = await self._set_contact(from_phone, geo_label)
+        contact, _ = await self._set_contact(from_phone, None)
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
 
@@ -77,6 +75,24 @@ class SmsIncomingMessageService:
         await self._ensure_channel_phone(from_phone)
 
         content, content_type, content_attributes = self._extract_content(payload)
+
+        # Copy Twilio-hosted MMS media to S3 so it renders in the inbox (Twilio
+        # URLs need Basic auth and are eventually purged). ``self.inbox`` is the
+        # transport inbox that received the webhook, so it owns the Twilio creds.
+        raw_media = content_attributes.get("attachments")
+        if raw_media:
+            stored = await persist_inbound_mms_media(
+                transport_inbox=self.inbox,
+                carrier_id=record_inbox.carrier_id,
+                inbox_id=record_inbox.id,
+                media=raw_media,
+            )
+            if stored:
+                content_attributes["attachments"] = stored
+            else:
+                # Nothing persisted — drop the unusable raw Twilio URLs so the
+                # UI shows the text (if any) instead of a broken media card.
+                content_attributes.pop("attachments", None)
 
         msg_builder = MessageBuilder(
             db=self.db,
@@ -122,6 +138,7 @@ class SmsIncomingMessageService:
             "channel_type": ChannelType.sms,
             "contact_id": contact.id,
             "contact_name": contact.name,
+            "contact_identifier": from_phone,
             "content_preview": content_preview,
             "event": UcEventType.MESSAGE_CREATED.value,
         }

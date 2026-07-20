@@ -1,6 +1,10 @@
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
+  PYTHONUTF8=1 \
+  PYTHONIOENCODING=utf-8 \
+  LANG=C.UTF-8 \
+  LC_ALL=C.UTF-8 \
   UV_COMPILE_BYTECODE=1 \
   UV_LINK_MODE=copy \
   UV_HTTP_TIMEOUT=60 \
@@ -63,10 +67,18 @@ RUN --mount=type=secret,id=gh_token \
 RUN apt-get purge -y --auto-remove gcc git pkg-config libcairo2-dev libffi-dev \
     && rm -rf /var/lib/apt/lists/* /root/.gitconfig
 
-# Create non-root user and give it ownership of the app directory.
+# Create non-root user. We chown the /application directory itself (so the app
+# can write CWD files at runtime, e.g. celery beat's celerybeat-schedule) plus
+# the data/ runtime dir, but NOT recursively into the venv/src. The venv and src
+# stay root-owned (world-readable) and are read-only at runtime. A recursive
+# `chown -R app:app /application` would force an overlayfs copy-up of the entire
+# venv into a new ~1-2GB layer, which exhausts the build runner's disk and gets
+# the job killed ("operation was canceled"); chowning just the two dir inodes is
+# cheap and avoids that.
 RUN useradd --create-home --uid 1000 app \
     && mkdir -p /application/data/logs \
-    && chown -R app:app /application
+    && chown app:app /application \
+    && chown -R app:app /application/data
 
 USER app
 

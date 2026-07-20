@@ -145,9 +145,7 @@ class TestPermitListEndpoint:
         """Filter with ?status=pending returns only pending permits."""
         carrier = await _create_carrier(db, admin_user, "7100003")
         vehicle = await _create_vehicle(db, carrier.id, "T-300")
-        await _create_permit(
-            db, carrier.id, vehicle.id, status=PermitStatus.pending
-        )
+        await _create_permit(db, carrier.id, vehicle.id, status=PermitStatus.pending)
         await _create_permit(
             db,
             carrier.id,
@@ -397,22 +395,30 @@ class TestListFailedPermits:
         vehicle = await _create_vehicle(db, carrier.id, "T-801")
 
         failed_a = await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.oregon,
             status=PermitStatus.failed,
         )
         failed_b = await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.new_mexico,
             status=PermitStatus.failed,
         )
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.new_york,
             status=PermitStatus.completed,
         )
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.oregon,
             status=PermitStatus.pending,
         )
@@ -460,6 +466,7 @@ class TestRetryPermit:
             dispatched.append({"name": name, "args": args})
 
         import src.workers.celery_app as celery_mod
+
         monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
 
         response = await client.post(
@@ -546,27 +553,37 @@ class TestPermitsSummary:
 
         # Create permits: 2 pending, 1 failed, 1 completed, 1 triggered
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.oregon,
             status=PermitStatus.pending,
         )
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.new_mexico,
             status=PermitStatus.pending,
         )
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.new_york,
             status=PermitStatus.failed,
         )
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.oregon,
             status=PermitStatus.completed,
         )
         await _create_permit(
-            db, carrier.id, vehicle.id,
+            db,
+            carrier.id,
+            vehicle.id,
             permit_type=PermitType.new_mexico,
             status=PermitStatus.triggered,
         )
