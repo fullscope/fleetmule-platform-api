@@ -1145,15 +1145,25 @@ def _build_streaming_response(
             # On commit failure the async session is left in a faulted state,
             # so rollback before continuing or the assistant-message persist
             # in ``_on_complete`` would fail with the same error.
+            # Read the attribute outside the try so the except handler below
+            # can never itself raise (a handler-side AttributeError would
+            # escape and sink the whole stream — see the v0.29.6 core
+            # version-skew incident).
+            user_message_id = getattr(run, "user_message_id", None)
             try:
+                if user_message_id is None:
+                    raise AttributeError(
+                        "PreparedRun has no user_message_id — pinned "
+                        "fleetmule-core version is missing the field"
+                    )
                 await _attach_extraction_metadata(
-                    db, run.user_message_id, extraction_metadata
+                    db, user_message_id, extraction_metadata
                 )
             except Exception:
                 logger.warning(
                     "chat_extraction_metadata_persist_failed",
                     conversation_id=str(conversation_id),
-                    user_message_id=str(run.user_message_id),
+                    user_message_id=str(user_message_id),
                     exc_info=True,
                 )
                 try:
