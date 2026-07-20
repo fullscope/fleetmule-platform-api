@@ -83,6 +83,7 @@ from src.schemas.client import (
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
+    DefaultProvidersSettings,
     DriverScoreWeights,
     HiringPipelineSettings,
     InsuranceNotificationSettings,
@@ -108,6 +109,49 @@ _OWNER_ROLE_ASSIGN_MESSAGE = (
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
+    """Parse carrier.settings JSON into the API response model."""
+    from fleetmule_core.services.provider_defaults import resolve_default_providers
+
+    rd = (
+        RequiredDocumentsSettings.model_validate(raw["required_documents"])
+        if "required_documents" in raw
+        else None
+    )
+    tb = (
+        TelegramBotSettings.model_validate(raw["telegram_bot"])
+        if "telegram_bot" in raw
+        else None
+    )
+    hp = (
+        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
+        if "hiring_pipeline" in raw
+        else None
+    )
+    ins = (
+        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
+        if "insurance_notification" in raw
+        else None
+    )
+    dsw = (
+        DriverScoreWeights.model_validate(raw["driver_score_weights"])
+        if "driver_score_weights" in raw
+        else None
+    )
+    # Always return effective defaults so the UI can render without null checks.
+    resolved = resolve_default_providers(raw)
+    dp = DefaultProvidersSettings.model_validate(resolved)
+    return ClientSettingsRead(
+        required_documents=rd,
+        telegram_bot=tb,
+        hiring_pipeline=hp,
+        hiring_requirements=raw.get("hiring_requirements"),
+        insurance_notification=ins,
+        driver_score_weights=dsw,
+        default_providers=dp,
+    )
 
 
 async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRead:
@@ -549,40 +593,7 @@ async def get_carrier_settings(
     carrier: CarrierDep,
 ) -> Any:
     """Get carrier settings."""
-    raw = carrier.settings or {}
-    rd = (
-        RequiredDocumentsSettings.model_validate(raw["required_documents"])
-        if "required_documents" in raw
-        else None
-    )
-    tb = (
-        TelegramBotSettings.model_validate(raw["telegram_bot"])
-        if "telegram_bot" in raw
-        else None
-    )
-    hp = (
-        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
-        if "hiring_pipeline" in raw
-        else None
-    )
-    ins = (
-        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
-        if "insurance_notification" in raw
-        else None
-    )
-    dsw = (
-        DriverScoreWeights.model_validate(raw["driver_score_weights"])
-        if "driver_score_weights" in raw
-        else None
-    )
-    return ClientSettingsRead(
-        required_documents=rd,
-        telegram_bot=tb,
-        hiring_pipeline=hp,
-        hiring_requirements=raw.get("hiring_requirements"),
-        insurance_notification=ins,
-        driver_score_weights=dsw,
-    )
+    return _to_client_settings_read(carrier.settings or {})
 
 
 @router.patch(
@@ -648,44 +659,20 @@ async def update_carrier_settings(
         else:
             current_settings["driver_score_weights"] = dsw_update
 
+    if "default_providers" in update_data:
+        dp_update = update_data["default_providers"]
+        if dp_update is None:
+            current_settings.pop("default_providers", None)
+        else:
+            existing_dp = dict(current_settings.get("default_providers") or {})
+            existing_dp.update({k: v for k, v in dp_update.items() if v is not None})
+            current_settings["default_providers"] = existing_dp
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
     await carrier.save(db)
 
-    raw = carrier.settings or {}
-    rd = (
-        RequiredDocumentsSettings.model_validate(raw["required_documents"])
-        if "required_documents" in raw
-        else None
-    )
-    tb = (
-        TelegramBotSettings.model_validate(raw["telegram_bot"])
-        if "telegram_bot" in raw
-        else None
-    )
-    hp = (
-        HiringPipelineSettings.model_validate(raw["hiring_pipeline"])
-        if "hiring_pipeline" in raw
-        else None
-    )
-    ins = (
-        InsuranceNotificationSettings.model_validate(raw["insurance_notification"])
-        if "insurance_notification" in raw
-        else None
-    )
-    dsw = (
-        DriverScoreWeights.model_validate(raw["driver_score_weights"])
-        if "driver_score_weights" in raw
-        else None
-    )
-    return ClientSettingsRead(
-        required_documents=rd,
-        telegram_bot=tb,
-        hiring_pipeline=hp,
-        hiring_requirements=raw.get("hiring_requirements"),
-        insurance_notification=ins,
-        driver_score_weights=dsw,
-    )
+    return _to_client_settings_read(carrier.settings or {})
 
 
 @router.delete(

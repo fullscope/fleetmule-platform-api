@@ -2189,7 +2189,7 @@ async def refresh_mvr_status(
 
     from fleetmule_core.services.mvr_service import get_mvr_service
 
-    mvr_service = get_mvr_service()
+    mvr_service = get_mvr_service(candidate.mvr_provider)
     try:
         status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
     except (ValueError, NotImplementedError):
@@ -3618,7 +3618,7 @@ async def backfill_mvr_pdf(
         # Already attached — return current state (idempotent)
         return candidate
 
-    mvr_service = get_mvr_service()
+    mvr_service = get_mvr_service(candidate.mvr_provider)
     try:
         pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
     except Exception as exc:

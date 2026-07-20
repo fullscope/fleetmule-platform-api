@@ -263,8 +263,8 @@ async def _process_tazworks_order_completed(
                 )
                 return
 
-        # Fetch the real order status from TazWorks API.
-        mvr_service = get_mvr_service()
+        # Fetch the real order status from the provider API.
+        mvr_service = get_mvr_service(driver.mvr_provider)
         try:
             status_response = await mvr_service.get_order_status(order_guid)
         except Exception as exc:
