@@ -447,6 +447,188 @@ class TestManualInspectionCreate:
         report_numbers = [r["report_number"] for r in list_resp.json()]
         assert "MANUAL-LIST-001" in report_numbers
 
+    @pytest.mark.asyncio
+    async def test_create_manual_inspection_with_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Links an existing vehicle and returns unit number + manual link method."""
+        carrier = await _make_carrier(db, usdot="8810013")
+        await _add_owner(db, admin_user, carrier)
+        vehicle = await _make_vehicle(db, carrier.id, unit_number="TRK-42")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            json={
+                "report_number": "MANUAL-VEH-001",
+                "inspection_date": "2025-06-02",
+                "vehicle_id": vehicle.id,
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["vehicle_id"] == vehicle.id
+        assert data["vehicle_unit_number"] == "TRK-42"
+        assert data["link_method"] == "manual"
+        assert data["linked_at"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_manual_inspection_marked_source_manual(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The persisted row is tagged raw_payload source=manual for de-dup/CSA."""
+        carrier = await _make_carrier(db, usdot="8810014")
+        await _add_owner(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            json={"report_number": "MANUAL-SRC-001", "inspection_date": "2025-06-03"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 201
+
+        db.expire_all()
+        insp = await FmcsaInspection.find(db, response.json()["id"])
+        assert insp is not None
+        assert insp.raw_payload == {"source": "manual"}
+
+    @pytest.mark.asyncio
+    async def test_create_manual_inspection_persists_violation_rows(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Supplied violations are persisted and retrievable via GET /violations."""
+        carrier = await _make_carrier(db, usdot="8810015")
+        await _add_owner(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            json={
+                "report_number": "MANUAL-VIOLROWS-001",
+                "inspection_date": "2025-06-04",
+                "violations": [
+                    {
+                        "violation_code": "392.2",
+                        "violation_description": "Speeding",
+                        "violation_type": "driver",
+                        "oos_status": True,
+                        "basic_category": "Unsafe Driving",
+                        "severity": 7,
+                        "citation_number": "C-100",
+                    },
+                ],
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert create_resp.status_code == 201
+        insp_id = create_resp.json()["id"]
+
+        viol_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp_id}/violations",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert viol_resp.status_code == 200
+        violations = viol_resp.json()
+        assert len(violations) == 1
+        v = violations[0]
+        assert v["violation_code"] == "392.2"
+        assert v["violation_type"] == "driver"
+        assert v["oos_status"] is True
+        assert v["basic_category"] == "Unsafe Driving"
+        assert v["severity"] == 7
+        assert v["citation_number"] == "C-100"
+
+    @pytest.mark.asyncio
+    async def test_create_manual_inspection_duplicate_violation_codes(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Repeated violation codes are disambiguated by sequence_no (no 500)."""
+        carrier = await _make_carrier(db, usdot="8810016")
+        await _add_owner(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            json={
+                "report_number": "MANUAL-DUPVIOL-001",
+                "inspection_date": "2025-06-05",
+                "violations": [
+                    {"violation_code": "393.9A", "violation_type": "vehicle"},
+                    {"violation_code": "393.9A", "violation_type": "vehicle"},
+                ],
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert create_resp.status_code == 201
+        assert create_resp.json()["total_violations_count"] == 2
+
+        viol_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/"
+            f"{create_resp.json()['id']}/violations",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert viol_resp.status_code == 200
+        assert len(viol_resp.json()) == 2
+
+    @pytest.mark.asyncio
+    async def test_create_manual_inspection_persists_optional_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Optional detail fields round-trip through create → GET detail."""
+        carrier = await _make_carrier(db, usdot="8810017")
+        await _add_owner(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            json={
+                "report_number": "MANUAL-OPT-001",
+                "inspection_date": "2025-06-06",
+                "level_description": "Level 1 - Full",
+                "vin": "1FUJGLDR0CSBP1234",
+                "vehicle_make": "Freightliner",
+                "vehicle_type": "Truck Tractor",
+                "hazmat": True,
+                "oos_vehicle": True,
+                "notes": "Entered from paper report.",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert create_resp.status_code == 201
+        insp_id = create_resp.json()["id"]
+
+        detail_resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail_resp.status_code == 200
+        data = detail_resp.json()
+        assert data["level_description"] == "Level 1 - Full"
+        assert data["vin"] == "1FUJGLDR0CSBP1234"
+        assert data["vehicle_make"] == "Freightliner"
+        assert data["vehicle_type"] == "Truck Tractor"
+        assert data["hazmat"] is True
+        assert data["oos_vehicle"] is True
+        assert data["notes"] == "Entered from paper report."
+
 
 # ===========================================================================
 # #8 — Inspection CSA impact detail
