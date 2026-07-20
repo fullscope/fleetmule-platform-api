@@ -378,7 +378,12 @@ async def _dispatch_safety_notifications(
         entity_name=f"{total} safety events",
     )
 
-    # Enqueue video delivery for events with media_urls (cap at 5).
+    # Enqueue video delivery for events with media_urls (cap at 5). Dispatch
+    # one Celery task per event (instead of one task handling up to 5
+    # events) so a single task's soft time limit only ever has to cover one
+    # event's downloads/uploads — see safety_event_video_dispatch.py for the
+    # corresponding per-event worker logic. A dispatch failure for one event
+    # must not prevent dispatching the others.
     events_with_video = [evt for evt in actionable if evt.media_urls]
     if events_with_video:
         MAX_VIDEO_EVENTS = 5
@@ -387,16 +392,25 @@ async def _dispatch_safety_notifications(
             import celery as _celery_mod
 
             celery_app = _celery_mod.current_app
-            celery_app.send_task(
-                "notifications.send_safety_event_videos",
-                args=[client_id, video_event_ids, integration_id],
-            )
         except Exception:
             logger.exception(
                 "safety_video_task_dispatch_failed",
                 client_id=client_id,
                 event_ids=video_event_ids,
             )
+        else:
+            for video_event_id in video_event_ids:
+                try:
+                    celery_app.send_task(
+                        "notifications.send_safety_event_videos",
+                        args=[client_id, [video_event_id], integration_id],
+                    )
+                except Exception:
+                    logger.exception(
+                        "safety_video_task_dispatch_failed",
+                        client_id=client_id,
+                        event_ids=[video_event_id],
+                    )
 
     logger.info(
         "safety_notifications_dispatched",

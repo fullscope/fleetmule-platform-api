@@ -14,6 +14,8 @@ Separate from notification_dispatch.py because video downloads are slow
 
 from __future__ import annotations
 
+import asyncio
+
 import structlog
 
 from src.workers.async_bridge import get_async_db, run_async
@@ -36,8 +38,16 @@ MAX_TELEGRAM_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
     retry_backoff_max=600,
     retry_jitter=True,
     max_retries=2,
-    time_limit=300,
-    soft_time_limit=240,
+    # Dispatch now sends exactly one safety event per task (see
+    # safety_event_sync.py), and downloads/uploads within an event now run
+    # concurrently (asyncio.gather) instead of serially, so worst-case
+    # per-task work is a fraction of what it was when a single task could
+    # handle up to 5 events fully serially. These limits are bumped modestly
+    # over the previous 240/300 purely as a safety margin for slow
+    # networks/large (~50MB) inward-camera clips — the structural fixes are
+    # what actually resolves the chronic SoftTimeLimitExceeded failures.
+    time_limit=360,
+    soft_time_limit=300,
 )
 def send_safety_event_videos(
     client_id: int,
@@ -248,60 +258,64 @@ async def _download_event_videos(
     integration_id: int,
     db,
 ) -> list[tuple[str, bytes]]:
-    """Download video files from Samsara media_urls.
+    """Download video files from Samsara media_urls, concurrently.
 
-    Returns list of (filename, bytes) tuples.
-    Falls back to re-fetching fresh URLs from Samsara API if download fails.
+    Returns list of (filename, bytes) tuples, in the same order as
+    ``evt.media_urls`` (forward, inward, trackedInward). Each URL is
+    downloaded via its own ``asyncio`` task so a slow/failed download of one
+    camera's clip does not delay or block the others — previously these were
+    downloaded strictly sequentially, so the (often large) inward-camera
+    clip only started downloading after the forward clip finished.
+    Falls back to re-fetching fresh URLs from Samsara API if no downloads
+    succeed on the first pass.
     """
     import httpx
 
-    results: list[tuple[str, bytes]] = []
-    for i, url in enumerate(evt.media_urls or []):
+    async def _fetch_one(
+        url: str, i: int, *, refetch: bool
+    ) -> tuple[str, bytes] | None:
         filename = f"safety_event_{evt.id}_camera_{i + 1}.mp4"
         try:
             async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as http:
                 resp = await http.get(url)
                 if resp.status_code == 200 and len(resp.content) > 0:
-                    results.append((filename, resp.content))
-                    continue
-                logger.warning(
-                    "safety_video_download_failed",
-                    event_id=evt.id,
-                    url_index=i,
-                    status_code=resp.status_code,
-                )
+                    return (filename, resp.content)
+                if not refetch:
+                    logger.warning(
+                        "safety_video_download_failed",
+                        event_id=evt.id,
+                        url_index=i,
+                        status_code=resp.status_code,
+                    )
         except Exception as exc:
             logger.warning(
-                "safety_video_download_error",
+                "safety_video_refetch_download_error"
+                if refetch
+                else "safety_video_download_error",
                 event_id=evt.id,
                 url_index=i,
                 error=str(exc),
             )
+        return None
+
+    urls = evt.media_urls or []
+    fetched = await asyncio.gather(
+        *(_fetch_one(url, i, refetch=False) for i, url in enumerate(urls))
+    )
+    results: list[tuple[str, bytes]] = [r for r in fetched if r is not None]
 
     # Fallback: re-fetch fresh URLs from Samsara API if no downloads succeeded
-    if not results and evt.media_urls:
+    if not results and urls:
         logger.info(
             "safety_video_refetch_urls",
             event_id=evt.id,
             integration_id=integration_id,
         )
         fresh_urls = await _refetch_media_urls(evt, integration_id, db)
-        for i, url in enumerate(fresh_urls):
-            filename = f"safety_event_{evt.id}_camera_{i + 1}.mp4"
-            try:
-                async with httpx.AsyncClient(
-                    timeout=120.0, follow_redirects=True
-                ) as http:
-                    resp = await http.get(url)
-                    if resp.status_code == 200 and len(resp.content) > 0:
-                        results.append((filename, resp.content))
-            except Exception as exc:
-                logger.warning(
-                    "safety_video_refetch_download_error",
-                    event_id=evt.id,
-                    url_index=i,
-                    error=str(exc),
-                )
+        refetched = await asyncio.gather(
+            *(_fetch_one(url, i, refetch=True) for i, url in enumerate(fresh_urls))
+        )
+        results = [r for r in refetched if r is not None]
 
     return results
 
@@ -437,7 +451,9 @@ async def _send_videos_to_chat(
     avoid re-uploading the same video bytes to Telegram for every
     recipient — the first send (DM or group) triggers a full upload; all
     subsequent sends receive the video via the cached Telegram ``file_id``
-    (instant, no upload).
+    (instant, no upload). For the first recipient, all not-yet-cached videos
+    for the event are uploaded concurrently (rather than one after another)
+    to cut the slow critical path roughly by the number of cameras.
     """
     from fleetmule_core.services.telegram_share_service import TelegramShareService
 
@@ -451,47 +467,91 @@ async def _send_videos_to_chat(
         log_fields["automation_delivery"] = True
 
     service = TelegramShareService(bot_token=bot_token)
+
+    cached_items: list[tuple[str, str]] = []
+    upload_items: list[tuple[str, bytes]] = []
+    skipped_count = 0
+
     for filename, content in video_files:
         if len(content) > MAX_TELEGRAM_VIDEO_BYTES:
+            skipped_count += 1
             logger.warning(
                 "safety_video_telegram_too_large",
-                filename=filename,
+                video_filename=filename,
                 size_bytes=len(content),
                 **log_fields,
             )
             continue
+
+        cached_id = file_id_cache.get(filename)
+        if cached_id:
+            cached_items.append((filename, cached_id))
+        else:
+            upload_items.append((filename, content))
+
+    # Let the recipient know footage is missing rather than silently
+    # dropping it with no user-facing signal.
+    send_caption = caption
+    if skipped_count:
+        plural = "s" if skipped_count != 1 else ""
+        send_caption = (
+            f"{caption}\n⚠️ {skipped_count} additional video{plural} "
+            "omitted — exceeds Telegram's 50MB limit"
+        )
+
+    # Fast path — reuse already-cached file_ids. Cheap enough (no upload) to
+    # keep sequential; failures are isolated per video.
+    for filename, cached_id in cached_items:
         try:
-            cached_id = file_id_cache.get(filename)
-            if cached_id:
-                # Reuse cached file_id — no upload needed
-                await service.send_video_by_file_id(
-                    chat_id=chat_id,
-                    file_id=cached_id,
-                    caption=caption,
-                )
-                logger.debug(
-                    "safety_video_telegram_reused_file_id",
-                    filename=filename,
-                    **log_fields,
-                )
-            else:
-                # First send — upload bytes and cache the file_id
+            await service.send_video_by_file_id(
+                chat_id=chat_id,
+                file_id=cached_id,
+                caption=send_caption,
+            )
+            logger.debug(
+                "safety_video_telegram_reused_file_id",
+                video_filename=filename,
+                **log_fields,
+            )
+        except Exception:
+            logger.exception(
+                "safety_video_telegram_failed",
+                video_filename=filename,
+                **log_fields,
+            )
+
+    # First-upload fan-out — nothing cached yet for these videos (this is
+    # the first recipient for the event). Upload all of them concurrently
+    # instead of serially awaiting one at a time. Each upload is isolated in
+    # its own try/except so one video's upload failure can't block the
+    # others or prevent file_id_cache from being populated for the rest.
+    if upload_items:
+
+        async def _upload(filename: str, content: bytes) -> tuple[str, str | None]:
+            try:
                 file_id = await service.send_video(
                     chat_id=chat_id,
                     file_bytes=content,
                     filename=filename,
-                    caption=caption,
+                    caption=send_caption,
                 )
-                if file_id:
-                    file_id_cache[filename] = file_id
-                    logger.debug(
-                        "safety_video_telegram_cached_file_id",
-                        filename=filename,
-                        **log_fields,
-                    )
-        except Exception:
-            logger.exception(
-                "safety_video_telegram_failed",
-                filename=filename,
-                **log_fields,
-            )
+                return filename, file_id
+            except Exception:
+                logger.exception(
+                    "safety_video_telegram_failed",
+                    video_filename=filename,
+                    **log_fields,
+                )
+                return filename, None
+
+        upload_results = await asyncio.gather(
+            *(_upload(filename, content) for filename, content in upload_items)
+        )
+        for filename, file_id in upload_results:
+            if file_id:
+                file_id_cache[filename] = file_id
+                logger.debug(
+                    "safety_video_telegram_cached_file_id",
+                    video_filename=filename,
+                    **log_fields,
+                )

@@ -24,6 +24,8 @@ and ``TelegramShareService`` (both external I/O) are mocked.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -43,6 +45,7 @@ from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from structlog.testing import capture_logs
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -528,3 +531,481 @@ class TestResolveAutomationTelegramChatIds:
         )
 
         assert chat_ids == ["-1", "-2", "-3"]
+
+
+# ---------------------------------------------------------------------------
+# Parallel download behavior (_download_event_videos)
+# ---------------------------------------------------------------------------
+
+
+class TestDownloadEventVideosConcurrency:
+    async def test_downloads_run_concurrently_not_sequentially(
+        self,
+        db,
+        carrier,
+        integration,
+    ):
+        """The forward/inward/trackedInward URLs are downloaded concurrently
+        via asyncio.gather rather than one-after-another — total wall time
+        should be close to the single slowest download, not the sum of all
+        three."""
+        from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _download_event_videos,
+        )
+
+        now = datetime.now(UTC)
+        evt = SafetyEvent(
+            client_id=carrier.id,
+            integration_id=integration.id,
+            external_event_id="evt-concurrency-001",
+            event_state=SafetyEventState.needs_review,
+            behavior_labels=["mobileUsage"],
+            event_time=now,
+            created_at_source=now,
+            asset_name="Truck 9",
+            media_urls=[
+                "https://samsara.example.com/video-0.mp4",
+                "https://samsara.example.com/video-1.mp4",
+                "https://samsara.example.com/video-2.mp4",
+            ],
+        )
+        await evt.save(db)
+
+        delay_by_index = {0: 0.2, 1: 0.2, 2: 0.2}
+
+        class FakeResponse:
+            def __init__(self, content: bytes):
+                self.status_code = 200
+                self.content = content
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url: str):
+                idx = int(url.rsplit("-", 1)[-1].split(".")[0])
+                await asyncio.sleep(delay_by_index[idx])
+                return FakeResponse(f"bytes-{idx}".encode())
+
+        with patch("httpx.AsyncClient", FakeAsyncClient):
+            start = time.monotonic()
+            results = await _download_event_videos(evt, integration.id, db)
+            elapsed = time.monotonic() - start
+
+        # Sequential would take ~0.6s; concurrent should take ~0.2s. Use a
+        # generous threshold to avoid flakiness while still clearly
+        # distinguishing concurrent from sequential execution.
+        assert elapsed < 0.45
+        assert len(results) == 3
+        # Order must match evt.media_urls (forward, inward, trackedInward)
+        # regardless of which download happened to finish first.
+        assert [content for _, content in results] == [
+            b"bytes-0",
+            b"bytes-1",
+            b"bytes-2",
+        ]
+
+    async def test_one_failed_download_does_not_block_or_drop_the_others(
+        self,
+        db,
+        carrier,
+        integration,
+    ):
+        """A failure downloading one camera's clip (e.g. the inward camera)
+        must not prevent the other clips from being returned."""
+        from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _download_event_videos,
+        )
+
+        now = datetime.now(UTC)
+        evt = SafetyEvent(
+            client_id=carrier.id,
+            integration_id=integration.id,
+            external_event_id="evt-concurrency-002",
+            event_state=SafetyEventState.needs_review,
+            behavior_labels=["mobileUsage"],
+            event_time=now,
+            created_at_source=now,
+            asset_name="Truck 9",
+            media_urls=[
+                "https://samsara.example.com/video-0.mp4",
+                "https://samsara.example.com/video-1.mp4",
+                "https://samsara.example.com/video-2.mp4",
+            ],
+        )
+        await evt.save(db)
+
+        class FakeResponse:
+            def __init__(self, content: bytes):
+                self.status_code = 200
+                self.content = content
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def get(self, url: str):
+                idx = int(url.rsplit("-", 1)[-1].split(".")[0])
+                if idx == 1:
+                    raise RuntimeError("network error downloading inward camera")
+                return FakeResponse(f"bytes-{idx}".encode())
+
+        with patch("httpx.AsyncClient", FakeAsyncClient):
+            results = await _download_event_videos(evt, integration.id, db)
+
+        # The two successful downloads (forward, trackedInward) are still
+        # returned, in order, despite the inward-camera download failing.
+        assert len(results) == 2
+        filenames = [f for f, _ in results]
+        assert filenames[0] == f"safety_event_{evt.id}_camera_1.mp4"
+        assert filenames[1] == f"safety_event_{evt.id}_camera_3.mp4"
+        assert [content for _, content in results] == [b"bytes-0", b"bytes-2"]
+
+
+# ---------------------------------------------------------------------------
+# Parallel first-upload fan-out (_send_videos_to_chat)
+# ---------------------------------------------------------------------------
+
+
+class TestSendVideosToChatParallelUploadFanOut:
+    async def test_uncached_videos_uploaded_concurrently_and_cache_populated(self):
+        """When nothing is cached yet (first recipient), all not-yet-cached
+        videos are uploaded concurrently and file_id_cache ends up correctly
+        populated for every one of them."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [
+            ("safety_event_1_camera_1.mp4", b"forward-bytes"),
+            ("safety_event_1_camera_2.mp4", b"inward-bytes"),
+            ("safety_event_1_camera_3.mp4", b"tracked-bytes"),
+        ]
+        file_id_cache: dict[str, str] = {}
+
+        delay_by_filename = {
+            "safety_event_1_camera_1.mp4": 0.2,
+            "safety_event_1_camera_2.mp4": 0.2,
+            "safety_event_1_camera_3.mp4": 0.2,
+        }
+
+        async def fake_send_video(chat_id, file_bytes, filename, caption=None):
+            await asyncio.sleep(delay_by_filename[filename])
+            return f"fid-{filename}"
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(side_effect=fake_send_video)
+        mock_tg_instance.send_video_by_file_id = AsyncMock()
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            start = time.monotonic()
+            await _send_videos_to_chat(
+                "123456", video_files, "caption", "token", file_id_cache
+            )
+            elapsed = time.monotonic() - start
+
+        # ~0.6s if serial, ~0.2s if concurrent.
+        assert elapsed < 0.45
+        assert mock_tg_instance.send_video.await_count == 3
+        assert file_id_cache == {
+            "safety_event_1_camera_1.mp4": "fid-safety_event_1_camera_1.mp4",
+            "safety_event_1_camera_2.mp4": "fid-safety_event_1_camera_2.mp4",
+            "safety_event_1_camera_3.mp4": "fid-safety_event_1_camera_3.mp4",
+        }
+        mock_tg_instance.send_video_by_file_id.assert_not_awaited()
+
+    async def test_one_upload_failure_does_not_block_the_others(self):
+        """One video's upload raising must not prevent the other videos from
+        uploading and being cached — matches the previous serial try/except
+        isolation, now under concurrent execution."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [
+            ("safety_event_1_camera_1.mp4", b"forward-bytes"),
+            ("safety_event_1_camera_2.mp4", b"inward-bytes"),
+            ("safety_event_1_camera_3.mp4", b"tracked-bytes"),
+        ]
+        file_id_cache: dict[str, str] = {}
+
+        async def fake_send_video(chat_id, file_bytes, filename, caption=None):
+            if filename == "safety_event_1_camera_2.mp4":
+                raise RuntimeError("telegram upload failed")
+            return f"fid-{filename}"
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(side_effect=fake_send_video)
+        mock_tg_instance.send_video_by_file_id = AsyncMock()
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            # Must not raise despite one upload failing.
+            await _send_videos_to_chat(
+                "123456", video_files, "caption", "token", file_id_cache
+            )
+
+        assert mock_tg_instance.send_video.await_count == 3
+        assert file_id_cache == {
+            "safety_event_1_camera_1.mp4": "fid-safety_event_1_camera_1.mp4",
+            "safety_event_1_camera_3.mp4": "fid-safety_event_1_camera_3.mp4",
+        }
+        assert "safety_event_1_camera_2.mp4" not in file_id_cache
+
+    async def test_cached_videos_use_fast_path_uncached_use_upload(self):
+        """A mix of cached and uncached videos: cached ones go through
+        send_video_by_file_id, uncached ones go through the concurrent
+        upload path, and the cache ends up complete for all videos."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [
+            ("safety_event_1_camera_1.mp4", b"forward-bytes"),
+            ("safety_event_1_camera_2.mp4", b"inward-bytes"),
+        ]
+        file_id_cache: dict[str, str] = {
+            "safety_event_1_camera_1.mp4": "already-cached"
+        }
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(return_value="fid-camera-2")
+        mock_tg_instance.send_video_by_file_id = AsyncMock(
+            return_value="already-cached"
+        )
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            await _send_videos_to_chat(
+                "123456", video_files, "caption", "token", file_id_cache
+            )
+
+        mock_tg_instance.send_video_by_file_id.assert_awaited_once()
+        assert (
+            mock_tg_instance.send_video_by_file_id.call_args.kwargs["file_id"]
+            == "already-cached"
+        )
+        mock_tg_instance.send_video.assert_awaited_once()
+        assert (
+            mock_tg_instance.send_video.call_args.kwargs["filename"]
+            == "safety_event_1_camera_2.mp4"
+        )
+        assert file_id_cache["safety_event_1_camera_2.mp4"] == "fid-camera-2"
+
+
+# ---------------------------------------------------------------------------
+# Renamed video_filename log field (secondary bug 1)
+# ---------------------------------------------------------------------------
+
+
+class TestVideoFilenameLogField:
+    async def test_cached_file_id_log_has_video_filename_not_source_file(self):
+        """safety_video_telegram_cached_file_id must carry the actual video
+        filename under the ``video_filename`` key — previously the manual
+        ``filename=`` kwarg collided with structlog's auto-injected callsite
+        ``filename`` (the .py source path) and was silently shadowed."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [("safety_event_9_camera_1.mp4", b"data")]
+        file_id_cache: dict[str, str] = {}
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(return_value="new-fid")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with capture_logs() as logs:
+            with patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService",
+                mock_tg_cls,
+            ):
+                await _send_videos_to_chat(
+                    "123456", video_files, "caption", "token", file_id_cache
+                )
+
+        cached_log = next(
+            log
+            for log in logs
+            if log["event"] == "safety_video_telegram_cached_file_id"
+        )
+        assert cached_log["video_filename"] == "safety_event_9_camera_1.mp4"
+        # The kwarg key must be "video_filename", not "filename" — the
+        # latter collides with structlog's auto-injected callsite filename
+        # (the .py source module) in the real app logging configuration.
+        assert cached_log.get("filename") != "safety_event_9_camera_1.mp4"
+
+    async def test_reused_file_id_log_has_video_filename(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [("safety_event_9_camera_1.mp4", b"data")]
+        file_id_cache: dict[str, str] = {"safety_event_9_camera_1.mp4": "cached-fid"}
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video_by_file_id = AsyncMock(return_value="cached-fid")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with capture_logs() as logs:
+            with patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService",
+                mock_tg_cls,
+            ):
+                await _send_videos_to_chat(
+                    "123456", video_files, "caption", "token", file_id_cache
+                )
+
+        reused_log = next(
+            log
+            for log in logs
+            if log["event"] == "safety_video_telegram_reused_file_id"
+        )
+        assert reused_log["video_filename"] == "safety_event_9_camera_1.mp4"
+        assert reused_log.get("filename") != "safety_event_9_camera_1.mp4"
+
+    async def test_too_large_log_has_video_filename(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_videos_to_chat,
+        )
+
+        oversized = (
+            "safety_event_9_camera_2.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        file_id_cache: dict[str, str] = {}
+
+        mock_tg_cls = MagicMock()
+
+        with capture_logs() as logs:
+            with patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService",
+                mock_tg_cls,
+            ):
+                await _send_videos_to_chat(
+                    "123456", [oversized], "caption", "token", file_id_cache
+                )
+
+        too_large_log = next(
+            log for log in logs if log["event"] == "safety_video_telegram_too_large"
+        )
+        assert too_large_log["video_filename"] == "safety_event_9_camera_2.mp4"
+        assert too_large_log.get("filename") != "safety_event_9_camera_2.mp4"
+
+    async def test_failed_upload_log_has_video_filename(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [("safety_event_9_camera_3.mp4", b"data")]
+        file_id_cache: dict[str, str] = {}
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(side_effect=RuntimeError("boom"))
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with capture_logs() as logs:
+            with patch(
+                "fleetmule_core.services.telegram_share_service.TelegramShareService",
+                mock_tg_cls,
+            ):
+                await _send_videos_to_chat(
+                    "123456", video_files, "caption", "token", file_id_cache
+                )
+
+        failed_log = next(
+            log for log in logs if log["event"] == "safety_video_telegram_failed"
+        )
+        assert failed_log["video_filename"] == "safety_event_9_camera_3.mp4"
+        assert failed_log.get("filename") != "safety_event_9_camera_3.mp4"
+
+
+# ---------------------------------------------------------------------------
+# Oversized-video caption fallback note (secondary bug 2)
+# ---------------------------------------------------------------------------
+
+
+class TestOversizedVideoCaptionFallback:
+    async def test_oversized_video_appends_note_other_video_still_delivered(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            MAX_TELEGRAM_VIDEO_BYTES,
+            _send_videos_to_chat,
+        )
+
+        small = ("safety_event_9_camera_1.mp4", b"small-bytes")
+        big = (
+            "safety_event_9_camera_2.mp4",
+            b"x" * (MAX_TELEGRAM_VIDEO_BYTES + 1),
+        )
+        file_id_cache: dict[str, str] = {}
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(return_value="fid-small")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            await _send_videos_to_chat(
+                "123456", [small, big], "Original caption", "token", file_id_cache
+            )
+
+        mock_tg_instance.send_video.assert_awaited_once()
+        call_kwargs = mock_tg_instance.send_video.call_args.kwargs
+        assert call_kwargs["filename"] == "safety_event_9_camera_1.mp4"
+        assert call_kwargs["caption"].startswith("Original caption")
+        assert "1 additional video" in call_kwargs["caption"]
+        assert "50MB" in call_kwargs["caption"]
+        # Only the small video was ever uploaded/cached.
+        assert file_id_cache == {"safety_event_9_camera_1.mp4": "fid-small"}
+
+    async def test_no_oversized_video_caption_unchanged(self):
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+        )
+
+        video_files = [("safety_event_9_camera_1.mp4", b"small-bytes")]
+        file_id_cache: dict[str, str] = {}
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(return_value="fid-small")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            await _send_videos_to_chat(
+                "123456", video_files, "Original caption", "token", file_id_cache
+            )
+
+        call_kwargs = mock_tg_instance.send_video.call_args.kwargs
+        assert call_kwargs["caption"] == "Original caption"
