@@ -869,7 +869,7 @@ async def delete_pev_request(
     pev_req = await _get_pev_request_or_404(db, pev_id, driver_id, client.id)
 
     await db.delete(pev_req)
-    await db.flush()
+    await db.commit()
 
     logger.info(
         "pev_request_manually_deleted",
