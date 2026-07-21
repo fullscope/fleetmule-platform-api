@@ -23,6 +23,7 @@ from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.rbac.system_role_service import has_system_permission
+from sqlalchemy import func
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
@@ -31,6 +32,10 @@ log = structlog.get_logger()
 
 # Built-in carrier role whose holders own a prepaid billing balance.
 CARRIER_OWNER_ROLE = "carrier_owner"
+# Built-in carrier roles that, held together on the same carrier, let a
+# non-owner team member act on their owner's billing (top-up + subscribe).
+CARRIER_ADMIN_ROLE = "carrier_admin"
+BILLING_MANAGER_ROLE = "billing_manager"
 
 
 async def require_carrier_owner(
@@ -61,6 +66,96 @@ async def require_carrier_owner(
             detail="Only carrier owners have a balance",
         )
     return current_user
+
+
+async def _resolve_billing_actor_owner(
+    db: AsyncSessionDep,
+    user: User,
+) -> User | None:
+    """Resolve the billing-account owner that *user* is allowed to act on.
+
+    Returns the owner :class:`User` whose prepaid balance / subscription the
+    caller may manage (top-up + subscribe), or ``None`` if the caller has no
+    billing authority:
+
+    1. If *user* holds ``carrier_owner`` on any carrier, they own a balance —
+       return *user* themselves (unchanged from :func:`require_carrier_owner`).
+    2. Otherwise, if *user* holds **both** ``carrier_admin`` and
+       ``billing_manager`` on the *same* carrier, resolve that carrier's billing
+       owner via ``carriers.owner_id`` and return it.  A member spanning several
+       qualifying carriers (rare) resolves deterministically to the
+       lowest-``carrier_id`` carrier's owner.
+    3. Otherwise return ``None``.
+
+    Balance and subscription are keyed on the owner ``user_id``, so returning
+    the resolved owner lets every handler keep using ``owner.id`` unchanged — a
+    delegated top-up credits the owner's balance, not the actor's.
+    """
+    # 1. Owner path — the caller has their own balance.
+    owner_stmt = (
+        select(UserCarrierRole.id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            CarrierRole.name == CARRIER_OWNER_ROLE,
+        )
+        .limit(1)
+    )
+    if (await db.exec(owner_stmt)).first() is not None:
+        return user
+
+    # 2. Admin + billing_manager on the SAME carrier → act on that carrier's
+    #    owner.  Group the caller's role rows per carrier and keep only carriers
+    #    where both role names are present (distinct-count == 2).
+    combo_stmt = (
+        select(UserCarrierRole.carrier_id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            CarrierRole.name.in_([CARRIER_ADMIN_ROLE, BILLING_MANAGER_ROLE]),
+        )
+        .group_by(UserCarrierRole.carrier_id)
+        .having(func.count(func.distinct(CarrierRole.name)) == 2)
+        .order_by(UserCarrierRole.carrier_id)
+    )
+    carrier_ids = (await db.exec(combo_stmt)).all()
+    for carrier_id in carrier_ids:
+        carrier = await Client.find(db, carrier_id)
+        if carrier is None or carrier.owner_id is None:
+            continue
+        owner = await User.find(db, carrier.owner_id)
+        if owner is not None:
+            return owner
+    return None
+
+
+async def require_billing_manager(
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+) -> User:
+    """Dependency: gate the global billing surface (top-up + subscribe).
+
+    Allows the carrier owner, or a team member who holds **both** the
+    ``carrier_admin`` and ``billing_manager`` carrier roles on the same carrier
+    (many large owners delegate day-to-day payments).  Everyone else gets 403 —
+    the surface is hidden from them in the UI too.
+
+    Returns the resolved billing-account **owner** ``User`` (which may differ
+    from ``current_user`` for a delegated manager), so handlers keep declaring
+    ``owner: BillingManagerDep`` and operate on the owner's account.  Handlers
+    that need to record *who* acted should also read ``current_user``.
+    """
+    owner = await _resolve_billing_actor_owner(db, current_user)
+    if owner is None:
+        log.warning("billing.not_billing_manager", user_id=current_user.id)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Only the account owner or a member with both the Admin and "
+                "Billing Manager roles can manage billing"
+            ),
+        )
+    return owner
 
 
 def require_system_permission(permission_key: str) -> Callable:

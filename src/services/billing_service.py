@@ -142,24 +142,50 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
         topup
     )
 
-    # Email it (raw bytes — providers handle encoding).
-    try:
-        email_service = get_email_service()
-        await asyncio.to_thread(
-            email_service._send_email_raw,
-            to=user.email,
-            subject=f"Your Fleetmule receipt {receipt_number}",
-            html=_receipt_email_html(topup, receipt_number),
-            from_email=email_service.get_inbox("notifications"),
-            attachments=[{"filename": f"{receipt_number}.pdf", "content": pdf_bytes}],
-            idempotency_key=f"topup-receipt-{topup.id}",
-        )
+    # Email it to everyone who can manage the owner's billing — the owner plus
+    # any delegated manager (Admin + Billing Manager) — so whoever handles
+    # payments gets the receipt. Raw bytes; providers handle encoding.
+    recipients = await balance_service.billing_manager_users(db, user.id)
+    if all(r.id != user.id for r in recipients):
+        recipients.append(user)
+
+    email_service = get_email_service()
+    subject = f"Your Fleetmule receipt {receipt_number}"
+    html = _receipt_email_html(topup, receipt_number)
+    from_email = email_service.get_inbox("notifications")
+    attachments = [{"filename": f"{receipt_number}.pdf", "content": pdf_bytes}]
+
+    sent_any = False
+    for recipient in recipients:
+        if not recipient.email:
+            continue
+        try:
+            await asyncio.to_thread(
+                email_service._send_email_raw,
+                to=recipient.email,
+                subject=subject,
+                html=html,
+                from_email=from_email,
+                attachments=attachments,
+                # Per-recipient key so each address is deduped independently.
+                idempotency_key=f"topup-receipt-{topup.id}-{recipient.id}",
+            )
+            sent_any = True
+        except Exception:
+            logger.warning(
+                "topup_receipt_email_failed",
+                topup_id=topup.id,
+                recipient_id=recipient.id,
+                exc_info=True,
+            )
+
+    if sent_any:
         topup.receipt_emailed_at = datetime.now(UTC)
         await topup.save(db)
-    except Exception:
-        logger.warning("topup_receipt_email_failed", topup_id=topup.id, exc_info=True)
 
-    logger.info("topup_receipt_delivered", topup_id=topup.id)
+    logger.info(
+        "topup_receipt_delivered", topup_id=topup.id, recipients=len(recipients)
+    )
 
 
 async def finalize_topup_succeeded(
@@ -379,15 +405,16 @@ def _low_balance_email_html(balance_cents: int, requester_name: str) -> str:
 async def notify_billing_owner_low_balance(
     db: AsyncSession, *, carrier_id: int, requested_by: User
 ) -> int:
-    """Email the carrier's single billing owner that the prepaid balance is negative.
+    """Email the billing owner + delegated managers that the balance is negative.
 
     Triggered by a non-owner member via the post-screening "Notify owner" button.
-    Targets the single billing owner resolved via ``carriers.owner_id``
-    (RBV2.9 — single-carrier-owner) rather than every ``carrier_owner``-role
-    holder. A no-op (returns 0) if the carrier has no owner, or the owner's
-    balance is not actually negative. The send is throttled to once per owner
-    per day through a date-stamped idempotency key so repeated clicks can't
-    spam them. Returns 1 if the owner was emailed, 0 otherwise.
+    Resolves the billing owner via ``carriers.owner_id`` (RBV2.9 —
+    single-carrier-owner) and emails everyone who can add funds: the owner plus
+    any delegated manager (holding both the Admin and Billing Manager roles on
+    one of the owner's carriers). A no-op (returns 0) if the carrier has no
+    owner, or the owner's balance is not actually negative. Each send is
+    throttled to once per recipient per day through a date-stamped idempotency
+    key so repeated clicks can't spam them. Returns the number of people emailed.
     """
     from src.utils.email_compat import idem_kwargs  # noqa: PLC0415
 
@@ -417,25 +444,37 @@ async def notify_billing_owner_low_balance(
         ).strip()
         or requested_by.email
     )
+    subject = "Action needed: your Fleetmule balance is negative"
+    html = _low_balance_email_html(balance_cents, requester_name)
+    from_email = email_service.get_inbox("notifications")
+
+    recipients = await balance_service.billing_manager_users(db, owner.id)
+    if all(r.id != owner.id for r in recipients):
+        recipients.append(owner)
 
     notified = 0
-    try:
-        await asyncio.to_thread(
-            email_service._send_email_raw,
-            to=owner.email,
-            subject="Action needed: your Fleetmule balance is negative",
-            html=_low_balance_email_html(balance_cents, requester_name),
-            from_email=email_service.get_inbox("notifications"),
-            **idem_kwargs(f"balance-nudge:{owner.id}:{today}"),
-        )
-        notified = 1
-    except Exception:
-        logger.warning(
-            "notify_owner_email_failed",
-            carrier_id=carrier_id,
-            owner_id=owner.id,
-            exc_info=True,
-        )
+    for recipient in recipients:
+        if not recipient.email:
+            continue
+        try:
+            await asyncio.to_thread(
+                email_service._send_email_raw,
+                to=recipient.email,
+                subject=subject,
+                html=html,
+                from_email=from_email,
+                # Per-recipient, per-day key — throttles each address separately.
+                **idem_kwargs(f"balance-nudge:{recipient.id}:{today}"),
+            )
+            notified += 1
+        except Exception:
+            logger.warning(
+                "notify_owner_email_failed",
+                carrier_id=carrier_id,
+                owner_id=owner.id,
+                recipient_id=recipient.id,
+                exc_info=True,
+            )
 
     logger.info(
         "notify_owner_low_balance",
