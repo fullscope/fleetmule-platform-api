@@ -105,6 +105,17 @@ def configure_agents() -> bool:
         config_dict.setdefault("frontend_base_url", s.FRONTEND_BASE_URL)
         config_dict.setdefault("redis_url", s.REDIS_URL or None)
 
+        # Logfire observability: dedicated env vars so secrets managers can
+        # inject the token separately from the JSON blob; JSON keys win.
+        config_dict.setdefault("logfire_enabled", s.LOGFIRE_ENABLED)
+        config_dict.setdefault(
+            "logfire_token",
+            s.LOGFIRE_TOKEN.get_secret_value() if s.LOGFIRE_TOKEN else None,
+        )
+        config_dict.setdefault("logfire_service_name", "fm-api")
+        config_dict.setdefault("logfire_environment", s.ENV)
+        config_dict.setdefault("logfire_include_content", s.LOGFIRE_INCLUDE_CONTENT)
+
         # Coerce empty-string optional secrets to None so pydantic sees an
         # absent secret rather than a truthy empty string at read time.
         for k in (
@@ -112,6 +123,7 @@ def configure_agents() -> bool:
             "anthropic_api_key",
             "deepseek_api_key",
             "telegram_bot_token",
+            "logfire_token",
         ):
             if not config_dict.get(k):
                 config_dict[k] = None
