@@ -68,6 +68,17 @@ class ChatSettings(BaseSettings):
     OPENAI_API_KEY: SecretStr | None = None
     DEEPSEEK_API_KEY: SecretStr | None = None
 
+    # ── Observability (Pydantic Logfire) ─────────────────────────────────
+    # LOGFIRE_ENABLED turns on pydantic-ai tracing in fleetmule-agents for
+    # both the API process and Celery workers.  LOGFIRE_TOKEN ships spans to
+    # Logfire cloud; enabled without a token exports via the OTel SDK's
+    # OTEL_EXPORTER_OTLP_ENDPOINT instead.  LOGFIRE_INCLUDE_CONTENT=false
+    # strips prompts / completions / tool args from spans (PII redaction).
+    # Also accepted inside AGENTS_CONFIG JSON (JSON keys take precedence).
+    LOGFIRE_ENABLED: bool = False
+    LOGFIRE_TOKEN: SecretStr | None = None
+    LOGFIRE_INCLUDE_CONTENT: bool = True
+
     # ── Consolidated agent/model configuration ───────────────────────────
     # Single JSON env var for all agent/model settings.  Fields map 1:1
     # to ``fleetmule_agents.AgentsConfig``.  Example:
