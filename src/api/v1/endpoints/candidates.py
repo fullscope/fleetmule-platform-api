@@ -2469,7 +2469,12 @@ async def test_medstop_login(
     from fleetmule_core.integrations.medstop.client import MedStopLoginError
     from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
 
-    from src.api.medstop.helpers import medstop_session_cache_from_settings
+    from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
+        medstop_session_cache_from_settings,
+    )
+
+    ensure_medstop_is_selected(client)
 
     logger = structlog.get_logger()
     try:
@@ -2562,8 +2567,13 @@ async def find_medstop_applicant(
     """
     from fleetmule_core.services.medstop_service import find_applicant_for_candidate
 
-    from src.api.medstop.helpers import medstop_session_cache_from_settings
+    from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
+        medstop_session_cache_from_settings,
+    )
     from src.schemas.candidate import MedStopApplicantMatchItem
+
+    ensure_medstop_is_selected(client)
 
     logger = structlog.get_logger()
     session_cache = medstop_session_cache_from_settings(settings)
@@ -2632,6 +2642,10 @@ async def get_medstop_registration_prefill(
     """Return FleetMule defaults for the MedStop New Applicant registration form."""
     from fleetmule_core.services.medstop_service import build_registration_prefill
 
+    from src.api.medstop.helpers import ensure_medstop_is_selected
+
+    ensure_medstop_is_selected(client)
+
     prefill = await build_registration_prefill(db, candidate)
     return MedStopRegistrationPrefillResponse(
         lname=prefill.lname,
@@ -2689,9 +2703,12 @@ async def validate_medstop_zip(
     from fleetmule_core.services.medstop_service import lookup_zip_for_carrier
 
     from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
         medstop_error_response,
         medstop_session_cache_from_settings,
     )
+
+    ensure_medstop_is_selected(client)
 
     logger = structlog.get_logger()
     try:
@@ -2757,10 +2774,13 @@ async def register_medstop_applicant(
     from fleetmule_core.services.medstop_service import register_applicant_for_candidate
 
     from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
         medstop_session_cache_from_settings,
         parse_iso_date,
         parse_optional_iso_date,
     )
+
+    ensure_medstop_is_selected(client)
 
     logger = structlog.get_logger()
 
@@ -2833,11 +2853,16 @@ async def register_medstop_applicant(
 )
 async def get_medstop_schedule_prefill(
     db: AsyncSessionDep,
+    client: ClientDep,
     candidate: DriverDep,
     body: MedStopSchedulePrefillRequest,
 ) -> MedStopSchedulePrefillResponse:
     """Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."""
     from fleetmule_core.services.medstop_service import build_schedule_prefill
+
+    from src.api.medstop.helpers import ensure_medstop_is_selected
+
+    ensure_medstop_is_selected(client)
 
     prefill = await build_schedule_prefill(
         db,
@@ -2888,10 +2913,13 @@ async def search_medstop_locations(
     from fleetmule_core.services.medstop_service import search_locations_for_candidate
 
     from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
         medstop_error_response,
         medstop_session_cache_from_settings,
         parse_optional_iso_date,
     )
+
+    ensure_medstop_is_selected(client)
 
     logger = structlog.get_logger()
     request_date = parse_optional_iso_date(body.request_date, "request_date")
@@ -2963,9 +2991,12 @@ async def get_medstop_location_detail(
     from fleetmule_core.services.medstop_service import get_location_detail_for_carrier
 
     from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
         medstop_error_response,
         medstop_session_cache_from_settings,
     )
+
+    ensure_medstop_is_selected(client)
 
     try:
         detail = await get_location_detail_for_carrier(
@@ -3030,9 +3061,12 @@ async def create_medstop_test_request(
     )
 
     from src.api.medstop.helpers import (
+        ensure_medstop_is_selected,
         medstop_session_cache_from_settings,
         parse_iso_date,
     )
+
+    ensure_medstop_is_selected(client)
 
     logger = structlog.get_logger()
 
