@@ -1,9 +1,14 @@
 """Owner-level permit payment-card pool + per-carrier assignment.
 
-Mounted globally at ``/api/v1/users/me/permit-cards`` (owner-scoped, gated by
-:func:`require_carrier_owner`). The carrier-owner keeps a pool of raw cards
-(encrypted) used to pay state permit portals, and assigns which card each of
-their carriers uses. Separate from Stripe balance top-ups.
+Mounted globally at ``/api/v1/users/me/permit-cards`` (owner-account-scoped,
+gated by :func:`require_billing_manager` — the owner, or a member holding both
+the Admin and Billing Manager roles, acting on the owner's account). The account
+keeps a pool of raw cards (encrypted) used to pay state permit portals, and
+assigns which card each carrier uses. Separate from Stripe balance top-ups.
+
+Managing the pool is the pay tier; a carrier's *assigned* card stays visible to
+any member with ``permits.view`` (via ``/carriers/{id}/permits/assigned-card``)
+and is used during permit runs regardless of who triggers them.
 """
 
 from __future__ import annotations
@@ -19,7 +24,7 @@ from fleetmule_core.services.billing import balance_service, card_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
-from src.deps.rbac import require_carrier_owner
+from src.deps.rbac import require_billing_manager
 from src.schemas.permit import (
     PermitCardAssignmentRead,
     PermitCardAssignmentUpdate,
@@ -32,7 +37,7 @@ logger = structlog.get_logger()
 
 router = APIRouter()
 
-CarrierOwnerDep = Annotated[User, Depends(require_carrier_owner)]
+BillingManagerDep = Annotated[User, Depends(require_billing_manager)]
 
 
 def _card_read(card: UserPaymentCard) -> PermitCardRead:
@@ -54,7 +59,7 @@ def _card_read(card: UserPaymentCard) -> PermitCardRead:
 # ---------------------------------------------------------------------------
 @router.get("", response_model=list[PermitCardRead])
 async def list_permit_cards(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> list[PermitCardRead]:
     """List the owner's permit-card pool."""
     cards = await card_service.list_permit_cards(db, owner.id)
@@ -63,7 +68,7 @@ async def list_permit_cards(
 
 @router.post("", response_model=PermitCardRead, status_code=status.HTTP_201_CREATED)
 async def create_permit_card(
-    card_in: PermitCardCreate, owner: CarrierOwnerDep, db: AsyncSessionDep
+    card_in: PermitCardCreate, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> PermitCardRead:
     """Add a raw card to the owner's permit-card pool (encrypted at rest)."""
     card = await card_service.create_card(
@@ -85,7 +90,7 @@ async def create_permit_card(
 async def update_permit_card(
     card_id: int,
     card_in: PermitCardUpdate,
-    owner: CarrierOwnerDep,
+    owner: BillingManagerDep,
     db: AsyncSessionDep,
 ) -> PermitCardRead:
     """Update a permit card's label / holder / billing (not the PAN)."""
@@ -102,7 +107,7 @@ async def update_permit_card(
 
 @router.delete("/{card_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_permit_card(
-    card_id: int, owner: CarrierOwnerDep, db: AsyncSessionDep
+    card_id: int, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> None:
     """Soft-delete a permit card. Carrier assignments to it SET-NULL."""
     card = await card_service.get_card(db, owner.id, card_id)
@@ -126,7 +131,7 @@ async def _owned_carriers(db: AsyncSessionDep, owner: User) -> list[Client]:
 
 @router.get("/assignments", response_model=list[PermitCardAssignmentRead])
 async def list_assignments(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> list[PermitCardAssignmentRead]:
     """List the owner's carriers and each one's assigned permit card."""
     carriers = await _owned_carriers(db, owner)
@@ -147,7 +152,7 @@ async def list_assignments(
 async def set_assignment(
     carrier_id: int,
     payload: PermitCardAssignmentUpdate,
-    owner: CarrierOwnerDep,
+    owner: BillingManagerDep,
     db: AsyncSessionDep,
 ) -> PermitCardAssignmentRead:
     """Assign (or clear) which permit card a carrier the owner owns uses."""

@@ -20,6 +20,11 @@ from datetime import UTC, datetime
 
 import structlog
 from fleetmule_core.integrations.stripe import get_stripe_service
+from fleetmule_core.models.onboarding import (
+    ONBOARDING_STEP_ORDER,
+    CarrierOnboardingState,
+    OnboardingStep,
+)
 from fleetmule_core.models.subscription import (
     CarrierSubscription,
     SubscriptionInterval,
@@ -27,7 +32,7 @@ from fleetmule_core.models.subscription import (
     SubscriptionStatus,
     SubscriptionTier,
 )
-from fleetmule_core.services.billing import subscription_service
+from fleetmule_core.services.billing import balance_service, subscription_service
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -219,6 +224,51 @@ async def reprice_custom_subscription(
     )
 
 
+async def _reopen_select_plan_onboarding(db: AsyncSession, user_id: int) -> None:
+    """Re-surface the ``select_plan`` onboarding step for the owner's carriers.
+
+    A canceled subscription means the owner no longer holds a plan, so the
+    "Subscribe to a plan" onboarding step is re-opened (removed from
+    completed/skipped) on every carrier they own.  Their next carrier-page visit
+    then chases them to re-subscribe.  Best-effort — never raises.
+    """
+    step = OnboardingStep.select_plan.value
+    try:
+        carrier_ids = await balance_service.list_owned_carrier_ids(db, user_id)
+        if not carrier_ids:
+            return
+        states = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id.in_(carrier_ids)
+                )
+            )
+        ).all()
+        for state in states:
+            completed = list(state.completed_steps or [])
+            skipped = list(state.skipped_steps or [])
+            if step not in completed and step not in skipped:
+                continue
+            completed = [s for s in completed if s != step]
+            skipped = [s for s in skipped if s != step]
+            state.completed_steps = completed
+            state.skipped_steps = skipped
+            # Onboarding is no longer fully done now that a step re-opened.
+            state.completed_at = None
+            done = set(completed) | set(skipped)
+            state.current_step = next(
+                (s for s in ONBOARDING_STEP_ORDER if s not in done), None
+            )
+            await state.save(db)
+            logger.info(
+                "select_plan_onboarding_reopened",
+                user_id=user_id,
+                carrier_id=state.client_id,
+            )
+    except Exception:  # noqa: BLE001
+        logger.warning("reopen_select_plan_onboarding_failed", user_id=user_id)
+
+
 def _unused_refund_cents(payment: SubscriptionPayment | None, now: datetime) -> int:
     """Prorated unused portion (cents) of *payment* remaining after *now*.
 
@@ -291,6 +341,10 @@ async def cancel_and_refund(db: AsyncSession, sub: CarrierSubscription) -> dict:
     sub.scheduled_change_at = None
     sub.scheduled_change_notified_at = None
     await sub.save(db)
+
+    # Chase the owner to re-subscribe: re-open the plan step so onboarding
+    # resurfaces on their next carrier-page visit.
+    await _reopen_select_plan_onboarding(db, sub.user_id)
 
     # Record the refund in payment history (idempotent by the synthetic invoice
     # id built from the Stripe refund id).

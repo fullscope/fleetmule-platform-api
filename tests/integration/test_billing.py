@@ -1,13 +1,20 @@
 """Integration tests for carrier-owner billing (balance / topup / ledger)."""
 
+from datetime import UTC, datetime
+
 import pytest
 import stripe
 from fleetmule_core.models.billing import LedgerEntryType, Topup, TopupStatus
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services.billing import balance_service
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.core.security import get_password_hash
 from tests.conftest import give_carrier_access
 
 pytestmark = pytest.mark.asyncio
@@ -19,6 +26,37 @@ async def _make_carrier(db: AsyncSession, usdot: str = "9990001") -> Client:
     )
     await carrier.save(db)
     return carrier
+
+
+async def _make_user(db: AsyncSession, email: str) -> User:
+    user = User(
+        email=email,
+        first_name="Member",
+        last_name="User",
+        hashed_password=get_password_hash("member_password_123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+async def _assign_carrier_role(
+    db: AsyncSession, user: User, carrier_id: int, role_name: str
+) -> None:
+    """Directly assign a built-in carrier role (``carrier_id IS NULL`` row)."""
+    role = (
+        await db.exec(
+            select(CarrierRole).where(
+                CarrierRole.name == role_name,
+                CarrierRole.carrier_id.is_(None),
+            )
+        )
+    ).first()
+    assert role is not None, f"built-in role {role_name!r} not seeded"
+    await UserCarrierRole(
+        user_id=user.id, carrier_id=carrier_id, carrier_role_id=role.id
+    ).save(db)
 
 
 class TestBalanceAccess:
@@ -44,6 +82,134 @@ class TestBalanceAccess:
         body = res.json()
         assert body["balance_cents"] == 0
         assert body["min_topup_cents"] == 5000
+
+
+class TestBillingAccessAfterCarrierSoftDelete:
+    """Once an owner's carrier is soft-deleted, the billing gate must stop
+    resolving them as an owner so the billing surface is hidden (403). The
+    ``carrier_owner`` role row survives soft-delete, so without a
+    ``deleted_at`` filter in the owner resolution the owner would keep
+    reaching billing for a carrier that no longer exists."""
+
+    async def test_billing_403_after_owners_only_carrier_deleted(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990500")
+        await give_carrier_access(db, test_user, carrier)
+
+        # Owner with a live carrier reaches the billing surface.
+        ok = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert ok.status_code == 200
+
+        # Soft-delete the carrier (mirrors DELETE /carriers/{id}).
+        carrier.deleted_at = datetime.now(UTC)
+        await carrier.save(db)
+
+        # The gate no longer resolves an owner → billing surface is hidden.
+        gone = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert gone.status_code == 403
+
+    async def test_billing_still_accessible_when_another_carrier_remains(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        # Owner of two carriers; deleting one must NOT hide billing — the
+        # account is owner-level and still backs the surviving carrier.
+        c1 = await _make_carrier(db, usdot="9990501")
+        c2 = await _make_carrier(db, usdot="9990502")
+        await give_carrier_access(db, test_user, c1)
+        await give_carrier_access(db, test_user, c2)
+
+        c1.deleted_at = datetime.now(UTC)
+        await c1.save(db)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+
+
+class TestBillingManagerAccess:
+    """Delegated billing access: owner, or a member holding BOTH the
+    ``carrier_admin`` and ``billing_manager`` roles, may reach the billing
+    surface; a member holding only one of the two roles is 403'd."""
+
+    async def _owner_and_carrier(self, db: AsyncSession, usdot: str):
+        owner = await _make_user(db, f"owner{usdot}@example.com")
+        carrier = await _make_carrier(db, usdot)
+        await give_carrier_access(db, owner, carrier)  # owner + owner_id
+        return owner, carrier
+
+    async def test_admin_plus_billing_manager_resolves_to_owner_balance(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        owner, carrier = await self._owner_and_carrier(db, "9990100")
+        # Seed some balance on the OWNER account so we can prove the member's
+        # request reads the owner's balance, not a fresh empty one of their own.
+        await balance_service.get_or_create_account(db, owner)
+        await balance_service.credit(
+            db,
+            owner.id,
+            amount_cents=4200,
+            entry_type=LedgerEntryType.topup,
+            description="seed",
+        )
+        # test_user (a non-owner) is granted both roles on the owner's carrier.
+        await _assign_carrier_role(db, test_user, carrier.id, "carrier_admin")
+        await _assign_carrier_role(db, test_user, carrier.id, "billing_manager")
+
+        res = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        assert res.json()["balance_cents"] == 4200
+
+    async def test_billing_manager_only_gets_403(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        _, carrier = await self._owner_and_carrier(db, "9990101")
+        await _assign_carrier_role(db, test_user, carrier.id, "billing_manager")
+
+        res = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+    async def test_carrier_admin_only_gets_403(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        _, carrier = await self._owner_and_carrier(db, "9990102")
+        await _assign_carrier_role(db, test_user, carrier.id, "carrier_admin")
+
+        res = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
+
+    async def test_two_roles_on_different_carriers_gets_403(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        # The roles must be held together on the SAME carrier — admin on one and
+        # billing_manager on another must not qualify.
+        _, carrier_a = await self._owner_and_carrier(db, "9990103")
+        _, carrier_b = await self._owner_and_carrier(db, "9990104")
+        await _assign_carrier_role(db, test_user, carrier_a.id, "carrier_admin")
+        await _assign_carrier_role(db, test_user, carrier_b.id, "billing_manager")
+
+        res = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403
 
 
 class TestTopupValidation:

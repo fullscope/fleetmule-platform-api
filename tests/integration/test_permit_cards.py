@@ -2,15 +2,52 @@
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services.billing import card_service
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.core.security import get_password_hash
 from tests.conftest import give_carrier_access
 
 pytestmark = pytest.mark.asyncio
 
 BASE = "/api/v1/users/me/permit-cards"
+
+
+async def _make_member(db: AsyncSession, email: str) -> User:
+    user = User(
+        email=email,
+        first_name="Member",
+        last_name="User",
+        hashed_password=get_password_hash("member_password_123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+async def _assign_carrier_role(
+    db: AsyncSession, user: User, carrier_id: int, role_name: str
+) -> None:
+    """Directly assign a built-in carrier role (``carrier_id IS NULL`` row)."""
+    role = (
+        await db.exec(
+            select(CarrierRole).where(
+                CarrierRole.name == role_name,
+                CarrierRole.carrier_id.is_(None),
+            )
+        )
+    ).first()
+    assert role is not None, f"built-in role {role_name!r} not seeded"
+    await UserCarrierRole(
+        user_id=user.id, carrier_id=carrier_id, carrier_role_id=role.id
+    ).save(db)
+
 
 _RAW = {
     "card_label": "Company Visa",
@@ -84,6 +121,46 @@ class TestPermitCardCrud:
 
         listed = await client.get(BASE, headers=headers)
         assert created["id"] not in [c["id"] for c in listed.json()]
+
+
+class TestPermitCardDelegatedAccess:
+    """A member holding BOTH carrier_admin + billing_manager may manage the
+    owner's permit-card pool; a member with only one of the two is 403'd."""
+
+    async def _owner_and_carrier(self, db: AsyncSession, usdot: str):
+        owner = await _make_member(db, f"cardowner{usdot}@example.com")
+        carrier = await _make_owned_carrier(db, owner, usdot)
+        return owner, carrier
+
+    async def test_admin_plus_billing_manager_manages_owner_pool(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        owner, carrier = await self._owner_and_carrier(db, "9991500")
+        await _assign_carrier_role(db, test_user, carrier.id, "carrier_admin")
+        await _assign_carrier_role(db, test_user, carrier.id, "billing_manager")
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        # The delegated member adds a card — it lands in the OWNER's pool.
+        res = await client.post(BASE, headers=headers, json=_RAW)
+        assert res.status_code == 201
+        owner_cards = await card_service.list_permit_cards(db, owner.id)
+        assert res.json()["id"] in [c.id for c in owner_cards]
+
+    async def test_billing_manager_only_forbidden(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        _, carrier = await self._owner_and_carrier(db, "9991501")
+        await _assign_carrier_role(db, test_user, carrier.id, "billing_manager")
+        res = await client.get(BASE, headers={"Authorization": f"Bearer {test_token}"})
+        assert res.status_code == 403
+
+    async def test_carrier_admin_only_forbidden(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        _, carrier = await self._owner_and_carrier(db, "9991502")
+        await _assign_carrier_role(db, test_user, carrier.id, "carrier_admin")
+        res = await client.get(BASE, headers={"Authorization": f"Bearer {test_token}"})
+        assert res.status_code == 403
 
 
 class TestPermitCardAssignment:

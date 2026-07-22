@@ -2,7 +2,8 @@
 
 Mounted globally at ``/api/v1/users/me/billing`` (not nested under a carrier):
 the balance belongs to the carrier-owner *user*, and any MVR/PSP run in any of
-their carriers debits it.  Access is gated by :func:`require_carrier_owner`.
+their carriers debits it.  Access is gated by :func:`require_billing_manager`
+(the owner, or a member holding both the Admin and Billing Manager roles).
 """
 
 from __future__ import annotations
@@ -21,10 +22,10 @@ from fleetmule_core.models.user import User
 from fleetmule_core.services.billing import balance_service
 from sqlmodel import select
 
-from src.api.deps import AsyncSessionDep
+from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.billing_constants import MIN_TOPUP_CENTS
-from src.deps.rbac import require_carrier_owner
+from src.deps.rbac import require_billing_manager
 from src.schemas.billing import (
     AutoTopupRead,
     AutoTopupUpdate,
@@ -43,7 +44,7 @@ logger = structlog.get_logger()
 
 router = APIRouter()
 
-CarrierOwnerDep = Annotated[User, Depends(require_carrier_owner)]
+BillingManagerDep = Annotated[User, Depends(require_billing_manager)]
 
 
 def _to_topup_read(topup: Topup) -> TopupRead:
@@ -83,7 +84,7 @@ async def _fail_save(db: AsyncSessionDep, topup: Topup, reason: str) -> None:
 # Balance
 # ---------------------------------------------------------------------------
 @router.get("/balance", response_model=BalanceRead)
-async def get_balance(owner: CarrierOwnerDep, db: AsyncSessionDep) -> BalanceRead:
+async def get_balance(owner: BillingManagerDep, db: AsyncSessionDep) -> BalanceRead:
     account = await balance_service.get_or_create_account(db, owner)
     return BalanceRead(
         balance_cents=account.balance_cents,
@@ -126,7 +127,7 @@ def _billing_details_read(account: Any, owner: User) -> BillingDetailsRead:
 
 @router.get("/billing-details", response_model=BillingDetailsRead)
 async def get_billing_details(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> BillingDetailsRead:
     account = await balance_service.get_or_create_account(db, owner)
     return _billing_details_read(account, owner)
@@ -134,7 +135,7 @@ async def get_billing_details(
 
 @router.put("/billing-details", response_model=BillingDetailsRead)
 async def save_billing_details(
-    details: BillingDetailsUpdate, owner: CarrierOwnerDep, db: AsyncSessionDep
+    details: BillingDetailsUpdate, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> BillingDetailsRead:
     """Save/replace the owner's billing details, reused on every receipt."""
     from datetime import UTC, datetime  # noqa: PLC0415
@@ -178,14 +179,16 @@ def _auto_topup_read(account: Any) -> AutoTopupRead:
 
 
 @router.get("/auto-topup", response_model=AutoTopupRead)
-async def get_auto_topup(owner: CarrierOwnerDep, db: AsyncSessionDep) -> AutoTopupRead:
+async def get_auto_topup(
+    owner: BillingManagerDep, db: AsyncSessionDep
+) -> AutoTopupRead:
     account = await balance_service.get_or_create_account(db, owner)
     return _auto_topup_read(account)
 
 
 @router.put("/auto-topup", response_model=AutoTopupRead)
 async def save_auto_topup(
-    payload: AutoTopupUpdate, owner: CarrierOwnerDep, db: AsyncSessionDep
+    payload: AutoTopupUpdate, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> AutoTopupRead:
     """Save the owner's auto top-up rule.
 
@@ -241,7 +244,7 @@ async def save_auto_topup(
 # ---------------------------------------------------------------------------
 @router.get("/payment-methods", response_model=list[PaymentMethodRead])
 async def list_payment_methods(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> list[PaymentMethodRead]:
     account = await balance_service.get_or_create_account(db, owner)
     if not account.stripe_customer_id:
@@ -262,7 +265,7 @@ async def list_payment_methods(
     "/payment-methods/{payment_method_id}", status_code=status.HTTP_204_NO_CONTENT
 )
 async def delete_payment_method(
-    payment_method_id: str, owner: CarrierOwnerDep, db: AsyncSessionDep
+    payment_method_id: str, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> None:
     svc = _require_stripe()
     account = await balance_service.get_account(db, owner.id)
@@ -292,7 +295,10 @@ async def delete_payment_method(
 # ---------------------------------------------------------------------------
 @router.post("/topup", response_model=TopupRead, status_code=status.HTTP_201_CREATED)
 async def create_topup(
-    topup_in: TopupCreate, owner: CarrierOwnerDep, db: AsyncSessionDep
+    topup_in: TopupCreate,
+    owner: BillingManagerDep,
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
 ) -> TopupRead:
     """Charge a top-up server-side and credit the balance.
 
@@ -322,7 +328,9 @@ async def create_topup(
         amount_cents=topup_in.amount_cents,
         status=TopupStatus.pending,
         stripe_payment_method_id=payment_method_id,
-        created_by=owner.id,
+        # Record who actually initiated the charge — the owner, or a delegated
+        # Admin + Billing Manager acting on the owner's account.
+        created_by=current_user.id,
     )
     topup = await topup.save(db)
     metadata = {"topup_id": str(topup.id), "user_id": str(owner.id)}
@@ -385,7 +393,7 @@ async def create_topup(
 # ---------------------------------------------------------------------------
 @router.get("/topups", response_model=FleetPage[TopupRead])
 async def list_topups(
-    owner: CarrierOwnerDep,
+    owner: BillingManagerDep,
     db: AsyncSessionDep,
     sort: SortParams = Depends(),
 ) -> Any:
@@ -409,7 +417,7 @@ async def list_topups(
 
 @router.get("/ledger", response_model=FleetPage[LedgerEntryRead])
 async def list_ledger(
-    owner: CarrierOwnerDep,
+    owner: BillingManagerDep,
     db: AsyncSessionDep,
     sort: SortParams = Depends(),
 ) -> Any:
@@ -448,7 +456,7 @@ async def list_ledger(
 
 @router.get("/topups/{topup_id}/receipt", response_model=ReceiptUrlRead)
 async def get_topup_receipt(
-    topup_id: int, owner: CarrierOwnerDep, db: AsyncSessionDep
+    topup_id: int, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> ReceiptUrlRead:
     topup = await Topup.find(db, topup_id)
     if topup is None or topup.user_id != owner.id:

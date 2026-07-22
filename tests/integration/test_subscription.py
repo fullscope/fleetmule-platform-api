@@ -8,6 +8,10 @@ from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Vehicle, VehicleStatus, VehicleType
 from fleetmule_core.models.notification import NotificationType, UserNotification
+from fleetmule_core.models.onboarding import (
+    CarrierOnboardingState,
+    OnboardingStep,
+)
 from fleetmule_core.models.subscription import (
     CarrierSubscription,
     SubscriptionStatus,
@@ -774,6 +778,62 @@ class TestAdminCancelSubscription:
             )
         ).all()
         assert len(notes) == 1
+
+    async def test_cancel_reopens_select_plan_onboarding_step(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        """Cancelling re-opens the plan step so onboarding chases a re-subscribe."""
+        carrier = await _make_carrier(db, usdot="8880073")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        # Onboarding finished earlier, with the plan step marked complete.
+        state = CarrierOnboardingState(
+            client_id=carrier.id,
+            completed_steps=[
+                OnboardingStep.connect_carrier.value,
+                OnboardingStep.select_plan.value,
+            ],
+            skipped_steps=[],
+            completed_at=datetime.now(UTC),
+        )
+        await state.save(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_reopen",
+        )
+        await sub.save(db)
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.post(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/cancel",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+
+        refreshed = (
+            await db.exec(
+                select(CarrierOnboardingState).where(
+                    CarrierOnboardingState.client_id == carrier.id
+                )
+            )
+        ).first()
+        await db.refresh(refreshed)
+        # The plan step is re-opened; onboarding is no longer marked complete.
+        assert OnboardingStep.select_plan.value not in refreshed.completed_steps
+        assert OnboardingStep.connect_carrier.value in refreshed.completed_steps
+        assert refreshed.completed_at is None
+        assert refreshed.current_step == OnboardingStep.select_plan.value
 
     async def test_cancel_without_paid_charge_cancels_without_refund(
         self,

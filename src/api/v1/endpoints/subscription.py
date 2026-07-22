@@ -2,7 +2,8 @@
 
 Mounted globally at ``/api/v1/users/me/billing`` (not nested under a carrier):
 the subscription belongs to the carrier-owner *user*.  Every route is gated by
-:func:`require_carrier_owner`.
+:func:`require_billing_manager` (the owner, or a member holding both the Admin
+and Billing Manager roles, acting on the owner's account).
 
 Subscription payment is collected via Stripe **hosted Checkout** (recurring,
 card + US bank); the card/bank on file is updated via a **setup-mode Checkout**
@@ -34,7 +35,7 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.deps.rbac import require_carrier_owner
+from src.deps.rbac import require_billing_manager
 from src.schemas.subscription import (
     CheckoutCreate,
     CheckoutUrlRead,
@@ -56,7 +57,7 @@ logger = structlog.get_logger()
 
 router = APIRouter()
 
-CarrierOwnerDep = Annotated[User, Depends(require_carrier_owner)]
+BillingManagerDep = Annotated[User, Depends(require_billing_manager)]
 
 # Platform subscription terms (linked from the acceptance checkbox).
 TERMS_URL = "https://fleetmule.com/terms"
@@ -96,7 +97,7 @@ def _frontend_base() -> str:
 # ---------------------------------------------------------------------------
 @router.get("/subscription", response_model=SubscriptionRead)
 async def get_subscription(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> SubscriptionRead:
     """Return the owner's subscription, live truck count, price, and any
     scheduled upgrade banner."""
@@ -183,7 +184,7 @@ async def get_subscription(
 
 @router.get("/subscription/tiers", response_model=list[SubscriptionTierRead])
 async def list_tiers(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> list[SubscriptionTierRead]:
     """Return the active tier catalog for the plan picker."""
     tiers = await subscription_service.list_active_tiers(db)
@@ -192,7 +193,7 @@ async def list_tiers(
 
 @router.post("/subscription/checkout", response_model=CheckoutUrlRead)
 async def create_checkout(
-    payload: CheckoutCreate, owner: CarrierOwnerDep, db: AsyncSessionDep
+    payload: CheckoutCreate, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> CheckoutUrlRead:
     """Create a Stripe hosted Checkout session to subscribe to / change a tier.
 
@@ -431,7 +432,7 @@ async def create_checkout(
 
 @router.post("/subscription/update-payment-method", response_model=CheckoutUrlRead)
 async def update_payment_method(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> CheckoutUrlRead:
     """Create a hosted Checkout (setup mode) to update the card / bank on file.
 
@@ -467,7 +468,7 @@ async def update_payment_method(
 
 @router.post("/subscription/cancel", response_model=SubscriptionRead)
 async def cancel_subscription(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> SubscriptionRead:
     """Cancel the owner's subscription at the end of the current period."""
     sub = await subscription_service.get_subscription(db, owner.id)
@@ -493,7 +494,7 @@ async def cancel_subscription(
 
 @router.get("/subscription/payments", response_model=FleetPage[SubscriptionPaymentRead])
 async def list_subscription_payments(
-    owner: CarrierOwnerDep,
+    owner: BillingManagerDep,
     db: AsyncSessionDep,
     sort: SortParams = Depends(),
 ) -> Any:
@@ -536,7 +537,7 @@ async def list_subscription_payments(
     "/subscription/payments/{payment_id}/receipt", response_model=ReceiptUrlRead
 )
 async def get_subscription_receipt(
-    payment_id: int, owner: CarrierOwnerDep, db: AsyncSessionDep
+    payment_id: int, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> ReceiptUrlRead:
     """Presigned download URL for a subscription charge's receipt PDF.
 
@@ -589,7 +590,7 @@ def _month_range(month_str: str | None) -> tuple[date, str]:
 
 @router.get("/usage/carriers", response_model=list[OwnerUsageCarrier])
 async def list_usage_carriers(
-    owner: CarrierOwnerDep, db: AsyncSessionDep
+    owner: BillingManagerDep, db: AsyncSessionDep
 ) -> list[OwnerUsageCarrier]:
     """List the owner's carriers for the usage carrier dropdown."""
     carrier_ids = await balance_service.list_owned_carrier_ids(db, owner.id)
@@ -607,7 +608,7 @@ async def list_usage_carriers(
 
 @router.get("/usage/summary", response_model=OwnerUsageSummary)
 async def get_owner_usage_summary(
-    owner: CarrierOwnerDep,
+    owner: BillingManagerDep,
     db: AsyncSessionDep,
     carrier_id: int | None = Query(
         default=None, description="Scope to one owned carrier; omit for all."
