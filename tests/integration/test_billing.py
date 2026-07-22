@@ -1,5 +1,7 @@
 """Integration tests for carrier-owner billing (balance / topup / ledger)."""
 
+from datetime import UTC, datetime
+
 import pytest
 import stripe
 from fleetmule_core.models.billing import LedgerEntryType, Topup, TopupStatus
@@ -80,6 +82,57 @@ class TestBalanceAccess:
         body = res.json()
         assert body["balance_cents"] == 0
         assert body["min_topup_cents"] == 5000
+
+
+class TestBillingAccessAfterCarrierSoftDelete:
+    """Once an owner's carrier is soft-deleted, the billing gate must stop
+    resolving them as an owner so the billing surface is hidden (403). The
+    ``carrier_owner`` role row survives soft-delete, so without a
+    ``deleted_at`` filter in the owner resolution the owner would keep
+    reaching billing for a carrier that no longer exists."""
+
+    async def test_billing_403_after_owners_only_carrier_deleted(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990500")
+        await give_carrier_access(db, test_user, carrier)
+
+        # Owner with a live carrier reaches the billing surface.
+        ok = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert ok.status_code == 200
+
+        # Soft-delete the carrier (mirrors DELETE /carriers/{id}).
+        carrier.deleted_at = datetime.now(UTC)
+        await carrier.save(db)
+
+        # The gate no longer resolves an owner → billing surface is hidden.
+        gone = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert gone.status_code == 403
+
+    async def test_billing_still_accessible_when_another_carrier_remains(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        # Owner of two carriers; deleting one must NOT hide billing — the
+        # account is owner-level and still backs the surviving carrier.
+        c1 = await _make_carrier(db, usdot="9990501")
+        c2 = await _make_carrier(db, usdot="9990502")
+        await give_carrier_access(db, test_user, c1)
+        await give_carrier_access(db, test_user, c2)
+
+        c1.deleted_at = datetime.now(UTC)
+        await c1.save(db)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/balance",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
 
 
 class TestBillingManagerAccess:

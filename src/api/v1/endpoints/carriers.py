@@ -7,6 +7,7 @@ Handler functions use ``carrier_id`` path parameters. Service-layer kwargs
 still use ``client_id=`` naming (DB column rename deferred to RBV2.8).
 """
 
+import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
@@ -482,20 +483,102 @@ async def delete_carrier(
     current_user: CurrentUser,
     carrier_id: int,
 ) -> None:
-    """Soft-delete a carrier by setting deleted_at.
+    """Soft-delete a carrier by setting deleted_at, then tear down billing.
 
     The carrier row and all linked data (drivers, documents, etc.) are
     retained in the database.  Subsequent lookups treat the carrier as
     non-existent (404).
+
+    Billing teardown (best-effort, never fails the delete): the orphaned
+    permit-card assignment is removed, and if this was the owner's **last**
+    active carrier their subscription is cancelled so they stop being charged
+    for a platform they no longer use.  The prepaid balance is intentionally
+    left intact (surfaced/refunded separately).
     """
     carrier = await Client.find(db, carrier_id)
     if carrier is None or carrier.deleted_at is not None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
+    owner_id = carrier.owner_id
     carrier.deleted_at = datetime.now(UTC)
     await carrier.save(db)
     log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
+
+    await _teardown_billing_on_delete(db, carrier_id=carrier_id, owner_id=owner_id)
+
+
+async def _teardown_billing_on_delete(
+    db: AsyncSessionDep, *, carrier_id: int, owner_id: int | None
+) -> None:
+    """Clean up billing tied to a just-soft-deleted carrier.
+
+    Best-effort: the carrier soft-delete is already committed, so a failure
+    here (e.g. a Stripe outage) must not surface as a failed deletion.  Runs
+    after ``carrier.deleted_at`` is committed so ``list_owned_carrier_ids``
+    already excludes it when deciding whether this was the owner's last one.
+    """
+    from fleetmule_core.integrations.stripe import get_stripe_service
+    from fleetmule_core.services.billing import (
+        balance_service,
+        card_service,
+        subscription_service,
+    )
+
+    # 1. Drop the orphaned per-carrier permit-card assignment (soft-delete
+    #    never fires the client_id CASCADE, so the row would linger).
+    try:
+        await card_service.delete_assignment(db, carrier_id)
+    except Exception:  # noqa: BLE001
+        log.exception(
+            "carrier_delete_permit_assignment_cleanup_failed", carrier_id=carrier_id
+        )
+
+    if owner_id is None:
+        return
+
+    # 2. If the owner has no remaining active carriers, cancel their
+    #    subscription at period end so charging stops.  (deleted_at is already
+    #    committed, so this carrier is excluded from the count.)
+    remaining = await balance_service.list_owned_carrier_ids(db, owner_id)
+    if remaining:
+        return
+
+    sub = await subscription_service.get_subscription(db, owner_id)
+    if sub is None or not sub.stripe_subscription_id or sub.cancel_at_period_end:
+        return
+
+    stripe_svc = get_stripe_service()
+    if not stripe_svc.configured:
+        log.warning(
+            "carrier_delete_subscription_cancel_skipped_no_stripe",
+            owner_id=owner_id,
+            carrier_id=carrier_id,
+        )
+        return
+
+    try:
+        await asyncio.to_thread(
+            lambda: stripe_svc.cancel_subscription(
+                sub.stripe_subscription_id, at_period_end=True
+            )
+        )
+    except Exception:  # noqa: BLE001
+        log.exception(
+            "carrier_delete_subscription_cancel_failed",
+            owner_id=owner_id,
+            carrier_id=carrier_id,
+        )
+        return
+
+    sub.cancel_at_period_end = True
+    await sub.save(db)
+    log.info(
+        "carrier_delete_subscription_cancelled",
+        owner_id=owner_id,
+        carrier_id=carrier_id,
+        stripe_subscription_id=sub.stripe_subscription_id,
+    )
 
 
 # ---------------------------------------------------------------------------

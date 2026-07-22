@@ -48,13 +48,20 @@ async def require_carrier_owner(
     so it cannot use :func:`require_carrier_permission`.  Only carrier-owner
     users have a prepaid balance; everyone else gets 403.  Returns the user so
     handlers can declare ``owner: CarrierOwnerDep``.
+
+    The ``carrier_owner`` role must be held on a **non-deleted** carrier: a
+    soft-deleted carrier's role row survives (deletion only sets
+    ``carriers.deleted_at``), so without this filter an owner whose only carrier
+    was deleted would keep passing the gate and keep seeing the billing surface.
     """
     stmt = (
         select(UserCarrierRole.id)
         .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .join(Client, Client.id == UserCarrierRole.carrier_id)
         .where(
             UserCarrierRole.user_id == current_user.id,
             CarrierRole.name == CARRIER_OWNER_ROLE,
+            Client.deleted_at.is_(None),
         )
         .limit(1)
     )
@@ -78,11 +85,13 @@ async def _resolve_billing_actor_owner(
     caller may manage (top-up + subscribe), or ``None`` if the caller has no
     billing authority:
 
-    1. If *user* holds ``carrier_owner`` on any carrier, they own a balance —
-       return *user* themselves (unchanged from :func:`require_carrier_owner`).
+    1. If *user* holds ``carrier_owner`` on any **non-deleted** carrier, they
+       own a balance — return *user* themselves (mirrors
+       :func:`require_carrier_owner`).
     2. Otherwise, if *user* holds **both** ``carrier_admin`` and
-       ``billing_manager`` on the *same* carrier, resolve that carrier's billing
-       owner via ``carriers.owner_id`` and return it.  A member spanning several
+       ``billing_manager`` on the *same* **non-deleted** carrier, resolve that
+       carrier's billing owner via ``carriers.owner_id`` and return it.  A
+       member spanning several
        qualifying carriers (rare) resolves deterministically to the
        lowest-``carrier_id`` carrier's owner.
     3. Otherwise return ``None``.
@@ -91,13 +100,17 @@ async def _resolve_billing_actor_owner(
     the resolved owner lets every handler keep using ``owner.id`` unchanged — a
     delegated top-up credits the owner's balance, not the actor's.
     """
-    # 1. Owner path — the caller has their own balance.
+    # 1. Owner path — the caller has their own balance.  Only counts an owner
+    #    role on a non-deleted carrier: soft-delete leaves the role row behind,
+    #    so an owner whose carriers are all deleted must no longer resolve here.
     owner_stmt = (
         select(UserCarrierRole.id)
         .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .join(Client, Client.id == UserCarrierRole.carrier_id)
         .where(
             UserCarrierRole.user_id == user.id,
             CarrierRole.name == CARRIER_OWNER_ROLE,
+            Client.deleted_at.is_(None),
         )
         .limit(1)
     )
@@ -121,7 +134,14 @@ async def _resolve_billing_actor_owner(
     carrier_ids = (await db.exec(combo_stmt)).all()
     for carrier_id in carrier_ids:
         carrier = await Client.find(db, carrier_id)
-        if carrier is None or carrier.owner_id is None:
+        # Skip soft-deleted carriers: the delegate's authority came via this
+        # carrier, so once it's deleted they no longer manage that owner's
+        # billing through it (Client.find still returns soft-deleted rows).
+        if (
+            carrier is None
+            or carrier.deleted_at is not None
+            or carrier.owner_id is None
+        ):
             continue
         owner = await User.find(db, carrier.owner_id)
         if owner is not None:

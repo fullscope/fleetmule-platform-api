@@ -10,11 +10,15 @@ Covers:
 
 from datetime import timedelta
 
+import fleetmule_core.integrations.stripe as core_stripe
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_permit_card import CarrierPermitCard
+from fleetmule_core.models.subscription import CarrierSubscription, SubscriptionStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.services.billing import subscription_service
 from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -291,6 +295,202 @@ class TestCarrierSoftDeleteDataRetention:
         assert row is not None
         assert row.deleted_at is not None
         assert row.name == "Retain Carrier"
+
+
+class _FakeStripe:
+    """Records cancel calls so teardown behaviour can be asserted."""
+
+    configured = True
+
+    def __init__(self):
+        self.cancel_calls: list[dict] = []
+
+    def cancel_subscription(self, subscription_id, *, at_period_end=True):
+        self.cancel_calls.append(
+            {"subscription_id": subscription_id, "at_period_end": at_period_end}
+        )
+        return {"id": subscription_id, "status": "canceled"}
+
+
+class _FakeStripeNotConfigured(_FakeStripe):
+    configured = False
+
+
+class TestCarrierSoftDeleteBillingTeardown:
+    """DELETE /carriers/{id} tears down the owner's billing (full teardown).
+
+    - The orphaned permit-card assignment is removed.
+    - Deleting the owner's LAST active carrier cancels their subscription.
+    - Deleting one of several carriers leaves the subscription intact.
+    """
+
+    async def _owned_carrier_with_sub(
+        self,
+        db: AsyncSession,
+        owner: User,
+        *,
+        name: str,
+        stripe_sub_id: str = "sub_teardown",
+    ) -> tuple[Client, CarrierSubscription]:
+        carrier = await _make_carrier(db, name=name)
+        carrier.owner_id = owner.id
+        await carrier.save(db)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=owner.id,
+            tier_id=tiers[0].id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id=stripe_sub_id,
+            cancel_at_period_end=False,
+        )
+        await sub.save(db)
+        return carrier, sub
+
+    @pytest.mark.asyncio
+    async def test_last_carrier_delete_cancels_subscription(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        fake = _FakeStripe()
+        monkeypatch.setattr(core_stripe, "get_stripe_service", lambda: fake)
+
+        carrier, sub = await self._owned_carrier_with_sub(
+            db, super_admin_user, name="LastCarrier Teardown"
+        )
+        sub_id = sub.id
+        await db.commit()
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert resp.status_code == 204
+
+        # Stripe cancel was requested at period end...
+        assert fake.cancel_calls == [
+            {"subscription_id": "sub_teardown", "at_period_end": True}
+        ]
+        # ...and the local row reflects the pending cancellation.
+        db.expire_all()
+        row = (
+            (
+                await db.execute(
+                    select(CarrierSubscription).where(CarrierSubscription.id == sub_id)
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert row.cancel_at_period_end is True
+
+    @pytest.mark.asyncio
+    async def test_delete_with_another_carrier_keeps_subscription(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        fake = _FakeStripe()
+        monkeypatch.setattr(core_stripe, "get_stripe_service", lambda: fake)
+
+        carrier1, sub = await self._owned_carrier_with_sub(
+            db, super_admin_user, name="MultiCarrier A"
+        )
+        # A second, surviving carrier owned by the same owner.
+        carrier2 = await _make_carrier(db, name="MultiCarrier B")
+        carrier2.owner_id = super_admin_user.id
+        await carrier2.save(db)
+        sub_id = sub.id
+        await db.commit()
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier1.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert resp.status_code == 204
+
+        # Owner still has carrier2 → subscription untouched.
+        assert fake.cancel_calls == []
+        db.expire_all()
+        row = (
+            (
+                await db.execute(
+                    select(CarrierSubscription).where(CarrierSubscription.id == sub_id)
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert row.cancel_at_period_end is False
+
+    @pytest.mark.asyncio
+    async def test_delete_removes_orphaned_permit_card_assignment(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        monkeypatch.setattr(core_stripe, "get_stripe_service", lambda: _FakeStripe())
+
+        carrier = await _make_carrier(db, name="PermitAssign Teardown")
+        carrier.owner_id = super_admin_user.id
+        await carrier.save(db)
+        assignment = CarrierPermitCard(client_id=carrier.id, card_id=None)
+        await assignment.save(db)
+        carrier_id = carrier.id
+        await db.commit()
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert resp.status_code == 204
+
+        db.expire_all()
+        row = (
+            (
+                await db.execute(
+                    select(CarrierPermitCard).where(
+                        CarrierPermitCard.client_id == carrier_id
+                    )
+                )
+            )
+            .scalars()
+            .one_or_none()
+        )
+        assert row is None, "orphaned permit-card assignment was not cleaned up"
+
+    @pytest.mark.asyncio
+    async def test_stripe_not_configured_does_not_fail_delete(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+        monkeypatch,
+    ):
+        # A Stripe outage / no-config must never turn a delete into an error.
+        monkeypatch.setattr(
+            core_stripe, "get_stripe_service", lambda: _FakeStripeNotConfigured()
+        )
+        carrier, _ = await self._owned_carrier_with_sub(
+            db, super_admin_user, name="NoStripe Teardown", stripe_sub_id="sub_nocfg"
+        )
+        await db.commit()
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier.id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert resp.status_code == 204
 
 
 class TestPlatformStatisticsExcludesSoftDeleted:
