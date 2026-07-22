@@ -342,19 +342,28 @@ jobs:
             --query 'Parameter.Value' \
             --output text > container-config.json
 
-          # Subscription-feature extra secrets (APP_STRIPE__WEBHOOK_SECRET,
-          # APP_SUBSCRIPTION_ENABLED). Kept in a separate, small SSM parameter because
-          # the main container-config is near/at the 8192-char Advanced-tier ceiling
-          # in production and cannot absorb more entries — see
+          # Second container config — ALL api/celery overflow secrets
+          # (currently: subscription feature — APP_STRIPE__WEBHOOK_SECRET,
+          # APP_SUBSCRIPTION_ENABLED — and Logfire observability —
+          # APP_LOGFIRE_ENABLED, APP_LOGFIRE_TOKEN, APP_LOGFIRE_INCLUDE_CONTENT).
+          # Kept in a separate Advanced-tier SSM parameter because the main
+          # container-config is near/at the 8192-char Advanced-tier ceiling in
+          # production and cannot absorb more entries — see
           # infrastructure/terraform/environments/{staging,production}/main.tf
-          # (`subscription_extra_secrets` local). Merged into BOTH the api and celery
-          # task definitions below (unlike browser-worker-extra-config, which is
-          # browser-worker-only).
+          # (`api_container_secrets_extra` local + aws_ssm_parameter.api_container_config_2).
+          # Merged into BOTH the api and celery task definitions below (unlike
+          # browser-worker-extra-config, which is browser-worker-only).
+          #
+          # This REPLACES the old per-feature small-param pattern (formerly
+          # separate subscription-extra-config and logfire-extra-config
+          # fetches) — now consolidated into ONE second big param, mirroring
+          # container-config. New api/celery overflow secrets should be added
+          # to container-config-2 going forward, not a new tiny parameter.
           aws ssm get-parameter \
-            --name "/fleetmule-platform-api/${DEPLOY_ENV}/subscription-extra-config" \
+            --name "/fleetmule-platform-api/${DEPLOY_ENV}/container-config-2" \
             --with-decryption \
             --query 'Parameter.Value' \
-            --output text > subscription-extra-config.json
+            --output text > container-config-2.json
 
           # --- Register API task definition ---
           aws ecs describe-task-definition \
@@ -363,9 +372,9 @@ jobs:
 
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
-             --slurpfile SUB_EXTRA subscription-extra-config.json \
+             --slurpfile CONFIG2 container-config-2.json \
             '.containerDefinitions[0].image = $IMAGE |
-             .containerDefinitions[0].secrets = ($CONFIG[0].secrets + $SUB_EXTRA[0].secrets) |
+             .containerDefinitions[0].secrets = ($CONFIG[0].secrets + $CONFIG2[0].secrets) |
              .containerDefinitions[0].environment = $CONFIG[0].environment |
              del(.containerDefinitions[0].command) |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
@@ -384,9 +393,9 @@ jobs:
 
           jq --arg IMAGE "$IMAGE" \
              --slurpfile CONFIG container-config.json \
-             --slurpfile SUB_EXTRA subscription-extra-config.json \
+             --slurpfile CONFIG2 container-config-2.json \
             '(.containerDefinitions[].image) = $IMAGE |
-             (.containerDefinitions[].secrets) = ($CONFIG[0].secrets + $SUB_EXTRA[0].secrets) |
+             (.containerDefinitions[].secrets) = ($CONFIG[0].secrets + $CONFIG2[0].secrets) |
              (.containerDefinitions[].environment) = $CONFIG[0].environment |
              del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)' \
             celery-task-def.json > new-celery-task-def.json

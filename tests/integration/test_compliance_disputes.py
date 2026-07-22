@@ -382,6 +382,84 @@ class TestDisputeLifecycle:
         )
         assert resp.status_code == 409
 
+    @pytest.mark.asyncio
+    async def test_reopen_resolved_dispute_clears_outcome(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db)
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "x"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        resolve_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/resolve",
+            json={"resolution": "removed", "notes": "FMCSA agreed."},
+            headers=_auth(admin_token),
+        )
+        assert resolve_resp.status_code == 200
+        assert resolve_resp.json()["status"] == "resolved"
+
+        # Reverting a resolved dispute is now allowed and wipes the outcome.
+        reopen_resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}",
+            json={"status": "open"},
+            headers=_auth(admin_token),
+        )
+        assert reopen_resp.status_code == 200, reopen_resp.text
+        body = reopen_resp.json()
+        assert body["status"] == "open"
+        assert body["resolution"] is None
+        assert body["resolved_at"] is None
+        assert body["resolved_by_user_id"] is None
+
+    @pytest.mark.asyncio
+    async def test_edit_summary_after_resolve_preserves_outcome(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db)
+        await _grant_owner(db, admin_user, carrier)
+        violation = await _violation(db, carrier)
+
+        open_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{violation.id}/disputes",
+            json={"summary": "original"},
+            headers=_auth(admin_token),
+        )
+        dispute_id = open_resp.json()["id"]
+
+        await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}/resolve",
+            json={"resolution": "upheld"},
+            headers=_auth(admin_token),
+        )
+
+        # Summary stays editable on a resolved dispute, and editing it must
+        # not disturb the recorded outcome.
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes/{dispute_id}",
+            json={"summary": "corrected summary"},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["summary"] == "corrected summary"
+        assert body["status"] == "resolved"
+        assert body["resolution"] == "upheld"
+
 
 # ---------------------------------------------------------------------------
 # Permission gates

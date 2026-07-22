@@ -30,6 +30,9 @@ def _build_settings_stub(
     redis_url: str | None = "redis://localhost:6379/0",
     api_base_url: str = "",
     env: str = "dev",
+    logfire_enabled: bool = False,
+    logfire_token: str | None = None,
+    logfire_include_content: bool = True,
 ) -> MagicMock:
     """Return a minimal settings stub for _configure_agents()."""
     s = MagicMock()
@@ -45,6 +48,9 @@ def _build_settings_stub(
     s.OPENAI_API_KEY = _maybe_secret(openai_api_key)
     s.ANTHROPIC_API_KEY = _maybe_secret(anthropic_api_key)
     s.DEEPSEEK_API_KEY = _maybe_secret(deepseek_api_key)
+    s.LOGFIRE_ENABLED = logfire_enabled
+    s.LOGFIRE_TOKEN = _maybe_secret(logfire_token)
+    s.LOGFIRE_INCLUDE_CONTENT = logfire_include_content
     return s
 
 
@@ -254,3 +260,47 @@ class TestConfigureAgentsRedisUrl:
         kwargs = _run_configure(s)
         assert kwargs is not None
         assert kwargs["redis_url"] is None
+
+
+# ── Tests: Logfire observability settings ────────────────────────────────────
+
+
+class TestConfigureAgentsLogfire:
+    """configure_agents() forwards APP_LOGFIRE_* settings to AgentsConfig."""
+
+    def test_defaults_keep_tracing_off(self):
+        kwargs = _run_configure(_build_settings_stub())
+        assert kwargs is not None
+        assert kwargs["logfire_enabled"] is False
+        assert kwargs["logfire_token"] is None
+        assert kwargs["logfire_service_name"] == "fm-api"
+        assert kwargs["logfire_environment"] == "dev"
+        assert kwargs["logfire_include_content"] is True
+
+    def test_enabled_with_token_forwarded(self):
+        s = _build_settings_stub(
+            logfire_enabled=True, logfire_token="lf-token", env="prod"
+        )
+        kwargs = _run_configure(s)
+        assert kwargs is not None
+        assert kwargs["logfire_enabled"] is True
+        assert kwargs["logfire_token"] == "lf-token"
+        assert kwargs["logfire_environment"] == "prod"
+
+    def test_empty_token_becomes_none(self):
+        kwargs = _run_configure(_build_settings_stub(logfire_token=""))
+        assert kwargs is not None
+        assert kwargs["logfire_token"] is None
+
+    def test_json_keys_take_precedence(self):
+        s = _build_settings_stub(
+            agents_config={
+                "google_api_key": "test",
+                "logfire_enabled": True,
+                "logfire_service_name": "custom-name",
+            },
+        )
+        kwargs = _run_configure(s)
+        assert kwargs is not None
+        assert kwargs["logfire_enabled"] is True
+        assert kwargs["logfire_service_name"] == "custom-name"
