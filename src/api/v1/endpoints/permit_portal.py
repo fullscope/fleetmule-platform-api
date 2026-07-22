@@ -722,16 +722,45 @@ async def get_inventory_snapshot(
     )
     vehicles = v_result.scalars().all()
 
+    # Resolve the carrier's own unit number for each VIN-matched unit so the UI
+    # can surface the fleet unit number rather than the portal's.
+    from fleetmule_core.models.driver import Vehicle, VehicleType
+
+    matched_ids = {v.matched_vehicle_id for v in vehicles if v.matched_vehicle_id}
+    fleet_unit_by_id: dict[int, str | None] = {}
+    if matched_ids:
+        unit_result = await db.execute(
+            select(Vehicle.id, Vehicle.unit_number).where(Vehicle.id.in_(matched_ids))
+        )
+        fleet_unit_by_id = dict(unit_result.all())
+
+    vehicle_reads: list[PermitPortalVehicleRead] = []
+    for v in vehicles:
+        read = PermitPortalVehicleRead.model_validate(v, from_attributes=True)
+        read.matched_unit_number = fleet_unit_by_id.get(v.matched_vehicle_id)
+        vehicle_reads.append(read)
+
+    # Reverse view: active fleet tractors that never surfaced in the portal
+    # snapshot (missing from the permits). Trailers are excluded per product ask.
+    tractor_result = await db.execute(
+        select(Vehicle.id).where(
+            Vehicle.client_id == client.id,
+            Vehicle.type == VehicleType.tractor,
+            Vehicle.archived_at.is_(None),
+        )
+    )
+    tractor_ids = set(tractor_result.scalars().all())
+    fleet_tractors_missing = len(tractor_ids - matched_ids)
+
     return PermitInventorySnapshotRead(
         fetch=(
             PermitInventoryFetchRead.model_validate(latest, from_attributes=True)
             if latest is not None
             else None
         ),
-        vehicles=[
-            PermitPortalVehicleRead.model_validate(v, from_attributes=True)
-            for v in vehicles
-        ],
+        vehicles=vehicle_reads,
+        fleet_tractors_total=len(tractor_ids),
+        fleet_tractors_missing=fleet_tractors_missing,
     )
 
 

@@ -14,7 +14,7 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
 from fleetmule_core.models.credential import ClientCredential
-from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.driver import Vehicle, VehicleType
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
@@ -2727,6 +2727,135 @@ class TestGetInventorySnapshotEndpoint:
         assert data["vehicles"][0]["vin"] == "2FMDK3GC4BB222222"
         assert data["vehicles"][1]["is_matched"] is True
         assert data["vehicles"][1]["matched_vehicle_id"] == 1234
+
+    @pytest.mark.asyncio
+    async def test_snapshot_matched_unit_reflects_fleet_unit_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A VIN-matched unit reports the fleet vehicle's own unit number."""
+        carrier = await _create_carrier(db, admin_user, "9934004")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            vin="1HGCM82633A123456",
+            unit_number="FLEET-99",
+            year=2020,
+            make="Freightliner",
+            model="Cascadia",
+        )
+        await vehicle.save(db)
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+            total_count=1,
+            matched_count=1,
+        )
+        await fetch.save(db)
+        matched = PermitPortalVehicle(
+            fetch_id=fetch.id,
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            vin="1HGCM82633A123456",
+            unit_number="PORTAL-01",
+            is_matched=True,
+            matched_vehicle_id=vehicle.id,
+        )
+        await matched.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data["vehicles"]) == 1
+        unit = data["vehicles"][0]
+        assert unit["matched_vehicle_id"] == vehicle.id
+        # Portal-reported unit number is preserved, fleet unit number added.
+        assert unit["unit_number"] == "PORTAL-01"
+        assert unit["matched_unit_number"] == "FLEET-99"
+
+    @pytest.mark.asyncio
+    async def test_snapshot_counts_fleet_tractors_missing_from_portal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Reverse view counts active fleet tractors absent from the portal.
+
+        Trailers are excluded; archived tractors are excluded; a tractor already
+        matched in the snapshot is not counted as missing.
+        """
+        carrier = await _create_carrier(db, admin_user, "9934005")
+        matched_tractor = Vehicle(
+            client_id=carrier.id,
+            vin="1HGCM82633A123456",
+            unit_number="T-MATCHED",
+            type=VehicleType.tractor,
+        )
+        await matched_tractor.save(db)
+        # In fleet but not in the portal snapshot → counts as missing.
+        missing_tractor = Vehicle(
+            client_id=carrier.id,
+            vin="2FMDK3GC4BB222222",
+            unit_number="T-MISSING",
+            type=VehicleType.tractor,
+        )
+        await missing_tractor.save(db)
+        # A trailer that is also absent — must NOT be counted.
+        await Vehicle(
+            client_id=carrier.id,
+            vin="3TRAILERVIN000001",
+            unit_number="TR-1",
+            type=VehicleType.trailer,
+        ).save(db)
+        # An archived tractor — must NOT be counted (not in the active fleet).
+        archived_tractor = Vehicle(
+            client_id=carrier.id,
+            vin="4ARCHIVEDVIN00001",
+            unit_number="T-ARCHIVED",
+            type=VehicleType.tractor,
+        )
+        await archived_tractor.save(db)
+        archived_tractor.archived_at = datetime.now(UTC)
+        await archived_tractor.save(db)
+
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+            total_count=1,
+            matched_count=1,
+        )
+        await fetch.save(db)
+        await PermitPortalVehicle(
+            fetch_id=fetch.id,
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            vin="1HGCM82633A123456",
+            unit_number="PORTAL-01",
+            is_matched=True,
+            matched_vehicle_id=matched_tractor.id,
+        ).save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        # 2 active tractors (matched + missing); trailer & archived excluded.
+        assert data["fleet_tractors_total"] == 2
+        # Only the unmatched active tractor is missing from the portal.
+        assert data["fleet_tractors_missing"] == 1
 
     @pytest.mark.asyncio
     async def test_snapshot_viewer_can_access(
