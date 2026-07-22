@@ -10,16 +10,20 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.onboarding import (
     ONBOARDING_STEP_ORDER,
     CarrierOnboardingState,
     OnboardingStep,
 )
+from fleetmule_core.models.subscription import SubscriptionStatus
+from fleetmule_core.models.user import User
 from fleetmule_core.services import audit_service
+from fleetmule_core.services.billing import subscription_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.deps.rbac import require_carrier_permission
+from src.deps.rbac import require_carrier_permission, resolve_carrier_billing_owner
 from src.schemas.onboarding import OnboardingStateRead, OnboardingStepRequest
 from src.settings import get_settings
 
@@ -32,6 +36,14 @@ router = APIRouter()
 # ---------------------------------------------------------------------------
 
 _VALID_STEPS = {s.value for s in OnboardingStep}
+
+# Subscription states that count as "the owner has a real, live subscription", so
+# the ``select_plan`` onboarding step stays legitimately completed.  ``past_due``
+# is included — that owner *did* subscribe; a failed renewal is the delinquency
+# flow's concern, not onboarding's.  Every other state (``incomplete``,
+# ``canceled``, ``unpaid``, ``pending_enterprise``, or no subscription row at
+# all) means they never truly subscribed.
+_SUBSCRIBED_STATUSES = {SubscriptionStatus.active, SubscriptionStatus.past_due}
 
 
 # ---------------------------------------------------------------------------
@@ -104,6 +116,65 @@ async def _get_or_create_state(
     return state
 
 
+async def _reopen_select_plan_if_unsubscribed(
+    db: AsyncSessionDep,
+    current_user: User,
+    carrier: Carrier,
+    state: CarrierOnboardingState,
+) -> None:
+    """Self-heal a ``select_plan`` step that was completed without subscribing.
+
+    A now-fixed onboarding UI bug let the "Choose plan" button mark
+    ``select_plan`` complete directly — bypassing Checkout — so some carriers
+    show the subscription step done while their owner never actually subscribed.
+    On read, when this carrier's billing manager (its owner, or a delegated
+    Admin + Billing Manager) is looking and the owner has no live subscription,
+    drop the bogus completion so the step resurfaces.
+
+    No-op unless subscriptions are enabled, ``select_plan`` is currently marked
+    complete, the viewer can manage this carrier's billing, and the owner is
+    outside any super-admin free-use window (during which the step is hidden by
+    design).  Idempotent — once dropped, later reads short-circuit immediately.
+    """
+    # Only meaningful when select_plan actually applies and is marked complete.
+    if OnboardingStep.select_plan not in _effective_step_order():
+        return
+    completed = set(state.completed_steps or [])
+    if OnboardingStep.select_plan not in completed:
+        return
+
+    # The check runs only for this carrier's owner / delegated billing manager.
+    owner = await resolve_carrier_billing_owner(db, current_user, carrier)
+    if owner is None:
+        return
+
+    # Inside a free-use window the plan step is intentionally hidden — leave it.
+    pricing = await subscription_service.get_custom_price(db, owner.id)
+    if subscription_service.free_use_active(pricing):
+        return
+
+    # A live subscription keeps the step legitimately complete.
+    sub = await subscription_service.get_subscription(db, owner.id)
+    if sub is not None and sub.status in _SUBSCRIBED_STATUSES:
+        return
+
+    # Not subscribed → reopen the step and mark onboarding incomplete again.
+    completed.discard(OnboardingStep.select_plan)
+    skipped = set(state.skipped_steps or [])
+    state.completed_steps = list(completed)
+    state.current_step = _next_step(completed, skipped)
+    state.completed_at = None
+    await state.save(db)
+
+    logger.info(
+        "onboarding_select_plan_reopened",
+        carrier_id=carrier.id,
+        owner_id=owner.id,
+        user_id=current_user.id,
+        subscription_status=str(sub.status) if sub is not None else None,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Endpoints
 # ---------------------------------------------------------------------------
@@ -121,6 +192,9 @@ async def get_onboarding_state(
 ) -> Any:
     """Get the onboarding state for the carrier, creating it if it does not exist."""
     state = await _get_or_create_state(db, client.id)
+    # Reconcile a subscription step left completed by a since-fixed UI bug: if the
+    # owner isn't actually subscribed, reopen it so they're prompted to subscribe.
+    await _reopen_select_plan_if_unsubscribed(db, current_user, client, state)
     return _build_read(state)
 
 
