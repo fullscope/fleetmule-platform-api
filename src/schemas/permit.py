@@ -375,6 +375,9 @@ class PermitPortalVehicleRead(SQLModel):
     portal_guid: str | None = None
     document_id: int | None = None
     matched_vehicle_id: int | None = None
+    # Unit number of the matched fleet vehicle (by VIN), if any. Lets the UI show
+    # the carrier's own unit number instead of the portal's for matched units.
+    matched_unit_number: str | None = None
     is_matched: bool = False
 
 
@@ -383,3 +386,7 @@ class PermitInventorySnapshotRead(SQLModel):
 
     fetch: PermitInventoryFetchRead | None = None
     vehicles: list[PermitPortalVehicleRead] = []
+    # Reverse view: active fleet tractors (trailers excluded) and how many of
+    # them are absent from this portal snapshot (i.e. missing from the permits).
+    fleet_tractors_total: int = 0
+    fleet_tractors_missing: int = 0
