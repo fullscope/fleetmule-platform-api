@@ -20,6 +20,7 @@ For 403 tests we use a user-role fixture (only has system.carriers.create).
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 import pytest_asyncio
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -137,6 +138,50 @@ class TestResearchCarrierLookup:
         mock_instance.get_carrier_by_mc.assert_awaited_once_with("MC-999888")
 
     @pytest.mark.asyncio
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_lookup_by_dot_fmcsa_timeout_returns_502(
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
+    ):
+        """FMCSA timeout/504 during DOT lookup is caught and returns a clean 502."""
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_by_dot = AsyncMock(
+            side_effect=httpx.HTTPStatusError(
+                "Server error '504 Gateway Timeout'",
+                request=MagicMock(),
+                response=MagicMock(status_code=504),
+            )
+        )
+        mock_fmcsa_factory.return_value = mock_instance
+
+        response = await client.get(
+            "/api/v1/research/carrier",
+            params={"dot": "1234567"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Failed to fetch data from FMCSA"
+
+    @pytest.mark.asyncio
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_lookup_by_mc_generic_exception_returns_502(
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
+    ):
+        """A non-HTTP exception during MC lookup is caught and returns a clean 502."""
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_by_mc = AsyncMock(side_effect=RuntimeError("boom"))
+        mock_fmcsa_factory.return_value = mock_instance
+
+        response = await client.get(
+            "/api/v1/research/carrier",
+            params={"mc": "MC-999888"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Failed to fetch data from FMCSA"
+
+    @pytest.mark.asyncio
     async def test_lookup_no_params_returns_400(
         self, client: AsyncClient, admin_token: str
     ):
@@ -211,6 +256,30 @@ class TestResearchCarriersByName:
         assert data[0]["legal_name"] == "Test Trucking LLC"
         assert data[1]["legal_name"] == "Best Freight Inc"
         mock_instance.get_carriers_by_name.assert_awaited_once_with("Test Trucking")
+
+    @pytest.mark.asyncio
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_search_by_name_fmcsa_error_returns_502(
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
+    ):
+        """FMCSA error during name search is caught and returns a clean 502."""
+        mock_instance = MagicMock()
+        mock_instance.get_carriers_by_name = AsyncMock(
+            side_effect=httpx.HTTPStatusError(
+                "Server error '504 Gateway Timeout'",
+                request=MagicMock(),
+                response=MagicMock(status_code=504),
+            )
+        )
+        mock_fmcsa_factory.return_value = mock_instance
+
+        response = await client.get(
+            "/api/v1/research/carriers/name/TestCarrier",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Failed to fetch data from FMCSA"
 
     @pytest.mark.asyncio
     async def test_search_unauthenticated_returns_401(self, client: AsyncClient):
@@ -348,6 +417,30 @@ class TestResearchBasics:
         assert "unsafe_driving" in data
         assert data["unsafe_driving"]["percentile"] == 42
         mock_instance.get_carrier_basics.assert_awaited_once_with("1234567")
+
+    @pytest.mark.asyncio
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_basics_fmcsa_error_returns_502(
+        self, mock_fmcsa_factory, client: AsyncClient, admin_token: str
+    ):
+        """FMCSA error while fetching BASIC scores is caught and returns a clean 502."""
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_basics = AsyncMock(
+            side_effect=httpx.HTTPStatusError(
+                "Server error '504 Gateway Timeout'",
+                request=MagicMock(),
+                response=MagicMock(status_code=504),
+            )
+        )
+        mock_fmcsa_factory.return_value = mock_instance
+
+        response = await client.get(
+            "/api/v1/research/carrier/1234567/basics",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 502
+        assert response.json()["detail"] == "Failed to fetch data from FMCSA"
 
     @pytest.mark.asyncio
     async def test_basics_unauthenticated_returns_401(self, client: AsyncClient):

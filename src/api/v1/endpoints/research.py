@@ -1,5 +1,7 @@
 from typing import Any
 
+import httpx
+import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
@@ -7,7 +9,20 @@ from src.api.deps import CurrentUser
 from src.deps.rbac import require_system_permission
 from src.schemas.research import CarrierDossier
 
+logger = structlog.get_logger()
+
 router = APIRouter()
+
+
+def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
+    log_kwargs: dict[str, Any] = {
+        "error": str(exc),
+        "error_type": type(exc).__name__,
+        **extra,
+    }
+    if isinstance(exc, httpx.HTTPStatusError):
+        log_kwargs["status_code"] = exc.response.status_code
+    logger.error(event, **log_kwargs)
 
 
 @router.get(
@@ -22,13 +37,21 @@ async def get_carrier(
     Look up a motor carrier by DOT number or MC number.
     Returns carrier dossier with aggregated stats.
     """
-    if dot:
-        return await get_fmcsa_service().get_carrier_by_dot(dot)
-    if mc:
+    if not dot and not mc:
+        raise HTTPException(
+            status_code=400, detail="Must provide either dot or mc query parameter"
+        )
+    try:
+        if dot:
+            return await get_fmcsa_service().get_carrier_by_dot(dot)
         return await get_fmcsa_service().get_carrier_by_mc(mc)
-    raise HTTPException(
-        status_code=400, detail="Must provide either dot or mc query parameter"
-    )
+    except HTTPException:
+        raise
+    except Exception as e:
+        _log_fmcsa_failure("fmcsa_carrier_lookup_failed", e, dot=dot, mc=mc)
+        raise HTTPException(
+            status_code=502, detail="Failed to fetch data from FMCSA"
+        ) from e
 
 
 @router.get(
@@ -40,7 +63,15 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
     Search for carriers by name.
     """
-    return await get_fmcsa_service().get_carriers_by_name(name)
+    try:
+        return await get_fmcsa_service().get_carriers_by_name(name)
+    except HTTPException:
+        raise
+    except Exception as e:
+        _log_fmcsa_failure("fmcsa_carrier_search_failed", e, name=name)
+        raise HTTPException(
+            status_code=502, detail="Failed to fetch data from FMCSA"
+        ) from e
 
 
 @router.get(
@@ -76,4 +107,12 @@ async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """
     Get SMS BASIC scores for a carrier.
     """
-    return await get_fmcsa_service().get_carrier_basics(dot)
+    try:
+        return await get_fmcsa_service().get_carrier_basics(dot)
+    except HTTPException:
+        raise
+    except Exception as e:
+        _log_fmcsa_failure("fmcsa_carrier_basics_failed", e, dot=dot)
+        raise HTTPException(
+            status_code=502, detail="Failed to fetch data from FMCSA"
+        ) from e
