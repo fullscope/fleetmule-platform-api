@@ -1018,7 +1018,7 @@ async def patch_application(
 
 
 @router.get("/apply/{token}/carriers/search", response_model=list[CarrierSuggestion])
-@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_AUTOSAVE)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_CARRIER_SEARCH)
 async def search_carriers_for_application(
     request: Request,
     db: AsyncSessionDep,
@@ -1032,7 +1032,14 @@ async def search_carriers_for_application(
     try:
         results = await get_fmcsa_service().get_carriers_by_name(q)
     except Exception as exc:
-        logger.warning("fmcsa_carrier_search_failed", query=q, error=str(exc))
+        log_kwargs: dict[str, Any] = {
+            "query": q,
+            "error": str(exc),
+            "error_type": type(exc).__name__,
+        }
+        if isinstance(exc, httpx.HTTPStatusError):
+            log_kwargs["status_code"] = exc.response.status_code
+        logger.warning("fmcsa_carrier_search_failed", **log_kwargs)
         return []
     return [
         CarrierSuggestion(

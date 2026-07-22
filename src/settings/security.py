@@ -100,6 +100,18 @@ class SecuritySettings(BaseSettings):
     #   APP_PUBLIC_RATE_LIMIT_SUBMIT=10/minute
     PUBLIC_RATE_LIMIT_SUBMIT: str = "10/minute"
 
+    # Per-IP limit for the FMCSA carrier name-search autocomplete endpoint.
+    # This is intentionally tighter than PUBLIC_RATE_LIMIT_AUTOSAVE: the
+    # frontend fires a new upstream FMCSA lookup on every keystroke, and
+    # FMCSA's name-search endpoint has been observed returning 504s under
+    # rapid back-to-back queries for the same carrier name prefix. Keeping
+    # this endpoint on its own (lower) budget caps backend-triggered request
+    # volume to FMCSA without affecting other autosave fields.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_CARRIER_SEARCH=20/minute
+    PUBLIC_RATE_LIMIT_CARRIER_SEARCH: str = "20/minute"
+
     # When True, the legacy ``bot:<id>:<hmac>`` token format and the
     # ``X-Telegram-User-Id`` header are still accepted.  All callers
     # (fleetmule-agent-tgbot Phase 4) have migrated to JWTs, so this
