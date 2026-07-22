@@ -893,7 +893,8 @@ async def seed_dev_data(db: AsyncSession) -> None:
             zip_postal="43215" if is_hiring_candidate else "62704",
             country="US",
             license_number=driver.license_number or f"DL{2000000 + driver.id}",
-            license_state=driver.license_state or ("OH" if is_hiring_candidate else "IL"),
+            license_state=driver.license_state
+            or ("OH" if is_hiring_candidate else "IL"),
             license_class=driver.license_class or "A",
             license_expiration=date.today() + timedelta(days=730),
             is_commercial_license=True,

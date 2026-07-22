@@ -75,12 +75,12 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.billing import BalanceAlert
 from src.schemas.candidate import (
-    AdvanceResult,
-    AiReviewAcceptedResponse,
     AccuSourceDrugOrderBody,
     AccuSourceDrugOrderResponse,
     AccuSourceDrugPrefillResponse,
     AccuSourceMvrOrderResponse,
+    AdvanceResult,
+    AiReviewAcceptedResponse,
     CandidateDetailRead,
     CdlDocumentItem,
     CdlReviewUpdate,
@@ -3429,7 +3429,9 @@ async def order_accusource_drug_test(
     """
     from datetime import date as date_cls
 
-    from fleetmule_core.services.accusource_drug_service import AccuSourceDrugOrderOptions
+    from fleetmule_core.services.accusource_drug_service import (
+        AccuSourceDrugOrderOptions,
+    )
 
     options = None
     save_to_fleetmule = False
