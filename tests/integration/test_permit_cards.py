@@ -48,6 +48,7 @@ async def _assign_carrier_role(
         user_id=user.id, carrier_id=carrier_id, carrier_role_id=role.id
     ).save(db)
 
+
 _RAW = {
     "card_label": "Company Visa",
     "card_holder_name": "Jane Owner",

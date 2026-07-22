@@ -179,7 +179,9 @@ def _auto_topup_read(account: Any) -> AutoTopupRead:
 
 
 @router.get("/auto-topup", response_model=AutoTopupRead)
-async def get_auto_topup(owner: BillingManagerDep, db: AsyncSessionDep) -> AutoTopupRead:
+async def get_auto_topup(
+    owner: BillingManagerDep, db: AsyncSessionDep
+) -> AutoTopupRead:
     account = await balance_service.get_or_create_account(db, owner)
     return _auto_topup_read(account)
 
