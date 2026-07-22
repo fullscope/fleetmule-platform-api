@@ -25,6 +25,8 @@ from fleetmule_core.models.document import (
     EntityType,
 )
 from fleetmule_core.models.driver import (
+    ApplicationConsentStatus,
+    ApplicationStatus,
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -638,11 +640,17 @@ async def seed_dev_data(db: AsyncSession) -> None:
                 driver_type=DriverType.company,
                 email=email,
                 phone=f"555-{2000 + (count_candidates * 100) % 8000}",
+                date_of_birth=date(1985 + (i % 10), 3 + i, 10 + i),
+                license_number=f"CDL{3000000 + count_candidates}",
+                license_state="OH",
+                license_class="A",
                 lifecycle_stage=stage,
                 source=HiringSource.referral if i % 2 == 0 else HiringSource.job_board,
             )
             db.add(candidate)
             await db.flush()
+            # Track for DriverApplication seeding (AccuSource / screening smoke).
+            created_drivers[email] = candidate
 
             # Add candidate checklist items
             checklist_items = [
@@ -853,8 +861,22 @@ async def seed_dev_data(db: AsyncSession) -> None:
             continue
 
         is_active = driver.status == DriverStatus.active
+        # Pipeline candidates need submitted consents + SSN for AccuSource / screening.
+        is_hiring_candidate = (
+            driver.status == DriverStatus.inactive
+            and driver.lifecycle_stage
+            in (
+                LifecycleStage.lead,
+                LifecycleStage.screening,
+                LifecycleStage.background_check,
+                LifecycleStage.offer,
+                LifecycleStage.onboarding,
+            )
+        )
+        app_submitted = is_active or is_hiring_candidate
         dob = date(1975 + (driver.id % 25), 1 + (driver.id % 12), 1 + (driver.id % 28))
-        app_submitted = is_active  # active drivers have submitted applications
+        if driver.date_of_birth:
+            dob = driver.date_of_birth
 
         application = DriverApplication(
             driver_id=driver.id,
@@ -866,12 +888,12 @@ async def seed_dev_data(db: AsyncSession) -> None:
             phone=driver.phone,
             preferred_contact_method="phone" if driver.id % 2 == 0 else "email",
             street_address=f"{100 + driver.id} Main St",
-            city="Springfield",
-            state_province="IL",
-            zip_postal="62704",
+            city="Columbus" if is_hiring_candidate else "Springfield",
+            state_province="OH" if is_hiring_candidate else "IL",
+            zip_postal="43215" if is_hiring_candidate else "62704",
             country="US",
             license_number=driver.license_number or f"DL{2000000 + driver.id}",
-            license_state=driver.license_state or "IL",
+            license_state=driver.license_state or ("OH" if is_hiring_candidate else "IL"),
             license_class=driver.license_class or "A",
             license_expiration=date.today() + timedelta(days=730),
             is_commercial_license=True,
@@ -913,6 +935,17 @@ async def seed_dev_data(db: AsyncSession) -> None:
         )
         db.add(application)
         await db.flush()
+        # Encrypted SSN for AccuSource national ID / package 761.
+        application.ssn_decrypted = f"{(100000000 + driver.id * 17) % 1000000000:09d}"
+        if app_submitted:
+            driver.application_status = ApplicationStatus.submitted
+            driver.application_consent_status = ApplicationConsentStatus.submitted
+            if not driver.date_of_birth:
+                driver.date_of_birth = dob
+            if not driver.license_number:
+                driver.license_number = application.license_number
+            if not driver.license_state:
+                driver.license_state = application.license_state
 
         # 9a. Employment History (2 entries per application)
         for j in range(2):

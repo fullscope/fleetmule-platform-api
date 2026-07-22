@@ -77,6 +77,10 @@ from src.schemas.billing import BalanceAlert
 from src.schemas.candidate import (
     AdvanceResult,
     AiReviewAcceptedResponse,
+    AccuSourceDrugOrderBody,
+    AccuSourceDrugOrderResponse,
+    AccuSourceDrugPrefillResponse,
+    AccuSourceMvrOrderResponse,
     CandidateDetailRead,
     CdlDocumentItem,
     CdlReviewUpdate,
@@ -1735,23 +1739,120 @@ async def run_mvr(
     candidate: DriverDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Initiate an MVR (Motor Vehicle Report) check."""
-    await ensure_can_charge(db, client.id)
+    """Initiate an MVR check using the carrier's configured default provider.
+
+    Prefer ``POST .../mvr/tazworks/order`` or ``POST .../mvr/accusource/order``.
+    """
+    from fleetmule_core.services.provider_defaults import resolve_default_providers
+
+    mvr_provider = resolve_default_providers(client.settings)["mvr"]
+    return await _run_mvr_and_debit(
+        db,
+        current_user=current_user,
+        client=client,
+        candidate=candidate,
+        order_fn=hiring_service.run_mvr,
+        # AccuSource is vendor-billed; only TazWorks draws prepaid balance.
+        charge=(mvr_provider == "tazworks"),
+    )
+
+
+@router.post(
+    "/{candidate_id}/mvr/tazworks/order",
+    response_model=ScreeningRunResult,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_tazworks_mvr",
+)
+async def order_tazworks_mvr(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Order an MVR through TazWorks.
+
+    Requires carrier ``default_providers.mvr`` to be ``tazworks``.
+    """
+    return await _run_mvr_and_debit(
+        db,
+        current_user=current_user,
+        client=client,
+        candidate=candidate,
+        order_fn=hiring_service.order_tazworks_mvr,
+    )
+
+
+@router.post(
+    "/{candidate_id}/mvr/accusource/order",
+    response_model=AccuSourceMvrOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_accusource_mvr",
+)
+async def order_accusource_mvr(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Order an MVR through AccuSource SourceDirect V2.
+
+    Requires carrier ``default_providers.mvr`` to be ``accusource``.
+    AccuSource is billed by the vendor — no Fleetmule prepaid debit.
+
+    Returns the updated candidate, AccuSource MVR create-profile
+    request/response (SSN redacted), and resolved catalog fields.
+    """
     try:
-        result = await hiring_service.run_mvr(
+        result = await hiring_service.order_accusource_mvr(
             db, actor=current_user, client_id=client.id, candidate=candidate
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
-    # Debit the carrier-owner's prepaid balance (never blocks the run).
-    alert = await _debit_screening(
-        db,
-        client_id=client.id,
-        candidate=candidate,
-        kind="mvr",
-        actor=current_user,
-        reference=getattr(candidate, "mvr_order_id", None),
+
+    extras = getattr(result, "_accusource_order_extras", None) or {}
+    return AccuSourceMvrOrderResponse(
+        candidate=result,
+        accusource_request=extras.get("accusource_request") or {},
+        accusource_response=extras.get("accusource_response"),
+        mvr_service_id=extras.get("mvr_service_id"),
+        drug_service_id=extras.get("drug_service_id"),
+        accounting_code=extras.get("accounting_code"),
+        accounting_code_id=extras.get("accounting_code_id"),
     )
+
+
+async def _run_mvr_and_debit(
+    db: AsyncSession,
+    *,
+    current_user: Any,
+    client: Any,
+    candidate: Any,
+    order_fn,
+    charge: bool = True,
+) -> Any:
+    """Shared order + optional prepaid debit for provider-specific MVR endpoints.
+
+    ``charge=True`` (TazWorks): enforce delinquency gate and debit prepaid balance.
+    ``charge=False`` (AccuSource): place the order only — vendor bills separately.
+    """
+    if charge:
+        await ensure_can_charge(db, client.id)
+    try:
+        result = await order_fn(
+            db, actor=current_user, client_id=client.id, candidate=candidate
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    alert = None
+    if charge:
+        alert = await _debit_screening(
+            db,
+            client_id=client.id,
+            candidate=candidate,
+            kind="mvr",
+            actor=current_user,
+            reference=getattr(candidate, "mvr_order_id", None),
+        )
     out = ScreeningRunResult.model_validate(result)
     out.balance_alert = alert
     return out
@@ -2197,41 +2298,58 @@ async def refresh_mvr_status(
             status_code=502, detail="Unable to fetch status from MVR provider"
         ) from None
 
-    # The status polling endpoint returns nested: {"orderDetail": {"status": ..., "reportUrl": ...}}
-    # while the webhook postback sends flat: {"orderStatus": ..., "reportUrl": ...}
-    order_detail = status_data.get("orderDetail") or {}
-    raw_status: str = (
-        (order_detail.get("status") or status_data.get("orderStatus") or "")
-        .strip()
-        .lower()
-    )
+    provider = (candidate.mvr_provider or "").strip().lower()
+    report_url: str | None = None
 
-    STATUS_MAP: dict[str, str] = {
-        "new": "pending",
-        "pending": "pending",
-        "app-pending": "pending",
-        "app-ready": "pending",
-        "dispatched qc": "pending",
-        "draft": "pending",
-        "end-user": "pending",
-        "pre-pull": "pending",
-        "pending review": "pending",
-        "qa review": "pending",
-        "client message": "pending",
-        "archived": "pending",
-        "complete": "clear",
-        "internal-error": "error",
-        "canceled": "cancelled",
-    }
-    normalized = STATUS_MAP.get(raw_status, "pending")
-    is_complete = raw_status == "complete"
-    report_url: str | None = (
-        order_detail.get("reportUrl") or status_data.get("reportUrl") or None
-    )
+    if provider == "accusource":
+        from fleetmule_core.integrations.accusource.client import AccuSourceClient
+
+        normalized, report_url = AccuSourceClient.normalize_mvr_status(
+            status_data if isinstance(status_data, dict) else {}
+        )
+        # report_ready = processing finished (PDF may be available); clear =
+        # adjudicated pass. Both warrant PDF attach attempts.
+        is_complete = normalized in ("clear", "report_ready")
+        raw_status = normalized
+    else:
+        # TazWorks: nested orderDetail or flat webhook-shaped payload
+        order_detail = status_data.get("orderDetail") or {}
+        raw_status = (
+            (order_detail.get("status") or status_data.get("orderStatus") or "")
+            .strip()
+            .lower()
+        )
+
+        STATUS_MAP: dict[str, str] = {
+            "new": "pending",
+            "pending": "pending",
+            "app-pending": "pending",
+            "app-ready": "pending",
+            "dispatched qc": "pending",
+            "draft": "pending",
+            "end-user": "pending",
+            "pre-pull": "pending",
+            "pending review": "pending",
+            "qa review": "pending",
+            "client message": "pending",
+            "archived": "pending",
+            "complete": "clear",
+            "internal-error": "error",
+            "canceled": "cancelled",
+            "cancelled": "cancelled",
+        }
+        normalized = STATUS_MAP.get(raw_status, "pending")
+        is_complete = raw_status == "complete"
+        report_url = (
+            order_detail.get("reportUrl") or status_data.get("reportUrl") or None
+        )
 
     candidate.mvr_status = normalized
     if normalized == "clear":
         candidate.mvr_result = "pass"
+    elif normalized == "report_ready":
+        # Processing finished; leave mvr_result for AI / human adjudication.
+        pass
     elif normalized in ("error", "cancelled"):
         candidate.mvr_result = None
     elif normalized != "pending":
@@ -2276,7 +2394,7 @@ async def refresh_mvr_status(
                 attach_screening_report,
             )
 
-            _mvr_service = _get_mvr()
+            _mvr_service = _get_mvr(candidate.mvr_provider)
             pdf_bytes = await _mvr_service.get_order_report_pdf(candidate.mvr_order_id)
             if pdf_bytes:
                 filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
@@ -3027,13 +3145,7 @@ async def get_medstop_location_detail(
     )
 
 
-@router.post(
-    "/{candidate_id}/drug-test/medstop/create-test-request",
-    response_model=MedStopCreateTestRequestResponse,
-    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
-    operation_id="create_medstop_test_request",
-)
-async def create_medstop_test_request(
+async def _create_medstop_test_request_impl(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
@@ -3041,15 +3153,7 @@ async def create_medstop_test_request(
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
-    """Create a MedStop DOT drug-test request (Phase 4).
-
-    Always uses MedStop ``payment=EMPLOYER`` (COMPANY MED-STOP CREDIT).
-    While card payment is temporarily disabled
-    (``MEDSTOP_CARD_PAYMENT_ENABLED=False``), insufficient prepaid credit
-    returns ``insufficient_credit`` and fails the request. When card payment
-    is re-enabled, ``creditok=N`` returns ``payment_confirmation_required``;
-    retry with ``use_payment_card=true`` and a MedStop billing ``addressid``.
-    """
+    """Shared MedStop order implementation for canonical and legacy routes."""
     from fleetmule_core.integrations.medstop.driver_sync import (
         sync_schedule_contacts_to_driver,
     )
@@ -3147,6 +3251,58 @@ async def create_medstop_test_request(
     )
 
 
+@router.post(
+    "/{candidate_id}/drug-test/medstop/order",
+    response_model=MedStopCreateTestRequestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_medstop_drug_test",
+)
+async def order_medstop_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopCreateTestRequestBody,
+) -> MedStopCreateTestRequestResponse:
+    """Order a MedStop DOT drug test (canonical provider-specific route).
+
+    Requires carrier ``default_providers.drug_test`` to be ``medstop``.
+    """
+    return await _create_medstop_test_request_impl(
+        db, current_user, client, candidate, settings, body
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/medstop/create-test-request",
+    response_model=MedStopCreateTestRequestResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="create_medstop_test_request",
+)
+async def create_medstop_test_request(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    settings: SettingsDep,
+    body: MedStopCreateTestRequestBody,
+) -> MedStopCreateTestRequestResponse:
+    """Create a MedStop DOT drug-test request (legacy alias).
+
+    Prefer ``POST .../drug-test/medstop/order``. Always uses MedStop
+    ``payment=EMPLOYER`` (COMPANY MED-STOP CREDIT). While card payment is
+    temporarily disabled (``MEDSTOP_CARD_PAYMENT_ENABLED=False``), insufficient
+    prepaid credit returns ``insufficient_credit`` and fails the request. When
+    card payment is re-enabled, ``creditok=N`` returns
+    ``payment_confirmation_required``; retry with ``use_payment_card=true`` and
+    a MedStop billing ``addressid``.
+    """
+    return await _create_medstop_test_request_impl(
+        db, current_user, client, candidate, settings, body
+    )
+
+
 @router.get(
     "/{candidate_id}/drug-test/medstop/billing-addresses",
     response_model=MedStopBillingAddressListResponse,
@@ -3212,6 +3368,139 @@ async def list_medstop_billing_addresses(
             MedStopBillingAddressItem(id=a.id, label=a.label, is_new=a.is_new)
             for a in addresses
         ],
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/accusource/prefill",
+    response_model=AccuSourceDrugPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_accusource_drug_prefill",
+)
+async def get_accusource_drug_prefill(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return AccuSource full-profile drug order form defaults for a candidate.
+
+    Requires carrier ``default_providers.drug_test`` to be ``accusource``.
+    """
+    from fleetmule_core.services.accusource_drug_service import (
+        build_accusource_drug_prefill,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="accusource",
+        )
+        prefill = await build_accusource_drug_prefill(db, candidate)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    from dataclasses import asdict
+
+    return AccuSourceDrugPrefillResponse(**asdict(prefill))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/accusource/order",
+    response_model=AccuSourceDrugOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_accusource_drug_test",
+)
+async def order_accusource_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: AccuSourceDrugOrderBody | None = Body(default=None),
+) -> Any:
+    """Order an AccuSource SourceDirect V2 drug screen for a candidate.
+
+    Requires carrier ``default_providers.drug_test`` to be ``accusource``.
+    Optional body supplies full-profile subject/order overrides from the
+    AccuSource prefill form.
+
+    Returns the updated candidate plus the AccuSource create-profile
+    request/response (SSN redacted).
+    """
+    from datetime import date as date_cls
+
+    from fleetmule_core.services.accusource_drug_service import AccuSourceDrugOrderOptions
+
+    options = None
+    save_to_fleetmule = False
+    if body is not None:
+        save_to_fleetmule = bool(body.save_to_fleetmule)
+        dob = None
+        if body.dob:
+            try:
+                dob = date_cls.fromisoformat(body.dob.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dob must be YYYY-MM-DD",
+                ) from exc
+        options = AccuSourceDrugOrderOptions(
+            first_name=body.first_name,
+            middle_name=body.middle_name,
+            no_middle_flag=body.no_middle_flag,
+            last_name=body.last_name,
+            suffix=body.suffix,
+            dob=dob,
+            ssn=body.ssn,
+            no_ssn_flag=body.no_ssn_flag,
+            identification_country=body.identification_country,
+            country_identification_number=body.country_identification_number,
+            gender=body.gender,
+            mothers_maiden_name=body.mothers_maiden_name,
+            email=body.email,
+            daytime_phone=body.daytime_phone,
+            evening_phone=body.evening_phone,
+            street_address=body.street_address,
+            city=body.city,
+            state=body.state,
+            zip_postal=body.zip_postal,
+            drug_zip=body.drug_zip,
+            job_position=body.job_position,
+            ecoc_email=body.ecoc_email,
+            drug_screen_reason=body.drug_screen_reason,
+            dot=body.dot,
+            testing_authority=body.testing_authority,
+            drug_screen_automatic_scheduling=body.drug_screen_automatic_scheduling,
+            drug_screen_applicant_scheduling=body.drug_screen_applicant_scheduling,
+        )
+    try:
+        result = await hiring_service.order_accusource_drug_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            options=options,
+            save_to_fleetmule=save_to_fleetmule,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = result.drug_test_notes or {}
+    extras = getattr(result, "_accusource_order_extras", None) or {}
+    return AccuSourceDrugOrderResponse(
+        candidate=result,
+        accusource_request=extras.get("accusource_request")
+        or notes.get("accusource_request")
+        or {},
+        accusource_response=extras.get("accusource_response")
+        if "accusource_response" in extras
+        else notes.get("accusource_response"),
+        mvr_service_id=extras.get("mvr_service_id", notes.get("mvr_service_id")),
+        drug_service_id=extras.get("drug_service_id", notes.get("drug_service_id")),
+        accounting_code=extras.get("accounting_code", notes.get("accounting_code")),
+        accounting_code_id=extras.get(
+            "accounting_code_id", notes.get("accounting_code_id")
+        ),
     )
 
 
@@ -3641,8 +3930,16 @@ async def backfill_mvr_pdf(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Backfill the MVR PDF for a previously-completed TazWorks order."""
-    from fleetmule_core.services.mvr_service import get_mvr_service
+    """Backfill the MVR PDF for a previously-completed order (per stored provider)."""
+    from fleetmule_core.integrations.accusource import (
+        AccuSourceClient,
+        AccuSourceCredentialsError,
+        resolve_accusource_credentials,
+    )
+    from fleetmule_core.services.mvr_service import get_tazworks_mvr_service
+    from fleetmule_core.services.mvr_service.accusource_provider import (
+        AccuSourceMVRService,
+    )
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
     if candidate.mvr_order_id is None:
@@ -3652,23 +3949,46 @@ async def backfill_mvr_pdf(
         # Already attached — return current state (idempotent)
         return candidate
 
-    mvr_service = get_mvr_service(candidate.mvr_provider)
+    provider = (candidate.mvr_provider or "").strip().lower()
+    if provider == "tazworks":
+        mvr_service = get_tazworks_mvr_service()
+        unavailable_detail = "TazWorks report not available yet — try again shortly."
+        service_label = "TazWorks"
+    elif provider == "accusource":
+        try:
+            creds = await resolve_accusource_credentials(db, client.id)
+        except AccuSourceCredentialsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        mvr_service = AccuSourceMVRService(
+            client=AccuSourceClient.from_credentials(creds)
+        )
+        unavailable_detail = "AccuSource report not available yet — try again shortly."
+        service_label = "AccuSource"
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unknown or missing MVR provider on this order; cannot backfill PDF. "
+                "Expected 'tazworks' or 'accusource'."
+            ),
+        )
+
     try:
         pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
     except Exception as exc:
         logger.error(
-            "mvr_report_fetch_failed", candidate_id=candidate.id, error=str(exc)
+            "mvr_report_fetch_failed",
+            candidate_id=candidate.id,
+            provider=provider,
+            error=str(exc),
         )
         raise HTTPException(
             status_code=502,
-            detail="MVR report service is unavailable. Please try again later.",
+            detail=f"{service_label} MVR report service is unavailable. Please try again later.",
         ) from None
 
     if pdf_bytes is None:
-        raise HTTPException(
-            status_code=502,
-            detail="TazWorks report not available yet — try again shortly.",
-        )
+        raise HTTPException(status_code=502, detail=unavailable_detail)
 
     filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
     _, doc_id = await attach_screening_report(
@@ -3692,6 +4012,122 @@ async def backfill_mvr_pdf(
         metadata_={
             "order_guid": candidate.mvr_order_id,
             "document_id": doc_id,
+            "provider": provider,
+        },
+        actor_id=str(current_user.id),
+    )
+    await activity.save(db)
+
+    return candidate
+
+
+@router.post(
+    "/{candidate_id}/backfill-drug-pdf",
+    response_model=DriverRead,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="backfill_drug_pdf",
+)
+async def backfill_drug_pdf(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Backfill drug-report PDF explicitly per provider (AccuSource only today)."""
+    from fleetmule_core.integrations.accusource import (
+        AccuSourceCredentialsError,
+        resolve_accusource_credentials,
+    )
+    from fleetmule_core.integrations.accusource.client import AccuSourceClient
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    notes = dict(candidate.drug_test_notes or {})
+    provider = str(notes.get("provider") or "").strip().lower()
+
+    # AccuSource-only backfill path
+    if provider and provider != "accusource":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Drug PDF backfill is only supported for AccuSource "
+                f"(got '{provider}')."
+            ),
+        )
+
+    profile_id = str(notes.get("profile_id") or "").strip()
+    if not profile_id:
+        raise HTTPException(
+            status_code=400,
+            detail="No AccuSource drug-test profile on file.",
+        )
+
+    if notes.get("drug_report_document_id"):
+        return candidate
+
+    status = (candidate.drug_test_status or "").lower()
+    if status not in ("results_ready", "passed", "failed", "scheduled"):
+        raise HTTPException(
+            status_code=400,
+            detail="Drug report can only be backfilled after an AccuSource order.",
+        )
+
+    try:
+        creds = await resolve_accusource_credentials(db, client.id)
+    except AccuSourceCredentialsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    as_client = AccuSourceClient.from_credentials(creds)
+    pdf_bytes = None
+    report_url = notes.get("drug_report_url")
+    try:
+        if report_url:
+            pdf_bytes = await as_client.download_report_url(str(report_url))
+        if not pdf_bytes:
+            pdf_bytes = await as_client.get_drug_report_pdf(profile_id)
+    except Exception as exc:
+        logger.error(
+            "drug_report_fetch_failed",
+            candidate_id=candidate.id,
+            profile_id=profile_id,
+            provider="accusource",
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="AccuSource drug report service is unavailable. Please try again later.",
+        ) from None
+
+    if pdf_bytes is None:
+        raise HTTPException(
+            status_code=502,
+            detail="AccuSource drug report not available yet — try again shortly.",
+        )
+
+    filename = f"DrugTest_{candidate.last_name or 'driver'}_{profile_id}.pdf"
+    _, doc_id = await attach_screening_report(
+        db,
+        candidate,
+        pdf_bytes,
+        document_type="Pre-employment drug test results",
+        filename=filename,
+        uploaded_by_id=str(current_user.id),
+    )
+
+    notes["drug_report_document_id"] = doc_id
+    notes["provider"] = "accusource"
+    candidate.drug_test_notes = notes
+    await candidate.save(db)
+
+    activity = CandidateActivity(
+        driver_id=candidate.id,
+        type="drug_pdf_backfilled",
+        description=(
+            f"Drug test PDF backfilled by "
+            f"{current_user.first_name} {current_user.last_name}"
+        ),
+        metadata_={
+            "profile_id": profile_id,
+            "document_id": doc_id,
+            "provider": "accusource",
         },
         actor_id=str(current_user.id),
     )

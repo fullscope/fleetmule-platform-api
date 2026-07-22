@@ -159,6 +159,38 @@ class TazWorksConfig(BaseModel):
     )
 
 
+class AccuSourceConfig(BaseModel):
+    """AccuSource SourceDirect API V2 credentials.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_ACCUSOURCE__CLIENT_ID
+        APP_ACCUSOURCE__CLIENT_SECRET
+        APP_ACCUSOURCE__API_BASE_URL
+        APP_ACCUSOURCE__TOKEN_URL
+        APP_ACCUSOURCE__MVR_SERVICE_ID
+        APP_ACCUSOURCE__DRUG_SERVICE_ID
+        APP_ACCUSOURCE__MVR_PACKAGE_ID
+        APP_ACCUSOURCE__DRUG_PACKAGE_ID
+        APP_ACCUSOURCE__ECOC_EMAIL
+        APP_ACCUSOURCE__ACCOUNTING_CODE
+        APP_ACCUSOURCE__WEBHOOK_SECRET
+    """
+
+    client_id: str = ""
+    client_secret: SecretStr = SecretStr("")
+    api_base_url: str = "https://sdapi-sandbox.accusourcedirect.construction"
+    token_url: str = (
+        "https://sdapi-sandbox.accusourcedirect.construction/oauth/access_token"
+    )
+    mvr_service_id: int = 0
+    drug_service_id: int = 0
+    mvr_package_id: int = 0
+    drug_package_id: int = 0
+    ecoc_email: str = ""
+    accounting_code: str = ""
+    webhook_secret: SecretStr = SecretStr("")
+
+
 # ------------------------------------------------------------------
 # Clearinghouse config (nested model)
 # ------------------------------------------------------------------
@@ -311,6 +343,7 @@ class ThirdPartySettings(BaseSettings):
     # Drug test screening — provider selection
     drug_test_default_provider: Literal["tazworks"] = "tazworks"
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
+    accusource: AccuSourceConfig = Field(default_factory=AccuSourceConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"

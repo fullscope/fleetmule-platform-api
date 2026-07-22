@@ -554,6 +554,448 @@ async def tazworks_webhook(
     return {"status": "received"}
 
 
+# ---------------------------------------------------------------------------
+# AccuSource SourceDirect API V2 webhooks
+# ---------------------------------------------------------------------------
+
+# Profile-level status strings (account-configurable). Map only to
+# non-terminal / process-complete states — never to adjudicated pass.
+_ACCUSOURCE_MVR_STATUS_MAP: dict[str, str] = {
+    "pre-screen": "pending",
+    "prescreen": "pending",
+    "in progress": "pending",
+    "in-progress": "pending",
+    # Doc: "Completed"/"complete" = processing finished, not "clean record"
+    "completed": "report_ready",
+    "complete": "report_ready",
+    "cancelled": "cancelled",
+    "canceled": "cancelled",
+    "error": "error",
+}
+
+_SERVICE_COMPLETE_STATUSES = frozenset({"completed", "complete"})
+_MVR_TERMINAL_ADJUDICATED = frozenset({"clear", "consider", "error", "cancelled"})
+_DRUG_PRE_RESULT = frozenset({None, "scheduled", "pending"})
+_DRUG_LOOKUP_STATUSES = [
+    "scheduled",
+    "pending",
+    "results_ready",
+    "passed",
+    "failed",
+]
+
+
+def _is_service_complete(status: str) -> bool:
+    return status.strip().lower() in _SERVICE_COMPLETE_STATUSES
+
+
+async def _resolve_service_channel(payload: dict) -> str | None:
+    """Map AccuSource service_id/service_name → 'mvr' | 'drug' | None."""
+    from fleetmule_core.integrations.accusource import get_accusource_client
+    from fleetmule_core.integrations.accusource.client import AccuSourceClient
+
+    sid_raw = payload.get("service_id")
+    name = str(payload.get("service_name") or "").strip()
+
+    try:
+        ids = await get_accusource_client().get_service_ids()
+    except Exception:
+        ids = {}
+
+    try:
+        sid = int(sid_raw) if sid_raw is not None else None
+    except (TypeError, ValueError):
+        sid = None
+
+    if sid is not None:
+        if ids.get("mvr") == sid:
+            return "mvr"
+        if ids.get("drug_screen") == sid:
+            return "drug"
+
+    fake = {"type": "", "service": name}
+    if name and AccuSourceClient._is_mvr_service(fake):
+        return "mvr"
+    if name and AccuSourceClient._is_drug_service(fake):
+        return "drug"
+    return None
+
+
+async def _find_drivers_by_accusource_profile(db, profile_id: str):
+    """Return list of (driver, channel) for a profile_id.
+
+    Prefer exact field matches; do not prefer MVR over drug globally.
+    """
+    pid = str(profile_id)
+    matches: list[tuple] = []
+
+    result = await db.execute(select(Driver).where(Driver.mvr_order_id == pid))
+    for driver in result.scalars().all():
+        matches.append((driver, "mvr"))
+
+    result = await db.execute(
+        select(Driver).where(Driver.drug_test_status.in_(_DRUG_LOOKUP_STATUSES))
+    )
+    for candidate in result.scalars().all():
+        notes = candidate.drug_test_notes or {}
+        if str(notes.get("profile_id") or "") == pid:
+            matches.append((candidate, "drug"))
+
+    return matches
+
+
+async def _attach_mvr_pdf(db, driver, client, pid: str, report_url: str | None) -> None:
+    from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
+    from fleetmule_core.services.mvr_service import get_mvr_service
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    if driver.mvr_report_document_id:
+        return
+
+    pdf_bytes = None
+    if report_url:
+        pdf_bytes = await client.download_report_url(str(report_url))
+    if not pdf_bytes:
+        # Always pass stored provider — never fall back to deployment default
+        mvr_service = get_mvr_service(driver.mvr_provider or "accusource")
+        pdf_bytes = await mvr_service.get_order_report_pdf(pid)
+    if not pdf_bytes:
+        return
+
+    try:
+        _, doc_id = await attach_screening_report(
+            db,
+            driver,
+            pdf_bytes,
+            document_type=MVR_REPORT_DOC_TYPE,
+            filename=f"MVR_{driver.last_name}_{pid}.pdf",
+            uploaded_by_id=None,
+        )
+        driver.mvr_report_document_id = doc_id
+        await driver.save(db)
+    except Exception as exc:
+        logger.error(
+            "accusource_mvr_pdf_attach_failed",
+            driver_id=driver.id,
+            error=str(exc),
+        )
+
+
+async def _attach_drug_pdf(
+    db, driver, client, notes: dict, pid: str, report_url: str | None
+) -> dict:
+    from fleetmule_core.services.screening_report_service import attach_screening_report
+
+    if notes.get("drug_report_document_id"):
+        return notes
+
+    pdf_bytes = None
+    if report_url:
+        pdf_bytes = await client.download_report_url(str(report_url))
+    if not pdf_bytes:
+        pdf_bytes = await client.get_drug_report_pdf(pid)
+    if not pdf_bytes:
+        return notes
+
+    try:
+        _, doc_id = await attach_screening_report(
+            db,
+            driver,
+            pdf_bytes,
+            document_type="Pre-employment drug test results",
+            filename=f"DrugTest_{driver.last_name}_{pid}.pdf",
+            uploaded_by_id=None,
+        )
+        notes["drug_report_document_id"] = doc_id
+        driver.drug_test_notes = notes
+        await driver.save(db)
+    except Exception as exc:
+        logger.error(
+            "accusource_drug_pdf_attach_failed",
+            driver_id=driver.id,
+            error=str(exc),
+        )
+    return notes
+
+
+def _dispatch_mvr_ai_review(driver) -> None:
+    """Enqueue adjudication. AI sets mvr_result; do not set pass here."""
+    try:
+        from src.workers.tasks.screening_ai_review import run_screening_ai_review
+
+        run_screening_ai_review.delay(
+            driver_id=driver.id,
+            screening_type="mvr",
+            send_notification=True,
+            document_id=driver.mvr_report_document_id,
+        )
+    except Exception:
+        logger.warning(
+            "accusource_mvr_ai_review_dispatch_failed",
+            driver_id=driver.id,
+            exc_info=True,
+        )
+
+
+async def _notify_drug_results_ready(db, driver) -> None:
+    """Report available ≠ passed. Notify ops to review PDF / record verdict."""
+    try:
+        from fleetmule_core.services.notification_service import (
+            notify_screening_complete,
+        )
+
+        await notify_screening_complete(
+            client_id=driver.client_id,
+            candidate_id=driver.id,
+            candidate_name=f"{driver.first_name} {driver.last_name}",
+            screening_type="Drug Test",
+            passed=False,
+            db=db,
+            ai_summary="Drug report ready — review PDF and record pass/fail.",
+        )
+    except Exception:
+        logger.warning(
+            "accusource_drug_notify_failed",
+            driver_id=driver.id,
+            exc_info=True,
+        )
+
+
+async def _mark_mvr_report_ready(driver, report_url: str | None) -> None:
+    """Processing finished. Do not set mvr_result or clear."""
+    if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED:
+        driver.mvr_status = "report_ready"
+    driver.mvr_completed_at = datetime.now(UTC)
+    if report_url:
+        driver.mvr_report_url = str(report_url)
+
+
+async def _mark_drug_results_ready(
+    driver, notes: dict, pid: str, report_url: str | None
+) -> dict:
+    notes["profile_id"] = pid
+    notes["provider"] = "accusource"
+    if report_url:
+        notes["drug_report_url"] = str(report_url)
+    notes["completed_at"] = datetime.now(UTC).isoformat()
+    if driver.drug_test_status in _DRUG_PRE_RESULT:
+        driver.drug_test_status = "results_ready"
+    driver.drug_test_notes = notes
+    return notes
+
+
+async def _process_accusource_webhook(
+    event_type: str,
+    payload: dict,
+) -> None:
+    """Background task: apply AccuSource webhook to driver MVR / drug fields.
+
+    Status semantics (SourceDirect API V2):
+      - service_status_change + MVR service Completed → mvr_status=report_ready
+      - final_report_ready / profile_completed (MVR) → report_ready + PDF + AI
+      - drug_report_ready → drug_test_status=results_ready
+        (NOT passed — API has no pass/fail boolean; verdict is in the PDF)
+      - Adjudication (AI / manual) sets clear|consider / passed|failed
+    """
+    from fleetmule_core.db.session import async_session_factory
+    from fleetmule_core.integrations.accusource import get_accusource_client
+
+    profile_id = payload.get("profile_id")
+    if profile_id is None:
+        logger.warning("accusource_webhook_missing_profile_id", event_type=event_type)
+        return
+
+    pid = str(profile_id)
+    client_id_hint = str(payload.get("client_id") or "").strip() or None
+
+    async with async_session_factory() as db:
+        matches = await _find_drivers_by_accusource_profile(db, pid)
+        if client_id_hint:
+            # AccuSource clientId is our driver.id when we create the profile
+            narrowed = [(d, ch) for d, ch in matches if str(d.id) == client_id_hint]
+            if narrowed:
+                matches = narrowed
+
+        if not matches:
+            logger.warning(
+                "accusource_webhook_driver_not_found",
+                profile_id=pid,
+                event_type=event_type,
+            )
+            return
+
+        client = get_accusource_client()
+        service_channel = await _resolve_service_channel(payload)
+
+        if event_type == "profile_status_change":
+            raw = str(payload.get("status") or payload.get("profile_status") or "")
+            for driver, channel in matches:
+                notes = dict(driver.drug_test_notes or {})
+                if channel == "mvr":
+                    mapped = _ACCUSOURCE_MVR_STATUS_MAP.get(
+                        raw.strip().lower(), "pending"
+                    )
+                    if driver.mvr_status not in _MVR_TERMINAL_ADJUDICATED:
+                        driver.mvr_status = mapped
+                elif channel == "drug":
+                    notes["accusource_status"] = raw
+                    notes["accusource_status_id"] = payload.get("status_id")
+                    driver.drug_test_notes = notes
+                await driver.save(db)
+            return
+
+        if event_type == "service_status_change":
+            service_name = str(payload.get("service_name") or "")
+            status = str(payload.get("status") or "")
+            report_url = payload.get("report_url") or payload.get("final_report_url")
+
+            for driver, match_channel in matches:
+                channel = service_channel or match_channel
+                notes = dict(driver.drug_test_notes or {})
+
+                if channel == "mvr" and _is_service_complete(status):
+                    await _mark_mvr_report_ready(driver, report_url)
+                    await driver.save(db)
+                    await _attach_mvr_pdf(db, driver, client, pid, report_url)
+                    if driver.mvr_report_document_id:
+                        _dispatch_mvr_ai_review(driver)
+
+                elif channel == "drug":
+                    events = list(notes.get("service_events") or [])
+                    events.append(
+                        {
+                            "service_name": service_name,
+                            "service_id": payload.get("service_id"),
+                            "status": status,
+                            "status_id": payload.get("status_id"),
+                        }
+                    )
+                    notes["service_events"] = events
+                    if _is_service_complete(status):
+                        notes = await _mark_drug_results_ready(
+                            driver, notes, pid, report_url
+                        )
+                        await driver.save(db)
+                        await _attach_drug_pdf(
+                            db, driver, client, notes, pid, report_url
+                        )
+                    else:
+                        driver.drug_test_notes = notes
+                        await driver.save(db)
+
+                else:
+                    await driver.save(db)
+            return
+
+        if event_type in ("profile_completed", "final_report_ready"):
+            report_url = payload.get("final_report_url") or payload.get("report_url")
+            mvr_matches = [(d, ch) for d, ch in matches if ch == "mvr"]
+            drug_matches = [(d, ch) for d, ch in matches if ch == "drug"]
+
+            for driver, _ in mvr_matches:
+                await _mark_mvr_report_ready(driver, report_url)
+                await driver.save(db)
+                await _attach_mvr_pdf(db, driver, client, pid, report_url)
+                if event_type == "final_report_ready" or driver.mvr_report_document_id:
+                    _dispatch_mvr_ai_review(driver)
+
+            # profile_completed with only a drug profile: drug_report_ready is
+            # the drug-specific signal. Still stash completion metadata.
+            if event_type == "profile_completed" and not mvr_matches:
+                for driver, _ in drug_matches:
+                    notes = dict(driver.drug_test_notes or {})
+                    notes["profile_completed_at"] = datetime.now(UTC).isoformat()
+                    driver.drug_test_notes = notes
+                    await driver.save(db)
+            return
+
+        if event_type == "drug_report_ready":
+            report_url = payload.get("drug_report_url") or payload.get("report_url")
+            drug_matches = [(d, ch) for d, ch in matches if ch == "drug"]
+            if not drug_matches:
+                for driver, _ in matches:
+                    if (
+                        str((driver.drug_test_notes or {}).get("profile_id") or "")
+                        == pid
+                    ):
+                        drug_matches.append((driver, "drug"))
+
+            for driver, _ in drug_matches:
+                notes = dict(driver.drug_test_notes or {})
+                notes = await _mark_drug_results_ready(driver, notes, pid, report_url)
+                await driver.save(db)
+                await _attach_drug_pdf(db, driver, client, notes, pid, report_url)
+                await _notify_drug_results_ready(db, driver)
+            return
+
+        logger.info(
+            "accusource_webhook_unhandled",
+            event_type=event_type,
+            profile_id=pid,
+            match_count=len(matches),
+            service_channel=service_channel,
+        )
+
+
+@router.post("/accusource")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def accusource_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> Any:
+    """Handle AccuSource SourceDirect API V2 webhooks.
+
+    Expected JSON::
+
+        {"type": "final_report_ready"|"drug_report_ready"|..., "payload": {...}}
+
+    Auth: ``Authorization`` header or ``?secret=`` matching
+    ``APP_ACCUSOURCE__WEBHOOK_SECRET`` (same pattern as TazWorks).
+    """
+    webhook_secret = get_settings().accusource.webhook_secret.get_secret_value()
+    if webhook_secret:
+        provided = request.headers.get("authorization", "").strip()
+        if provided.lower().startswith("bearer "):
+            provided = provided[7:].strip()
+        if not provided:
+            provided = request.query_params.get("secret", "")
+        if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
+            logger.warning("accusource_webhook_invalid_secret")
+            raise HTTPException(status_code=401, detail="Invalid webhook secret")
+        logger.info("accusource_webhook_secret_verified")
+    else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "accusource_webhook_secret_not_configured_in_strict_env",
+                env=env,
+                hint="Set APP_ACCUSOURCE__WEBHOOK_SECRET",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook signature verification not configured",
+            )
+        logger.warning(
+            "accusource_webhook_no_secret_configured",
+            hint="Set APP_ACCUSOURCE__WEBHOOK_SECRET to enable verification",
+        )
+
+    body = await request.json()
+    event_type = str(body.get("type") or "")
+    payload = body.get("payload") or {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    logger.info(
+        "accusource_webhook_received",
+        event_type=event_type,
+        profile_id=payload.get("profile_id"),
+    )
+
+    background_tasks.add_task(_process_accusource_webhook, event_type, payload)
+    return {"status": "received"}
+
+
 @router.post("/resend")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
 async def resend_webhook(
