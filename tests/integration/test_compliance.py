@@ -2086,3 +2086,226 @@ class TestAlertResolveDismissEndpointsRemoved:
         )
 
         assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Row bounds on the unpaginated FMCSA list endpoints
+# ---------------------------------------------------------------------------
+
+
+class TestComplianceListBounds:
+    """These routes return a plain array, so the only thing standing between a
+    long-lived carrier and a full-table materialisation is the SQL bound."""
+
+    @pytest.mark.asyncio
+    async def test_inspections_limit_caps_rows_newest_first(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        for day in range(1, 6):
+            await _make_inspection(
+                db,
+                carrier.id,
+                report_number=f"RPT-{day}",
+                inspection_date=date(2025, 1, day),
+            )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            params={"limit": 2},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 2
+        assert [row["report_number"] for row in data] == ["RPT-5", "RPT-4"]
+
+    @pytest.mark.asyncio
+    async def test_inspections_offset_continues_where_limit_stopped(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The tie-breaking sort is what makes this hold — without it the two
+        windows could overlap or skip a row."""
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        for day in range(1, 6):
+            await _make_inspection(
+                db,
+                carrier.id,
+                report_number=f"RPT-{day}",
+                inspection_date=date(2025, 1, day),
+            )
+
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/compliance/inspections"
+        first = await client.get(url, params={"limit": 2}, headers=headers)
+        second = await client.get(
+            url, params={"limit": 2, "offset": 2}, headers=headers
+        )
+
+        assert first.status_code == second.status_code == 200
+        assert [row["report_number"] for row in second.json()] == ["RPT-3", "RPT-2"]
+        overlap = {row["id"] for row in first.json()} & {
+            row["id"] for row in second.json()
+        }
+        assert not overlap
+
+    @pytest.mark.asyncio
+    async def test_inspections_same_date_rows_page_without_overlap(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        for n in range(4):
+            await _make_inspection(
+                db,
+                carrier.id,
+                report_number=f"SAME-{n}",
+                inspection_date=date(2025, 2, 1),
+            )
+
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/compliance/inspections"
+        page1 = await client.get(url, params={"limit": 2}, headers=headers)
+        page2 = await client.get(url, params={"limit": 2, "offset": 2}, headers=headers)
+
+        ids1 = [row["id"] for row in page1.json()]
+        ids2 = [row["id"] for row in page2.json()]
+        assert len(ids1) == len(ids2) == 2
+        assert not set(ids1) & set(ids2)
+
+    @pytest.mark.asyncio
+    async def test_violations_respect_limit_and_offset(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id)
+        made = [
+            await _make_violation(db, insp.id, violation_code=code)
+            for code in ("393.9A", "395.8", "396.3A1")
+        ]
+
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/compliance/violations"
+        capped = await client.get(url, params={"limit": 1}, headers=headers)
+        skipped = await client.get(
+            url, params={"limit": 1, "offset": 1}, headers=headers
+        )
+
+        assert len(capped.json()) == 1
+        assert len(skipped.json()) == 1
+        # Newest first: the capped page returns the most recent violation, and
+        # offset walks backwards from it without overlap.
+        assert capped.json()[0]["id"] == made[-1].id
+        assert skipped.json()[0]["id"] == made[-2].id
+
+    @pytest.mark.asyncio
+    async def test_crashes_respect_limit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        for day in range(1, 4):
+            await _make_crash(
+                db,
+                carrier.id,
+                report_number=f"CRASH-{day}",
+                crash_date=date(2025, 3, day),
+            )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/crashes",
+            params={"limit": 1},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [row["report_number"] for row in response.json()] == ["CRASH-3"]
+
+    @pytest.mark.asyncio
+    async def test_inspection_violations_respect_limit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id)
+        for code in ("393.9A", "395.8"):
+            await _make_violation(db, insp.id, violation_code=code)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/"
+            f"{insp.id}/violations",
+            params={"limit": 1},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert len(response.json()) == 1
+
+    @pytest.mark.asyncio
+    async def test_limit_above_the_ceiling_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A caller cannot opt out of the bound by asking for everything."""
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            params={"limit": 100_000},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_default_limit_returns_rows_without_an_explicit_bound(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """fm-web sends no limit, so the default must still return its rows."""
+        carrier = await _make_client_with_dot(db)
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await _make_inspection(db, carrier.id, report_number="RPT-DEFAULT")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [row["report_number"] for row in response.json()] == ["RPT-DEFAULT"]

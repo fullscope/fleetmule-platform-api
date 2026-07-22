@@ -11126,6 +11126,21 @@
             ],
             "title": "Env",
             "x-param-in": "query"
+          },
+          "limit": {
+            "default": 500,
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer",
+            "x-param-in": "query"
           }
         },
         "required": [
@@ -11851,6 +11866,21 @@
             "title": "Inspection Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "limit": {
+            "default": 500,
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer",
+            "x-param-in": "query"
           }
         },
         "required": [
@@ -11903,6 +11933,21 @@
               }
             ],
             "title": "Env",
+            "x-param-in": "query"
+          },
+          "limit": {
+            "default": 500,
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer",
             "x-param-in": "query"
           },
           "vehicle_id": {
@@ -13653,6 +13698,21 @@
               }
             ],
             "title": "Inspection Id",
+            "x-param-in": "query"
+          },
+          "limit": {
+            "default": 500,
+            "maximum": 2000,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer",
             "x-param-in": "query"
           }
         },
