@@ -23,9 +23,11 @@ from fleetmule_core.models.pev import (
     PevAttemptMethod,
     PevRequest,
     PevRequestStatus,
+    PevResponse,
     PevScheduledSend,
     PevScheduledSendStatus,
 )
+from fleetmule_core.models.task import Task
 from fleetmule_core.services.pev_service import pev_service
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -46,6 +48,7 @@ from src.schemas.pev import (
     PevCreateRequest,
     PevRequestDetailRead,
     PevRequestRead,
+    PevResponseRead,
     PevScheduleCreateRequest,
     PevScheduledSendRead,
     PevSendRequest,
@@ -76,6 +79,8 @@ async def _enrich_pev_request(
     *,
     preloaded_attempts: list[PevAttempt] | None = None,
     preloaded_scheduled_sends: list[PevScheduledSend] | None = None,
+    preloaded_responses: list[PevResponse] | None = None,
+    tasks_by_id: dict[int, Task] | None = None,
 ) -> PevRequestRead:
     """Add esign_agreement_status, esign_signing_url, employer_phone, and retry_interval_days.
 
@@ -138,6 +143,26 @@ async def _enrich_pev_request(
         )
         scheduled_sends = list(schedules_result.all())
 
+    if preloaded_responses is not None:
+        responses = preloaded_responses
+    else:
+        responses_result = await db.exec(
+            select(PevResponse)
+            .where(PevResponse.pev_request_id == pev_req.id)
+            .order_by(PevResponse.received_at.desc())
+        )
+        responses = list(responses_result.all())
+
+    # Resolve linked follow-up task status for reply events. Use the pre-loaded
+    # map (list endpoint bulk-fetch) when available; otherwise load per-record.
+    if tasks_by_id is None:
+        tasks_by_id = {}
+        for r in responses:
+            if r.task_id and r.task_id not in tasks_by_id:
+                task = await Task.find(db, r.task_id)
+                if task is not None:
+                    tasks_by_id[r.task_id] = task
+
     data.attempts = [
         PevAttemptRead.model_validate(a, from_attributes=True) for a in attempts
     ]
@@ -145,9 +170,14 @@ async def _enrich_pev_request(
         PevScheduledSendRead.model_validate(s, from_attributes=True)
         for s in scheduled_sends
     ]
+    data.responses = [
+        PevResponseRead.model_validate(r, from_attributes=True) for r in responses
+    ]
     data.timeline_events = _build_pev_timeline_events(
         attempts=attempts,
         scheduled_sends=scheduled_sends,
+        responses=responses,
+        tasks_by_id=tasks_by_id,
     )
     return data
 
@@ -156,8 +186,11 @@ def _build_pev_timeline_events(
     *,
     attempts: list[PevAttempt],
     scheduled_sends: list[PevScheduledSend],
+    responses: list[PevResponse] | None = None,
+    tasks_by_id: dict[int, Task] | None = None,
 ) -> list[PevTimelineEventRead]:
     events: list[PevTimelineEventRead] = []
+    tasks_by_id = tasks_by_id or {}
 
     for attempt in attempts:
         method = getattr(attempt.method, "value", str(attempt.method))
@@ -204,6 +237,29 @@ def _build_pev_timeline_events(
                 status=status_label,
                 title=title,
                 description=schedule.error_message,
+            )
+        )
+
+    for response in responses or []:
+        task = tasks_by_id.get(response.task_id) if response.task_id else None
+        task_status = getattr(task.status, "value", None) if task else None
+        preview = (response.body_text or "").strip()
+        if len(preview) > 280:
+            preview = preview[:280].rstrip() + "…"
+        sender = response.from_name or response.from_email
+        events.append(
+            PevTimelineEventRead(
+                id=f"response-{response.id}",
+                type="email_reply",
+                occurred_at=response.received_at,
+                status="received",
+                title=f"Employer replied{f' — {sender}' if sender else ''}",
+                description=preview or response.subject or None,
+                task_id=response.task_id,
+                task_status=task_status,
+                ai_verdict=response.ai_verdict,
+                ai_recommend_complete=response.ai_recommend_complete,
+                ai_summary=response.ai_summary,
             )
         )
 
@@ -446,6 +502,25 @@ async def list_pev_requests(
         for s in all_schedules_result.all():
             schedules_by_pev[s.pev_request_id].append(s)
 
+    # Bulk-fetch all inbound PevResponse rows + their linked follow-up tasks.
+    responses_by_pev: dict[int, list[PevResponse]] = defaultdict(list)
+    response_task_ids: list[int] = []
+    if pev_ids:
+        all_responses_result = await db.exec(
+            select(PevResponse)
+            .where(PevResponse.pev_request_id.in_(pev_ids))
+            .order_by(PevResponse.received_at.desc())
+        )
+        for r in all_responses_result.all():
+            responses_by_pev[r.pev_request_id].append(r)
+            if r.task_id:
+                response_task_ids.append(r.task_id)
+
+    tasks_by_id: dict[int, Task] = {}
+    if response_task_ids:
+        tasks_result = await db.exec(select(Task).where(Task.id.in_(response_task_ids)))
+        tasks_by_id = {t.id: t for t in tasks_result.all()}
+
     enriched = []
     for pev_req in pev_requests:
         enriched.append(
@@ -455,6 +530,8 @@ async def list_pev_requests(
                 emp_histories,
                 preloaded_attempts=attempts_by_pev.get(pev_req.id, []),
                 preloaded_scheduled_sends=schedules_by_pev.get(pev_req.id, []),
+                preloaded_responses=responses_by_pev.get(pev_req.id, []),
+                tasks_by_id=tasks_by_id,
             )
         )
     return enriched

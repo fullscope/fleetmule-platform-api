@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from fleetmule_core.models.billing import UserBillingAccount
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import Vehicle, VehicleStatus, VehicleType
 from fleetmule_core.models.notification import NotificationType, UserNotification
 from fleetmule_core.models.onboarding import (
@@ -16,6 +17,8 @@ from fleetmule_core.models.subscription import (
     CarrierSubscription,
     SubscriptionStatus,
 )
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services.billing import subscription_service
 from httpx import AsyncClient
 from sqlmodel import select
@@ -23,6 +26,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.v1.endpoints import admin_subscriptions as admin_sub_ep
 from src.api.v1.endpoints import subscription as sub_ep
+from src.core.security import get_password_hash
 from src.services import stripe_webhook_registration as swr
 from src.services import subscription_billing as sb_billing
 from src.services import subscription_webhook
@@ -43,6 +47,37 @@ async def _seed_account(db: AsyncSession, user_id: int) -> None:
     """Pre-create a billing account with a customer id so checkout skips Stripe."""
     account = UserBillingAccount(user_id=user_id, stripe_customer_id="cus_test")
     await account.save(db)
+
+
+async def _make_user(db: AsyncSession, email: str) -> User:
+    user = User(
+        email=email,
+        first_name="Owner",
+        last_name="User",
+        hashed_password=get_password_hash("owner_password_123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    return user
+
+
+async def _assign_carrier_role(
+    db: AsyncSession, user: User, carrier_id: int, role_name: str
+) -> None:
+    """Directly assign a built-in carrier role (``carrier_id IS NULL`` row)."""
+    role = (
+        await db.exec(
+            select(CarrierRole).where(
+                CarrierRole.name == role_name,
+                CarrierRole.carrier_id.is_(None),
+            )
+        )
+    ).first()
+    assert role is not None, f"built-in role {role_name!r} not seeded"
+    await UserCarrierRole(
+        user_id=user.id, carrier_id=carrier_id, carrier_role_id=role.id
+    ).save(db)
 
 
 class _FakeStripe:
@@ -1699,6 +1734,66 @@ class TestFreeUsePeriod:
         res = await client.get(
             "/api/v1/users/me", headers={"Authorization": f"Bearer {test_token}"}
         )
+        assert res.json()["free_use"]["active"] is False
+
+    async def test_free_use_on_me_reflects_owner_for_delegate(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        test_token: str,
+    ):
+        """A delegate (admin + billing_manager on the owner's carrier) must read
+        the OWNER's free-use window on /me — the window lives on the owner's
+        client_discounts row, so keying it on the delegate's own id would leave
+        free_use inactive and wrongly bounce them to the onboarding plan step."""
+        owner = await _make_user(db, "freeuse-owner@example.com")
+        carrier = await _make_carrier(db, usdot="8881030")
+        await give_carrier_access(db, owner, carrier)  # owner + owner_id
+        now = datetime.now(UTC)
+        await subscription_service.set_free_use(
+            db,
+            owner.id,
+            start_at=now - timedelta(days=1),
+            end_at=now + timedelta(days=10),
+        )
+        # test_user is a non-owner granted BOTH roles on the owner's carrier.
+        await _assign_carrier_role(db, test_user, carrier.id, "carrier_admin")
+        await _assign_carrier_role(db, test_user, carrier.id, "billing_manager")
+
+        res = await client.get(
+            "/api/v1/users/me", headers={"Authorization": f"Bearer {test_token}"}
+        )
+        assert res.status_code == 200
+        assert res.json()["free_use"]["active"] is True
+
+    async def test_free_use_on_me_inactive_for_non_delegate_member(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        test_token: str,
+    ):
+        """A member WITHOUT the admin+billing_manager combo has no billing
+        authority, so free_use stays inactive even if the owner has a window
+        (they never reach the owner's row)."""
+        owner = await _make_user(db, "freeuse-owner2@example.com")
+        carrier = await _make_carrier(db, usdot="8881031")
+        await give_carrier_access(db, owner, carrier)
+        now = datetime.now(UTC)
+        await subscription_service.set_free_use(
+            db,
+            owner.id,
+            start_at=now - timedelta(days=1),
+            end_at=now + timedelta(days=10),
+        )
+        # Only ONE of the two required roles → not a billing delegate.
+        await _assign_carrier_role(db, test_user, carrier.id, "billing_manager")
+
+        res = await client.get(
+            "/api/v1/users/me", headers={"Authorization": f"Bearer {test_token}"}
+        )
+        assert res.status_code == 200
         assert res.json()["free_use"]["active"] is False
 
 

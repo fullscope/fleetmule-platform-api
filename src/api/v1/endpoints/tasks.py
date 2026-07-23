@@ -64,6 +64,33 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
     object.__setattr__(task, "subtask_completed_count", row.completed or 0)
 
 
+async def _maybe_complete_linked_pev(
+    db: AsyncSessionDep, task: Task, actor_id: int | None
+) -> None:
+    """Auto-complete a PEV request when its email-reply follow-up task is done.
+
+    A PEV employer reply spawns a task linked via
+    ``linked_entity_type="pev_request"``. Completing that task means the
+    recruiter accepted the emailed verification, so the linked PevRequest is
+    marked completed (email-verified). Best-effort — never aborts the task
+    mutation.
+    """
+    if task.linked_entity_type != "pev_request" or not task.linked_entity_id:
+        return
+    try:
+        from fleetmule_core.services.pev_service import pev_service
+
+        await pev_service.complete_via_email_reply(
+            db, pev_request_id=task.linked_entity_id, actor_id=actor_id
+        )
+    except Exception:
+        logger.exception(
+            "pev_autocomplete_from_task_failed",
+            task_id=task.id,
+            pev_request_id=task.linked_entity_id,
+        )
+
+
 async def _ensure_task_visible(
     db: AsyncSessionDep,
     task: Task,
@@ -362,6 +389,10 @@ async def update_task(
 
     await task.save(db)
 
+    if _just_completed:
+        # A PEV email-reply follow-up task completing marks its PEV email-verified.
+        await _maybe_complete_linked_pev(db, task, current_user.id)
+
     if changes:
         await audit_service.record(
             db,
@@ -493,6 +524,9 @@ async def complete_task(
 
     await task.save(db)
 
+    # A PEV email-reply follow-up task completing marks its PEV email-verified.
+    await _maybe_complete_linked_pev(db, task, current_user.id)
+
     await audit_service.record(
         db,
         actor=current_user,
@@ -557,6 +591,7 @@ async def bulk_update_task_status(
 
     updated_ids: list[int] = []
     skipped_ids: list[int] = []
+    pev_done_tasks: list[Task] = []
     now = datetime.now(UTC)
 
     for task_id in task_ids:
@@ -584,6 +619,8 @@ async def bulk_update_task_status(
         if body.status == TaskStatus.done:
             task.completed_at = now
             task.completed_by = current_user.id
+            if task.linked_entity_type == "pev_request" and task.linked_entity_id:
+                pev_done_tasks.append(task)
             # Auto-close remaining subtasks (Linear-style).
             sub_stmt = select(Subtask).where(
                 Subtask.task_id == task.id,
@@ -620,6 +657,11 @@ async def bulk_update_task_status(
         updated_ids.append(task_id)
 
     await db.commit()
+
+    # Email-verify the PEV requests behind any reply tasks moved to done.
+    for task in pev_done_tasks:
+        await _maybe_complete_linked_pev(db, task, current_user.id)
+
     return TaskBulkStatusResponse(updated_ids=updated_ids, skipped_ids=skipped_ids)
 
 
