@@ -38,13 +38,38 @@ class PevScheduledSendRead(SQLModel):
     updated_at: datetime | None = None
 
 
+class PevResponseRead(SQLModel):
+    id: int
+    pev_request_id: int
+    from_email: str | None = None
+    from_name: str | None = None
+    subject: str | None = None
+    body_text: str | None = None
+    body_html: str | None = None
+    received_at: datetime
+    task_id: int | None = None
+    # "Molly AI" analysis of the reply.
+    ai_verdict: str | None = None  # "confirmed" | "not_confirmed" | "unclear"
+    ai_recommend_complete: bool | None = None
+    ai_summary: str | None = None
+    created_at: datetime
+
+
 class PevTimelineEventRead(SQLModel):
     id: str
-    type: str  # "email_attempt" | "scheduled_send" | "call_log"
+    type: str  # "email_attempt" | "scheduled_send" | "call_log" | "email_reply"
     occurred_at: datetime
     status: str | None = None
     title: str
     description: str | None = None
+    # Populated for "email_reply" events so the UI can surface + complete the
+    # linked follow-up task inline.
+    task_id: int | None = None
+    task_status: str | None = None  # "todo" | "in_progress" | "done" | "removed"
+    # Molly AI verdict on an "email_reply" event.
+    ai_verdict: str | None = None  # "confirmed" | "not_confirmed" | "unclear"
+    ai_recommend_complete: bool | None = None
+    ai_summary: str | None = None
 
 
 class PevRequestRead(SQLModel):
@@ -68,6 +93,7 @@ class PevRequestRead(SQLModel):
     updated_at: datetime | None = None
     attempts: list[PevAttemptRead] = []
     scheduled_sends: list[PevScheduledSendRead] = []
+    responses: list[PevResponseRead] = []
     timeline_events: list[PevTimelineEventRead] = []
 
 
