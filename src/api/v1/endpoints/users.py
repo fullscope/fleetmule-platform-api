@@ -22,6 +22,7 @@ from src.core.security import (
     validate_password_strength,
     verify_password,
 )
+from src.deps.rbac import _resolve_billing_actor_owner
 from src.schemas.two_factor import (
     TwoFactorBackupCodesResponse,
     TwoFactorCodeRequest,
@@ -120,9 +121,14 @@ async def _build_user_response(user: User, db: AsyncSession) -> dict:
 
     # Per-owner free-use window: while active the owner may use the platform
     # without a subscription, so the web hides the onboarding plan step + shows a
-    # billing notice.  One indexed lookup on the client_discounts row; inactive
-    # (and harmless) for non-owners who never have such a row.
-    pricing = await subscription_service.get_discount(db, user.id)
+    # billing notice.  Resolved against the *billing owner* the caller acts on
+    # (self for an owner; the delegated owner for an admin+billing_manager on the
+    # same carrier) — the free-use window lives on the OWNER's client_discounts
+    # row, so a delegate must read the owner's window or they'd be wrongly bounced
+    # to the onboarding plan step.  Falls back to the caller for plain members
+    # with no billing authority: they have no discount row, so it reads inactive.
+    billing_owner = await _resolve_billing_actor_owner(db, user) or user
+    pricing = await subscription_service.get_discount(db, billing_owner.id)
     user_data["free_use"] = {
         "active": subscription_service.free_use_active(pricing),
         "until": subscription_service.free_use_until(pricing),
