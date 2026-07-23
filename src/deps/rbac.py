@@ -149,6 +149,50 @@ async def _resolve_billing_actor_owner(
     return None
 
 
+async def resolve_carrier_billing_owner(
+    db: AsyncSessionDep,
+    user: User,
+    carrier: Client,
+) -> User | None:
+    """Resolve the billing owner *user* may manage **for this specific carrier**.
+
+    Carrier-scoped counterpart to :func:`_resolve_billing_actor_owner`: the
+    authority must come from *this* carrier, not merely any carrier the user
+    happens to manage.  Returns the carrier's billing owner
+    (``carriers.owner_id`` resolved to a :class:`User`) when *user*:
+
+    1. is that owner themselves (``carrier.owner_id == user.id``), or
+    2. holds **both** ``carrier_admin`` and ``billing_manager`` on this carrier.
+
+    Otherwise returns ``None``.  A soft-deleted carrier or one without an
+    ``owner_id`` never resolves.  The subscription + prepaid balance are keyed on
+    ``owner.id``, so callers use the returned owner for those lookups.
+    """
+    if carrier.deleted_at is not None or carrier.owner_id is None:
+        return None
+
+    # 1. The carrier's own owner manages its billing directly.
+    if carrier.owner_id == user.id:
+        return user
+
+    # 2. Delegated: Admin + Billing Manager held together on THIS carrier
+    #    (distinct-count of the two role names == 2 for this carrier_id).
+    combo_stmt = (
+        select(UserCarrierRole.carrier_id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            UserCarrierRole.carrier_id == carrier.id,
+            CarrierRole.name.in_([CARRIER_ADMIN_ROLE, BILLING_MANAGER_ROLE]),
+        )
+        .group_by(UserCarrierRole.carrier_id)
+        .having(func.count(func.distinct(CarrierRole.name)) == 2)
+    )
+    if (await db.exec(combo_stmt)).first() is not None:
+        return await User.find(db, carrier.owner_id)
+    return None
+
+
 async def require_billing_manager(
     current_user: CurrentUser,
     db: AsyncSessionDep,

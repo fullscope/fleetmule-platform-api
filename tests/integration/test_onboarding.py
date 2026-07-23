@@ -13,6 +13,8 @@ actual step name (e.g. "connect_carrier") not the row ID of the state record.
 import pytest
 from fleetmule_core.models.audit_log import AuditLog
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.onboarding import CarrierOnboardingState, OnboardingStep
+from fleetmule_core.models.subscription import CarrierSubscription, SubscriptionStatus
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlmodel import select
@@ -149,6 +151,116 @@ class TestGetOnboardingState:
 
 
 # ---------------------------------------------------------------------------
+# TestSelectPlanReconcile
+# ---------------------------------------------------------------------------
+
+
+class TestSelectPlanReconcile:
+    """GET self-heals a ``select_plan`` step completed without subscribing.
+
+    A since-fixed UI bug let the onboarding "Choose plan" button mark
+    ``select_plan`` complete without ever running Checkout.  On read, the step is
+    reopened for this carrier's billing owner when they have no live
+    subscription, and left completed when they do.
+    """
+
+    @pytest.mark.asyncio
+    async def test_reopens_when_owner_not_subscribed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        carrier: Client,
+        carrier_token: str,
+    ):
+        """select_plan marked done + no subscription → reopened on read."""
+        state = CarrierOnboardingState(
+            client_id=carrier.id,
+            completed_steps=["connect_carrier", "select_plan"],
+            skipped_steps=[],
+            current_step="setup_paperwork",
+        )
+        await state.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/onboarding",
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "select_plan" not in data["completed_steps"]
+        assert "select_plan" in data["remaining_steps"]
+        # Reopened step is the next one to act on.
+        assert data["current_step"] == "select_plan"
+
+    @pytest.mark.asyncio
+    async def test_keeps_completed_when_owner_subscribed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        carrier: Client,
+        carrier_token: str,
+        test_user: User,
+    ):
+        """An active subscription keeps select_plan legitimately completed."""
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_active",
+        )
+        await sub.save(db)
+        state = CarrierOnboardingState(
+            client_id=carrier.id,
+            completed_steps=["connect_carrier", "select_plan"],
+            skipped_steps=[],
+            current_step="setup_paperwork",
+        )
+        await state.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/onboarding",
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert "select_plan" in data["completed_steps"]
+        assert "select_plan" not in data["remaining_steps"]
+
+    @pytest.mark.asyncio
+    async def test_reopen_marks_onboarding_incomplete_again(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        carrier: Client,
+        carrier_token: str,
+    ):
+        """Reopening a step on a fully-'complete' record clears completed_at."""
+        from datetime import UTC, datetime
+
+        all_steps = [s.value for s in OnboardingStep]
+        state = CarrierOnboardingState(
+            client_id=carrier.id,
+            completed_steps=all_steps,
+            skipped_steps=[],
+            current_step=None,
+            completed_at=datetime.now(UTC),
+        )
+        await state.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/onboarding",
+            headers={"Authorization": f"Bearer {carrier_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["is_complete"] is False
+        assert data["current_step"] == "select_plan"
+        assert "select_plan" in data["remaining_steps"]
+
+
+# ---------------------------------------------------------------------------
 # TestCompleteOnboardingStep
 # ---------------------------------------------------------------------------
 
@@ -259,10 +371,21 @@ class TestCompleteOnboardingStep:
     async def test_all_steps_complete_sets_completed_at(
         self,
         client: AsyncClient,
+        db: AsyncSession,
         carrier: Client,
         carrier_token: str,
+        test_user: User,
     ):
         """Completing all steps sets completed_at and is_complete=True."""
+        # A completed select_plan is only honored on read when the owner is
+        # actually subscribed (GET reopens it otherwise), so give them a live
+        # subscription — the realistic "fully onboarded" state.
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_active",
+        )
+        await sub.save(db)
         steps = [
             "connect_carrier",
             "select_plan",
