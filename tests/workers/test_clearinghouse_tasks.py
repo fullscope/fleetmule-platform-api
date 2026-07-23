@@ -745,6 +745,186 @@ class TestConsentPollSecurityCheck:
 
 
 # ---------------------------------------------------------------------------
+# _poll_clearinghouse_consents — indeterminate vs. resolved result handling
+# ---------------------------------------------------------------------------
+
+
+class TestConsentPollIndeterminate:
+    """The poll must only advance/notify drivers whose consent truly resolved.
+
+    An indeterminate card (non-warning but no scrapeable result) must NOT mark
+    the driver resolved and must NOT enqueue run_screening_ai_review — but it
+    MUST persist the screenshot artifact. A genuinely mapped result must do the
+    opposite: advance the driver and enqueue the AI review + notification.
+    """
+
+    def _pending_result(
+        self,
+        query_id,
+        *,
+        resolved,
+        result=None,
+        screenshot_bytes=None,
+        indeterminate=False,
+    ):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            query_id=query_id,
+            resolved=resolved,
+            result=result,
+            screenshot_bytes=screenshot_bytes,
+            pdf_bytes=None,
+            indeterminate=indeterminate,
+        )
+
+    def _make_driver(self, query_id):
+        mock_driver = MagicMock()
+        mock_driver.id = 4386
+        mock_driver.client_id = 6
+        mock_driver.clearinghouse_query_id = query_id
+        mock_driver.lifecycle_stage = None
+        mock_driver.save = AsyncMock()
+        return mock_driver
+
+    def _make_db(self, pending_drivers):
+        """DB whose two exec() calls yield pending drivers then no stale ones."""
+
+        def _exec_result(items):
+            r = MagicMock()
+            r.all.return_value = items
+            return r
+
+        mock_db = MagicMock()
+        mock_db.exec = AsyncMock(
+            side_effect=[_exec_result(pending_drivers), _exec_result([])]
+        )
+        mock_db_ctx = MagicMock()
+        mock_db_ctx.__aenter__ = AsyncMock(return_value=mock_db)
+        mock_db_ctx.__aexit__ = AsyncMock(return_value=False)
+        return mock_db_ctx
+
+    def _make_service(self, pending_results):
+        mock_service = MagicMock()
+        mock_service.is_configured.return_value = True
+        mock_service.check_pending_queries = AsyncMock(return_value=pending_results)
+        return mock_service
+
+    async def test_indeterminate_does_not_resolve_or_notify(self):
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
+
+        driver = self._make_driver("q-indeterminate")
+        pending = self._pending_result(
+            "q-indeterminate",
+            resolved=False,
+            result=None,
+            screenshot_bytes=b"png-bytes",
+            indeterminate=True,
+        )
+        mock_db_ctx = self._make_db([driver])
+        mock_service = self._make_service([pending])
+        mock_upload = AsyncMock(return_value="s3://ch/indeterminate.png")
+        mock_review = MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.clearinghouse_consent_poll.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_screenshot",
+                new=mock_upload,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review",
+                new=mock_review,
+            ),
+        ):
+            from src.workers.tasks.clearinghouse_consent_poll import (
+                _poll_clearinghouse_consents,
+            )
+
+            await _poll_clearinghouse_consents()
+
+        # Screenshot artifact persisted exactly when parsing failed.
+        mock_upload.assert_awaited_once()
+        assert mock_upload.call_args.kwargs["screenshot_bytes"] == b"png-bytes"
+        # Driver NOT advanced and AI review / notification NOT enqueued.
+        mock_review.delay.assert_not_called()
+        assert (
+            driver.clearinghouse_submission_status
+            != ClearinghouseSubmissionStatus.completed
+        )
+
+    async def test_resolved_result_advances_and_notifies(self):
+        from fleetmule_core.models.driver import (
+            ClearinghouseResult,
+            ClearinghouseSubmissionStatus,
+        )
+
+        driver = self._make_driver("q-resolved")
+        pending = self._pending_result(
+            "q-resolved",
+            resolved=True,
+            result=ClearinghouseResult.not_prohibited.value,
+            screenshot_bytes=None,
+        )
+        mock_db_ctx = self._make_db([driver])
+        mock_service = self._make_service([pending])
+        mock_upload = AsyncMock()
+        mock_review = MagicMock()
+        mock_auto_advance = AsyncMock()
+        mock_activity = MagicMock()
+        mock_activity.save = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.clearinghouse_consent_poll.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_screenshot",
+                new=mock_upload,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review",
+                new=mock_review,
+            ),
+            patch(
+                "fleetmule_core.services.hiring_service.maybe_auto_advance",
+                new=mock_auto_advance,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+        ):
+            from src.workers.tasks.clearinghouse_consent_poll import (
+                _poll_clearinghouse_consents,
+            )
+
+            await _poll_clearinghouse_consents()
+
+        # Driver advanced to completed and AI review + notification enqueued.
+        assert (
+            driver.clearinghouse_submission_status
+            == ClearinghouseSubmissionStatus.completed
+        )
+        assert driver.clearinghouse_result == ClearinghouseResult.not_prohibited
+        mock_review.delay.assert_called_once()
+        assert mock_review.delay.call_args.kwargs["send_notification"] is True
+        assert mock_review.delay.call_args.kwargs["screening_type"] == "clearinghouse"
+
+
+# ---------------------------------------------------------------------------
 # _sanitize_clearinghouse_error — raw automation errors must never leak into
 # user-visible fields (CandidateActivity, driver.clearinghouse_error_message,
 # the task-status API response).

@@ -152,6 +152,43 @@ async def _poll_clearinghouse_consents() -> None:
                     pending_result = results_by_id.get(query_id)
                     if not pending_result or not pending_result.resolved:
                         still_pending_count += 1
+
+                        # Indeterminate: the card was NOT in the still-pending
+                        # "warning" state, yet no result text could be scraped.
+                        # Persist the screenshot artifact and log distinctly so
+                        # ops can inspect the real FMCSA markup. Deliberately do
+                        # NOT write a compliance result — the driver stays in
+                        # consent_requested for the next poll cycle.
+                        if pending_result and getattr(
+                            pending_result, "indeterminate", False
+                        ):
+                            screenshot_s3_key = None
+                            if pending_result.screenshot_bytes:
+                                try:
+                                    screenshot_s3_key = (
+                                        await upload_clearinghouse_screenshot(
+                                            db=db,
+                                            driver=driver,
+                                            screenshot_bytes=(
+                                                pending_result.screenshot_bytes
+                                            ),
+                                            uploaded_by_id=None,
+                                            document_type="clearinghouse_full_query",
+                                        )
+                                    )
+                                except Exception as exc:
+                                    logger.warning(
+                                        "clearinghouse_consent_poll_indeterminate_screenshot_upload_failed",
+                                        driver_id=driver.id,
+                                        query_id=query_id,
+                                        error=str(exc),
+                                    )
+                            logger.error(
+                                "clearinghouse_consent_poll_indeterminate_state",
+                                driver_id=driver.id,
+                                query_id=query_id,
+                                screenshot_s3_key=screenshot_s3_key,
+                            )
                         continue
 
                     # ----------------------------------------------------------
@@ -383,10 +420,34 @@ async def _poll_clearinghouse_consents() -> None:
                 )
                 await activity.save(db)
 
+                # How long the query sat unresolved before expiry.
+                queried_at = driver.clearinghouse_queried_at
+                stuck_days: int | None = None
+                if queried_at is not None:
+                    try:
+                        ref = queried_at
+                        if ref.tzinfo is None:
+                            ref = ref.replace(tzinfo=UTC)
+                        stuck_days = (now - ref).days
+                    except Exception:
+                        stuck_days = None
+
                 logger.warning(
                     "clearinghouse_driver_expired",
                     driver_id=driver.id,
                     queried_at=str(driver.clearinghouse_queried_at),
+                )
+
+                # Distinct, alert-worthy event so ops can be paged (pairs with
+                # the CloudWatch login-blocked alarm pattern). Applicant/driver
+                # is NOT notified — this is an operations signal only.
+                logger.error(
+                    "clearinghouse_consent_stale_expired",
+                    driver_id=driver.id,
+                    query_id=driver.clearinghouse_query_id,
+                    stuck_days=stuck_days,
+                    queried_at=str(driver.clearinghouse_queried_at),
+                    threshold_days=STALE_THRESHOLD_DAYS,
                 )
 
             except Exception as exc:
