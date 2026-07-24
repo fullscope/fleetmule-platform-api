@@ -1,5 +1,5 @@
 {
-  "entry_count": 390,
+  "entry_count": 398,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -1465,6 +1465,71 @@
         "hiring"
       ],
       "method": "POST",
+      "operation_id": "backfill_drug_pdf",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/backfill-drug-pdf",
+      "summary": "Backfill Drug Pdf"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
       "operation_id": "backfill_mvr_pdf",
       "parameters_json_schema": {
         "properties": {
@@ -2411,6 +2476,7 @@
                 "enum": [
                   "pending",
                   "scheduled",
+                  "results_ready",
                   "passed",
                   "failed"
                 ],
@@ -3415,6 +3481,7 @@
                 "enum": [
                   "pending",
                   "scheduled",
+                  "results_ready",
                   "passed",
                   "failed"
                 ],
@@ -10292,6 +10359,176 @@
       },
       "path": "/api/v1/carriers/{client_id}/documents/presign",
       "summary": "Generate Presigned Url"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_accusource_credentials_status",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/credentials/accusource-status",
+      "summary": "Get Accusource Credentials Status"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_accusource_drug_prefill",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/accusource/prefill",
+      "summary": "Get Accusource Drug Prefill"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_accusource_mvr_prefill",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/prefill",
+      "summary": "Get Accusource Mvr Prefill"
     },
     {
       "agent_domains": [
@@ -19349,6 +19586,936 @@
     },
     {
       "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "order_accusource_drug_test",
+      "parameters_json_schema": {
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "description": "Optional full-profile overrides for AccuSource drug order.",
+                "properties": {
+                  "city": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "City"
+                  },
+                  "country_identification_number": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Country Identification Number"
+                  },
+                  "daytime_phone": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Daytime Phone"
+                  },
+                  "dob": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Dob"
+                  },
+                  "dot": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Dot"
+                  },
+                  "drug_screen_applicant_scheduling": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Drug Screen Applicant Scheduling"
+                  },
+                  "drug_screen_automatic_scheduling": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Drug Screen Automatic Scheduling"
+                  },
+                  "drug_screen_reason": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "DVN",
+                          "FFD",
+                          "FWU",
+                          "OTR",
+                          "PDM",
+                          "PRE",
+                          "PRM",
+                          "PSA",
+                          "RND",
+                          "RSC",
+                          "RTD",
+                          "TRF"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Drug Screen Reason"
+                  },
+                  "drug_zip": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Drug Zip"
+                  },
+                  "ecoc_email": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Ecoc Email"
+                  },
+                  "email": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Email"
+                  },
+                  "evening_phone": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Evening Phone"
+                  },
+                  "first_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "First Name"
+                  },
+                  "gender": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Gender"
+                  },
+                  "identification_country": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Identification Country"
+                  },
+                  "job_position": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Job Position"
+                  },
+                  "last_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Last Name"
+                  },
+                  "middle_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Middle Name"
+                  },
+                  "mothers_maiden_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Mothers Maiden Name"
+                  },
+                  "no_middle_flag": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "No Middle Flag"
+                  },
+                  "no_ssn_flag": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "No Ssn Flag"
+                  },
+                  "save_to_fleetmule": {
+                    "default": false,
+                    "title": "Save To Fleetmule",
+                    "type": "boolean"
+                  },
+                  "ssn": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Ssn"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "State"
+                  },
+                  "street_address": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Street Address"
+                  },
+                  "suffix": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Suffix"
+                  },
+                  "testing_authority": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "HHS",
+                          "FAA",
+                          "FMCSA",
+                          "FRA",
+                          "FTA",
+                          "NRC",
+                          "PHMSA",
+                          "USCG"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Testing Authority"
+                  },
+                  "zip_postal": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Zip Postal"
+                  }
+                },
+                "title": "AccuSourceDrugOrderBody",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/accusource/order",
+      "summary": "Order Accusource Drug Test"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "order_accusource_mvr",
+      "parameters_json_schema": {
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "description": "Optional full-profile overrides for AccuSource MVR order.",
+                "properties": {
+                  "city": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "City"
+                  },
+                  "country_identification_number": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Country Identification Number"
+                  },
+                  "daytime_phone": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Daytime Phone"
+                  },
+                  "dob": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Dob"
+                  },
+                  "email": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Email"
+                  },
+                  "evening_phone": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Evening Phone"
+                  },
+                  "first_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "First Name"
+                  },
+                  "gender": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Gender"
+                  },
+                  "identification_country": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Identification Country"
+                  },
+                  "last_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Last Name"
+                  },
+                  "license_number": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "License Number"
+                  },
+                  "license_state": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "License State"
+                  },
+                  "middle_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Middle Name"
+                  },
+                  "mothers_maiden_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Mothers Maiden Name"
+                  },
+                  "no_middle_flag": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "No Middle Flag"
+                  },
+                  "no_ssn_flag": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "No Ssn Flag"
+                  },
+                  "save_to_fleetmule": {
+                    "default": false,
+                    "title": "Save To Fleetmule",
+                    "type": "boolean"
+                  },
+                  "ssn": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Ssn"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "State"
+                  },
+                  "street_address": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Street Address"
+                  },
+                  "suffix": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Suffix"
+                  },
+                  "zip_postal": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Zip Postal"
+                  }
+                },
+                "title": "AccuSourceMvrOrderBody",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/order",
+      "summary": "Order Accusource Mvr"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "order_medstop_drug_test",
+      "parameters_json_schema": {
+        "properties": {
+          "applicant_id": {
+            "title": "Applicant Id",
+            "type": "string"
+          },
+          "billing_address_id": {
+            "default": "",
+            "title": "Billing Address Id",
+            "type": "string"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "employee_display": {
+            "default": "",
+            "title": "Employee Display",
+            "type": "string"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "loc": {
+            "default": "",
+            "title": "Loc",
+            "type": "string"
+          },
+          "location_id": {
+            "title": "Location Id",
+            "type": "string"
+          },
+          "request_date": {
+            "title": "Request Date",
+            "type": "string"
+          },
+          "request_time": {
+            "title": "Request Time",
+            "type": "string"
+          },
+          "save_to_fleetmule": {
+            "default": false,
+            "title": "Save To Fleetmule",
+            "type": "boolean"
+          },
+          "search_zip": {
+            "title": "Search Zip",
+            "type": "string"
+          },
+          "sendemail": {
+            "default": "Y",
+            "enum": [
+              "Y",
+              "N"
+            ],
+            "title": "Sendemail",
+            "type": "string"
+          },
+          "sendsms": {
+            "default": "Y",
+            "enum": [
+              "Y",
+              "N"
+            ],
+            "title": "Sendsms",
+            "type": "string"
+          },
+          "toemail": {
+            "default": "",
+            "title": "Toemail",
+            "type": "string"
+          },
+          "tosms": {
+            "default": "",
+            "title": "Tosms",
+            "type": "string"
+          },
+          "use_payment_card": {
+            "default": false,
+            "title": "Use Payment Card",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "applicant_id",
+          "candidate_id",
+          "client_id",
+          "location_id",
+          "request_date",
+          "request_time",
+          "search_zip"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/order",
+      "summary": "Order Medstop Drug Test"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "order_tazworks_mvr",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/tazworks/order",
+      "summary": "Order Tazworks Mvr"
+    },
+    {
+      "agent_domains": [
         "fleet"
       ],
       "method": "POST",
@@ -19869,6 +21036,7 @@
           },
           "result": {
             "enum": [
+              "scheduled",
               "passed",
               "failed",
               "cancelled"
@@ -24134,6 +25302,7 @@
                 "enum": [
                   "pending",
                   "scheduled",
+                  "results_ready",
                   "passed",
                   "failed"
                 ],
@@ -26173,6 +27342,52 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "default_providers": {
+            "anyOf": [
+              {
+                "description": "Partial update for screening provider defaults (unset fields ignored).",
+                "properties": {
+                  "drug_test": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "medstop",
+                          "quest",
+                          "accusource"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Drug Test"
+                  },
+                  "mvr": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "tazworks",
+                          "quest",
+                          "accusource"
+                        ],
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Mvr"
+                  }
+                },
+                "title": "DefaultProvidersUpdate",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "driver_score_weights": {
             "anyOf": [
               {
@@ -27628,6 +28843,7 @@
                 "enum": [
                   "pending",
                   "scheduled",
+                  "results_ready",
                   "passed",
                   "failed"
                 ],
