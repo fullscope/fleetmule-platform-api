@@ -86,6 +86,42 @@ def _async_db_ctx(mock_db):
     return _ctx()
 
 
+def _make_alert(
+    category: str,
+    severity: str,
+    title: str,
+    entity_name: str | None = None,
+    due_date: datetime | None = None,
+):
+    """A lightweight Alert-shaped MagicMock for compliance-scan report tests.
+
+    category/severity are set as plain strings (not enum members) so the
+    handler's ``hasattr(x, "value")`` branch falls through to ``str(x)``,
+    matching how a raw string column value behaves.
+    """
+    alert = MagicMock()
+    alert.category = category
+    alert.severity = severity
+    alert.title = title
+    alert.entity_name = entity_name
+    alert.due_date = due_date
+    return alert
+
+
+def _alerts_exec_result(alerts: list):
+    """Mock db.exec() result for the active-alerts query (supports .all())."""
+    result = MagicMock()
+    result.all.return_value = alerts
+    return result
+
+
+def _prev_run_exec_result(prev_run):
+    """Mock db.exec() result for the previous-run query (supports .first())."""
+    result = MagicMock()
+    result.first.return_value = prev_run
+    return result
+
+
 # ---------------------------------------------------------------------------
 # TestEnsureUtc
 # ---------------------------------------------------------------------------
@@ -1256,6 +1292,253 @@ class TestComplianceScanHandler:
         assert "output_text" in result
         assert "output_data" in result
         assert result["output_data"]["active_alerts"] == 0
+
+    # -- Prettified report: _compliance_scan_report() ----------------------
+
+    async def test_zero_alerts_returns_all_clear_text_and_markdown(self):
+        """0 active alerts -> a fixed all-clear message, no delta/link section."""
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result([]))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        assert result["output_text"] == "✅ All clear — no active compliance alerts."
+        assert (
+            result["output_data"]["telegram_markdown"]
+            == "✅ All clear — no active compliance alerts."
+        )
+        assert result["output_data"]["active_alerts"] == 0
+
+    async def test_severity_emojis_present_and_unknown_severity_does_not_crash(self):
+        """Known severities get their emoji; an unknown severity falls back to '•'."""
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [
+            _make_alert("cdl", "critical", "Critical alert"),
+            _make_alert("cdl", "warning", "Warning alert"),
+            _make_alert("cdl", "info", "Info alert"),
+            _make_alert("cdl", "mystery", "Unknown severity alert"),
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        text = result["output_text"]
+        assert "🔴" in text
+        assert "🟡" in text
+        assert "🔵" in text
+        assert "•" in text
+        assert result["output_data"]["by_severity"]["mystery"] == 1
+
+    async def test_category_display_name_humanized_raw_keys_preserved(self):
+        """'doc:X' -> 'X' and 'cdl' -> 'CDL' for display; raw keys stay in output_data."""
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [
+            _make_alert("doc:Medical Card", "warning", "Medical card expiring"),
+            _make_alert("cdl", "critical", "CDL expiring"),
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        text = result["output_text"]
+        assert "Medical Card" in text
+        assert "doc:Medical Card" not in text
+        assert "CDL" in text
+        assert set(result["output_data"]["by_category"].keys()) == {
+            "doc:Medical Card",
+            "cdl",
+        }
+
+    async def test_top_alerts_sorted_by_severity_then_soonest_due_no_date_last(self):
+        """Critical-with-later-date sorts before warning; ties break on soonest due."""
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+        alerts = [
+            _make_alert(
+                "cdl", "warning", "Warning soon", due_date=now + timedelta(days=2)
+            ),
+            _make_alert(
+                "cdl", "critical", "Critical later", due_date=now + timedelta(days=30)
+            ),
+            _make_alert("cdl", "critical", "Critical no date", due_date=None),
+            _make_alert(
+                "cdl",
+                "critical",
+                "Critical soonest",
+                due_date=now + timedelta(days=1),
+            ),
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        titles = [item["title"] for item in result["output_data"]["items"]]
+        assert titles == [
+            "Critical soonest",
+            "Critical later",
+            "Critical no date",
+            "Warning soon",
+        ]
+
+    async def test_top_alerts_capped_at_10_with_more_alerts_suffix(self):
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [_make_alert("cdl", "info", f"Alert {i}") for i in range(12)]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        text = result["output_text"]
+        assert text.count("Alert ") == 10
+        assert "+2 more alerts" in text
+
+    async def test_categories_capped_at_5_with_more_categories_suffix(self):
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [
+            _make_alert(f"doc:Category {i}", "info", f"Title {i}") for i in range(7)
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        text = result["output_text"]
+        assert text.count("Category ") == 5
+        assert "+2 more categories" in text
+
+    async def test_delta_shows_increase_since_previous_successful_run(self):
+        mock_task = _make_task(is_system=False, client_id=5, task_id=1)
+        mock_run = _make_run(run_id=200)
+        mock_db = AsyncMock()
+
+        alerts = [_make_alert("cdl", "info", f"Alert {i}") for i in range(90)]
+        prev_run = MagicMock()
+        prev_run.output_data = {"active_alerts": 87}
+
+        mock_db.exec = AsyncMock(
+            side_effect=[_alerts_exec_result(alerts), _prev_run_exec_result(prev_run)]
+        )
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, mock_run)
+
+        assert "(+3 since last run)" in result["output_text"]
+        assert result["output_data"]["previous_active_alerts"] == 87
+
+    async def test_delta_omitted_when_no_previous_run(self):
+        mock_task = _make_task(is_system=False, client_id=5, task_id=1)
+        mock_run = _make_run(run_id=200)
+        mock_db = AsyncMock()
+
+        alerts = [_make_alert("cdl", "info", "Alert 0")]
+
+        mock_db.exec = AsyncMock(
+            side_effect=[_alerts_exec_result(alerts), _prev_run_exec_result(None)]
+        )
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, mock_run)
+
+        assert "since last run" not in result["output_text"]
+        assert result["output_data"]["previous_active_alerts"] is None
+
+    async def test_delta_omitted_when_equal_to_previous_run(self):
+        mock_task = _make_task(is_system=False, client_id=5, task_id=1)
+        mock_run = _make_run(run_id=200)
+        mock_db = AsyncMock()
+
+        alerts = [_make_alert("cdl", "info", "Alert 0")]
+        prev_run = MagicMock()
+        prev_run.output_data = {"active_alerts": 1}
+
+        mock_db.exec = AsyncMock(
+            side_effect=[_alerts_exec_result(alerts), _prev_run_exec_result(prev_run)]
+        )
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, mock_run)
+
+        assert "since last run" not in result["output_text"]
+
+    async def test_deep_link_only_in_telegram_markdown_not_in_output_text(self):
+        mock_task = _make_task(is_system=False, client_id=42)
+        mock_db = AsyncMock()
+
+        alerts = [_make_alert("cdl", "critical", "CDL expiring")]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        link_fragment = "/carriers/42/compliance/alerts"
+        assert link_fragment in result["output_data"]["telegram_markdown"]
+        assert link_fragment not in result["output_text"]
+
+    async def test_output_text_has_no_markdown_bold(self):
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [_make_alert("cdl", "critical", "CDL expiring")]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        assert "**" not in result["output_text"]
+        assert "**" in result["output_data"]["telegram_markdown"]
+
+    async def test_existing_output_data_keys_preserved_with_prior_shapes(self):
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [
+            _make_alert("cdl", "critical", "CDL expiring", entity_name="Driver 1")
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        data = result["output_data"]
+        assert data["active_alerts"] == 1
+        assert data["by_category"] == {"cdl": 1}
+        assert data["by_severity"] == {"critical": 1}
+        assert len(data["items"]) == 1
+        item = data["items"][0]
+        assert set(item.keys()) == {
+            "category",
+            "severity",
+            "title",
+            "entity_name",
+            "due_date",
+        }
 
 
 # ---------------------------------------------------------------------------
