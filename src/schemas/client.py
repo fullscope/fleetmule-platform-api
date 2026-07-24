@@ -114,6 +114,21 @@ class InsuranceNotificationSettings(SQLModel):
     custom_message: str | None = Field(default=None, max_length=2000)
 
 
+class DefaultProvidersSettings(SQLModel):
+    """Per-carrier default vendors for multi-provider screening services."""
+
+    mvr: Literal["tazworks", "quest", "accusource"] = "tazworks"
+    drug_test: Literal["medstop", "quest", "accusource"] = "medstop"
+
+
+class DefaultProvidersUpdate(SQLModel):
+    """Partial update for screening provider defaults (unset fields ignored)."""
+
+    model_config = ConfigDict(extra="ignore")
+    mvr: Literal["tazworks", "quest", "accusource"] | None = None
+    drug_test: Literal["medstop", "quest", "accusource"] | None = None
+
+
 class HiringPipelineSettings(SQLModel):
     """Per-carrier hiring pipeline configuration for the settings API.
 
@@ -222,6 +237,7 @@ class ClientSettingsRead(SQLModel):
     hiring_requirements: dict[str, str] | None = None
     insurance_notification: InsuranceNotificationSettings | None = None
     driver_score_weights: DriverScoreWeights | None = None
+    default_providers: DefaultProvidersSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -234,6 +250,7 @@ class ClientSettingsUpdate(SQLModel):
     hiring_requirements: dict[str, str] | None = None
     insurance_notification: InsuranceNotificationSettings | None = None
     driver_score_weights: DriverScoreWeights | None = None
+    default_providers: DefaultProvidersUpdate | None = None
 
     @field_validator("hiring_requirements")
     @classmethod

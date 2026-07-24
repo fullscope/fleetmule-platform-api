@@ -88,3 +88,17 @@ class MedStopCredentialsStatusResponse(SQLModel):
     """Whether the carrier has usable MedStop vault credentials."""
 
     configured: bool
+
+
+class AccuSourceCredentialsStatusResponse(SQLModel):
+    """AccuSource OAuth status plus resolved company catalog fields.
+
+    Service ids and accounting code are loaded live from AccuSource
+    ``company/details`` / ``company/accountingCodes`` when OAuth is configured.
+    """
+
+    configured: bool
+    mvr_service_id: int | None = None
+    drug_service_id: int | None = None
+    accounting_code: str | None = None
+    accounting_code_id: int | None = None

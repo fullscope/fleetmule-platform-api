@@ -104,6 +104,188 @@ class MedStopRegistrationPrefillResponse(SQLModel):
     field_gaps: list[MedStopRegistrationFieldGap] = []
 
 
+AccuSourceDrugReason = Literal[
+    "DVN",
+    "FFD",
+    "FWU",
+    "OTR",
+    "PDM",
+    "PRE",
+    "PRM",
+    "PSA",
+    "RND",
+    "RSC",
+    "RTD",
+    "TRF",
+]
+AccuSourceDotAuthority = Literal[
+    "HHS",
+    "FAA",
+    "FMCSA",
+    "FRA",
+    "FTA",
+    "NRC",
+    "PHMSA",
+    "USCG",
+]
+
+
+class AccuSourceDrugPrefillResponse(SQLModel):
+    """Fleetmule → AccuSource full-profile drug order form defaults."""
+
+    first_name: str = ""
+    middle_name: str = ""
+    no_middle_flag: bool = True
+    last_name: str = ""
+    suffix: int | None = None
+    dob: str | None = None
+    ssn: str = ""
+    no_ssn_flag: bool = False
+    identification_country: str = "US"
+    country_identification_number: str = ""
+    gender: int = 3
+    mothers_maiden_name: str = "Unknown"
+    email: str = ""
+    daytime_phone: str = ""
+    evening_phone: str = ""
+    street_address: str = ""
+    city: str = ""
+    state: str = ""
+    zip_postal: str = ""
+    country: str = "US"
+    drug_zip: str = ""
+    job_position: str = ""
+    ecoc_email: str = ""
+    drug_screen_reason: AccuSourceDrugReason = "PRE"
+    dot: bool = False
+    testing_authority: AccuSourceDotAuthority = "FMCSA"
+    drug_screen_automatic_scheduling: bool = True
+    drug_screen_applicant_scheduling: bool = False
+    missing_required: list[str] = []
+
+
+class AccuSourceDrugOrderBody(SQLModel):
+    """Optional full-profile overrides for AccuSource drug order."""
+
+    first_name: str | None = None
+    middle_name: str | None = None
+    no_middle_flag: bool | None = None
+    last_name: str | None = None
+    suffix: int | None = None
+    dob: str | None = None  # YYYY-MM-DD
+    ssn: str | None = None
+    no_ssn_flag: bool | None = None
+    identification_country: str | None = None
+    country_identification_number: str | None = None
+    gender: int | None = None
+    mothers_maiden_name: str | None = None
+    email: str | None = None
+    daytime_phone: str | None = None
+    evening_phone: str | None = None
+    street_address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip_postal: str | None = None
+    drug_zip: str | None = None
+    job_position: str | None = None
+    ecoc_email: str | None = None
+    drug_screen_reason: AccuSourceDrugReason | None = None
+    dot: bool | None = None
+    testing_authority: AccuSourceDotAuthority | None = None
+    drug_screen_automatic_scheduling: bool | None = None
+    drug_screen_applicant_scheduling: bool | None = None
+    save_to_fleetmule: bool = False
+
+
+class AccuSourceDrugOrderResponse(SQLModel):
+    """Order response including AccuSource create-profile request/response.
+
+    ``accusource_request`` / ``accusource_response`` are redacted (SSN masked).
+    They are also persisted on ``candidate.drug_test_notes``.
+    Catalog fields are resolved from AccuSource company APIs for this order.
+    """
+
+    candidate: DriverRead
+    accusource_request: dict = Field(default_factory=dict)
+    accusource_response: dict | None = None
+    mvr_service_id: int | None = None
+    drug_service_id: int | None = None
+    accounting_code: str | None = None
+    accounting_code_id: int | None = None
+
+
+class AccuSourceMvrOrderResponse(SQLModel):
+    """AccuSource MVR order response (mirrors drug order shape).
+
+    ``accusource_request`` / ``accusource_response`` are the MVR create-profile
+    payloads (SSN redacted on request when persisted via hiring extras).
+    Catalog fields are resolved from AccuSource company APIs for this order.
+    """
+
+    candidate: DriverRead
+    accusource_request: dict = Field(default_factory=dict)
+    accusource_response: dict | None = None
+    mvr_service_id: int | None = None
+    drug_service_id: int | None = None
+    accounting_code: str | None = None
+    accounting_code_id: int | None = None
+
+
+class AccuSourceMvrPrefillResponse(SQLModel):
+    """Fleetmule → AccuSource MVR order form defaults."""
+
+    first_name: str = ""
+    middle_name: str = ""
+    no_middle_flag: bool = True
+    last_name: str = ""
+    suffix: int | None = None
+    dob: str | None = None
+    ssn: str = ""
+    no_ssn_flag: bool = False
+    identification_country: str = "US"
+    country_identification_number: str = ""
+    gender: int = 3
+    mothers_maiden_name: str = ""
+    email: str = ""
+    daytime_phone: str = ""
+    evening_phone: str = ""
+    street_address: str = ""
+    city: str = ""
+    state: str = ""
+    zip_postal: str = ""
+    country: str = "US"
+    license_number: str = ""
+    license_state: str = ""
+    missing_required: list[str] = []
+
+
+class AccuSourceMvrOrderBody(SQLModel):
+    """Optional full-profile overrides for AccuSource MVR order."""
+
+    first_name: str | None = None
+    middle_name: str | None = None
+    no_middle_flag: bool | None = None
+    last_name: str | None = None
+    suffix: int | None = None
+    dob: str | None = None  # YYYY-MM-DD
+    ssn: str | None = None
+    no_ssn_flag: bool | None = None
+    identification_country: str | None = None
+    country_identification_number: str | None = None
+    gender: int | None = None
+    mothers_maiden_name: str | None = None
+    email: str | None = None
+    daytime_phone: str | None = None
+    evening_phone: str | None = None
+    street_address: str | None = None
+    city: str | None = None
+    state: str | None = None
+    zip_postal: str | None = None
+    license_number: str | None = None
+    license_state: str | None = None
+    save_to_fleetmule: bool = False
+
+
 class MedStopZipLookupRequest(SQLModel):
     zip: str = Field(min_length=1, max_length=20)
     country: str = Field(default="US", max_length=2)

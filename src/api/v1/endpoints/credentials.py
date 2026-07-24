@@ -15,6 +15,7 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.credential import (
+    AccuSourceCredentialsStatusResponse,
     ClientCredentialCreate,
     ClientCredentialDetailRead,
     ClientCredentialRead,
@@ -63,6 +64,74 @@ async def get_medstop_credentials_status(
 
     configured = await medstop_credentials_configured(db, client.id)
     return MedStopCredentialsStatusResponse(configured=configured)
+
+
+@router.get(
+    "/accusource-status",
+    response_model=AccuSourceCredentialsStatusResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:compliance"],
+    operation_id="get_accusource_credentials_status",
+)
+async def get_accusource_credentials_status(
+    db: AsyncSessionDep,
+    client: ClientDep,
+) -> AccuSourceCredentialsStatusResponse:
+    """Return AccuSource OAuth status and resolved service/accounting ids.
+
+    When credentials are available, calls AccuSource ``company/details`` and
+    ``company/accountingCodes`` so the frontend can inspect the live catalog
+    for this carrier's OAuth identity.
+    """
+    from fleetmule_core.integrations.accusource import AccuSourceClient
+    from fleetmule_core.integrations.accusource.credentials import (
+        AccuSourceCredentialsError,
+        resolve_accusource_credentials,
+    )
+
+    try:
+        creds = await resolve_accusource_credentials(db, client.id)
+    except AccuSourceCredentialsError:
+        return AccuSourceCredentialsStatusResponse(configured=False)
+
+    as_client = AccuSourceClient.from_credentials(creds)
+    if not as_client.is_configured():
+        return AccuSourceCredentialsStatusResponse(configured=False)
+
+    mvr_service_id: int | None = None
+    drug_service_id: int | None = None
+    accounting_code: str | None = None
+    accounting_code_id: int | None = None
+
+    try:
+        ids = await as_client.get_service_ids()
+        mvr_raw = ids.get("mvr")
+        drug_raw = ids.get("drug_screen")
+        mvr_service_id = int(mvr_raw) if mvr_raw else None
+        drug_service_id = int(drug_raw) if drug_raw else None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "accusource_status_service_ids_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+
+    try:
+        accounting_code, accounting_code_id = await as_client.resolve_accounting()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "accusource_status_accounting_failed",
+            client_id=client.id,
+            error=str(exc),
+        )
+
+    return AccuSourceCredentialsStatusResponse(
+        configured=True,
+        mvr_service_id=mvr_service_id,
+        drug_service_id=drug_service_id,
+        accounting_code=accounting_code,
+        accounting_code_id=accounting_code_id,
+    )
 
 
 @router.get(
