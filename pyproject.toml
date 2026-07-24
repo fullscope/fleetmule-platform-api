@@ -79,7 +79,10 @@ override-dependencies = ["fleetmule-core"]
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.12.0" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.32.0" }
+# TEMPORARY (ENG-426): pinned to the flm-eng-426-fmcsa-inspections-synced-notification
+# branch commit so notify_fmcsa_inspections_synced is importable before that PR merges
+# and a release tag is cut. Repoint to a tag and re-run `uv lock` once it merges.
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", rev = "43ab590a12f7634f04a4e7b35f1f07a4a6888dd5" }
 
 [tool.ruff]
 line-length = 88

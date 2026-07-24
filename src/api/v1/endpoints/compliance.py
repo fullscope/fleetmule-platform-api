@@ -1607,6 +1607,27 @@ async def sync_compliance_data(
             detail="FMCSA sync service encountered an error",
         ) from None
 
+    # Notify fleet roles about newly-found inspections. Mirrors the same call
+    # in the scheduled fmcsa_auto_sync task (automation_runner._handle_fmcsa_auto_sync)
+    # so a manually-triggered sync notifies identically. Never fails the sync.
+    new_insp_count = result.get("inspections", {}).get("records_created", 0)
+    if new_insp_count > 0:
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_fmcsa_inspections_synced,
+            )
+
+            await notify_fmcsa_inspections_synced(
+                client_id=client.id, new_count=new_insp_count, db=db
+            )
+        except Exception as exc:
+            logger.error(
+                "fmcsa_inspections_synced_notify_failed",
+                client_id=client.id,
+                new_count=new_insp_count,
+                error=str(exc),
+            )
+
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
     try:

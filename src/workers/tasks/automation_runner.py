@@ -719,6 +719,7 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
 
     # Build summary
     insp_count = result.get("inspections", {}).get("records_upserted", 0)
+    insp_new_count = result.get("inspections", {}).get("records_created", 0)
     viol_count = result.get("violations", {}).get("records_upserted", 0)
     crash_count = result.get("crashes", {}).get("records_upserted", 0)
     linking = result.get("linking", {})
@@ -736,10 +737,41 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     if errors:
         output_text += f" Errors in: {', '.join(errors)}."
 
+    await _notify_new_fmcsa_inspections(task.client_id, insp_new_count, db)
+
     return {
         "output_text": output_text,
         "output_data": result,
     }
+
+
+async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> None:
+    """Fire the "N new FMCSA inspections" notification, if any were found.
+
+    Shared by the scheduled auto-sync task and the manual "Sync" button on the
+    compliance page (see ``sync_compliance_data`` in
+    ``src/api/v1/endpoints/compliance.py``) — both call ``FMCSASocrataService
+    .sync_all`` and should notify identically. Notification failures must
+    never fail the sync itself, so errors are logged and swallowed.
+    """
+    if new_count <= 0:
+        return
+
+    from fleetmule_core.services.notification_service import (
+        notify_fmcsa_inspections_synced,
+    )
+
+    try:
+        await notify_fmcsa_inspections_synced(
+            client_id=client_id, new_count=new_count, db=db
+        )
+    except Exception as exc:
+        logger.error(
+            "fmcsa_inspections_synced_notify_failed",
+            client_id=client_id,
+            new_count=new_count,
+            error=str(exc),
+        )
 
 
 # Cap per run so a single automation execution can't exceed the Celery soft
