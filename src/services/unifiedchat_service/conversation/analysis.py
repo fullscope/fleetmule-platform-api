@@ -38,8 +38,10 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date
+from typing import Literal
 
 import structlog
+from fleetmule_core.models.carrier_memory import CarrierMemoryCategory
 from fleetmule_core.models.task import TaskPriority
 from fleetmule_core.settings import get_settings
 from pydantic import BaseModel, Field
@@ -202,6 +204,52 @@ class ProposedTask(BaseModel):
     )
 
 
+class ProposedMemoryOp(BaseModel):
+    """One create/update/delete operation on the carrier's durable knowledge.
+
+    Carrier knowledge = external facts about the carrier COMPANY that the
+    platform does not already store as structured columns. Each fact is
+    identified by a stable ``memory_key`` slug so it can be updated or deleted
+    on a later run without knowing any numeric id.
+    """
+
+    action: Literal["create", "update", "delete"] = Field(
+        description=(
+            "'create' a new fact, 'update' the content of an existing fact with "
+            "this memory_key, or 'delete' the fact with this memory_key when the "
+            "conversation shows it is no longer true."
+        )
+    )
+    memory_key: str = Field(
+        description=(
+            "A short, stable, normalized slug identifying the underlying fact "
+            "(lowercase, hyphen-separated), e.g. 'drug-scheduling-vendor', "
+            "'mvr-provider', 'company-founder'. Re-use the SAME slug across runs "
+            "for the same fact so it is updated in place, never duplicated. To "
+            "update or delete, use the exact key shown in the known-knowledge "
+            "list in the prompt."
+        )
+    )
+    content: str | None = Field(
+        default=None,
+        description=(
+            "The fact in one concise sentence, grounded in the conversation "
+            "(e.g. 'Uses Medstop for drug scheduling'). REQUIRED for 'create' "
+            "and 'update'; leave null for 'delete'. Never include data the "
+            "platform already stores structurally (phone, email, address, "
+            "USDOT/MC numbers, driver/vehicle records) or PII like SSNs."
+        ),
+    )
+    category: CarrierMemoryCategory = Field(
+        default=CarrierMemoryCategory.general,
+        description=(
+            "operations (vendors/providers/tools/processes), personnel "
+            "(people/roles/availability), business (ownership/history/focus/"
+            "status), compliance, or general."
+        ),
+    )
+
+
 class ConversationSummaryOutput(BaseModel):
     """The summary half of the analysis — also the full output of the lean
     summary-only run used when task creation is disabled for a conversation."""
@@ -262,6 +310,16 @@ class ConversationAnalysisOutput(ConversationSummaryOutput):
             "a key when the work is genuinely done; leave empty if unsure. This is "
             "independent of 'task' above — you may close one existing task while "
             "creating a different new one, or close without creating."
+        ),
+    )
+    memory_ops: list[ProposedMemoryOp] = Field(
+        default_factory=list,
+        description=(
+            "Create/update/delete operations on the carrier's DURABLE KNOWLEDGE "
+            "(see the CARRIER KNOWLEDGE section) — external facts about the "
+            "carrier company not already stored structurally. Empty for most "
+            "runs. Emit at most a few high-signal operations; when in doubt, "
+            "emit nothing. Independent of the summary and task above."
         ),
     )
     reasoning: str | None = Field(
@@ -402,6 +460,42 @@ _SYSTEM_PROMPT = (
     "[ATTACHMENTS msg=<id> files=...] marker on that message in the "
     "transcript and add each relevant file to the task's 'attachments' using "
     "the exact source_message_id and attachment_ref shown.\n\n"
+    "=== CARRIER KNOWLEDGE ===\n"
+    "Separately from the task, maintain a small store of DURABLE FACTS about "
+    "the carrier COMPANY — long-lived truths worth remembering across future "
+    "conversations. Emit these as 'memory_ops'. This is NOT the summary (which "
+    "is about a single driver/candidate) and NOT a task (a to-do): it is "
+    "standing knowledge about how this carrier operates.\n"
+    "CAPTURE ONLY external facts the platform does NOT already store as "
+    "structured data, such as:\n"
+    "- Vendors / providers / tools: 'uses Medstop for drug scheduling', "
+    "'moved MVR provider from MVRCheck to Supervision', 'compliance team uses "
+    "the QuickManage platform'.\n"
+    "- Ownership / history / structure: 'founded by John Doe in 2019', "
+    "'part of the XYZ holding group'.\n"
+    "- Business focus / status: 'focused on refrigerated freight', 'expanding "
+    "into flatbed', 'went inactive on 2025-05-10'.\n"
+    "- Personnel notes: 'main safety manager is Sarah', 'dispatch handled by "
+    "Mike on weekends' — durable role/relationship facts, NOT a person's "
+    "one-off availability.\n"
+    "- Stated preferences about how the carrier wants things done.\n"
+    "NEVER capture as knowledge: anything the platform already stores as a "
+    "column — phone numbers, emails, mailing addresses, USDOT/MC numbers, "
+    "driver/vehicle/document records; PII (SSN, license numbers); or "
+    "driver-specific ephemeral status (that belongs to the SUMMARY, not carrier "
+    "knowledge). PRECISION OVER RECALL: only record a fact that is clearly true, "
+    "carrier-level, and durable. When in doubt, emit NO memory_ops.\n"
+    "OPERATIONS — you are given the carrier's already-known knowledge, each with "
+    "its 'key='. Choose the action per fact:\n"
+    "- 'create': a genuinely NEW durable fact not in the known list. Give it a "
+    "fresh stable memory_key slug and the content.\n"
+    "- 'update': the conversation changes a fact already in the known list "
+    "(e.g. the provider changed). Re-use that fact's EXACT key and supply the "
+    "new content.\n"
+    "- 'delete': the conversation shows a known fact is no longer true. Re-use "
+    "that fact's EXACT key; content may be null.\n"
+    "Do NOT re-create a fact already present with the same meaning — that is a "
+    "no-op; skip it. Keep content to one concise sentence.\n\n"
     "Fill due_date from explicit or relative dates using today's date. Break "
     "multi-step asks into subtasks. Never invent facts and never put PII "
     "(SSN, full license numbers) in titles."
@@ -547,6 +641,7 @@ def _format_prompt(
     members_summary: str,
     today: date,
     conversation_kind: str = "direct",
+    carrier_memories_summary: str = "",
 ) -> str:
     parts = [f"Today's date is {today.isoformat()}."]
     if conversation_kind == "group":
@@ -578,6 +673,15 @@ def _format_prompt(
         )
     else:
         parts.append("No tasks have been auto-created for this conversation yet.")
+    if carrier_memories_summary:
+        parts.append(
+            "Known carrier knowledge (durable facts already recorded for this "
+            "carrier; each shown as 'key='). To change one, emit a memory_op with "
+            "the SAME key and action 'update' or 'delete'. Do NOT 'create' a fact "
+            "that duplicates one below:\n" + carrier_memories_summary
+        )
+    else:
+        parts.append("No carrier knowledge has been recorded for this carrier yet.")
     if entity_context:
         parts.append(
             "Known entities (link tasks to these exact ids; do not invent "
@@ -694,6 +798,7 @@ async def analyse_conversation(
     today: date,
     tasks_enabled: bool = True,
     conversation_kind: str = "direct",
+    carrier_memories_summary: str = "",
 ) -> tuple[ConversationAnalysisOutput, dict]:
     """Run the analysis agent and return ``(output, usage)``.
 
@@ -735,6 +840,7 @@ async def analyse_conversation(
         members_summary,
         today,
         conversation_kind,
+        carrier_memories_summary,
     )
     result = await _run_agent_with_retry(agent, prompt, deps=deps)
     output = _guard_empty_summary(result.output)

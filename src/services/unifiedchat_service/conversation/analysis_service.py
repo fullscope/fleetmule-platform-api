@@ -52,6 +52,7 @@ from functools import partial
 import structlog
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier_memory import CarrierMemory, CarrierMemorySource
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
@@ -59,7 +60,12 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import User
-from fleetmule_core.services import audit_service, driver_service, hiring_service
+from fleetmule_core.services import (
+    audit_service,
+    carrier_memory_service,
+    driver_service,
+    hiring_service,
+)
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -68,6 +74,7 @@ from src.events.types import UcEventType
 from src.services.unifiedchat_service.conversation.analysis import (
     AnalysisDeps,
     ConversationAnalysisOutput,
+    ProposedMemoryOp,
     ProposedTask,
     analyse_conversation,
 )
@@ -114,6 +121,16 @@ DEFAULT_AI_TASK_DUE_DAYS = 3
 # Only the prompt listing is capped — every open task's dedup key is still loaded
 # so authoritative de-duplication (and Celery-retry safety) stays exact.
 MAX_EXISTING_TASKS_FOR_PROMPT = 10
+
+# Cap on how many of the carrier's existing knowledge facts are listed in the
+# prompt (newest first) so the model can update/delete them by key. Bounds prompt
+# size for carriers that accumulate a lot of knowledge.
+MAX_CARRIER_MEMORIES_FOR_PROMPT = 30
+
+# Cap on how many carrier-knowledge operations we apply from a single run, to
+# bound cost and guard against a model that over-captures. Extra ops are dropped
+# (logged) rather than applied.
+MAX_MEMORY_OPS = 5
 
 # Lifecycle stages that mark a person as a hiring-pipeline *candidate* rather
 # than an active *driver* — used to label the pre-resolved linked entity.
@@ -217,6 +234,8 @@ class ConversationAnalysisService:
         existing_summary = ""
         entity_context = ""
         members_summary = ""
+        carrier_memories_summary = ""
+        carrier_mem_keys: set[str] = set()
         member_ids: set[int] = set()
         deps: AnalysisDeps | None = None
         if tasks_enabled:
@@ -227,6 +246,10 @@ class ConversationAnalysisService:
             members = await self._load_conversation_members(conversation_id)
             members_summary = self._format_members_context(members)
             member_ids = {m.id for m in members}
+            (
+                carrier_mem_keys,
+                carrier_memories_summary,
+            ) = await self._load_carrier_memories(carrier_id)
             deps = AnalysisDeps(
                 list_drivers=partial(self._format_driver_roster, carrier_id),
                 list_candidates=partial(self._format_candidate_roster, carrier_id),
@@ -245,6 +268,7 @@ class ConversationAnalysisService:
                 today=datetime.now(UTC).date(),
                 tasks_enabled=tasks_enabled,
                 conversation_kind=conversation_kind,
+                carrier_memories_summary=carrier_memories_summary,
             )
         except Exception:
             logger.exception(
@@ -326,6 +350,16 @@ class ConversationAnalysisService:
             resolved_keys=output.resolved_dedup_keys,
         )
 
+        # --- Knowledge half: apply the carrier-knowledge create/update/delete
+        # operations. Carrier-scoped; independent of the task/summary halves.
+        mem_created, mem_updated, mem_deleted = await self._apply_memory_ops(
+            carrier_id=carrier_id,
+            ops=output.memory_ops,
+            conversation=conversation,
+            existing_keys=carrier_mem_keys,
+        )
+        mem_changed = mem_created + mem_updated + mem_deleted
+
         # One call, one usage record (under the conversation-analysis category).
         await self._track_usage(
             conversation=conversation,
@@ -335,7 +369,7 @@ class ConversationAnalysisService:
             usage=usage,
         )
 
-        if activity is not None or created_count or closed_count:
+        if activity is not None or created_count or closed_count or mem_changed:
             await self._dispatch_updated(
                 conversation=conversation,
                 carrier_id=carrier_id,
@@ -343,6 +377,7 @@ class ConversationAnalysisService:
                 activity=activity,
                 created_count=created_count,
                 closed_count=closed_count,
+                memories_changed=mem_changed,
             )
 
         logger.info(
@@ -364,6 +399,10 @@ class ConversationAnalysisService:
             task_reasoning=output.reasoning,
             existing_open_task_count=len(existing_keys),
             messages_analysed=len(messages),
+            memories_created=mem_created,
+            memories_updated=mem_updated,
+            memories_deleted=mem_deleted,
+            proposed_memory_ops=len(output.memory_ops),
         )
 
     async def _resolve_driver(self, contact: UcContact | None) -> Driver | None:
@@ -635,6 +674,117 @@ class ConversationAnalysisService:
             )
             lines.append(f"- (key={t.ai_dedup_key or 'none'}) {t.title}{entity}")
         return keys, "\n".join(lines)
+
+    async def _load_carrier_memories(self, carrier_id: int) -> tuple[set[str], str]:
+        """Return ``(existing_keys, prompt_summary)`` for the carrier's knowledge.
+
+        Lists up to ``MAX_CARRIER_MEMORIES_FOR_PROMPT`` facts (newest first) as
+        ``- (key=...) [category] content`` lines so the model can update or delete
+        them by key and avoid recreating duplicates. ``existing_keys`` holds the
+        normalized keys of keyed facts so the consumer can classify a subsequent
+        op as create vs update without an extra query.
+        """
+        memories = await carrier_memory_service.list_carrier_memories(
+            self.db, carrier_id, limit=MAX_CARRIER_MEMORIES_FOR_PROMPT
+        )
+        keys: set[str] = set()
+        lines: list[str] = []
+        for m in memories:
+            key = self._normalize_key(m.memory_key)
+            if key:
+                keys.add(key)
+            lines.append(self._format_carrier_memory_line(m))
+        return keys, "\n".join(lines)
+
+    @staticmethod
+    def _format_carrier_memory_line(m: CarrierMemory) -> str:
+        key = m.memory_key or "none"
+        return f"- (key={key}) [{m.category.value}] {m.content}"
+
+    async def _apply_memory_ops(
+        self,
+        *,
+        carrier_id: int,
+        ops: Sequence[ProposedMemoryOp],
+        conversation: UcConversation,
+        existing_keys: set[str],
+    ) -> tuple[int, int, int]:
+        """Apply the model's carrier-knowledge operations.
+
+        Returns ``(created, updated, deleted)``. Each op is best-effort — a
+        failure is logged and the remaining ops still apply. Ops beyond
+        ``MAX_MEMORY_OPS`` are dropped (logged) to bound cost. create vs update
+        is classified against ``existing_keys`` (the keys loaded before the run),
+        updated in place so repeated ops on the same key stay consistent.
+        """
+        if not ops:
+            return 0, 0, 0
+        if len(ops) > MAX_MEMORY_OPS:
+            logger.info(
+                "conversation_analysis_memory_ops_capped",
+                conversation_id=conversation.id,
+                proposed=len(ops),
+                cap=MAX_MEMORY_OPS,
+            )
+            ops = list(ops)[:MAX_MEMORY_OPS]
+
+        seen = set(existing_keys)
+        created = updated = deleted = 0
+        for op in ops:
+            key = self._normalize_key(op.memory_key)
+            if not key:
+                continue
+            try:
+                if op.action == "delete":
+                    if await carrier_memory_service.delete_carrier_memory_by_key(
+                        self.db, carrier_id, key
+                    ):
+                        deleted += 1
+                        seen.discard(key)
+                    continue
+                # create / update — both require content.
+                content = (op.content or "").strip()
+                if not content:
+                    logger.info(
+                        "conversation_analysis_memory_op_no_content",
+                        conversation_id=conversation.id,
+                        action=op.action,
+                        memory_key=key,
+                    )
+                    continue
+                await carrier_memory_service.upsert_carrier_memory_by_key(
+                    self.db,
+                    carrier_id,
+                    key,
+                    content,
+                    op.category,
+                    source=CarrierMemorySource.ai_agent,
+                    source_conversation_id=conversation.id,
+                )
+                if key in seen:
+                    updated += 1
+                else:
+                    created += 1
+                    seen.add(key)
+            except Exception:
+                logger.warning(
+                    "conversation_analysis_memory_op_failed",
+                    conversation_id=conversation.id,
+                    action=op.action,
+                    memory_key=key,
+                    exc_info=True,
+                )
+
+        if created or updated or deleted:
+            logger.info(
+                "conversation_analysis_memories_applied",
+                conversation_id=conversation.id,
+                carrier_id=carrier_id,
+                created=created,
+                updated=updated,
+                deleted=deleted,
+            )
+        return created, updated, deleted
 
     async def _close_resolved_tasks(
         self,
@@ -948,6 +1098,7 @@ class ConversationAnalysisService:
         activity: CandidateActivity | None,
         created_count: int,
         closed_count: int = 0,
+        memories_changed: int = 0,
     ) -> None:
         payload: dict = {
             "carrier_id": carrier_id,
@@ -962,4 +1113,6 @@ class ConversationAnalysisService:
             payload["tasks_created"] = created_count
         if closed_count:
             payload["tasks_closed"] = closed_count
+        if memories_changed:
+            payload["memories_changed"] = memories_changed
         await self.dispatcher.dispatch(UcEventType.CONVERSATION_UPDATED, payload)
