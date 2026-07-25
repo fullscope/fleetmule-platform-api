@@ -260,7 +260,9 @@ class TestCarrierMemoriesSearch:
             headers=_auth(admin_token),
         )
         assert resp.status_code == 200
-        assert [m["content"] for m in resp.json()["items"]] == ["Sarah is the safety manager"]
+        assert [m["content"] for m in resp.json()["items"]] == [
+            "Sarah is the safety manager"
+        ]
 
     @pytest.mark.asyncio
     async def test_search_with_category(
@@ -282,7 +284,9 @@ class TestCarrierMemoriesSearch:
             headers=_auth(admin_token),
         )
         assert resp.status_code == 200
-        assert [m["content"] for m in resp.json()["items"]] == ["Medstop handles scheduling"]
+        assert [m["content"] for m in resp.json()["items"]] == [
+            "Medstop handles scheduling"
+        ]
 
     @pytest.mark.asyncio
     async def test_invalid_category_422(
@@ -313,7 +317,9 @@ class TestCarrierMemoriesPagination:
 
         # Page 1: newest 2, more remain.
         p1 = await client.get(
-            _url(carrier.id), params={"limit": 2, "offset": 0}, headers=_auth(admin_token)
+            _url(carrier.id),
+            params={"limit": 2, "offset": 0},
+            headers=_auth(admin_token),
         )
         assert p1.status_code == 200
         body1 = p1.json()
@@ -322,7 +328,9 @@ class TestCarrierMemoriesPagination:
 
         # Last page: 1 item, no more.
         p3 = await client.get(
-            _url(carrier.id), params={"limit": 2, "offset": 4}, headers=_auth(admin_token)
+            _url(carrier.id),
+            params={"limit": 2, "offset": 4},
+            headers=_auth(admin_token),
         )
         body3 = p3.json()
         assert [m["content"] for m in body3["items"]] == ["Fact 0"]
