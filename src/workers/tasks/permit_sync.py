@@ -1369,6 +1369,23 @@ async def _remove_vehicle(
             success=op_result.success,
             message=op_result.message,
         )
+
+        if op_result.success:
+            # The unit is gone from the real portal — also drop it from the
+            # persisted snapshot so the settings UI's "fetched results" table
+            # reflects the removal without requiring a fresh full fetch.
+            from fleetmule_core.models.permit import PermitPortalVehicle
+            from sqlalchemy import delete
+
+            await db.execute(
+                delete(PermitPortalVehicle).where(
+                    PermitPortalVehicle.client_id == carrier_id,
+                    PermitPortalVehicle.permit_type == permit_type,
+                    PermitPortalVehicle.portal_guid == portal_vehicle_guid,
+                )
+            )
+            await db.commit()
+
         return {
             "success": op_result.success,
             "message": op_result.message,
