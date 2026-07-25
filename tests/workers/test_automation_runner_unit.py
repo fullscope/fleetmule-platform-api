@@ -1360,6 +1360,79 @@ class TestComplianceScanHandler:
             "cdl",
         }
 
+    async def test_alert_line_uses_category_name_when_due_date_present(self):
+        """With a due date the line shows the category name — alert titles embed
+        status wording ('Expiring in 6 Days') that duplicates the due phrase."""
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+        alerts = [
+            _make_alert(
+                "doc:Clean air emissions certificate",
+                "critical",
+                "Clean air emissions certificate Expiring in 6 Days",
+                entity_name="230793",
+                due_date=now + timedelta(days=6),
+            ),
+            _make_alert(
+                "doc:Road Test Certificate",
+                "warning",
+                "Missing Road Test Certificate",
+                entity_name="TOMAS GARCIA",
+            ),
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        text = result["output_text"]
+        # Dated alert: title's embedded status wording is not repeated.
+        assert "Expiring in 6 Days" not in text
+        assert "🔴 Clean air emissions certificate — 230793 · expires" in text
+        # Undated alert: title is kept as-is.
+        assert "🟡 Missing Road Test Certificate — TOMAS GARCIA" in text
+
+    async def test_markdown_uses_list_items_and_blank_line_separation(self):
+        """GFM collapses single newlines, so the markdown variant renders alerts
+        and categories as '- ' list items with blank lines around headers and
+        overflow notes; the plain variant keeps bare lines."""
+        mock_task = _make_task(is_system=False, client_id=5)
+        mock_db = AsyncMock()
+
+        alerts = [
+            _make_alert(f"doc:Category {i % 7}", "info", f"Alert {i}")
+            for i in range(12)
+        ]
+        mock_db.exec = AsyncMock(return_value=_alerts_exec_result(alerts))
+
+        from src.workers.tasks.automation_runner import _compliance_scan_report
+
+        result = await _compliance_scan_report(mock_db, mock_task, None)
+
+        md_lines = result["output_data"]["telegram_markdown"].split("\n")
+        top_idx = md_lines.index("**Top alerts**")
+        # Blank line between header and the list.
+        assert md_lines[top_idx + 1] == ""
+        # All 10 shown alerts are list items.
+        alert_items = md_lines[top_idx + 2 : top_idx + 12]
+        assert all(line.startswith("- ") for line in alert_items)
+        # Overflow note is blank-line separated from the list.
+        more_idx = md_lines.index("+2 more alerts")
+        assert md_lines[more_idx - 1] == ""
+        cat_idx = md_lines.index("**By category**")
+        assert md_lines[cat_idx + 1] == ""
+        assert md_lines[cat_idx + 2].startswith("- ")
+        more_cat_idx = md_lines.index("+2 more categories")
+        assert md_lines[more_cat_idx - 1] == ""
+
+        # Plain text keeps bare lines (no markdown list syntax).
+        assert not any(
+            line.startswith("- ") for line in result["output_text"].split("\n")
+        )
+
     async def test_top_alerts_sorted_by_severity_then_soonest_due_no_date_last(self):
         """Critical-with-later-date sorts before warning; ties break on soonest due."""
         mock_task = _make_task(is_system=False, client_id=5)

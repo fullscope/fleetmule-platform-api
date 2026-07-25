@@ -422,18 +422,28 @@ def _alert_line(item: dict, today: date) -> str:
     emoji = _severity_emoji(item["severity"])
     entity_part = f" — {item['entity_name']}" if item.get("entity_name") else ""
     due_str = _format_due(item.get("due_date"), today)
-    due_part = f" · {due_str}" if due_str else ""
-    return f"{emoji} {item['title']}{entity_part}{due_part}"
+    if due_str:
+        # Alert titles embed status wording ("Expiring in 6 Days", "Expired
+        # 25 Days Ago") that duplicates the due phrase — show the humanized
+        # category (document type) name instead.
+        name = _humanize_category(item.get("category") or "") or item["title"]
+        return f"{emoji} {name}{entity_part} · {due_str}"
+    return f"{emoji} {item['title']}{entity_part}"
 
 
-def _category_lines(by_category: dict[str, int]) -> list[str]:
+def _category_lines(by_category: dict[str, int], *, markdown: bool) -> list[str]:
     entries = sorted(
         ((_humanize_category(cat), count) for cat, count in by_category.items()),
         key=lambda entry: (-entry[1], entry[0]),
     )
-    lines = [f"• {name} — {count}" for name, count in entries[:5]]
+    bullet = "- " if markdown else "• "
+    lines = [f"{bullet}{name} — {count}" for name, count in entries[:5]]
     remaining = len(entries) - 5
     if remaining > 0:
+        if markdown:
+            # Blank line so the overflow note doesn't get lazily absorbed
+            # into the last list item by the GFM renderer.
+            lines.append("")
         lines.append(f"+{remaining} more categories")
     return lines
 
@@ -455,23 +465,36 @@ def _render_compliance_report(
     the two — everything else (summary, alert lines, category lines) is
     identical so the 500-char in-app cut and email/telegram bodies stay in sync.
     """
+    # In the markdown variant single newlines are soft breaks that GFM
+    # renderers collapse into spaces, so standalone lines are separated by
+    # blank lines and item lines are rendered as "- " list items (lists are
+    # guaranteed one item per line).
     lines = [f"⚠️ {alert_count} active alerts{delta_suffix}"]
     sev_line = _severity_summary_line(by_severity)
     if sev_line:
+        if markdown:
+            lines.append("")
         lines.append(sev_line)
 
     lines.append("")
     lines.append("**Top alerts**" if markdown else "Top alerts:")
+    if markdown:
+        lines.append("")
     for item in top_items[:10]:
-        lines.append(_alert_line(item, today))
+        alert_line = _alert_line(item, today)
+        lines.append(f"- {alert_line}" if markdown else alert_line)
     remaining_alerts = len(top_items) - 10
     if remaining_alerts > 0:
+        if markdown:
+            lines.append("")
         lines.append(f"+{remaining_alerts} more alerts")
 
     if by_category:
         lines.append("")
         lines.append("**By category**" if markdown else "By category:")
-        lines.extend(_category_lines(by_category))
+        if markdown:
+            lines.append("")
+        lines.extend(_category_lines(by_category, markdown=markdown))
 
     if markdown:
         base_url = settings.FRONTEND_BASE_URL.rstrip("/")
