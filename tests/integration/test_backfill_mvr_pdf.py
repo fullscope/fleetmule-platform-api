@@ -2,13 +2,15 @@
 
 Verifies:
   - Happy path: mock TazWorks returns PDF bytes → 200, doc attached.
+  - AccuSource path uses AccuSource service only (never TazWorks).
+  - Missing provider → 400 (no silent TazWorks fallback).
   - Idempotent: already has mvr_report_document_id → returns 200 with existing id, no new doc.
   - 400 if mvr_order_id is None.
-  - 502 if TazWorks returns None.
+  - 502 if provider returns None.
   - 403 for non-admin users without carrier hiring.manage permission.
   - CandidateActivity row created with type="mvr_pdf_backfilled".
 
-All external calls (TazWorks API, S3) are mocked.
+All external calls (provider API, S3) are mocked.
 RBAC v2: admin_user bypasses carrier-permission checks automatically.
 """
 
@@ -67,6 +69,7 @@ async def _make_candidate(
     mvr_order_id: str | None = _MVR_ORDER_ID,
     mvr_report_document_id: int | None = None,
     mvr_status: str | None = "clear",
+    mvr_provider: str | None = "tazworks",
 ) -> Driver:
     driver = Driver(
         client_id=client_id,
@@ -77,6 +80,7 @@ async def _make_candidate(
         date_of_birth=date(1988, 7, 4),
         lifecycle_stage=LifecycleStage.background_check,
         mvr_order_id=mvr_order_id,
+        mvr_provider=mvr_provider,
         mvr_status=mvr_status,
         mvr_report_document_id=mvr_report_document_id,
     )
@@ -112,7 +116,7 @@ class TestBackfillMvrPdf:
 
         with (
             patch(
-                "fleetmule_core.services.mvr_service.get_mvr_service",
+                "fleetmule_core.services.mvr_service.get_tazworks_mvr_service",
                 return_value=mock_mvr,
             ),
             patch(
@@ -179,7 +183,7 @@ class TestBackfillMvrPdf:
 
         with (
             patch(
-                "fleetmule_core.services.mvr_service.get_mvr_service",
+                "fleetmule_core.services.mvr_service.get_tazworks_mvr_service",
                 return_value=mock_mvr,
             ),
             patch(
@@ -248,7 +252,7 @@ class TestBackfillMvrPdf:
         mock_mvr.get_order_report_pdf = AsyncMock(return_value=None)
 
         with patch(
-            "fleetmule_core.services.mvr_service.get_mvr_service",
+            "fleetmule_core.services.mvr_service.get_tazworks_mvr_service",
             return_value=mock_mvr,
         ):
             resp = await client.post(
@@ -313,7 +317,7 @@ class TestBackfillMvrPdf:
 
         with (
             patch(
-                "fleetmule_core.services.mvr_service.get_mvr_service",
+                "fleetmule_core.services.mvr_service.get_tazworks_mvr_service",
                 return_value=mock_mvr,
             ),
             patch(
@@ -356,3 +360,89 @@ class TestBackfillMvrPdf:
         )
 
         assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_backfill_accusource_uses_accusource_service(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """AccuSource provider → AccuSource MVR service (not TazWorks)."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="BF100010")
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            last_name="AccuBackfill",
+            mvr_provider="accusource",
+            mvr_order_id="17932",
+        )
+
+        mock_as = MagicMock()
+        mock_as.get_order_report_pdf = AsyncMock(return_value=_FAKE_PDF)
+        mock_taz = MagicMock()
+        mock_taz.get_order_report_pdf = AsyncMock(return_value=b"should-not-call")
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.integrations.accusource.credentials.resolve_accusource_credentials",
+                new_callable=AsyncMock,
+                return_value=MagicMock(
+                    client_id="test-id",
+                    client_secret="test-secret",
+                    api_base_url=None,
+                    source="env",
+                ),
+            ),
+            patch(
+                "fleetmule_core.services.mvr_service.accusource_provider.AccuSourceMVRService",
+                return_value=mock_as,
+            ) as as_cls,
+            patch(
+                "fleetmule_core.services.mvr_service.get_tazworks_mvr_service",
+                return_value=mock_taz,
+            ) as taz_getter,
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        as_cls.assert_called_once()
+        taz_getter.assert_not_called()
+        mock_as.get_order_report_pdf.assert_awaited_once_with("17932")
+        mock_taz.get_order_report_pdf.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_backfill_missing_provider_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Missing mvr_provider must not fall back to TazWorks."""
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="BF100011")
+        candidate = await _make_candidate(
+            db,
+            carrier.id,
+            last_name="NoProvider",
+            mvr_provider=None,
+        )
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-mvr-pdf",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 400
+        assert "Unknown or missing MVR provider" in resp.json()["detail"]

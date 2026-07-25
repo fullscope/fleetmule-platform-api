@@ -1680,3 +1680,556 @@ class TestAgentphoneSmsWebhookProdEnforcement:
             )
 
         assert resp.status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# AccuSource SourceDirect V2 webhooks
+# ---------------------------------------------------------------------------
+
+_ACCUSOURCE_URL = "/api/v1/webhooks/accusource"
+_AS_PROFILE_ID = "60703"
+
+
+class TestAccusourceWebhook:
+    """POST /api/v1/webhooks/accusource"""
+
+    @staticmethod
+    def _settings(*, secret: str = "", env: str = "dev"):
+        mock_settings = MagicMock()
+        mock_settings.accusource.webhook_secret.get_secret_value.return_value = secret
+        mock_settings.ENV = env
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+        return mock_settings
+
+    @pytest.mark.asyncio
+    async def test_final_report_ready_updates_mvr(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Ada",
+            last_name="Lovelace",
+            email="ada@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+
+        mock_client = MagicMock()
+        mock_client.download_report_url = AsyncMock(return_value=_FAKE_PDF)
+        mock_client.get_service_ids = AsyncMock(return_value={})
+        mock_client.get_report_pdf = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+            patch(
+                "fleetmule_core.services.screening_report_service.attach_screening_report",
+                new_callable=AsyncMock,
+                return_value=("s3-key", 99),
+            ),
+            patch("src.workers.tasks.screening_ai_review.run_screening_ai_review"),
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "final_report_ready",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "final_report_url": "https://example.com/mvr.pdf",
+                        "package_id": 761,
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.mvr_status == "report_ready"
+        assert driver.mvr_result is None
+        assert driver.mvr_report_url == "https://example.com/mvr.pdf"
+        assert driver.mvr_report_document_id == 99
+
+    @pytest.mark.asyncio
+    async def test_drug_report_ready_updates_drug_notes(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Grace",
+            last_name="Hopper",
+            email="grace@accusource.test",
+            drug_test_status="scheduled",
+            drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+
+        mock_client = MagicMock()
+        mock_client.download_report_url = AsyncMock(return_value=_FAKE_PDF)
+        mock_client.get_drug_report_pdf = AsyncMock(return_value=None)
+        mock_client.get_service_ids = AsyncMock(return_value={})
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+            patch(
+                "fleetmule_core.services.screening_report_service.attach_screening_report",
+                new_callable=AsyncMock,
+                return_value=("s3-key", 55),
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "drug_report_ready",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "drug_report_url": "https://example.com/d.pdf",
+                        "package_id": 761,
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "results_ready"
+        assert driver.drug_test_notes["drug_report_url"] == "https://example.com/d.pdf"
+        assert driver.drug_test_notes["drug_report_document_id"] == 55
+
+    @pytest.mark.asyncio
+    async def test_invalid_secret_returns_401(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(secret="expected-secret"),
+        ):
+            resp = await client.post(
+                f"{_ACCUSOURCE_URL}?secret=wrong",
+                json={"type": "profile_completed", "payload": {"profile_id": 1}},
+            )
+        assert resp.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_missing_secret_in_prod_returns_503(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(secret="", env="prod"),
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={"type": "profile_completed", "payload": {"profile_id": 1}},
+            )
+        assert resp.status_code == 503
+
+    @pytest.mark.asyncio
+    async def test_profile_status_change_updates_mvr_pending(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Alan",
+            last_name="Turing",
+            email="alan@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+
+        mock_client = MagicMock()
+        mock_client.get_service_ids = AsyncMock(return_value={})
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "profile_status_change",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "status": "In Progress",
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.mvr_status == "pending"
+
+    @pytest.mark.asyncio
+    async def test_service_status_change_mvr_completed_sets_report_ready(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Grace",
+            last_name="Hopper",
+            email="grace@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+
+        mock_client = MagicMock()
+        mock_client.get_service_ids = AsyncMock(
+            return_value={"mvr": 42, "drug_screen": 99}
+        )
+        mock_client.download_report_url = AsyncMock(return_value=_FAKE_PDF)
+        mock_client.get_report_pdf = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+            patch(
+                "fleetmule_core.services.screening_report_service.attach_screening_report",
+                new_callable=AsyncMock,
+                return_value=("s3-key", 77),
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review",
+            ) as mock_ai,
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "service_status_change",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "service_id": 42,
+                        "status": "Completed",
+                        "report_url": "https://example.com/mvr.pdf",
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.mvr_status == "report_ready"
+        assert driver.mvr_result is None
+        assert driver.mvr_report_document_id == 77
+        mock_ai.delay.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_drug_report_ready_without_url_still_results_ready(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        """drug_report_ready means results exist — not that they passed."""
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="No",
+            last_name="Url",
+            email="nourl@accusource.test",
+            drug_test_status="scheduled",
+            drug_test_notes={"provider": "accusource", "profile_id": _AS_PROFILE_ID},
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+
+        mock_client = MagicMock()
+        mock_client.get_service_ids = AsyncMock(return_value={})
+        mock_client.get_drug_report_pdf = AsyncMock(return_value=None)
+        mock_client.download_report_url = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ) as mock_notify,
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "drug_report_ready",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "package_id": 761,
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+        await db.refresh(driver)
+        assert driver.drug_test_status == "results_ready"
+        mock_notify.assert_called_once()
+
+    # -----------------------------------------------------------------
+    # Cross-tenant profile_id collision (security regression)
+    # -----------------------------------------------------------------
+    #
+    # AccuSource profile_ids are small sequential integers scoped per
+    # AccuSource *account* (i.e. per carrier's own credentials), so two
+    # different carriers on AccuSource can collide on the same profile_id.
+    # These tests prove the webhook handler never fans out and mutates the
+    # wrong carrier's driver when that happens.
+
+    @pytest_asyncio.fixture
+    async def other_carrier(self, db: AsyncSession) -> Client:
+        carrier = Client(
+            name="Other Webhook Test Carrier",
+            usdot_number="9990002",
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_colliding_profile_id_without_hint_mutates_neither_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        other_carrier: Client,
+    ):
+        """Two carriers sharing an AccuSource profile_id, no client_id hint.
+
+        The handler must treat the profile_id as ambiguous, log a structured
+        warning, and leave BOTH drivers untouched — never guess.
+        """
+        driver_a = Driver(
+            client_id=test_carrier.id,
+            first_name="Carrier",
+            last_name="A",
+            email="carrier-a@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_a.save(db)
+
+        driver_b = Driver(
+            client_id=other_carrier.id,
+            first_name="Carrier",
+            last_name="B",
+            email="carrier-b@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_b.save(db)
+
+        mock_logger = MagicMock()
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch("src.api.v1.endpoints.webhooks.logger", mock_logger),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+            ) as mock_build_client,
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "final_report_ready",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "final_report_url": "https://example.com/mvr.pdf",
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+
+        await db.refresh(driver_a)
+        await db.refresh(driver_b)
+        assert driver_a.mvr_status == "pending"
+        assert driver_a.mvr_report_document_id is None
+        assert driver_b.mvr_status == "pending"
+        assert driver_b.mvr_report_document_id is None
+
+        # Never fetched carrier credentials for either carrier — no PDF /
+        # report data ever crossed a tenant boundary.
+        mock_build_client.assert_not_called()
+
+        ambiguous_calls = [
+            call
+            for call in mock_logger.warning.call_args_list
+            if call.args and call.args[0] == "accusource_webhook_ambiguous_profile"
+        ]
+        assert len(ambiguous_calls) == 1
+        assert ambiguous_calls[0].kwargs["profile_id"] == _AS_PROFILE_ID
+        assert ambiguous_calls[0].kwargs["channel"] == "mvr"
+        assert ambiguous_calls[0].kwargs["match_count"] == 2
+        assert sorted(ambiguous_calls[0].kwargs["client_ids"]) == sorted(
+            [test_carrier.id, other_carrier.id]
+        )
+
+    @pytest.mark.asyncio
+    async def test_colliding_profile_id_with_client_hint_updates_only_hinted_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        other_carrier: Client,
+    ):
+        """Same collision, but the payload carries the AccuSource clientId
+        hint (== our driver.id). The hint must be authoritative: only the
+        matching carrier's driver is updated, the other is untouched.
+        """
+        driver_a = Driver(
+            client_id=test_carrier.id,
+            first_name="Carrier",
+            last_name="A",
+            email="carrier-a2@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_a.save(db)
+
+        driver_b = Driver(
+            client_id=other_carrier.id,
+            first_name="Carrier",
+            last_name="B",
+            email="carrier-b2@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_b.save(db)
+
+        mock_client = MagicMock()
+        mock_client.download_report_url = AsyncMock(return_value=_FAKE_PDF)
+        mock_client.get_service_ids = AsyncMock(return_value={})
+        mock_client.get_report_pdf = AsyncMock(return_value=None)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
+                new_callable=AsyncMock,
+                return_value=mock_client,
+            ) as mock_build_client,
+            patch(
+                "fleetmule_core.services.screening_report_service.attach_screening_report",
+                new_callable=AsyncMock,
+                return_value=("s3-key", 123),
+            ),
+            patch("src.workers.tasks.screening_ai_review.run_screening_ai_review"),
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "final_report_ready",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "final_report_url": "https://example.com/mvr.pdf",
+                        "client_id": str(driver_a.id),
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+
+        await db.refresh(driver_a)
+        await db.refresh(driver_b)
+        assert driver_a.mvr_status == "report_ready"
+        assert driver_a.mvr_report_document_id == 123
+        assert driver_b.mvr_status == "pending"
+        assert driver_b.mvr_report_document_id is None
+
+        # The client built for the PDF fetch must be scoped to carrier A only.
+        mock_build_client.assert_called_once()
+        called_carrier_id = mock_build_client.call_args.args[-1]
+        assert called_carrier_id == test_carrier.id

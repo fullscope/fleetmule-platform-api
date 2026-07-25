@@ -36,6 +36,7 @@ NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
         NotificationType.vehicle_inspection_found,
         NotificationType.vehicle_pm_due,
         NotificationType.work_order_created,
+        NotificationType.fmcsa_inspections_synced,
     ],
     "system": [
         NotificationType.system_announcement,

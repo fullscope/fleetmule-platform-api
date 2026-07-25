@@ -159,6 +159,26 @@ class TazWorksConfig(BaseModel):
     )
 
 
+class AccuSourceConfig(BaseModel):
+    """AccuSource SourceDirect API V2 — API-side config.
+
+    The API only needs the webhook secret, used by the AccuSource webhook
+    handler to verify inbound deliveries. All other AccuSource settings
+    (client credentials, base/token URLs, service/package IDs, accounting
+    code) live in fleetmule-core's ``AccuSourceConfig`` and drive the
+    outbound API client via ``get_accusource_client()`` — they are not read
+    here, so they are intentionally not duplicated. ``extra="ignore"`` lets
+    the core-scoped ``APP_ACCUSOURCE__*`` env vars coexist harmlessly.
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_ACCUSOURCE__WEBHOOK_SECRET
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    webhook_secret: SecretStr = SecretStr("")
+
+
 # ------------------------------------------------------------------
 # Clearinghouse config (nested model)
 # ------------------------------------------------------------------
@@ -311,6 +331,7 @@ class ThirdPartySettings(BaseSettings):
     # Drug test screening — provider selection
     drug_test_default_provider: Literal["tazworks"] = "tazworks"
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
+    accusource: AccuSourceConfig = Field(default_factory=AccuSourceConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"

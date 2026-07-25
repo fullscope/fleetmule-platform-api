@@ -418,6 +418,8 @@ def _apply_ai_flag(driver: Any, screening_type: str) -> None:
     """
     if screening_type == "mvr":
         driver.mvr_result = "review"
+        if driver.mvr_status == "report_ready":
+            driver.mvr_status = "consider"
     elif screening_type == "psp":
         driver.psp_result = "review"
     elif screening_type == "clearinghouse":
@@ -436,6 +438,10 @@ def _apply_ai_pass(driver: Any, screening_type: str) -> None:
     if screening_type == "mvr":
         if driver.mvr_result == "review":
             driver.mvr_result = "pass"
+        elif driver.mvr_result is None and driver.mvr_status == "report_ready":
+            driver.mvr_result = "pass"
+        if driver.mvr_status == "report_ready":
+            driver.mvr_status = "clear"
     elif screening_type == "psp":
         if driver.psp_result == "review":
             driver.psp_result = "pass"

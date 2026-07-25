@@ -6,7 +6,7 @@ from typing import Any
 
 import sqlalchemy as sa
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.integrations.fmcsa import (
     INSPECTION_FACILITY_MAP,
     decode_crash_condition,
@@ -64,6 +64,14 @@ from src.schemas.compliance import (
 )
 
 logger = structlog.get_logger(__name__)
+
+# FMCSA records grow without bound — a long-lived carrier accumulates thousands
+# of inspections and tens of thousands of violations. These routes return a
+# plain array (no page envelope, because the web app reads them directly), so
+# the bound has to live on the query itself: without it every row is
+# materialised into memory and serialised on every call.
+LIST_LIMIT_DEFAULT = 500
+LIST_LIMIT_MAX = 2000
 
 router = APIRouter()
 alerts_router = APIRouter()
@@ -646,8 +654,10 @@ async def get_inspections(
     client: ClientDep,
     driver_id: int | None = None,
     vehicle_id: int | None = None,
+    limit: int = Query(LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
+    offset: int = Query(0, ge=0),
 ) -> Any:
-    """Get inspection records for this client from the cached database."""
+    """Get inspection records for this client, newest first."""
     if not client.usdot_number:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -676,7 +686,10 @@ async def get_inspections(
         .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
         .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
         .where(FmcsaInspection.client_id == client.id)
-        .order_by(FmcsaInspection.inspection_date.desc())
+        # id breaks ties on inspection_date: several inspections routinely
+        # share a date, and an unstable order would let a paged caller skip
+        # or repeat rows across requests.
+        .order_by(FmcsaInspection.inspection_date.desc(), FmcsaInspection.id.desc())
     )
 
     if driver_id is not None:
@@ -684,7 +697,7 @@ async def get_inspections(
     if vehicle_id is not None:
         stmt = stmt.where(FmcsaInspection.vehicle_id == vehicle_id)
 
-    result = await db.execute(stmt)
+    result = await db.execute(stmt.offset(offset).limit(limit))
     rows = result.all()
 
     enriched: list[InspectionRead] = []
@@ -1218,6 +1231,8 @@ async def get_inspection_violations(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    limit: int = Query(LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
+    offset: int = Query(0, ge=0),
 ) -> Any:
     """Get violations for a specific inspection belonging to this client."""
     insp_result = await db.exec(
@@ -1232,8 +1247,12 @@ async def get_inspection_violations(
             status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
         )
 
-    stmt = select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
-    result = await db.exec(stmt)
+    stmt = (
+        select(FmcsaViolation)
+        .where(FmcsaViolation.inspection_id == inspection_id)
+        .order_by(FmcsaViolation.id)
+    )
+    result = await db.exec(stmt.offset(offset).limit(limit))
     return result.all()
 
 
@@ -1247,8 +1266,10 @@ async def get_crashes(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    limit: int = Query(LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
+    offset: int = Query(0, ge=0),
 ) -> Any:
-    """Get crash records for this client from the cached database."""
+    """Get crash records for this client, newest first."""
     if not client.usdot_number:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1258,9 +1279,10 @@ async def get_crashes(
     stmt = (
         select(FmcsaCrash)
         .where(FmcsaCrash.client_id == client.id)
-        .order_by(FmcsaCrash.crash_date.desc())
+        # id breaks ties on crash_date, so paging stays stable.
+        .order_by(FmcsaCrash.crash_date.desc(), FmcsaCrash.id.desc())
     )
-    result = await db.exec(stmt)
+    result = await db.exec(stmt.offset(offset).limit(limit))
     crashes = result.all()
 
     enriched: list[CrashRead] = []
@@ -1337,6 +1359,8 @@ async def get_violations(
     current_user: CurrentUser,
     client: ClientDep,
     inspection_id: int | None = None,
+    limit: int = Query(LIST_LIMIT_DEFAULT, ge=1, le=LIST_LIMIT_MAX),
+    offset: int = Query(0, ge=0),
 ) -> Any:
     """Get violation records for this client, optionally filtered by inspection."""
     stmt = (
@@ -1351,9 +1375,12 @@ async def get_violations(
     if inspection_id is not None:
         stmt = stmt.where(FmcsaViolation.inspection_id == inspection_id)
 
-    stmt = stmt.order_by(FmcsaViolation.id)
+    # Newest first (id descending ≈ most recently synced): the default page has
+    # to surface a large carrier's recent violations, not the oldest ones a
+    # plain ascending sort would return once the limit bites.
+    stmt = stmt.order_by(FmcsaViolation.id.desc())
 
-    result = await db.exec(stmt)
+    result = await db.exec(stmt.offset(offset).limit(limit))
     return result.all()
 
 
@@ -1606,6 +1633,27 @@ async def sync_compliance_data(
             status_code=502,
             detail="FMCSA sync service encountered an error",
         ) from None
+
+    # Notify fleet roles about newly-found inspections. Mirrors the same call
+    # in the scheduled fmcsa_auto_sync task (automation_runner._handle_fmcsa_auto_sync)
+    # so a manually-triggered sync notifies identically. Never fails the sync.
+    new_insp_count = result.get("inspections", {}).get("records_created", 0)
+    if new_insp_count > 0:
+        try:
+            from fleetmule_core.services.notification_service import (
+                notify_fmcsa_inspections_synced,
+            )
+
+            await notify_fmcsa_inspections_synced(
+                client_id=client.id, new_count=new_insp_count, db=db
+            )
+        except Exception as exc:
+            logger.error(
+                "fmcsa_inspections_synced_notify_failed",
+                client_id=client.id,
+                new_count=new_insp_count,
+                error=str(exc),
+            )
 
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
