@@ -1329,3 +1329,94 @@ async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
         logger.exception("stripe_webhook_processing_failed")
 
     return {"received": True}
+
+
+# ---------------------------------------------------------------------------
+# Quest ESP inbound OrderStatus / OrderResult (REST XML body)
+# ---------------------------------------------------------------------------
+
+
+def _quest_webhook_authorized(request: Request) -> bool:
+    """Validate shared secret via header, query, or HTTP basic against config."""
+    from fleetmule_core.integrations.quest_esp import get_quest_esp_client
+
+    client = get_quest_esp_client()
+    secret = (client.webhook_secret or "").strip()
+    username = (client.username or "").strip()
+    password = (client.password or "").strip()
+
+    # Dev mode: no secret configured → accept (log warning)
+    if not secret and not (username and password):
+        logger.warning("quest_webhook_auth_skipped_no_secret")
+        return True
+
+    header_secret = (
+        request.headers.get("X-Quest-Webhook-Secret")
+        or request.headers.get("X-Webhook-Secret")
+        or ""
+    ).strip()
+    query_secret = (request.query_params.get("secret") or "").strip()
+    if secret and (
+        hmac.compare_digest(header_secret, secret)
+        or hmac.compare_digest(query_secret, secret)
+    ):
+        return True
+
+    auth = request.headers.get("Authorization") or ""
+    if username and password and auth.startswith("Basic "):
+        import base64
+
+        try:
+            decoded = base64.b64decode(auth[6:]).decode("utf-8")
+            user, _, pwd = decoded.partition(":")
+            if hmac.compare_digest(user, username) and hmac.compare_digest(
+                pwd, password
+            ):
+                return True
+        except Exception:
+            return False
+    return False
+
+
+@router.post("/quest/order-status")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def quest_order_status_webhook(
+    request: Request,
+    db: AsyncSessionDep,
+) -> Any:
+    """Inbound Quest ProcessOrderStatus (REST XML)."""
+    raw = await request.body()
+    if not _quest_webhook_authorized(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    xml_text = raw.decode("utf-8", errors="replace")
+    from fleetmule_core.services.quest_webhook_service import process_quest_order_status
+
+    event = await process_quest_order_status(db, xml_text)
+    return {
+        "status": "received",
+        "event_id": event.id,
+        "driver_id": event.driver_id,
+        "error": event.error,
+    }
+
+
+@router.post("/quest/order-result")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def quest_order_result_webhook(
+    request: Request,
+    db: AsyncSessionDep,
+) -> Any:
+    """Inbound Quest ProcessOrderResult (REST XML)."""
+    raw = await request.body()
+    if not _quest_webhook_authorized(request):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    xml_text = raw.decode("utf-8", errors="replace")
+    from fleetmule_core.services.quest_webhook_service import process_quest_order_result
+
+    event = await process_quest_order_result(db, xml_text)
+    return {
+        "status": "received",
+        "event_id": event.id,
+        "driver_id": event.driver_id,
+        "error": event.error,
+    }

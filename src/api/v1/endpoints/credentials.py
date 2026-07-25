@@ -22,6 +22,7 @@ from src.schemas.credential import (
     ClientCredentialUpdate,
     CredentialTotpRead,
     MedStopCredentialsStatusResponse,
+    QuestEspCredentialsStatusResponse,
 )
 
 router = APIRouter()
@@ -131,6 +132,36 @@ async def get_accusource_credentials_status(
         drug_service_id=drug_service_id,
         accounting_code=accounting_code,
         accounting_code_id=accounting_code_id,
+    )
+
+
+@router.get(
+    "/quest-status",
+    response_model=QuestEspCredentialsStatusResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    tags=["agent:compliance"],
+    operation_id="get_quest_esp_credentials_status",
+)
+async def get_quest_esp_credentials_status(
+    db: AsyncSessionDep,
+    client: ClientDep,
+) -> QuestEspCredentialsStatusResponse:
+    """Return whether this carrier has Quest ESP SOAP credentials (vault or env)."""
+    from fleetmule_core.integrations.quest_esp.credentials import (
+        QuestEspCredentialsError,
+        resolve_quest_esp_credentials,
+    )
+
+    try:
+        creds = await resolve_quest_esp_credentials(db, client.id)
+    except QuestEspCredentialsError:
+        return QuestEspCredentialsStatusResponse(configured=False)
+
+    return QuestEspCredentialsStatusResponse(
+        configured=bool(creds.username and creds.password),
+        source=creds.source,
+        lab_account=creds.lab_account or None,
+        environment=creds.environment or None,
     )
 
 

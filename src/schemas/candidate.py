@@ -214,6 +214,108 @@ class AccuSourceDrugOrderResponse(SQLModel):
     accounting_code_id: int | None = None
 
 
+class QuestDrugPrefillResponse(SQLModel):
+    """Fleetmule → Quest ESP admin order form defaults."""
+
+    first_name: str = ""
+    middle_name: str = ""
+    last_name: str = ""
+    dob: str | None = None
+    primary_id: str = ""
+    phone: str = ""
+    email: str = ""
+    gender: str = ""
+    address1: str = ""
+    address2: str = ""
+    city: str = ""
+    state: str = ""
+    postal_code: str = ""
+    is_dot: bool = True
+    reason_for_test: str = "Pre-Employment"
+    unit_codes: list[str] = Field(default_factory=list)
+    collection_site_id: str = ""
+    end_datetime: str | None = None
+    end_datetime_timezone_id: str = "1"
+    lab_account: str = ""
+    csl: str = ""
+    expiration_hours: int = 48
+
+
+class QuestDrugOrderBody(SQLModel):
+    """Optional overrides for Quest ESP CreateOrder."""
+
+    first_name: str | None = None
+    middle_name: str | None = None
+    last_name: str | None = None
+    dob: str | None = None  # YYYY-MM-DD
+    primary_id: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    gender: str | None = None
+    address1: str | None = None
+    address2: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    is_dot: bool | None = None
+    reason_for_test: str | None = None
+    unit_codes: list[str] | None = None
+    collection_site_id: str | None = None
+    end_datetime: str | None = None  # wall-clock ISO without TZ (YYYY-MM-DDTHH:MM)
+    end_datetime_timezone_id: str | None = None  # Quest §4.17 (1–8)
+    observation: str | None = None
+    email_authorization_addresses: list[str] | None = None
+    save_to_fleetmule: bool = False
+
+
+class QuestDrugOrderResponse(SQLModel):
+    candidate: DriverRead
+    quest_order_id: str | None = None
+    reference_test_id: str | None = None
+
+
+class QuestUiUrlResponse(SQLModel):
+    """Short-lived Quest DisplayURL from GetOrderDetails (open immediately)."""
+
+    display_url: str
+    quest_order_id: str | None = None
+    reference_test_id: str | None = None
+
+
+class QuestCollectionSiteItem(SQLModel):
+    site_code: str
+    name: str | None = None
+    address1: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    phone: str | None = None
+    nida_collections: bool = False
+    sap_collections: bool = False
+    open_to_public: bool = True
+    is_active: bool = True
+    collection_site_type_id: str | None = None
+
+
+class QuestCollectionSiteListResponse(SQLModel):
+    sites: list[QuestCollectionSiteItem] = Field(default_factory=list)
+
+
+class QuestCollectionSiteSyncResponse(SQLModel):
+    """Result of pulling Quest collection sites with carrier vault credentials."""
+
+    client_id: int
+    full: bool = False
+    mode: str = "update"  # full | update | update_fallback
+    since: str | None = None
+    parsed: int = 0
+    upserted: int = 0
+    credential_source: str = "carrier_credential"
+    message: str | None = None
+    queued: bool = False
+    task_id: str | None = None
+
+
 class AccuSourceMvrOrderResponse(SQLModel):
     """AccuSource MVR order response (mirrors drug order shape).
 

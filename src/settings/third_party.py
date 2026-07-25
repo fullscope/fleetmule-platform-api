@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
+from fleetmule_core.settings import QuestEspConfig
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings
 
@@ -179,6 +180,9 @@ class AccuSourceConfig(BaseModel):
     webhook_secret: SecretStr = SecretStr("")
 
 
+# QuestEspConfig is defined once in fleetmule_core.settings and reused here.
+
+
 # ------------------------------------------------------------------
 # Clearinghouse config (nested model)
 # ------------------------------------------------------------------
@@ -332,6 +336,7 @@ class ThirdPartySettings(BaseSettings):
     drug_test_default_provider: Literal["tazworks"] = "tazworks"
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
     accusource: AccuSourceConfig = Field(default_factory=AccuSourceConfig)
+    quest_esp: QuestEspConfig = Field(default_factory=QuestEspConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"
