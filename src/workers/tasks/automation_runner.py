@@ -1,11 +1,13 @@
 """Tier 1 — Deterministic automation task runner."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
+from fleetmule_core.models.carrier import CDL_CATEGORY, DOC_CATEGORY_PREFIX
 from fleetmule_core.models.scheduled_task import ScheduledTaskType
 
+from src.settings import settings
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -358,8 +360,152 @@ async def _mark_run_timeout(run_id: int) -> None:
 # Automation Handlers
 # ---------------------------------------------------------------------------
 
+# Compliance-scan report formatting helpers ---------------------------------
 
-async def _handle_compliance_scan(db, task, _run):
+_SEVERITY_EMOJI = {"critical": "🔴", "warning": "🟡", "info": "🔵"}
+_SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+_SEVERITY_UNKNOWN_EMOJI = "•"
+
+
+def _severity_emoji(severity: str) -> str:
+    return _SEVERITY_EMOJI.get(severity, _SEVERITY_UNKNOWN_EMOJI)
+
+
+def _humanize_category(cat: str) -> str:
+    """Turn a raw alert category string into a display-friendly label."""
+    if cat == CDL_CATEGORY:
+        return "CDL"
+    if cat.startswith(DOC_CATEGORY_PREFIX):
+        return cat[len(DOC_CATEGORY_PREFIX) :]
+    return cat
+
+
+def _format_due(due_date_str: str | None, today: date) -> str | None:
+    """Render a human-friendly due-date phrase.
+
+    e.g. "expires Jul 31 (in 6 days)", "expired Jun 30 (24 days ago)",
+    "expires today". Returns None when there is no date or it can't be parsed.
+    """
+    if not due_date_str:
+        return None
+    try:
+        due = date.fromisoformat(due_date_str)
+    except ValueError:
+        return None
+
+    delta_days = (due - today).days
+    # "%-d"/"%#d" (no leading zero) aren't portable across platforms — strip
+    # a leading zero from the zero-padded day manually instead.
+    month_day = due.strftime("%b %d").replace(" 0", " ")
+
+    if delta_days == 0:
+        return "expires today"
+    if delta_days > 0:
+        unit = "day" if delta_days == 1 else "days"
+        return f"expires {month_day} (in {delta_days} {unit})"
+    overdue_days = abs(delta_days)
+    unit = "day" if overdue_days == 1 else "days"
+    return f"expired {month_day} ({overdue_days} {unit} ago)"
+
+
+def _severity_summary_line(by_severity: dict[str, int]) -> str:
+    """e.g. '🔴 4 critical · 🟡 86 warning · 🔵 8 info' (only present severities)."""
+    known = ("critical", "warning", "info")
+    order = [sev for sev in known if sev in by_severity]
+    order += sorted(sev for sev in by_severity if sev not in known)
+    return " · ".join(
+        f"{_severity_emoji(sev)} {by_severity[sev]} {sev}" for sev in order
+    )
+
+
+def _alert_line(item: dict, today: date) -> str:
+    emoji = _severity_emoji(item["severity"])
+    entity_part = f" — {item['entity_name']}" if item.get("entity_name") else ""
+    due_str = _format_due(item.get("due_date"), today)
+    if due_str:
+        # Alert titles embed status wording ("Expiring in 6 Days", "Expired
+        # 25 Days Ago") that duplicates the due phrase — show the humanized
+        # category (document type) name instead.
+        name = _humanize_category(item.get("category") or "") or item["title"]
+        return f"{emoji} {name}{entity_part} · {due_str}"
+    return f"{emoji} {item['title']}{entity_part}"
+
+
+def _category_lines(by_category: dict[str, int], *, markdown: bool) -> list[str]:
+    entries = sorted(
+        ((_humanize_category(cat), count) for cat, count in by_category.items()),
+        key=lambda entry: (-entry[1], entry[0]),
+    )
+    bullet = "- " if markdown else "• "
+    lines = [f"{bullet}{name} — {count}" for name, count in entries[:5]]
+    remaining = len(entries) - 5
+    if remaining > 0:
+        if markdown:
+            # Blank line so the overflow note doesn't get lazily absorbed
+            # into the last list item by the GFM renderer.
+            lines.append("")
+        lines.append(f"+{remaining} more categories")
+    return lines
+
+
+def _render_compliance_report(
+    *,
+    alert_count: int,
+    delta_suffix: str,
+    by_severity: dict[str, int],
+    top_items: list[dict],
+    by_category: dict[str, int],
+    today: date,
+    markdown: bool,
+    client_id: int,
+) -> str:
+    """Render the compliance report body, shared by plain text and Telegram markdown.
+
+    Only the section headers and the trailing deep-link section differ between
+    the two — everything else (summary, alert lines, category lines) is
+    identical so the 500-char in-app cut and email/telegram bodies stay in sync.
+    """
+    # In the markdown variant single newlines are soft breaks that GFM
+    # renderers collapse into spaces, so standalone lines are separated by
+    # blank lines and item lines are rendered as "- " list items (lists are
+    # guaranteed one item per line).
+    lines = [f"⚠️ {alert_count} active alerts{delta_suffix}"]
+    sev_line = _severity_summary_line(by_severity)
+    if sev_line:
+        if markdown:
+            lines.append("")
+        lines.append(sev_line)
+
+    lines.append("")
+    lines.append("**Top alerts**" if markdown else "Top alerts:")
+    if markdown:
+        lines.append("")
+    for item in top_items[:10]:
+        alert_line = _alert_line(item, today)
+        lines.append(f"- {alert_line}" if markdown else alert_line)
+    remaining_alerts = len(top_items) - 10
+    if remaining_alerts > 0:
+        if markdown:
+            lines.append("")
+        lines.append(f"+{remaining_alerts} more alerts")
+
+    if by_category:
+        lines.append("")
+        lines.append("**By category**" if markdown else "By category:")
+        if markdown:
+            lines.append("")
+        lines.extend(_category_lines(by_category, markdown=markdown))
+
+    if markdown:
+        base_url = settings.FRONTEND_BASE_URL.rstrip("/")
+        lines.append("")
+        lines.append("View all alerts:")
+        lines.append(f"{base_url}/carriers/{client_id}/compliance/alerts")
+
+    return "\n".join(lines)
+
+
+async def _handle_compliance_scan(db, task, run):
     """Handle compliance_scan for both system and custom tasks.
 
     System tasks: run the actual scan to generate/update Alert records.
@@ -367,7 +513,7 @@ async def _handle_compliance_scan(db, task, _run):
     """
     if task.is_system:
         return await _compliance_scan_system(db, task)
-    return await _compliance_scan_report(db, task)
+    return await _compliance_scan_report(db, task, run)
 
 
 async def _compliance_scan_system(db, task):
@@ -388,9 +534,10 @@ async def _compliance_scan_system(db, task):
     }
 
 
-async def _compliance_scan_report(db, task):
+async def _compliance_scan_report(db, task, run):
     """Custom task: read existing alerts and build a report for delivery."""
     from fleetmule_core.models.carrier import Alert, AlertStatus
+    from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun
     from sqlmodel import select
 
     stmt = select(Alert).where(
@@ -400,6 +547,8 @@ async def _compliance_scan_report(db, task):
     result = await db.exec(stmt)
     active_alerts = result.all()
     alert_count = len(active_alerts)
+
+    today = datetime.now(UTC).date()
 
     by_category: dict[str, int] = {}
     by_severity: dict[str, int] = {}
@@ -434,37 +583,63 @@ async def _compliance_scan_report(db, task):
             }
         )
 
-    severity_order = {"critical": 0, "warning": 1, "info": 2}
-    top_items.sort(key=lambda x: severity_order.get(x["severity"], 3))
+    top_items.sort(
+        key=lambda item: (
+            _SEVERITY_ORDER.get(item["severity"], 3),
+            item["due_date"] or "9999-99-99",
+        )
+    )
 
-    lines = [
-        f"Compliance scan report. {alert_count} active alert(s) for this carrier.",
-    ]
-    if by_severity:
-        lines.append("\nBy severity:")
-        for sev in ["critical", "warning", "info"]:
-            if sev in by_severity:
-                lines.append(f"  {sev.upper()}: {by_severity[sev]}")
-    if by_category:
-        lines.append("\nBy category:")
-        for cat, count in sorted(by_category.items()):
-            lines.append(f"  {cat}: {count}")
-    if top_items:
-        lines.append("\nTop alerts (up to 10):")
-        for item in top_items[:10]:
-            due = f" (due {item['due_date']})" if item["due_date"] else ""
-            name_part = f" — {item['entity_name']}" if item["entity_name"] else ""
-            lines.append(
-                f"  [{item['severity'].upper()}] {item['title']}{name_part}{due}"
+    # Delta vs the most recent previous successful run of this scheduled task.
+    prev_active_alerts: int | None = None
+    if run is not None:
+        prev_stmt = (
+            select(ScheduledTaskRun)
+            .where(
+                ScheduledTaskRun.scheduled_task_id == task.id,
+                ScheduledTaskRun.status == RunStatus.success,
+                ScheduledTaskRun.output_data.is_not(None),
+                ScheduledTaskRun.id != run.id,
             )
+            .order_by(ScheduledTaskRun.id.desc())
+            .limit(1)
+        )
+        prev_result = await db.exec(prev_stmt)
+        prev_run = prev_result.first()
+        if prev_run is not None:
+            prev_active_alerts = (prev_run.output_data or {}).get("active_alerts")
+
+    delta_suffix = ""
+    if prev_active_alerts is not None and prev_active_alerts != alert_count:
+        diff = alert_count - prev_active_alerts
+        sign = "+" if diff > 0 else "-"
+        delta_suffix = f" ({sign}{abs(diff)} since last run)"
+
+    if alert_count == 0:
+        output_text = "✅ All clear — no active compliance alerts."
+        telegram_markdown = output_text
+    else:
+        report_kwargs = {
+            "alert_count": alert_count,
+            "delta_suffix": delta_suffix,
+            "by_severity": by_severity,
+            "top_items": top_items,
+            "by_category": by_category,
+            "today": today,
+            "client_id": task.client_id,
+        }
+        output_text = _render_compliance_report(markdown=False, **report_kwargs)
+        telegram_markdown = _render_compliance_report(markdown=True, **report_kwargs)
 
     return {
-        "output_text": "\n".join(lines),
+        "output_text": output_text,
         "output_data": {
             "active_alerts": alert_count,
             "by_category": by_category,
             "by_severity": by_severity,
             "items": top_items,
+            "telegram_markdown": telegram_markdown,
+            "previous_active_alerts": prev_active_alerts,
         },
     }
 

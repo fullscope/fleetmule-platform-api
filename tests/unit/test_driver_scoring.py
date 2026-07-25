@@ -11,6 +11,8 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import pytest_asyncio
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation, ViolationType
 from fleetmule_core.services.driver_scoring_service import (
@@ -18,7 +20,9 @@ from fleetmule_core.services.driver_scoring_service import (
     compute_overall_driver_score,
     compute_psp_score,
     compute_roadside_inspection_score,
+    update_driver_all_scores,
 )
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -87,11 +91,36 @@ class TestComputeRoadsideInspectionScore:
     """Tests for compute_roadside_inspection_score."""
 
     @pytest.mark.asyncio
-    async def test_no_inspections_returns_85(self):
-        """Zero inspections → neutral score 85 (no data)."""
+    async def test_no_inspections_returns_none(self):
+        """Zero inspections → None (no data — never a fabricated neutral score)."""
         db = _make_db_with_inspections(inspections=[], violations=[])
         score = await compute_roadside_inspection_score(db, driver_id=1)
-        assert score == 85
+        assert score is None
+
+    @pytest.mark.asyncio
+    async def test_no_inspections_regression_composite_from_remaining_components(
+        self,
+    ):
+        """Regression (driver-score-1): zero inspections → roadside None, and the
+        composite is computed from the remaining non-null components only —
+        it must NOT fall back to a fabricated 85 anywhere in the pipeline.
+        """
+        db = _make_db_with_inspections(inspections=[], violations=[])
+        roadside = await compute_roadside_inspection_score(db, driver_id=1)
+        assert roadside is None
+
+        driver = _make_driver(
+            safety_score_samsara=90,
+            mvr_result="pass",  # maps to 100
+            psp_inspection_count=None,  # no PSP data
+        )
+
+        # Only samsara (0.60) and mvr (0.10) are non-null; weights normalize
+        # over those two components (roadside and psp both drop out).
+        result = compute_overall_driver_score(driver, roadside=roadside)
+        expected = round((90 * 0.60 + 100 * 0.10) / (0.60 + 0.10))
+        assert result == expected
+        assert result != 85  # never fall back to the old fabricated neutral value
 
     @pytest.mark.asyncio
     async def test_akbar_worked_example_one_clean_inspection(self):
@@ -568,3 +597,72 @@ class TestComputeOverallDriverScore:
             "Custom carrier weights must produce a different composite than defaults"
         )
         assert custom_result > default_result  # samsara-heavy weight boosts score
+
+
+# ---------------------------------------------------------------------------
+# update_driver_all_scores persistence tests (real DB — driver-score-1)
+# ---------------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def _scoring_carrier(db: AsyncSession) -> Client:
+    carrier = Client(name="Driver Scoring Test Carrier", usdot_number="9990001")
+    await carrier.save(db)
+    return carrier
+
+
+class TestUpdateDriverAllScoresPersistence:
+    """Regression tests for driver-score-1: no-inspection driver must persist
+    a null roadside score (never the fabricated 85), while still refreshing
+    the roadside ``updated_at`` timestamp.
+    """
+
+    @pytest.mark.asyncio
+    async def test_no_inspections_persists_null_roadside_and_refreshes_timestamp(
+        self, db: AsyncSession, _scoring_carrier: Client
+    ):
+        stale_timestamp = datetime.now(UTC) - timedelta(days=30)
+        driver = Driver(
+            client_id=_scoring_carrier.id,
+            first_name="No",
+            last_name="Inspections",
+            safety_score_samsara=90,
+            mvr_result="pass",
+            safety_score_roadside_inspection=85,  # stale fabricated value
+            safety_score_roadside_inspection_updated_at=stale_timestamp,
+        )
+        await driver.save(db)
+
+        updated = await update_driver_all_scores(db, driver.id)
+
+        # The stale fabricated 85 must be cleared to None — the driver has
+        # zero FmcsaInspection rows in the last 24 months.
+        assert updated.safety_score_roadside_inspection is None
+
+        # The timestamp must still refresh even though the value is null —
+        # it reflects that the component *was* evaluated.
+        assert updated.safety_score_roadside_inspection_updated_at is not None
+        assert updated.safety_score_roadside_inspection_updated_at > stale_timestamp
+
+        # The composite must be computed from the remaining components only,
+        # never using the fabricated 85.
+        assert updated.overall_driver_score is not None
+        assert updated.overall_driver_score != 85
+
+    @pytest.mark.asyncio
+    async def test_all_components_none_yields_none_overall_score(
+        self, db: AsyncSession, _scoring_carrier: Client
+    ):
+        """No Samsara/MVR/PSP/roadside data at all → overall score is None,
+        never 0."""
+        driver = Driver(
+            client_id=_scoring_carrier.id,
+            first_name="No",
+            last_name="Data",
+        )
+        await driver.save(db)
+
+        updated = await update_driver_all_scores(db, driver.id)
+
+        assert updated.safety_score_roadside_inspection is None
+        assert updated.overall_driver_score is None
