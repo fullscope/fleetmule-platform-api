@@ -25,6 +25,9 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from fleetmule_core.services.basic_measure_service import (
+    compute_inspection_total_severity_weight,
+)
 from fleetmule_core.services.compliance_service import generate_client_alerts
 from sqlmodel import func, select
 
@@ -700,6 +703,17 @@ async def get_inspections(
     result = await db.execute(stmt.offset(offset).limit(limit))
     rows = result.all()
 
+    inspections = [row[0] for row in rows]
+    insp_ids = [insp.id for insp in inspections if insp.id is not None]
+    viols_by_insp: dict[int, list[FmcsaViolation]] = {iid: [] for iid in insp_ids}
+    if insp_ids:
+        viol_result = await db.execute(
+            select(FmcsaViolation).where(FmcsaViolation.inspection_id.in_(insp_ids))
+        )
+        for viol in viol_result.scalars().all():
+            viols_by_insp.setdefault(viol.inspection_id, []).append(viol)
+
+    snap_date = datetime.now(UTC).date()
     enriched: list[InspectionRead] = []
     for (
         insp,
@@ -710,17 +724,22 @@ async def get_inspections(
         has_documents,
         document_count,
     ) in rows:
-        enriched.append(
-            _enrich_inspection(
-                insp,
-                first_name,
-                last_name,
-                unit_number,
-                bool(has_dispute),
-                bool(has_documents),
-                int(document_count or 0),
-            )
+        read = _enrich_inspection(
+            insp,
+            first_name,
+            last_name,
+            unit_number,
+            bool(has_dispute),
+            bool(has_documents),
+            int(document_count or 0),
         )
+        if insp.id is not None:
+            read.total_severity_weight = compute_inspection_total_severity_weight(
+                insp,
+                viols_by_insp.get(insp.id, []),
+                snap_date,
+            )
+        enriched.append(read)
 
     return enriched
 
