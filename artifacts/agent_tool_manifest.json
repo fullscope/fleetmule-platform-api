@@ -1,5 +1,5 @@
 {
-  "entry_count": 398,
+  "entry_count": 406,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -1975,6 +1975,71 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/schedules/{schedule_id}",
       "summary": "Cancel Pev Schedule"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "cancel_quest_drug_test",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/cancel",
+      "summary": "Cancel Quest Drug Test"
     },
     {
       "agent_domains": [
@@ -6141,6 +6206,16 @@
           },
           "location_id": {
             "title": "Location Id",
+            "type": "string"
+          },
+          "location_state": {
+            "default": "",
+            "title": "Location State",
+            "type": "string"
+          },
+          "location_zip": {
+            "default": "",
+            "title": "Location Zip",
             "type": "string"
           },
           "request_date": {
@@ -13327,6 +13402,247 @@
     },
     {
       "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_quest_drug_document",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "doc_type": {
+            "title": "Doc Type",
+            "type": "string",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id",
+          "doc_type"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/documents/{doc_type}",
+      "summary": "Get Quest Drug Document"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_quest_drug_prefill",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/prefill",
+      "summary": "Get Quest Drug Prefill"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "get_quest_drug_ui_url",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/ui-url",
+      "summary": "Get Quest Drug Ui Url"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_quest_esp_credentials_status",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/credentials/quest-status",
+      "summary": "Get Quest Esp Credentials Status"
+    },
+    {
+      "agent_domains": [
         "docs_esign",
         "driver_ops"
       ],
@@ -18096,6 +18412,107 @@
     },
     {
       "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "list_quest_collection_sites",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "is_dot": {
+            "default": true,
+            "title": "Is Dot",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
+          "limit": {
+            "default": 50,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "q": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Q",
+            "x-param-in": "query"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/collection-sites",
+      "summary": "List Quest Collection Sites"
+    },
+    {
+      "agent_domains": [
         "settings"
       ],
       "method": "GET",
@@ -20444,6 +20861,16 @@
             "title": "Location Id",
             "type": "string"
           },
+          "location_state": {
+            "default": "",
+            "title": "Location State",
+            "type": "string"
+          },
+          "location_zip": {
+            "default": "",
+            "title": "Location Zip",
+            "type": "string"
+          },
           "request_date": {
             "title": "Request Date",
             "type": "string"
@@ -20508,6 +20935,328 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/order",
       "summary": "Order Medstop Drug Test"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "order_quest_drug_test",
+      "parameters_json_schema": {
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "description": "Optional overrides for Quest ESP CreateOrder.",
+                "properties": {
+                  "address1": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Address1"
+                  },
+                  "address2": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Address2"
+                  },
+                  "city": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "City"
+                  },
+                  "collection_site_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Collection Site Id"
+                  },
+                  "dob": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Dob"
+                  },
+                  "email": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Email"
+                  },
+                  "email_authorization_addresses": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Email Authorization Addresses"
+                  },
+                  "end_datetime": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "End Datetime"
+                  },
+                  "end_datetime_timezone_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "End Datetime Timezone Id"
+                  },
+                  "first_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "First Name"
+                  },
+                  "gender": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Gender"
+                  },
+                  "is_dot": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Is Dot"
+                  },
+                  "last_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Last Name"
+                  },
+                  "middle_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Middle Name"
+                  },
+                  "observation": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Observation"
+                  },
+                  "phone": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Phone"
+                  },
+                  "postal_code": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Postal Code"
+                  },
+                  "primary_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Primary Id"
+                  },
+                  "reason_for_test": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Reason For Test"
+                  },
+                  "save_to_fleetmule": {
+                    "default": false,
+                    "title": "Save To Fleetmule",
+                    "type": "boolean"
+                  },
+                  "state": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "State"
+                  },
+                  "unit_codes": {
+                    "anyOf": [
+                      {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Unit Codes"
+                  }
+                },
+                "title": "QuestDrugOrderBody",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/order",
+      "summary": "Order Quest Drug Test"
     },
     {
       "agent_domains": [
@@ -24347,6 +25096,78 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/sync",
       "summary": "Sync Compliance Data"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "sync_quest_collection_sites",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "full": {
+            "default": false,
+            "description": "True = FullRetrieve (off-hours; queued to Celery when possible). False = UpdateRetrieve incremental (default for Sync sites UI).",
+            "title": "Full",
+            "type": "boolean",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/collection-sites/sync",
+      "summary": "Sync Quest Collection Sites"
     },
     {
       "agent_domains": [
