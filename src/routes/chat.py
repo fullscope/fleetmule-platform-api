@@ -1116,6 +1116,21 @@ def _build_streaming_response(
     if run.platform_deps.attachment_callback is None:
         run.platform_deps.attachment_callback = _emit_file_card
 
+    # The Tier-2 REST tools refuse to run unless both an API base URL and a bot
+    # key are present. ``prepare_run()`` supplies only the URL, so on this path
+    # every one of them returns "the Fleetmule API connection is not configured"
+    # — and because those tools shadow in-process equivalents for drivers and
+    # documents, whether a turn works depends on which of the two the model
+    # happens to reach for. The scheduled-task runner already pairs the key with
+    # the URL for exactly this reason; supplying it here brings interactive chat
+    # in line. Left alone when already set, matching the callbacks above, and
+    # harmless when the deployment has no key configured: the tools then refuse
+    # as they do today rather than authenticating with an empty secret.
+    if not getattr(run.platform_deps, "bot_api_key", None):
+        bot_key = _settings_module.get_settings().BOT_API_KEY.get_secret_value()
+        if bot_key:
+            run.platform_deps.bot_api_key = bot_key
+
     async def _producer() -> None:
         """Drive the ``VercelAIAdapter`` run and push SSE frames into the queue.
 

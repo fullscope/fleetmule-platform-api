@@ -273,6 +273,63 @@ class TestNarrationCallbackWiring:
             "expected pre-installed callback to remain, not to be overwritten"
         )
 
+    async def test_bot_api_key_wired_for_tier2_rest_tools(self) -> None:
+        """Tier-2 REST tools abort unless a bot key sits alongside the API base
+        URL, and ``prepare_run()`` supplies only the URL — so without this
+        wiring every driver/document REST call on web chat fails."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            bot_api_key = ""
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        settings = chat_route._settings_module.get_settings()
+        assert (
+            run.platform_deps.bot_api_key == settings.BOT_API_KEY.get_secret_value()
+        ), "expected the bot key to be wired onto PlatformDeps for Tier-2 tools"
+
+    async def test_existing_bot_api_key_is_preserved(self) -> None:
+        """A caller that already supplied a key keeps it, so a host wiring its
+        own credential is never silently swapped for the ambient one."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+
+        deps = _Deps()
+        deps.bot_api_key = "caller-supplied-key"
+        run = _fake_prepared_run()
+        run.platform_deps = deps
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert run.platform_deps.bot_api_key == "caller-supplied-key", (
+            "expected a pre-supplied bot key to survive, not be overwritten"
+        )
+
     async def test_callback_emits_data_narration_chunk(self) -> None:
         """The callback pushes a v5 ``data-narration`` UIMessageStream chunk."""
         db = MagicMock()
