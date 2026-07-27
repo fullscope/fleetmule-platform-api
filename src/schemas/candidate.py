@@ -406,6 +406,9 @@ class MedStopLocationDetailResponse(SQLModel):
     hours_html: str | None = None
     hours: list[MedStopLocationHoursRow] = []
     company: str | None = None
+    timezone: str | None = None
+    lat: str | None = None
+    lng: str | None = None
 
 
 class MedStopCreateTestRequestBody(SQLModel):
@@ -423,6 +426,8 @@ class MedStopCreateTestRequestBody(SQLModel):
     save_to_fleetmule: bool = False
     use_payment_card: bool = False
     billing_address_id: str = ""
+    location_state: str = ""
+    location_zip: str = ""
 
 
 class MedStopCreateTestRequestResponse(SQLModel):
