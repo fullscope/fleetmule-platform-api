@@ -325,27 +325,14 @@ async def _fetch_full_inventory(
                 db, fetch, "Credential not found", portal_label
             )
 
-        # 2. Instantiate the portal client. New Mexico's full-inventory fetch
-        #    runs through browser automation — the FAST-SPA VERLAST chain over
-        #    HTTP is too brittle for a bulk listing — so build its automation
-        #    directly (it implements list_vehicles + get_permit_document and
-        #    self-manages its browser session, like New York OSCAR). Every other
+        # 2. Instantiate the portal client. New Mexico runs on its browser
+        #    automation (it implements list_vehicles + get_permit_document and
+        #    self-manages its browser session, like New York OSCAR); every other
         #    portal prefers the HTTP client and falls back to browser automation.
-        if permit_type == "new_mexico":
-            from fleetmule_core.integrations.permits.new_mexico import (
-                NewMexicoPermitAutomation,
-            )
-
-            portal_client = NewMexicoPermitAutomation(
-                portal_url=(config.config_data or {}).get("portal_url") or None,
-                username=credential.username,
-                password=credential.password,
-                totp_secret=credential.totp_secret,
-            )
-        else:
-            portal_client = _get_portal_client(
-                permit_type, credential, config
-            ) or _get_browser_automation(permit_type, credential, config)
+        portal_client = _get_new_mexico_automation(permit_type, credential, config) or (
+            _get_portal_client(permit_type, credential, config)
+            or _get_browser_automation(permit_type, credential, config)
+        )
         if portal_client is None or not hasattr(portal_client, "list_vehicles"):
             return await _finalize_failed(
                 db,
@@ -1317,6 +1304,7 @@ async def _remove_vehicle(
     user_id: int | None,
 ) -> dict:
     """Load credentials, call remove_vehicle on the portal client."""
+    from fleetmule_core.integrations.permits.http_base import BaseHTTPPermitClient
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from fleetmule_core.models.credential import ClientCredential
     from sqlmodel import select
@@ -1336,30 +1324,50 @@ async def _remove_vehicle(
         if not credential:
             return {"success": False, "error": "Credential not found"}
 
-        portal_client = _get_portal_client(permit_type, credential, config)
+        # New Mexico cancels through its browser automation (see
+        # _get_new_mexico_automation); every other portal uses its HTTP client.
+        portal_client = _get_new_mexico_automation(
+            permit_type, credential, config
+        ) or _get_portal_client(permit_type, credential, config)
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
-        cache = await _get_cookie_cache()
+        # Browser automations open and log into their own browser per operation
+        # and have no cookie-backed session to establish.
+        if isinstance(portal_client, BaseHTTPPermitClient):
+            cache = await _get_cookie_cache()
+            try:
+                await portal_client.ensure_session(
+                    cookie_cache=cache,
+                    carrier_id=carrier_id,
+                    portal_name=permit_type,
+                )
+            except PermitOperationError as exc:
+                logger.warning(
+                    "permit_remove_vehicle_login_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vin,
+                    category=exc.summary.category,
+                )
+                return _failure_result(exc)
+            finally:
+                if cache:
+                    await cache._redis.aclose()
         try:
-            await portal_client.ensure_session(
-                cookie_cache=cache,
-                carrier_id=carrier_id,
-                portal_name=permit_type,
-            )
+            op_result = await portal_client.remove_vehicle(vin, portal_vehicle_guid)
         except PermitOperationError as exc:
+            # A structured portal failure (e.g. the portal page never loaded).
+            # Surface it for the failure modal instead of retrying blindly — a
+            # removal is irreversible, so a blind retry is the wrong default.
             logger.warning(
-                "permit_remove_vehicle_login_failed",
+                "permit_remove_vehicle_portal_error",
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 vin=vin,
                 category=exc.summary.category,
             )
             return _failure_result(exc)
-        finally:
-            if cache:
-                await cache._redis.aclose()
-        op_result = await portal_client.remove_vehicle(vin, portal_vehicle_guid)
 
         logger.info(
             "permit_remove_vehicle_result",
@@ -1377,11 +1385,20 @@ async def _remove_vehicle(
             from fleetmule_core.models.permit import PermitPortalVehicle
             from sqlalchemy import delete
 
+            # Identify the row by the VIN that was actually removed. Only
+            # Kentucky exposes a real per-vehicle GUID; VIN-keyed portals
+            # (Oregon, New Mexico) send back a unit number, and rows
+            # snapshotted before that was captured have no portal_guid at all,
+            # so a GUID-only match would leave the removed unit in the table.
             await db.execute(
                 delete(PermitPortalVehicle).where(
                     PermitPortalVehicle.client_id == carrier_id,
                     PermitPortalVehicle.permit_type == permit_type,
-                    PermitPortalVehicle.portal_guid == portal_vehicle_guid,
+                    (
+                        PermitPortalVehicle.vin == vin
+                        if vin
+                        else PermitPortalVehicle.portal_guid == portal_vehicle_guid
+                    ),
                 )
             )
             await db.commit()
@@ -1891,6 +1908,30 @@ def _get_portal_client(permit_type: str, credential, config):
             config_data=nm_config_data,
         )
     return None
+
+
+def _get_new_mexico_automation(permit_type: str, credential, config):
+    """Build the New Mexico browser automation, or None for other portals.
+
+    New Mexico's inventory operations (full fetch, permit cancellation) run
+    through Playwright rather than ``NewMexicoTAPClient``: the FAST-SPA VERLAST
+    token chain over HTTP is too brittle for multi-step grid work, and the
+    automation self-manages its own browser session per operation, so it needs
+    no ``ensure_session`` call.
+    """
+    if permit_type != "new_mexico":
+        return None
+
+    from fleetmule_core.integrations.permits.new_mexico import (
+        NewMexicoPermitAutomation,
+    )
+
+    return NewMexicoPermitAutomation(
+        portal_url=(config.config_data or {}).get("portal_url") or None,
+        username=credential.username,
+        password=credential.password,
+        totp_secret=credential.totp_secret,
+    )
 
 
 def _get_browser_automation(permit_type: str, credential, config):
