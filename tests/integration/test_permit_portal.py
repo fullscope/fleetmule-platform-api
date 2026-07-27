@@ -267,6 +267,7 @@ class TestGetPortalCapabilitiesEndpoint:
         assert set(data["capabilities"]) == {
             "authenticate",
             "add_vehicle",
+            "remove_vehicle",
             "list_vehicles",
             "get_document",
         }
@@ -1194,17 +1195,88 @@ class TestRemoveVehicleFromPortalEndpoint:
         assert data["status"] == "dispatched"
 
     @pytest.mark.asyncio
-    async def test_remove_vehicle_oregon_returns_404(
+    async def test_remove_vehicle_oregon_dispatches_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Oregon cancels enrollments — the portal GUID is its unit number."""
+        carrier = await _create_carrier(db, admin_user, "9800002")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-or-remove-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=oregon",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "3AKJHHDR8LSLH1860", "portal_vehicle_guid": "51860"},
+        )
+        assert response.status_code == 202
+        assert dispatched[0]["args"][1] == "oregon"
+        assert dispatched[0]["args"][3] == "51860"
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_new_mexico_dispatches_task(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """New Mexico cancels weight-distance permits — the portal GUID is its
+        unit number."""
+        carrier = await _create_carrier(db, admin_user, "9800003")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-nm-remove-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "3AKJHHDR4NSMX8204", "portal_vehicle_guid": "0002"},
+        )
+        assert response.status_code == 202
+        assert dispatched[0]["args"][1] == "new_mexico"
+        assert dispatched[0]["args"][3] == "0002"
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_unsupported_portal_returns_404(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """Oregon has no REMOVE_VEHICLE capability → 404."""
-        carrier = await _create_carrier(db, admin_user, "9800002")
+        """New York has no REMOVE_VEHICLE capability → 404."""
+        carrier = await _create_carrier(db, admin_user, "9800004")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=oregon",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_york",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vin": "1HGCM82633A123456", "portal_vehicle_guid": "guid-1"},
         )
