@@ -20,6 +20,7 @@ from src.api.v1.endpoints import (
     bot_groups,
     candidates,
     carrier_billing,
+    carrier_memories,
     carriers,
     claim_pipeline,
     client_users,
@@ -307,6 +308,12 @@ api_router.include_router(
     credentials.router,
     prefix="/carriers/{client_id}/credentials",
     tags=["credentials"],
+)
+# carrier memories: Molly-Carrier knowledge (carrier-scoped)
+api_router.include_router(
+    carrier_memories.router,
+    prefix="/carriers/{client_id}/memories",
+    tags=["molly"],
 )
 # permits: fleet manages vehicle permits
 api_router.include_router(
