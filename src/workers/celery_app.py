@@ -103,6 +103,14 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
         "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
     },
+    "sync-quest-sites-incremental": {
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
+        "schedule": crontab(hour=5, minute=15),  # Daily ~off-hours UTC
+    },
+    "sync-quest-sites-full-weekly": {
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
+        "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -160,6 +168,7 @@ app.conf.include = [
     "src.workers.tasks.delinquency_scan",
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
     "src.workers.tasks.subscription_scan",
+    "src.workers.tasks.quest_sites",
 ]
 
 app.conf.task_routes = {

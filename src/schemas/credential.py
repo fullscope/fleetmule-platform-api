@@ -102,3 +102,12 @@ class AccuSourceCredentialsStatusResponse(SQLModel):
     drug_service_id: int | None = None
     accounting_code: str | None = None
     accounting_code_id: int | None = None
+
+
+class QuestEspCredentialsStatusResponse(SQLModel):
+    """Whether the carrier has usable Quest ESP SOAP credentials (vault or env)."""
+
+    configured: bool
+    source: str | None = None  # carrier_credential | env
+    lab_account: str | None = None
+    environment: str | None = None

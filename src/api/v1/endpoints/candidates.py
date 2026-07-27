@@ -117,6 +117,13 @@ from src.schemas.candidate import (
     MedStopZipLookupResponse,
     OrientationResultRequest,
     OrientationScheduleRequest,
+    QuestCollectionSiteItem,
+    QuestCollectionSiteListResponse,
+    QuestCollectionSiteSyncResponse,
+    QuestDrugOrderBody,
+    QuestDrugOrderResponse,
+    QuestDrugPrefillResponse,
+    QuestUiUrlResponse,
     RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
@@ -3592,6 +3599,509 @@ async def order_accusource_drug_test(
             "accounting_code_id", notes.get("accounting_code_id")
         ),
     )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/quest/prefill",
+    response_model=QuestDrugPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_quest_drug_prefill",
+)
+async def get_quest_drug_prefill(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return Quest ESP admin order form defaults for a candidate."""
+    from dataclasses import asdict
+
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+    from fleetmule_core.services.quest_drug_service import build_quest_drug_prefill
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="quest",
+        )
+        prefill = await build_quest_drug_prefill(db, candidate)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    return QuestDrugPrefillResponse(**asdict(prefill))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/quest/order",
+    response_model=QuestDrugOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_quest_drug_test",
+)
+async def order_quest_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: QuestDrugOrderBody | None = Body(default=None),
+) -> Any:
+    """Create a Quest ESP drug order (admin manages site/appointment via UI)."""
+    from datetime import date as date_cls
+    from datetime import datetime as datetime_cls
+
+    from fleetmule_core.services.quest_drug_service import QuestDrugOrderOptions
+
+    options = None
+    save_to_fleetmule = False
+    if body is not None:
+        save_to_fleetmule = bool(body.save_to_fleetmule)
+        dob = None
+        if body.dob:
+            try:
+                dob = date_cls.fromisoformat(body.dob.strip())
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dob must be YYYY-MM-DD",
+                ) from exc
+        end_dt = None
+        if body.end_datetime:
+            try:
+                # Prefer wall-clock (no TZ) so EndDateTimeTimeZoneID applies correctly.
+                raw_end = body.end_datetime.strip().replace("Z", "")
+                # Drop offset if present (+00:00 / -05:00)
+                if "+" in raw_end[10:] or raw_end.count("-") > 2:
+                    # Keep date+time only before offset
+                    for sep in ("+", "-"):
+                        idx = raw_end.find(sep, 10)
+                        if idx > 0:
+                            raw_end = raw_end[:idx]
+                            break
+                end_dt = datetime_cls.fromisoformat(raw_end)
+                if end_dt.tzinfo is not None:
+                    end_dt = end_dt.replace(tzinfo=None)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="end_datetime must be ISO-8601 (YYYY-MM-DDTHH:MM)",
+                ) from exc
+        tz_id = (body.end_datetime_timezone_id or "").strip() or None
+        if tz_id is not None and tz_id not in {str(i) for i in range(1, 9)}:
+            raise HTTPException(
+                status_code=400,
+                detail="end_datetime_timezone_id must be 1–8 (Quest ESP §4.17)",
+            )
+        options = QuestDrugOrderOptions(
+            first_name=body.first_name,
+            middle_name=body.middle_name,
+            last_name=body.last_name,
+            dob=dob,
+            primary_id=body.primary_id,
+            phone=body.phone,
+            email=body.email,
+            gender=body.gender,
+            address1=body.address1,
+            address2=body.address2,
+            city=body.city,
+            state=body.state,
+            postal_code=body.postal_code,
+            is_dot=body.is_dot,
+            reason_for_test=body.reason_for_test,
+            unit_codes=body.unit_codes,
+            collection_site_id=body.collection_site_id,
+            end_datetime=end_dt,
+            end_datetime_timezone_id=tz_id,
+            observation=body.observation,
+            email_authorization_addresses=body.email_authorization_addresses,
+        )
+    try:
+        result = await hiring_service.order_quest_drug_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            options=options,
+            save_to_fleetmule=save_to_fleetmule,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = result.drug_test_notes or {}
+    return QuestDrugOrderResponse(
+        candidate=result,
+        quest_order_id=notes.get("quest_order_id"),
+        reference_test_id=notes.get("reference_test_id"),
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/quest/ui-url",
+    response_model=QuestUiUrlResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_quest_drug_ui_url",
+)
+async def get_quest_drug_ui_url(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return a short-lived Quest DisplayURL (open immediately in the browser)."""
+    from fleetmule_core.integrations.quest_esp import QuestEspError
+    from fleetmule_core.integrations.quest_esp.credentials import (
+        QuestEspCredentialsError,
+        build_quest_esp_client_for_carrier,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="quest",
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = candidate.drug_test_notes or {}
+    if notes.get("provider") and notes.get("provider") != "quest":
+        raise HTTPException(status_code=400, detail="Candidate drug order is not Quest")
+    quest_order_id = (notes.get("quest_order_id") or "").strip() or None
+    reference_test_id = (notes.get("reference_test_id") or "").strip() or None
+    if not quest_order_id and not reference_test_id:
+        raise HTTPException(
+            status_code=400,
+            detail="No Quest order on this candidate — order a drug test first",
+        )
+
+    try:
+        client_esp = await build_quest_esp_client_for_carrier(db, client.id)
+    except QuestEspCredentialsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        resp = await client_esp.get_order_details(
+            quest_order_id=quest_order_id,
+            reference_test_id=reference_test_id,
+        )
+    except QuestEspError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    display_url = (resp.parsed.get("DisplayURL") or "").strip()
+    if not display_url:
+        raise HTTPException(
+            status_code=502,
+            detail="Quest GetOrderDetails did not return a DisplayURL",
+        )
+    return QuestUiUrlResponse(
+        display_url=display_url,
+        quest_order_id=quest_order_id or resp.parsed.get("QuestOrderID"),
+        reference_test_id=reference_test_id or resp.parsed.get("ReferenceTestID"),
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/quest/documents/{doc_type}",
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_quest_drug_document",
+)
+async def get_quest_drug_document(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    doc_type: str,
+) -> Any:
+    """Stream a Quest document (e.g. QPassport) via GetDocument."""
+    from fastapi.responses import Response
+    from fleetmule_core.integrations.quest_esp import QuestEspError
+    from fleetmule_core.integrations.quest_esp.constants import QUEST_DOC_TYPES
+    from fleetmule_core.integrations.quest_esp.credentials import (
+        QuestEspCredentialsError,
+        build_quest_esp_client_for_carrier,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="quest",
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    if doc_type not in QUEST_DOC_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported document type. Allowed: {sorted(QUEST_DOC_TYPES)}",
+        )
+
+    notes = candidate.drug_test_notes or {}
+    quest_order_id = (notes.get("quest_order_id") or "").strip() or None
+    reference_test_id = (notes.get("reference_test_id") or "").strip() or None
+    if not quest_order_id and not reference_test_id:
+        raise HTTPException(status_code=400, detail="No Quest order on this candidate")
+
+    try:
+        esp = await build_quest_esp_client_for_carrier(db, client.id)
+        data = await esp.get_document(
+            document_type=doc_type,
+            quest_order_id=quest_order_id,
+            reference_test_id=reference_test_id,
+        )
+    except QuestEspCredentialsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except QuestEspError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Document is not available",
+        ) from exc
+
+    media = "application/pdf" if data[:4] == b"%PDF" else "application/octet-stream"
+    return Response(
+        content=data,
+        media_type=media,
+        headers={
+            "Content-Disposition": f'attachment; filename="quest_{doc_type}_{candidate.id}.pdf"'
+        },
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/quest/cancel",
+    response_model=QuestDrugOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="cancel_quest_drug_test",
+)
+async def cancel_quest_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Cancel a Quest order while Ordered/Scheduled (CancelOrder SOAP)."""
+    from fleetmule_core.integrations.quest_esp import QuestEspError
+    from fleetmule_core.integrations.quest_esp.credentials import (
+        QuestEspCredentialsError,
+        build_quest_esp_client_for_carrier,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="quest",
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = dict(candidate.drug_test_notes or {})
+    quest_order_id = (notes.get("quest_order_id") or "").strip() or None
+    reference_test_id = (notes.get("reference_test_id") or "").strip() or None
+    if not quest_order_id and not reference_test_id:
+        raise HTTPException(status_code=400, detail="No Quest order to cancel")
+
+    status_now = (notes.get("quest_status") or "").upper()
+    if status_now and status_now not in {
+        "ORDERED",
+        "SITESELECTED",
+        "PENDINGFAX",
+        "",
+    }:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Quest order cannot be cancelled in status {status_now}",
+        )
+
+    try:
+        esp = await build_quest_esp_client_for_carrier(db, client.id)
+        await esp.cancel_order(
+            quest_order_id=quest_order_id,
+            reference_test_id=reference_test_id,
+        )
+    except QuestEspCredentialsError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except QuestEspError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    notes["quest_status"] = "CANCELLED"
+    notes["terminal_no_result"] = True
+    candidate.drug_test_notes = notes
+    # Explicit admin CancelOrder — clear status for reopen (per plan)
+    candidate.drug_test_status = None
+    await candidate.save(db)
+    return QuestDrugOrderResponse(
+        candidate=candidate,
+        quest_order_id=quest_order_id,
+        reference_test_id=reference_test_id,
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/quest/collection-sites",
+    response_model=QuestCollectionSiteListResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="list_quest_collection_sites",
+)
+async def list_quest_collection_sites(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    is_dot: bool = True,
+    state: str | None = None,
+    q: str | None = None,
+    limit: int = 50,
+) -> Any:
+    """List cached Quest collection sites for the admin site picker.
+
+    Filters ``IsActive`` and NIDA (DOT) vs SAP (non-DOT) per plan.
+    """
+    from fleetmule_core.models.quest import QuestCollectionSite
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+    from sqlmodel import select
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="quest",
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    stmt = select(QuestCollectionSite).where(QuestCollectionSite.is_active.is_(True))
+    if is_dot:
+        stmt = stmt.where(QuestCollectionSite.nida_collections.is_(True))
+    else:
+        stmt = stmt.where(QuestCollectionSite.sap_collections.is_(True))
+    if state:
+        stmt = stmt.where(QuestCollectionSite.state == state.strip().upper())
+    if q:
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(
+            (QuestCollectionSite.name.ilike(like))  # type: ignore[union-attr]
+            | (QuestCollectionSite.city.ilike(like))  # type: ignore[union-attr]
+            | (QuestCollectionSite.site_code.ilike(like))  # type: ignore[union-attr]
+            | (QuestCollectionSite.postal_code.ilike(like))  # type: ignore[union-attr]
+        )
+    stmt = stmt.order_by(QuestCollectionSite.city, QuestCollectionSite.name).limit(
+        min(max(limit, 1), 200)
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    return QuestCollectionSiteListResponse(
+        sites=[
+            QuestCollectionSiteItem(
+                site_code=r.site_code,
+                name=r.name,
+                address1=r.address1,
+                city=r.city,
+                state=r.state,
+                postal_code=r.postal_code,
+                phone=r.phone,
+                nida_collections=r.nida_collections,
+                sap_collections=r.sap_collections,
+                open_to_public=r.open_to_public,
+                is_active=r.is_active,
+                collection_site_type_id=r.collection_site_type_id,
+            )
+            for r in rows
+        ]
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/quest/collection-sites/sync",
+    response_model=QuestCollectionSiteSyncResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="sync_quest_collection_sites",
+)
+async def sync_quest_collection_sites(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    full: bool = Query(
+        False,
+        description=(
+            "True = FullRetrieve (off-hours; queued to Celery when possible). "
+            "False = UpdateRetrieve incremental (default for Sync sites UI)."
+        ),
+    ),
+) -> Any:
+    """Pull Quest collection sites using this carrier's vault credentials.
+
+    Does not use ``APP_QUEST_ESP__USERNAME`` / ``PASSWORD``. LabAccount and
+    unit codes come from hardcoded ``QuestEspConfig`` defaults; ESP / sites
+    URLs from ``APP_QUEST_ESP__API_BASE_URL`` / ``APP_QUEST_ESP__SITES_URL``.
+
+    Quest documents FullRetrieve as resource-intensive and off-hours only;
+    during business hours their gateway often returns HTTP 504. Interactive
+    sync defaults to UpdateRetrieve.
+    """
+    from fleetmule_core.integrations.quest_esp import QuestEspError
+    from fleetmule_core.integrations.quest_esp.credentials import (
+        QuestEspCredentialsError,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+    from fleetmule_core.services.quest_sites_sync import (
+        sync_quest_collection_sites_for_carrier,
+    )
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="quest",
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    # Full catalog pull: prefer Celery so the HTTP request does not sit on
+    # Quest's F5 for minutes (and often 504 during business hours).
+    if full:
+        try:
+            from src.workers.tasks.quest_sites import sync_quest_sites_for_carrier
+
+            async_result = sync_quest_sites_for_carrier.delay(client.id, True)
+            return QuestCollectionSiteSyncResponse(
+                client_id=client.id,
+                full=True,
+                mode="full_queued",
+                queued=True,
+                task_id=str(async_result.id),
+                message=(
+                    "Full site sync queued. Quest requires FullRetrieve outside "
+                    "business hours — check Celery worker logs. Meanwhile you can "
+                    "leave the site blank and pick in Quest ESP."
+                ),
+            )
+        except Exception as exc:
+            logger.warning(
+                "quest_sites_full_enqueue_failed_running_inline client_id=%s err=%s",
+                client.id,
+                exc,
+            )
+
+    try:
+        result = await sync_quest_collection_sites_for_carrier(db, client.id, full=full)
+    except QuestEspCredentialsError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "message": exc.message,
+                "suggested_action": exc.suggested_action,
+            },
+        ) from exc
+    except QuestEspError as exc:
+        detail = str(exc)
+        if "504" in detail or "Gateway Timeout" in detail:
+            detail = (
+                "Quest FullRetrieve timed out (HTTP 504). Their docs require "
+                "FullRetrieve outside business hours. Use incremental Sync sites, "
+                "or leave site blank and pick in Quest ESP."
+            )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=detail,
+        ) from exc
+
+    return QuestCollectionSiteSyncResponse(**result)
 
 
 @router.post(
