@@ -3201,6 +3201,9 @@ async def get_medstop_location_detail(
         MedStopLoginError,
     )
     from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.integrations.medstop.timezone import (
+        resolve_medstop_site_timezone,
+    )
     from fleetmule_core.services.medstop_service import get_location_detail_for_carrier
 
     from src.api.medstop.helpers import (
@@ -3237,6 +3240,9 @@ async def get_medstop_location_detail(
             for h in detail.hours
         ],
         company=detail.company,
+        timezone=resolve_medstop_site_timezone(state=detail.state, zip=detail.zip),
+        lat=detail.lat or None,
+        lng=detail.lng or None,
     )
 
 
@@ -3281,6 +3287,8 @@ async def _create_medstop_test_request_impl(
         tosms=body.tosms or "",
         sendemail=body.sendemail,
         toemail=body.toemail or "",
+        location_state=body.location_state or "",
+        location_zip=body.location_zip or "",
     )
 
     if body.save_to_fleetmule:
