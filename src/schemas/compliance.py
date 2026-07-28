@@ -101,6 +101,8 @@ class InspectionRead(SQLModel):
     driver_violations_count: int = 0
     oos_total: int = 0
     fmcsa_inspection_id: str | None = None
+    # Sum of severity × SMS time weight across all violations on this inspection.
+    total_severity_weight: int = 0
 
     @field_validator("oos_vehicle", "oos_driver", "hazmat", mode="before")
     @classmethod

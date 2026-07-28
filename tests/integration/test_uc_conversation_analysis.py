@@ -15,6 +15,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.candidate import CandidateActivity
+from fleetmule_core.models.carrier_memory import (
+    CarrierMemory,
+    CarrierMemoryCategory,
+    CarrierMemorySource,
+)
 from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskStatus
 from fleetmule_core.models.uc_contact import UcContact
@@ -22,6 +27,7 @@ from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.usage_record import UsageRecord
+from fleetmule_core.services import carrier_memory_service
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -30,12 +36,14 @@ from src.services.unifiedchat_service.conversation import analysis_service as sv
 from src.services.unifiedchat_service.conversation.analysis import (
     ConversationAnalysisOutput,
     ConversationSummaryOutput,
+    ProposedMemoryOp,
     ProposedSubtask,
     ProposedTask,
     analyse_conversation,
 )
 from src.services.unifiedchat_service.conversation.analysis_service import (
     CONVERSATION_SUMMARY_ACTIVITY_TYPE,
+    MAX_MEMORY_OPS,
     ConversationAnalysisService,
 )
 
@@ -104,6 +112,7 @@ def _output(
     summary: str | None = None,
     topics: list[str] | None = None,
     resolved_dedup_keys: list[str] | None = None,
+    memory_ops: list[ProposedMemoryOp] | None = None,
 ) -> ConversationAnalysisOutput:
     return ConversationAnalysisOutput(
         is_significant=is_significant,
@@ -111,6 +120,7 @@ def _output(
         topics=topics or [],
         task=task,
         resolved_dedup_keys=resolved_dedup_keys or [],
+        memory_ops=memory_ops or [],
         reasoning="test",
     )
 
@@ -131,6 +141,145 @@ def _patch_agent(output: ConversationAnalysisOutput):
         "analyse_conversation",
         new=AsyncMock(return_value=(output, _usage())),
     )
+
+
+# ---------------------------------------------------------------------------
+# Carrier knowledge (Molly-Carrier memory) half
+# ---------------------------------------------------------------------------
+
+
+class TestCarrierMemoryCapture:
+    async def test_create_memory_op_persists_ai_fact(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, dispatcher = _make_service(db)
+
+        op = ProposedMemoryOp(
+            action="create",
+            memory_key="drug-scheduling-vendor",
+            content="Uses Medstop for drug scheduling",
+            category=CarrierMemoryCategory.operations,
+        )
+        with _patch_agent(_output(memory_ops=[op])):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        rows = (
+            await db.exec(
+                select(CarrierMemory).where(CarrierMemory.client_id == CARRIER_ID)
+            )
+        ).all()
+        assert len(rows) == 1
+        m = rows[0]
+        assert m.content == "Uses Medstop for drug scheduling"
+        assert m.memory_key == "drug-scheduling-vendor"
+        assert m.category == CarrierMemoryCategory.operations
+        assert m.source == CarrierMemorySource.ai_agent
+        assert m.source_conversation_id == conv.id
+
+        dispatcher.dispatch.assert_awaited_once()
+        _evt, payload = dispatcher.dispatch.await_args.args
+        assert payload["memories_changed"] == 1
+
+    async def test_update_memory_op_overwrites_and_feeds_prompt(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        # Pre-seed an existing fact for this carrier.
+        await carrier_memory_service.upsert_carrier_memory_by_key(
+            db,
+            CARRIER_ID,
+            "mvr-provider",
+            "Uses MVRCheck for MVRs",
+            CarrierMemoryCategory.operations,
+        )
+        service, _ = _make_service(db)
+
+        op = ProposedMemoryOp(
+            action="update",
+            memory_key="mvr-provider",
+            content="Moved MVR provider to Supervision",
+            category=CarrierMemoryCategory.operations,
+        )
+        agent_mock = AsyncMock(return_value=(_output(memory_ops=[op]), _usage()))
+        with patch.object(svc_mod, "analyse_conversation", new=agent_mock):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        # The existing fact is fed into the prompt so the model can target it by key.
+        assert (
+            "mvr-provider" in agent_mock.await_args.kwargs["carrier_memories_summary"]
+        )
+
+        rows = (
+            await db.exec(
+                select(CarrierMemory).where(
+                    CarrierMemory.client_id == CARRIER_ID,
+                    CarrierMemory.memory_key == "mvr-provider",
+                )
+            )
+        ).all()
+        assert len(rows) == 1  # updated in place, not duplicated
+        assert rows[0].content == "Moved MVR provider to Supervision"
+
+    async def test_delete_memory_op_removes_fact(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        await carrier_memory_service.upsert_carrier_memory_by_key(
+            db, CARRIER_ID, "status", "Active carrier"
+        )
+        service, _ = _make_service(db)
+
+        op = ProposedMemoryOp(action="delete", memory_key="status")
+        with _patch_agent(_output(memory_ops=[op])):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        rows = (
+            await db.exec(
+                select(CarrierMemory).where(CarrierMemory.client_id == CARRIER_ID)
+            )
+        ).all()
+        assert rows == []
+
+    async def test_memory_ops_capped_at_max(self, db: AsyncSession):
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+
+        ops = [
+            ProposedMemoryOp(
+                action="create", memory_key=f"fact-{i}", content=f"Fact {i}"
+            )
+            for i in range(MAX_MEMORY_OPS + 2)
+        ]
+        with _patch_agent(_output(memory_ops=ops)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        rows = (
+            await db.exec(
+                select(CarrierMemory).where(CarrierMemory.client_id == CARRIER_ID)
+            )
+        ).all()
+        assert len(rows) == MAX_MEMORY_OPS  # ops beyond the cap are dropped
+
+    async def test_create_op_without_content_is_skipped(self, db: AsyncSession):
+        """A create/update op missing content is ignored, not persisted empty."""
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+
+        op = ProposedMemoryOp(action="create", memory_key="no-content", content=None)
+        with _patch_agent(_output(memory_ops=[op])):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        rows = (
+            await db.exec(
+                select(CarrierMemory).where(CarrierMemory.client_id == CARRIER_ID)
+            )
+        ).all()
+        assert rows == []
 
 
 # ---------------------------------------------------------------------------
