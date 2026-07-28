@@ -25,10 +25,15 @@ from fleetmule_core.models.fmcsa import (
     FmcsaViolation,
     ViolationType,
 )
+from fleetmule_core.services import compliance_service
 from fleetmule_core.services.basic_measure_service import (
     compute_inspection_total_severity_weight,
 )
-from fleetmule_core.services.compliance_service import generate_client_alerts
+from fleetmule_core.services.compliance_service import (
+    AlertAcknowledgmentError,
+    generate_client_alerts,
+)
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -39,6 +44,11 @@ from src.api.deps import (
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.compliance import (
+    AlertAcknowledge,
+    AlertAcknowledgmentRead,
+    AlertBulkAcknowledge,
+    AlertBulkAcknowledgeResponse,
+    AlertComment,
     AlertGenerateResponse,
     AlertRead,
     AlertSummary,
@@ -119,6 +129,42 @@ def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | 
 
 # ---------- Alerts ----------
 
+# Alerts carry two independent "type" axes: `entity_type` (which side of the
+# fleet the alert is about — driver / vehicle / company) and `category` (the
+# specific check: "cdl" or "doc:<Document Type>"). `category` is an open set,
+# since required-document types are configured per carrier.
+ALERT_ENTITY_TYPES = ("driver", "vehicle", "carrier")
+
+# Alphabetical order on entity_type would read "carrier, driver, vehicle",
+# which is not how an operator thinks about a fleet. Rank explicitly so
+# ?sort_by=type groups drivers, then vehicles, then company-level alerts.
+_ENTITY_TYPE_RANK = sa.case(
+    (Alert.entity_type == "driver", 0),
+    (Alert.entity_type == "vehicle", 1),
+    (Alert.entity_type == "carrier", 2),
+    else_=3,
+)
+
+_SEVERITY_RANK = sa.case(
+    (Alert.severity == AlertSeverity.critical, 0),
+    (Alert.severity == AlertSeverity.warning, 1),
+    (Alert.severity == AlertSeverity.info, 2),
+    else_=3,
+)
+
+
+async def _get_alert_or_404(db: AsyncSession, alert_id: int, client_id: int) -> Alert:
+    """Load an alert, enforcing carrier scope (404 rather than 403 cross-tenant)."""
+    result = await db.exec(
+        select(Alert).where(Alert.id == alert_id, Alert.client_id == client_id)
+    )
+    alert = result.one_or_none()
+    if alert is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Alert not found"
+        )
+    return alert
+
 
 @alerts_router.get(
     "/alerts",
@@ -133,13 +179,22 @@ async def list_alerts(
     status_filter: AlertStatus | None = None,
     severity: AlertSeverity | None = None,
     category: str | None = None,
+    entity_type: str | None = Query(
+        None,
+        description="Filter by alert type: driver, vehicle, or carrier (company-level).",
+    ),
 ) -> Any:
     """List alerts for a client, with optional filters.
 
     Default ordering is severity (critical → warning → info) then newest
     first, so the most urgent alerts always appear on page 1 even when
     there are thousands.  Callers can override via ``?sort_by=created_at``
-    to get pure chronological order.
+    to get pure chronological order, or ``?sort_by=type`` to group by
+    driver / vehicle / company-level with severity as the tiebreaker.
+
+    Filtering by ``entity_type`` must happen here rather than in the client:
+    the response is paginated, so a client-side type filter would only ever
+    see the alerts that happened to land on the current page.
     """
     stmt = select(Alert).where(Alert.client_id == client.id)
 
@@ -149,8 +204,24 @@ async def list_alerts(
         stmt = stmt.where(Alert.severity == severity)
     if category is not None:
         stmt = stmt.where(Alert.category == category)
+    if entity_type is not None:
+        if entity_type not in ALERT_ENTITY_TYPES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=("entity_type must be one of: " + ", ".join(ALERT_ENTITY_TYPES)),
+            )
+        stmt = stmt.where(Alert.entity_type == entity_type)
 
-    if sort.sort_by:
+    if sort.sort_by == "type":
+        # Type-first, but still severity-ordered inside each type band —
+        # a critical driver alert outranks an informational one.
+        direction = (
+            _ENTITY_TYPE_RANK.asc()
+            if sort.sort_order == "asc"
+            else _ENTITY_TYPE_RANK.desc()
+        )
+        stmt = stmt.order_by(direction, _SEVERITY_RANK.asc(), Alert.created_at.desc())
+    elif sort.sort_by:
         # Explicit caller-requested sort — honour it as before.
         stmt = apply_sorting(
             stmt,
@@ -159,21 +230,42 @@ async def list_alerts(
                 "created_at": Alert.created_at,
                 "severity": Alert.severity,
                 "category": Alert.category,
+                "entity_type": Alert.entity_type,
+                "entity_name": Alert.entity_name,
+                "acknowledged_at": Alert.acknowledged_at,
             },
             default_column=Alert.created_at,
         )
     else:
         # Default: severity rank (critical=0, warning=1, info=2, NULL=3)
         # then newest first within each severity band.
-        severity_rank = sa.case(
-            (Alert.severity == AlertSeverity.critical, 0),
-            (Alert.severity == AlertSeverity.warning, 1),
-            (Alert.severity == AlertSeverity.info, 2),
-            else_=3,
-        )
-        stmt = stmt.order_by(severity_rank.asc(), Alert.created_at.desc())
+        stmt = stmt.order_by(_SEVERITY_RANK.asc(), Alert.created_at.desc())
 
     return await paginate(db, stmt)
+
+
+@alerts_router.get(
+    "/alerts/categories",
+    response_model=list[str],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+)
+async def list_alert_categories(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    status_filter: AlertStatus | None = AlertStatus.active,
+) -> Any:
+    """Distinct alert categories currently in use by this carrier.
+
+    Categories are an open set (``doc:<Document Type>`` follows the carrier's
+    own required-documents configuration), so the category filter dropdown has
+    to be built from the data rather than a hardcoded list.
+    """
+    stmt = select(Alert.category).where(Alert.client_id == client.id).distinct()
+    if status_filter is not None:
+        stmt = stmt.where(Alert.status == status_filter)
+    result = await db.exec(stmt)
+    return sorted(c for c in result.all() if c)
 
 
 @alerts_router.post(
@@ -202,7 +294,12 @@ async def alerts_summary(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Get alert counts by severity for the dashboard widget."""
+    """Get alert counts by severity and type for the dashboard widget and tabs.
+
+    Severity counts and ``total`` cover active alerts only — acknowledged
+    alerts are deliberately excluded from "needs attention" surfaces, and are
+    reported separately in ``acknowledged`` so the tab badge stays accurate.
+    """
     stmt = (
         select(Alert.severity, func.count())
         .where(Alert.client_id == client.id, Alert.status == AlertStatus.active)
@@ -214,12 +311,189 @@ async def alerts_summary(
     counts = {row[0]: row[1] for row in rows}
     total = sum(counts.values())
 
+    type_stmt = (
+        select(Alert.entity_type, func.count())
+        .where(Alert.client_id == client.id, Alert.status == AlertStatus.active)
+        .group_by(Alert.entity_type)
+    )
+    type_rows = (await db.execute(type_stmt)).all()
+    by_entity_type = {(row[0] or "other"): row[1] for row in type_rows}
+
+    ack_stmt = (
+        select(func.count())
+        .select_from(Alert)
+        .where(
+            Alert.client_id == client.id,
+            Alert.status == AlertStatus.acknowledged,
+        )
+    )
+    acknowledged = (await db.execute(ack_stmt)).scalar_one()
+
     return AlertSummary(
         total=total,
         critical=counts.get(AlertSeverity.critical, 0),
         warning=counts.get(AlertSeverity.warning, 0),
         info=counts.get(AlertSeverity.info, 0),
+        acknowledged=acknowledged,
+        by_entity_type=by_entity_type,
     )
+
+
+# ---------- Alert acknowledgment ----------
+#
+# Acknowledging moves an alert out of `active` without claiming the underlying
+# condition is fixed. Every active-alert surface already filters on
+# `status == active`, so an acknowledged alert drops out of the alerts list,
+# the "needs attention" card, the severity summary and the scheduled
+# compliance report without those call sites changing.
+#
+# Gated on `compliance.alerts.acknowledge` rather than `compliance.manage`:
+# driver_ops and fleet_manager own the driver and vehicle alerts respectively
+# but do not hold `compliance.manage`, and they are exactly who should be
+# clearing these.
+
+
+@alerts_router.post(
+    "/alerts/{alert_id}/acknowledge",
+    response_model=AlertRead,
+    dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
+    operation_id="acknowledge_alert",
+)
+async def acknowledge_alert(
+    alert_id: int,
+    body: AlertAcknowledge,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Acknowledge an active alert, optionally recording why."""
+    alert = await _get_alert_or_404(db, alert_id, client.id)
+    try:
+        alert = await compliance_service.acknowledge_alert(
+            db, alert=alert, actor=current_user, note=body.note
+        )
+    except AlertAcknowledgmentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    await db.commit()
+    await db.refresh(alert)
+    return alert
+
+
+@alerts_router.post(
+    "/alerts/{alert_id}/reopen",
+    response_model=AlertRead,
+    dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
+    operation_id="reopen_alert",
+)
+async def reopen_alert(
+    alert_id: int,
+    body: AlertAcknowledge,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Undo an acknowledgment, returning the alert to the active list."""
+    alert = await _get_alert_or_404(db, alert_id, client.id)
+    try:
+        alert = await compliance_service.reopen_alert(
+            db, alert=alert, actor=current_user, note=body.note
+        )
+    except AlertAcknowledgmentError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    await db.commit()
+    await db.refresh(alert)
+    return alert
+
+
+@alerts_router.post(
+    "/alerts/acknowledge-bulk",
+    response_model=AlertBulkAcknowledgeResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
+    operation_id="acknowledge_alerts_bulk",
+)
+async def acknowledge_alerts_bulk(
+    body: AlertBulkAcknowledge,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Acknowledge many alerts at once with a shared, required note.
+
+    Alerts that are not in an acknowledgeable state (already acknowledged, or
+    resolved by a scan that ran since the list was fetched) are reported in
+    ``skipped`` instead of failing the whole batch. IDs belonging to another
+    carrier are skipped the same way — they are never touched.
+    """
+    result = await db.exec(
+        select(Alert).where(
+            Alert.id.in_(body.alert_ids),
+            Alert.client_id == client.id,
+        )
+    )
+    found = list(result.all())
+    found_ids = {a.id for a in found}
+
+    acknowledged, skipped = await compliance_service.acknowledge_alerts_bulk(
+        db, alerts=found, actor=current_user, note=body.note
+    )
+    skipped.extend(
+        {"alert_id": missing, "reason": "Alert not found"}
+        for missing in body.alert_ids
+        if missing not in found_ids
+    )
+    await db.commit()
+
+    return AlertBulkAcknowledgeResponse(
+        acknowledged=[
+            AlertRead.model_validate(a, from_attributes=True) for a in acknowledged
+        ],
+        skipped=skipped,
+    )
+
+
+@alerts_router.get(
+    "/alerts/{alert_id}/acknowledgments",
+    response_model=list[AlertAcknowledgmentRead],
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_alert_acknowledgments",
+)
+async def get_alert_acknowledgments(
+    alert_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Full acknowledge / reopen / comment history for an alert, oldest first."""
+    await _get_alert_or_404(db, alert_id, client.id)
+    return await compliance_service.list_alert_acknowledgments(db, alert_id=alert_id)
+
+
+@alerts_router.post(
+    "/alerts/{alert_id}/comments",
+    response_model=AlertAcknowledgmentRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
+    operation_id="add_alert_comment",
+)
+async def add_alert_comment(
+    alert_id: int,
+    body: AlertComment,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Add a comment to an alert's history without changing its status."""
+    alert = await _get_alert_or_404(db, alert_id, client.id)
+    entry = await compliance_service.add_alert_comment(
+        db, alert=alert, actor=current_user, note=body.note
+    )
+    await db.commit()
+    await db.refresh(entry)
+    return entry
 
 
 # ---------- FMCSA Compliance Data ----------
