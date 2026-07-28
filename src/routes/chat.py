@@ -1131,7 +1131,22 @@ def _build_streaming_response(
         if bot_key:
             run.platform_deps.bot_api_key = bot_key
 
+    # Imported here, not at module scope: every fleetmule_agents import in
+    # this repo is deferred so the app stays importable when the pinned
+    # agents version predates a new module.
+    from fleetmule_agents.core.turn_note import (  # noqa: PLC0415
+        mark_turn_failed,
+        molly_turn_span,
+    )
+
     async def _producer() -> None:
+        # The outer span covers the run, the persist, and both tombstone
+        # paths, so the trace id resolves at every usage-row write site and
+        # the model-request spans group under one turn.
+        with molly_turn_span("web", user_id=user_id, client_id=client_id):
+            await _producer_inner()
+
+    async def _producer_inner() -> None:
         """Drive the ``VercelAIAdapter`` run and push SSE frames into the queue.
 
         Runs as its own ``asyncio.Task`` so the Starlette response generator
@@ -1267,6 +1282,9 @@ def _build_streaming_response(
                 "chat_usage_limit_exceeded",
                 conversation_id=str(conversation_id),
             )
+            # Handled here rather than raised, so the span would otherwise
+            # close green while the user saw a failure.
+            mark_turn_failed("usage_limit")
             # v5 UIMessageStream error chunk; @ai-sdk/react surfaces the text
             # via useChat().error / onError.
             await queue.put(
@@ -1280,13 +1298,16 @@ def _build_streaming_response(
                     }
                 )
             )
-            await service.persist_error_tombstone(db, conversation_id)
+            await service.persist_error_tombstone(
+                db, conversation_id, client_id=client_id, user_id=user_id
+            )
         except Exception:
             logger.error(
                 "chat_stream_error",
                 conversation_id=str(conversation_id),
                 exc_info=True,
             )
+            mark_turn_failed("stream_error")
             await queue.put(
                 _encode_ui_message_chunk(
                     {
@@ -1295,7 +1316,9 @@ def _build_streaming_response(
                     }
                 )
             )
-            await service.persist_error_tombstone(db, conversation_id)
+            await service.persist_error_tombstone(
+                db, conversation_id, client_id=client_id, user_id=user_id
+            )
         finally:
             # put_nowait can fail if the queue is full AND we were cancelled
             # mid-stream — safe to swallow; the consumer's cancellation is

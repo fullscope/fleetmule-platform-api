@@ -484,15 +484,37 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 surface="web",
             )
 
-            # ── Run the agent ───────────────────────────────────────────────
-            result = await _run_agent_with_retry(
-                orchestrator,
-                task.agent_prompt or "Generate a report.",
-                deps=deps,
-                model=run_model,
-                message_history=[],
-                usage_limits=default_usage_limits(),
+            from fleetmule_agents.core.turn_note import (  # noqa: PLC0415
+                build_turn_note,
+                current_trace_id,
+                molly_turn_span,
             )
+
+            # Bound before the run so the usage-row write far below can never
+            # hit an unbound name if this path is ever restructured.
+            turn_note: dict = {}
+            turn_trace: str | None = None
+
+            # ── Run the agent ───────────────────────────────────────────────
+            # Built inside the span so the note carries the run's trace id;
+            # the usage row is written further below, outside it.
+            # all_messages() is right here (unlike the chat surfaces): this
+            # run starts with an empty history, and the corrective turn below
+            # receives the first run's messages as its history — so the final
+            # result's full message list is exactly this task's own work.
+            with molly_turn_span("cron", client_id=task.client_id):
+                # Read first: if the run raises, this is the only correlation
+                # the failure row further below will have.
+                turn_trace = current_trace_id()
+                result = await _run_agent_with_retry(
+                    orchestrator,
+                    task.agent_prompt or "Generate a report.",
+                    deps=deps,
+                    model=run_model,
+                    message_history=[],
+                    usage_limits=default_usage_limits(),
+                )
+                turn_note = build_turn_note(result.all_messages())
 
             total_input_tokens = 0
             total_output_tokens = 0
@@ -511,14 +533,16 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                     task_id=task_id,
                     run_id=run_id,
                 )
-                result = await _run_agent_with_retry(
-                    orchestrator,
-                    _CORRECTIVE_MESSAGE,
-                    deps=deps,
-                    model=run_model,
-                    message_history=result.all_messages(),
-                    usage_limits=default_usage_limits(),
-                )
+                with molly_turn_span("cron", client_id=task.client_id):
+                    result = await _run_agent_with_retry(
+                        orchestrator,
+                        _CORRECTIVE_MESSAGE,
+                        deps=deps,
+                        model=run_model,
+                        message_history=result.all_messages(),
+                        usage_limits=default_usage_limits(),
+                    )
+                    turn_note = build_turn_note(result.all_messages())
                 usage = result.usage()
                 total_input_tokens += usage.input_tokens or 0
                 total_output_tokens += usage.output_tokens or 0
@@ -594,10 +618,14 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             await db.rollback()
             raise
 
-        # Deliver output + record usage only on success. The one-shot output
-        # guard above guarantees run.status == success only when the final
-        # output is a clean, non-interactive report — never junk.
-        if run.status == RunStatus.success and task is not None:
+        # Record usage for every finished run, success or not: a failed run
+        # that books no row is invisible to per-carrier failure counts, the
+        # same reason the chat surfaces write a zero-token row on their error
+        # paths. Output delivery below still happens only on success — the
+        # one-shot guard guarantees success means a clean, non-interactive
+        # report, never junk.
+        if task is not None:
+            succeeded = run.status == RunStatus.success
             try:
                 from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
                     CATEGORY_MOLLY_AGENT,
@@ -608,19 +636,28 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
 
                 from src.settings import get_settings  # noqa: PLC0415
 
+                usage_metadata: dict = {
+                    "scheduled_task_id": task.id,
+                    "run_id": run.id,
+                    **turn_note,
+                }
+                if not succeeded:
+                    usage_metadata["error"] = "run_failed"
+                    # turn_note is empty when the very first run raised, so
+                    # fall back to the trace captured at span entry.
+                    if turn_trace is not None:
+                        usage_metadata.setdefault("trace", turn_trace)
+
                 await record_usage(
                     db=db,
                     carrier_id=task.client_id,
                     user_id=task.created_by,
                     category=CATEGORY_MOLLY_AGENT,
                     source="cron_agent",
-                    input_tokens=run.input_tokens or 0,
-                    output_tokens=run.output_tokens or 0,
-                    model_spec=get_settings().CRON_AGENT_MODEL,
-                    metadata={
-                        "scheduled_task_id": task.id,
-                        "run_id": run.id,
-                    },
+                    input_tokens=run.input_tokens or 0 if succeeded else 0,
+                    output_tokens=run.output_tokens or 0 if succeeded else 0,
+                    model_spec=get_settings().CRON_AGENT_MODEL if succeeded else None,
+                    metadata=usage_metadata,
                 )
             except Exception:
                 logger.warning(
@@ -630,16 +667,17 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                     exc_info=True,
                 )
 
-            try:
-                from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
-                    deliver_output,
-                )
+            if succeeded:
+                try:
+                    from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
+                        deliver_output,
+                    )
 
-                await deliver_output(db, task, run)
-            except Exception:
-                logger.error(
-                    "cron_agent_delivery_error",
-                    task_id=task_id,
-                    run_id=run_id,
-                    exc_info=True,
-                )
+                    await deliver_output(db, task, run)
+                except Exception:
+                    logger.error(
+                        "cron_agent_delivery_error",
+                        task_id=task_id,
+                        run_id=run_id,
+                        exc_info=True,
+                    )

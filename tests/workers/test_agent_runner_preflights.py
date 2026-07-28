@@ -537,4 +537,10 @@ class TestOutputGuard:
         assert run.status == RunStatus.failed
         assert "report" in run.error_message.lower()
         mock_deliver.assert_not_called()
-        mock_record_usage.assert_not_called()
+        # A failed run books no tokens but must still leave a countable row —
+        # otherwise cron failures are invisible to per-carrier failure counts.
+        mock_record_usage.assert_awaited_once()
+        usage_kwargs = mock_record_usage.call_args.kwargs
+        assert usage_kwargs["input_tokens"] == 0
+        assert usage_kwargs["output_tokens"] == 0
+        assert usage_kwargs["metadata"]["error"] == "run_failed"
