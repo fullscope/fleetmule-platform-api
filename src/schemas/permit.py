@@ -120,13 +120,27 @@ class VehicleIrpDataUpdate(SQLModel):
 # each carrier uses (CarrierPermitCard). This is separate from Stripe top-ups.
 
 
+# The card's own billing address. Required: state permit portals (NM GovHub,
+# NY Converge, CA CTC SnapPay) run AVS against it, and a blank field is silently
+# skipped by the automation and then rejected by the portal's own validation.
+_BILLING_ADDRESS_FIELDS = (
+    "billing_address",
+    "billing_city",
+    "billing_state",
+    "billing_zip",
+)
+
+
 class PermitCardCreate(BaseModel):
     card_label: str = Field(..., min_length=1, max_length=255)
     card_holder_name: str = Field(..., min_length=1, max_length=255)
     card_number: str = Field(..., min_length=12, max_length=19)
     card_expiry: str = Field(..., min_length=4, max_length=7)
     card_cvv: str = Field(..., min_length=3, max_length=4)
-    billing_zip: str | None = Field(default=None, max_length=10)
+    billing_address: str = Field(..., min_length=1, max_length=255)
+    billing_city: str = Field(..., min_length=1, max_length=128)
+    billing_state: str = Field(..., min_length=1, max_length=50)
+    billing_zip: str = Field(..., min_length=1, max_length=10)
     billing_email: EmailStr | None = None
     billing_phone: str | None = Field(default=None, max_length=32)
 
@@ -136,6 +150,13 @@ class PermitCardCreate(BaseModel):
         if isinstance(v, str):
             return v.replace(" ", "").replace("-", "")
         return v
+
+    @field_validator(*_BILLING_ADDRESS_FIELDS, mode="before")
+    @classmethod
+    def _require_billing_address(cls, v: object) -> object:
+        if v is None or not str(v).strip():
+            raise ValueError("must not be blank")
+        return str(v).strip()
 
     @field_validator("billing_phone", mode="before")
     @classmethod
@@ -158,10 +179,26 @@ class PermitCardUpdate(BaseModel):
 
     card_label: str | None = Field(default=None, max_length=255)
     card_holder_name: str | None = Field(default=None, max_length=255)
+    billing_address: str | None = Field(default=None, max_length=255)
+    billing_city: str | None = Field(default=None, max_length=128)
+    billing_state: str | None = Field(default=None, max_length=50)
     billing_zip: str | None = Field(default=None, max_length=10)
     billing_email: EmailStr | None = None
     billing_phone: str | None = Field(default=None, max_length=32)
     is_active: bool | None = None
+
+    @field_validator(*_BILLING_ADDRESS_FIELDS, mode="before")
+    @classmethod
+    def _billing_address_not_clearable(cls, v: object) -> object:
+        """Reject blanking a billing-address field on an existing card.
+
+        Field validators only run for keys actually present in the payload, so
+        an omitted field still means "leave unchanged" — but sending null or an
+        empty string is an attempt to clear a required field.
+        """
+        if v is None or not str(v).strip():
+            raise ValueError("must not be blank")
+        return str(v).strip()
 
     @field_validator("billing_phone", mode="before")
     @classmethod
@@ -186,6 +223,9 @@ class PermitCardRead(BaseModel):
     card_label: str
     card_holder_name: str
     card_last_four: str
+    billing_address: str | None = None
+    billing_city: str | None = None
+    billing_state: str | None = None
     billing_zip: str | None = None
     billing_email: str | None = None
     billing_phone: str | None = None

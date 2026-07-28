@@ -55,6 +55,10 @@ _RAW = {
     "card_number": "4242424242424242",
     "card_expiry": "12/30",
     "card_cvv": "123",
+    # The full billing address is mandatory — portals run AVS against it.
+    "billing_address": "1 Market St",
+    "billing_city": "San Francisco",
+    "billing_state": "CA",
     "billing_zip": "94107",
 }
 
@@ -108,6 +112,85 @@ class TestPermitCardCrud:
         )
         assert res.status_code == 200
         assert res.json()["card_label"] == "Renamed"
+
+    async def test_billing_address_round_trips(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        """The card's own billing address is stored, returned and editable."""
+        await _make_owned_carrier(db, test_user, "9991003")
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        created = (
+            await client.post(
+                BASE,
+                headers=headers,
+                json={
+                    **_RAW,
+                    "billing_address": "  123 Main St  ",
+                    "billing_city": "Albuquerque",
+                    "billing_state": "NM",
+                },
+            )
+        ).json()
+        # Surrounding whitespace is trimmed before storage.
+        assert created["billing_address"] == "123 Main St"
+        assert created["billing_city"] == "Albuquerque"
+        assert created["billing_state"] == "NM"
+
+        updated = await client.patch(
+            f"{BASE}/{created['id']}",
+            headers=headers,
+            json={
+                "billing_address": "456 Central Ave",
+                "billing_city": "Santa Fe",
+                "billing_state": "New Mexico",
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["billing_address"] == "456 Central Ave"
+        assert updated.json()["billing_city"] == "Santa Fe"
+        assert updated.json()["billing_state"] == "New Mexico"
+
+    @pytest.mark.parametrize(
+        "field", ["billing_address", "billing_city", "billing_state", "billing_zip"]
+    )
+    async def test_create_requires_each_billing_address_field(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, field: str
+    ):
+        await _make_owned_carrier(db, test_user, "9992000")
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        missing = {k: v for k, v in _RAW.items() if k != field}
+        assert (await client.post(BASE, headers=headers, json=missing)).status_code == (
+            422
+        )
+        # Whitespace-only is rejected the same way as a missing key.
+        assert (
+            await client.post(BASE, headers=headers, json={**_RAW, field: "   "})
+        ).status_code == 422
+
+    @pytest.mark.parametrize(
+        "field", ["billing_address", "billing_city", "billing_state", "billing_zip"]
+    )
+    async def test_update_cannot_clear_a_billing_address_field(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, field: str
+    ):
+        await _make_owned_carrier(db, test_user, "9993000")
+        headers = {"Authorization": f"Bearer {test_token}"}
+        created = (await client.post(BASE, headers=headers, json=_RAW)).json()
+
+        for blank in (None, ""):
+            res = await client.patch(
+                f"{BASE}/{created['id']}", headers=headers, json={field: blank}
+            )
+            assert res.status_code == 422
+
+        # Omitting it entirely still means "leave unchanged".
+        res = await client.patch(
+            f"{BASE}/{created['id']}", headers=headers, json={"card_label": "Renamed"}
+        )
+        assert res.status_code == 200
+        assert res.json()[field] == _RAW[field]
 
     async def test_delete_card(
         self, client: AsyncClient, db: AsyncSession, test_user, test_token
@@ -232,6 +315,10 @@ class TestAssignedCardSelection:
             card_number="4242424242424242",
             card_expiry="12/30",
             card_cvv="123",
+            billing_address="1 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
         )
         second = await card_service.create_card(
             db,
@@ -241,6 +328,10 @@ class TestAssignedCardSelection:
             card_number="4000000000000002",
             card_expiry="11/29",
             card_cvv="456",
+            billing_address="2 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
         )
 
         # Unassigned → falls back to the owner's first pool card.
