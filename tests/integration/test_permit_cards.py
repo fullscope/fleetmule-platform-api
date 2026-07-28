@@ -109,6 +109,54 @@ class TestPermitCardCrud:
         assert res.status_code == 200
         assert res.json()["card_label"] == "Renamed"
 
+    async def test_billing_address_round_trips_and_clears(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        """The card's own billing address is stored, returned and editable."""
+        await _make_owned_carrier(db, test_user, "9991003")
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        created = (
+            await client.post(
+                BASE,
+                headers=headers,
+                json={
+                    **_RAW,
+                    "billing_address": "123 Main St",
+                    "billing_city": "Albuquerque",
+                    "billing_state": "NM",
+                },
+            )
+        ).json()
+        assert created["billing_address"] == "123 Main St"
+        assert created["billing_city"] == "Albuquerque"
+        assert created["billing_state"] == "NM"
+
+        updated = await client.patch(
+            f"{BASE}/{created['id']}",
+            headers=headers,
+            json={
+                "billing_address": "456 Central Ave",
+                "billing_city": "Santa Fe",
+                "billing_state": "New Mexico",
+            },
+        )
+        assert updated.status_code == 200
+        assert updated.json()["billing_address"] == "456 Central Ave"
+        assert updated.json()["billing_city"] == "Santa Fe"
+        assert updated.json()["billing_state"] == "New Mexico"
+
+        # An explicit null clears the field so the carrier address is used again.
+        cleared = await client.patch(
+            f"{BASE}/{created['id']}",
+            headers=headers,
+            json={"billing_address": None, "billing_city": None},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["billing_address"] is None
+        assert cleared.json()["billing_city"] is None
+        assert cleared.json()["billing_state"] == "New Mexico"
+
     async def test_delete_card(
         self, client: AsyncClient, db: AsyncSession, test_user, test_token
     ):

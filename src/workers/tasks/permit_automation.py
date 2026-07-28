@@ -36,6 +36,33 @@ async def _load_carrier_permit_cards(db, carrier_id: int) -> list:
     return [card] if card else []
 
 
+def _billing_address_fields(
+    *,
+    card_address: str | None = None,
+    card_city: str | None = None,
+    card_state: str | None = None,
+    card_zip: str | None = None,
+    carrier_address: str = "",
+    carrier_city: str = "",
+    carrier_state: str = "",
+    carrier_zip: str = "",
+) -> dict[str, str]:
+    """The billing address a portal checkout should use, card first.
+
+    State portals (NM GovHub, NY OSCAR/Converge, CA CTC SnapPay) run AVS against
+    the *card's* billing address, which is not necessarily the carrier's yard
+    address — so the card wins, field by field. Cards saved before the address
+    columns existed have none, so each field independently falls back to the
+    carrier's saved address, preserving the previous behaviour for them.
+    """
+    return {
+        "billing_address": (card_address or "").strip() or carrier_address,
+        "billing_city": (card_city or "").strip() or carrier_city,
+        "billing_state": (card_state or "").strip() or carrier_state,
+        "billing_zip": (card_zip or "").strip() or carrier_zip,
+    }
+
+
 # ---------------------------------------------------------------------------
 # User-facing message sanitization
 #
@@ -318,7 +345,16 @@ async def _run_automation(permit_id: int) -> dict:
                 "expiry": cards[0].card_expiry_decrypted,
                 "cvv": cards[0].card_cvv_decrypted,
                 "card_holder_name": cards[0].card_holder_name or "",
-                "billing_zip": cards[0].billing_zip,
+                **_billing_address_fields(
+                    card_address=cards[0].billing_address,
+                    card_city=cards[0].billing_city,
+                    card_state=cards[0].billing_state,
+                    card_zip=cards[0].billing_zip,
+                    carrier_address=getattr(carrier, "address", "") or "",
+                    carrier_city=getattr(carrier, "city", "") or "",
+                    carrier_state=getattr(carrier, "state", "") or "",
+                    carrier_zip=getattr(carrier, "zip_code", "") or "",
+                ),
                 "billing_email": cards[0].billing_email or "",
                 "billing_phone": cards[0].billing_phone or "",
             }
@@ -411,7 +447,17 @@ async def _run_automation(permit_id: int) -> dict:
                     "card_number": backup_card.card_number_decrypted,
                     "expiry": backup_card.card_expiry_decrypted,
                     "cvv": backup_card.card_cvv_decrypted,
-                    "billing_zip": backup_card.billing_zip,
+                    "card_holder_name": backup_card.card_holder_name or "",
+                    **_billing_address_fields(
+                        card_address=backup_card.billing_address,
+                        card_city=backup_card.billing_city,
+                        card_state=backup_card.billing_state,
+                        card_zip=backup_card.billing_zip,
+                        carrier_address=getattr(carrier, "address", "") or "",
+                        carrier_city=getattr(carrier, "city", "") or "",
+                        carrier_state=getattr(carrier, "state", "") or "",
+                        carrier_zip=getattr(carrier, "zip_code", "") or "",
+                    ),
                     "billing_email": backup_card.billing_email or "",
                     "billing_phone": backup_card.billing_phone or "",
                 }
@@ -782,6 +828,9 @@ async def _get_document_browser(
                         "card_expiry": c.card_expiry_decrypted,
                         "card_cvv": c.card_cvv_decrypted,
                         "card_holder_name": c.card_holder_name,
+                        "billing_address": c.billing_address,
+                        "billing_city": c.billing_city,
+                        "billing_state": c.billing_state,
                         "billing_zip": c.billing_zip,
                         "billing_email": c.billing_email or "",
                         "billing_phone": c.billing_phone or "",
@@ -1467,10 +1516,16 @@ async def _get_document_browser(
                 "card_expiry": _payment_cards_raw[0]["card_expiry"],
                 "card_cvv": _payment_cards_raw[0]["card_cvv"],
                 "card_holder_name": _payment_cards_raw[0]["card_holder_name"],
-                "billing_address": carrier_address,
-                "billing_city": carrier_city,
-                "billing_state": carrier_state,
-                "billing_zip": _payment_cards_raw[0]["billing_zip"] or carrier_zip_code,
+                **_billing_address_fields(
+                    card_address=_payment_cards_raw[0]["billing_address"],
+                    card_city=_payment_cards_raw[0]["billing_city"],
+                    card_state=_payment_cards_raw[0]["billing_state"],
+                    card_zip=_payment_cards_raw[0]["billing_zip"],
+                    carrier_address=carrier_address,
+                    carrier_city=carrier_city,
+                    carrier_state=carrier_state,
+                    carrier_zip=carrier_zip_code,
+                ),
             }
 
             # Build vehicle_info for the NY purchase wizard.
@@ -1632,11 +1687,15 @@ async def _get_document_browser(
                 "expiry": _payment_cards_raw[0]["card_expiry"],
                 "cvv": _payment_cards_raw[0]["card_cvv"],
                 "card_holder_name": _payment_cards_raw[0].get("card_holder_name", ""),
-                "billing_address": carrier_address,
-                "billing_city": carrier_city,
-                "billing_state": carrier_state,
-                "billing_zip": (
-                    _payment_cards_raw[0]["billing_zip"] or carrier_zip_code
+                **_billing_address_fields(
+                    card_address=_payment_cards_raw[0]["billing_address"],
+                    card_city=_payment_cards_raw[0]["billing_city"],
+                    card_state=_payment_cards_raw[0]["billing_state"],
+                    card_zip=_payment_cards_raw[0]["billing_zip"],
+                    carrier_address=carrier_address,
+                    carrier_city=carrier_city,
+                    carrier_state=carrier_state,
+                    carrier_zip=carrier_zip_code,
                 ),
                 "billing_email": _payment_cards_raw[0].get("billing_email") or "",
                 "billing_phone": _payment_cards_raw[0].get("billing_phone") or "",
@@ -2127,10 +2186,16 @@ async def _pay_ctc_past_due_fee(
             "expiry": card.card_expiry_decrypted,
             "cvv": card.card_cvv_decrypted,
             "card_holder_name": card.card_holder_name or "",
-            "billing_address": carrier_address,
-            "billing_city": carrier_city,
-            "billing_state": carrier_state,
-            "billing_zip": card.billing_zip or carrier_zip_code,
+            **_billing_address_fields(
+                card_address=card.billing_address,
+                card_city=card.billing_city,
+                card_state=card.billing_state,
+                card_zip=card.billing_zip,
+                carrier_address=carrier_address,
+                carrier_city=carrier_city,
+                carrier_state=carrier_state,
+                carrier_zip=carrier_zip_code,
+            ),
             "billing_country": "US",
             "billing_email": cred_username,
         }

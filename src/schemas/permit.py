@@ -126,6 +126,9 @@ class PermitCardCreate(BaseModel):
     card_number: str = Field(..., min_length=12, max_length=19)
     card_expiry: str = Field(..., min_length=4, max_length=7)
     card_cvv: str = Field(..., min_length=3, max_length=4)
+    billing_address: str | None = Field(default=None, max_length=255)
+    billing_city: str | None = Field(default=None, max_length=128)
+    billing_state: str | None = Field(default=None, max_length=50)
     billing_zip: str | None = Field(default=None, max_length=10)
     billing_email: EmailStr | None = None
     billing_phone: str | None = Field(default=None, max_length=32)
@@ -158,6 +161,9 @@ class PermitCardUpdate(BaseModel):
 
     card_label: str | None = Field(default=None, max_length=255)
     card_holder_name: str | None = Field(default=None, max_length=255)
+    billing_address: str | None = Field(default=None, max_length=255)
+    billing_city: str | None = Field(default=None, max_length=128)
+    billing_state: str | None = Field(default=None, max_length=50)
     billing_zip: str | None = Field(default=None, max_length=10)
     billing_email: EmailStr | None = None
     billing_phone: str | None = Field(default=None, max_length=32)
@@ -186,6 +192,9 @@ class PermitCardRead(BaseModel):
     card_label: str
     card_holder_name: str
     card_last_four: str
+    billing_address: str | None = None
+    billing_city: str | None = None
+    billing_state: str | None = None
     billing_zip: str | None = None
     billing_email: str | None = None
     billing_phone: str | None = None
