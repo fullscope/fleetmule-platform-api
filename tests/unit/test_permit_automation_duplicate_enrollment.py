@@ -19,6 +19,7 @@ from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.credential import CredentialStatus
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 
@@ -84,13 +85,47 @@ def _make_automation_result(error: str) -> MagicMock:
     return result
 
 
+def _make_mock_credential(
+    username: str = "u",
+    password: str = "p",
+    permit_type: PermitType = PermitType.new_mexico,
+) -> MagicMock:
+    """A vault row explicitly bound to *permit_type*'s portal."""
+    credential = MagicMock()
+    credential.id = 1
+    credential.username = username
+    credential.password = password
+    credential.totp_secret = None
+    credential.secondary_identifier = None
+    credential.notes = None
+    credential.permit_type = permit_type
+    credential.portal_name = f"{permit_type.value}_permit_portal"
+    credential.status = CredentialStatus.verified
+    return credential
+
+
 def _make_patched_db_execute(mock_credential):
-    """Return a fake db.execute coroutine that satisfies credential + payment queries."""
+    """Return a fake db.execute coroutine that satisfies credential + payment queries.
+
+    The credential lookup goes through ``resolve_permit_credential``, which
+    scans every vault row for the carrier — so the ClientCredential query has to
+    yield the mock from ``.all()``. Other queries (payment cards, carrier roles)
+    keep returning nothing.
+    """
+
+    def _entity_name(stmt) -> str:
+        try:
+            return stmt.column_descriptions[0]["entity"].__name__
+        except Exception:
+            return ""
 
     async def fake_execute(stmt):
         r = MagicMock()
         r.scalars.return_value.first.return_value = mock_credential
-        r.scalars.return_value.all.return_value = []
+        is_credential_query = _entity_name(stmt) == "ClientCredential"
+        r.scalars.return_value.all.return_value = (
+            [mock_credential] if is_credential_query else []
+        )
         r.scalar_one_or_none.return_value = None
         return r
 
@@ -128,13 +163,13 @@ class TestDuplicateEnrollmentSynced:
         permit_id = permit.id
 
         mock_automation_result = _make_automation_result("duplicate_enrollment")
-        mock_credential = MagicMock()
-        mock_credential.username = "user"
-        mock_credential.password = "pass"
-        mock_credential.totp_secret = None
+        mock_credential = _make_mock_credential("user", "pass")
         mock_carrier_obj = MagicMock()
         mock_carrier_obj.name = carrier.name
         mock_carrier_obj.usdot_number = carrier.usdot_number
+        # No billing owner → no permit card lookup (a MagicMock owner_id would
+        # be handed to a real User.find()).
+        mock_carrier_obj.owner_id = None
         mock_automation = AsyncMock()
         mock_automation.run = AsyncMock(return_value=mock_automation_result)
         mock_automation_class = MagicMock(return_value=mock_automation)
@@ -182,13 +217,11 @@ class TestDuplicateEnrollmentSynced:
         permit_id = permit.id
 
         mock_automation_result = _make_automation_result("duplicate_enrollment")
-        mock_credential = MagicMock()
-        mock_credential.username = "u"
-        mock_credential.password = "p"
-        mock_credential.totp_secret = None
+        mock_credential = _make_mock_credential("u", "p")
         mock_carrier_obj = MagicMock()
         mock_carrier_obj.name = "Test"
         mock_carrier_obj.usdot_number = "9111002"
+        mock_carrier_obj.owner_id = None
         mock_automation = AsyncMock()
         mock_automation.run = AsyncMock(return_value=mock_automation_result)
         mock_automation_class = MagicMock(return_value=mock_automation)
@@ -233,13 +266,11 @@ class TestDuplicateEnrollmentSynced:
         permit_id = permit.id
 
         mock_automation_result = _make_automation_result("duplicate_enrollment")
-        mock_credential = MagicMock()
-        mock_credential.username = "u"
-        mock_credential.password = "p"
-        mock_credential.totp_secret = None
+        mock_credential = _make_mock_credential("u", "p")
         mock_carrier_obj = MagicMock()
         mock_carrier_obj.name = "Test"
         mock_carrier_obj.usdot_number = "9111003"
+        mock_carrier_obj.owner_id = None
         mock_automation = AsyncMock()
         mock_automation.run = AsyncMock(return_value=mock_automation_result)
         mock_automation_class = MagicMock(return_value=mock_automation)
@@ -288,13 +319,11 @@ class TestDuplicateEnrollmentSynced:
         permit_id = permit.id
 
         mock_automation_result = _make_automation_result("duplicate_enrollment")
-        mock_credential = MagicMock()
-        mock_credential.username = "u"
-        mock_credential.password = "p"
-        mock_credential.totp_secret = None
+        mock_credential = _make_mock_credential("u", "p")
         mock_carrier_obj = MagicMock()
         mock_carrier_obj.name = "Test"
         mock_carrier_obj.usdot_number = "9111004"
+        mock_carrier_obj.owner_id = None
         mock_automation = AsyncMock()
         mock_automation.run = AsyncMock(return_value=mock_automation_result)
         mock_automation_class = MagicMock(return_value=mock_automation)
@@ -346,13 +375,11 @@ class TestDuplicateEnrollmentSynced:
         permit_id = permit.id
 
         mock_automation_result = _make_automation_result("duplicate_vin")
-        mock_credential = MagicMock()
-        mock_credential.username = "u"
-        mock_credential.password = "p"
-        mock_credential.totp_secret = None
+        mock_credential = _make_mock_credential(permit_type=PermitType.kentucky)
         mock_carrier_obj = MagicMock()
         mock_carrier_obj.name = "Test"
         mock_carrier_obj.usdot_number = "9111005"
+        mock_carrier_obj.owner_id = None
         mock_automation = AsyncMock()
         mock_automation.run = AsyncMock(return_value=mock_automation_result)
         mock_automation_class = MagicMock(return_value=mock_automation)
@@ -409,13 +436,11 @@ class TestDuplicateEnrollmentSynced:
         mock_automation_result.cost_cents = None
         mock_automation_result.document_bytes = None
 
-        mock_credential = MagicMock()
-        mock_credential.username = "u"
-        mock_credential.password = "p"
-        mock_credential.totp_secret = None
+        mock_credential = _make_mock_credential("u", "p")
         mock_carrier_obj = MagicMock()
         mock_carrier_obj.name = "Test"
         mock_carrier_obj.usdot_number = "9111006"
+        mock_carrier_obj.owner_id = None
         mock_automation = AsyncMock()
         mock_automation.run = AsyncMock(return_value=mock_automation_result)
         mock_automation_class = MagicMock(return_value=mock_automation)

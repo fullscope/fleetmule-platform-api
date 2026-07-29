@@ -24,6 +24,7 @@ from src.schemas.credential import (
     MedStopCredentialsStatusResponse,
     QuestEspCredentialsStatusResponse,
 )
+from src.services.permit_credential_service import link_credential_to_permit_config
 
 router = APIRouter()
 logger = structlog.get_logger()
@@ -225,6 +226,12 @@ async def create_credential(
         credential.submitted_at = datetime.now(UTC)
 
     await credential.save(db)
+
+    # A login bound to a permit portal is only useful once that portal's config
+    # points at it — carriers rarely go back to the permits settings to select
+    # it, so adopt it there when nothing is linked yet.
+    await link_credential_to_permit_config(db, credential)
+
     logger.info(
         "credential_created",
         credential_id=credential.id,
@@ -351,6 +358,9 @@ async def update_credential(
     )
 
     await credential.save(db)
+
+    if update_data.get("permit_type") is not None:
+        await link_credential_to_permit_config(db, credential)
 
     if login_changed:
         from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig

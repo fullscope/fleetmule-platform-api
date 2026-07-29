@@ -88,10 +88,11 @@ async def _sync_inventory(
 ) -> dict:
     """Load config + credentials, instantiate client, list vehicles, upsert records."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.driver import Vehicle
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     async with get_async_db() as db:
         # 1. Load CarrierPermitConfig
@@ -102,18 +103,27 @@ async def _sync_inventory(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
+        if not config:
             logger.warning(
                 "permit_sync_no_config",
                 carrier_id=carrier_id,
                 permit_type=permit_type,
             )
-            return {"success": False, "error": "No active permit config or credentials"}
+            return {
+                "success": False,
+                "error": "No active permit config for this portal",
+            }
 
         # 2. Load credential
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
-            return {"success": False, "error": "Credential not found"}
+            return {
+                "success": False,
+                "error": (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+            }
 
         # 3. Instantiate client
         portal_client = _get_portal_client(permit_type, credential, config)
@@ -286,12 +296,13 @@ async def _fetch_full_inventory(
     """List all portal units, snapshot them, and download matched permit docs."""
     from fleetmule_core.integrations.permits.http_base import BaseHTTPPermitClient
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.permit import (
         PermitFetchStatus,
         PermitInventoryFetch,
     )
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     portal_label = _portal_label(permit_type)
 
@@ -314,15 +325,21 @@ async def _fetch_full_inventory(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
+        if not config:
             return await _finalize_failed(
-                db, fetch, "No active permit config or credentials", portal_label
+                db, fetch, "No active permit config for this portal", portal_label
             )
 
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
             return await _finalize_failed(
-                db, fetch, "Credential not found", portal_label
+                db,
+                fetch,
+                (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+                portal_label,
             )
 
         # 2. Instantiate the portal client. New Mexico runs on its browser
@@ -661,10 +678,10 @@ def request_hut_vehicle_list(
 async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
     """Log into OSCAR and submit the HUT request; leave the fetch in_progress."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.permit import PermitFetchStatus, PermitInventoryFetch
     from sqlmodel import select
 
+    from src.services.permit_credential_service import resolve_permit_credential
     from src.services.permit_hut_service import hut_reply_address
 
     permit_type = "new_york"
@@ -688,14 +705,20 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
             CarrierPermitConfig.is_active == True,  # noqa: E712
         )
         config = (await db.execute(stmt)).scalars().first()
-        if not config or not config.credential_id:
+        if not config:
             return await _finalize_failed(
-                db, fetch, "No active permit config or credentials", portal_label
+                db, fetch, "No active permit config for this portal", portal_label
             )
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
             return await _finalize_failed(
-                db, fetch, "Credential not found", portal_label
+                db,
+                fetch,
+                (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+                portal_label,
             )
 
         # Honor a cancel that arrived while the task sat in the queue.
@@ -816,10 +839,10 @@ async def _ingest_hut_vehicle_list(
 ) -> dict:
     """Download + parse the HUT CSV and persist it as the NY inventory snapshot."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.permit import PermitFetchStatus, PermitInventoryFetch
     from sqlmodel import select
 
+    from src.services.permit_credential_service import resolve_permit_credential
     from src.services.permit_hut_service import parse_hut_vehicle_list_csv
 
     permit_type = "new_york"
@@ -885,14 +908,20 @@ async def _ingest_hut_vehicle_list(
             CarrierPermitConfig.is_active == True,  # noqa: E712
         )
         config = (await db.execute(stmt)).scalars().first()
-        if not config or not config.credential_id:
+        if not config:
             return await _finalize_failed(
-                db, fetch, "No active permit config or credentials", portal_label
+                db, fetch, "No active permit config for this portal", portal_label
             )
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
             return await _finalize_failed(
-                db, fetch, "Credential not found", portal_label
+                db,
+                fetch,
+                (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+                portal_label,
             )
 
         # The fetch is already ``in_progress`` (it has been since phase 1); the
@@ -1020,8 +1049,9 @@ async def _list_vehicles_browser(
 ) -> dict:
     """Load credentials, launch browser, list vehicles from the portal."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     async with get_async_db() as db:
         stmt = select(CarrierPermitConfig).where(
@@ -1031,12 +1061,21 @@ async def _list_vehicles_browser(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
-            return {"success": False, "error": "No active permit config or credentials"}
+        if not config:
+            return {
+                "success": False,
+                "error": "No active permit config for this portal",
+            }
 
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
-            return {"success": False, "error": "Credential not found"}
+            return {
+                "success": False,
+                "error": (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+            }
 
         portal_client = _get_portal_client(permit_type, credential, config)
         if not portal_client:
@@ -1173,9 +1212,10 @@ async def _add_vehicle(
 ) -> dict:
     """Load vehicle + credentials, build the portal payload, call add_vehicle."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     async with get_async_db() as db:
         # Load vehicle
@@ -1191,12 +1231,21 @@ async def _add_vehicle(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
-            return {"success": False, "error": "No active permit config or credentials"}
+        if not config:
+            return {
+                "success": False,
+                "error": "No active permit config for this portal",
+            }
 
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
-            return {"success": False, "error": "Credential not found"}
+            return {
+                "success": False,
+                "error": (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+            }
 
         portal_client = _get_portal_client(permit_type, credential, config)
         if not portal_client:
@@ -1306,8 +1355,9 @@ async def _remove_vehicle(
     """Load credentials, call remove_vehicle on the portal client."""
     from fleetmule_core.integrations.permits.http_base import BaseHTTPPermitClient
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     async with get_async_db() as db:
         stmt = select(CarrierPermitConfig).where(
@@ -1317,12 +1367,21 @@ async def _remove_vehicle(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
-            return {"success": False, "error": "No active permit config or credentials"}
+        if not config:
+            return {
+                "success": False,
+                "error": "No active permit config for this portal",
+            }
 
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
-            return {"success": False, "error": "Credential not found"}
+            return {
+                "success": False,
+                "error": (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+            }
 
         # New Mexico cancels through its browser automation (see
         # _get_new_mexico_automation); every other portal uses its HTTP client.
@@ -1452,8 +1511,9 @@ async def _verify_credentials(
 ) -> dict:
     """Attempt to establish a portal session to verify credentials."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     logger.warning(
         "_verify_credentials", carrier_id=carrier_id, permit_type=permit_type
@@ -1466,19 +1526,38 @@ async def _verify_credentials(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
-            return {"success": False, "error": "No active permit config or credentials"}
+        if not config:
+            return {
+                "success": False,
+                "error": "No active permit config for this portal",
+            }
 
-        credential = await db.get(ClientCredential, config.credential_id)
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
-            return {"success": False, "error": "Credential not found"}
+            return {
+                "success": False,
+                "error": (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
+            }
 
         async def _mark_verified() -> None:
             """Persist that this config's credential logged in successfully so
             the UI can hide the "Verify Credentials" button until the linked
-            credential changes."""
+            credential changes.
+
+            Also adopts the credential that actually worked when the config had
+            none linked (the carrier added the login and bound it to the portal
+            without coming back here to select it)."""
+            changed = False
+            if config.credential_id != credential.id:
+                config.credential_id = credential.id
+                changed = True
             if not config.credential_verified:
                 config.credential_verified = True
+                changed = True
+            if changed:
                 await config.save(db)
 
         # Browser-acquisition portals (e.g. California CTC) have no HTTP client

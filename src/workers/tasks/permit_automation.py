@@ -272,12 +272,12 @@ def run_permit_automation(self, permit_id: int) -> dict:
 async def _run_automation(permit_id: int) -> dict:
     """Load permit, credentials, instantiate automation, run, handle results."""
     from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.driver import Vehicle
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
     from sqlmodel import select
 
     from src.services.permit_alert_service import create_permit_failure_task
+    from src.services.permit_credential_service import resolve_permit_credential
     from src.services.permit_document_service import attach_permit_document
 
     async with get_async_db() as db:
@@ -311,18 +311,19 @@ async def _run_automation(permit_id: int) -> dict:
             "vehicle_type": vehicle.type,
         }
 
-        # Load credentials for the permit portal
-        portal_name = f"{permit.permit_type}_permit_portal"
-        stmt = select(ClientCredential).where(
-            ClientCredential.client_id == permit.client_id,
-            ClientCredential.portal_name == portal_name,
+        # Load credentials for the permit portal. Resolved by the portal the
+        # carrier bound the login to — never by portal_name, which is free text.
+        credential = await resolve_permit_credential(
+            db, permit.client_id, permit.permit_type
         )
-        result = await db.execute(stmt)
-        credential = result.scalars().first()
 
         if not credential:
             permit.status = PermitStatus.failed
-            permit.error_message = f"No credentials found for {portal_name}"
+            permit.error_message = (
+                f"No usable login found for the {permit.permit_type} permit portal. "
+                "Add the portal login under Settings → Credentials and select "
+                "that portal on it."
+            )
             await permit.save(db)
             await create_permit_failure_task(db, permit, permit.error_message)
             return {"success": False, "error": permit.error_message}
@@ -656,7 +657,6 @@ async def _get_document_browser(
 
     from fleetmule_core.integrations.s3 import get_s3_service
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.document import (
         EntityDocument,
         EntityDocumentFile,
@@ -665,6 +665,7 @@ async def _get_document_browser(
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
 
+    from src.services.permit_credential_service import resolve_permit_credential
     from src.services.permit_document_service import (
         supersede_existing_permit_documents,
     )
@@ -726,7 +727,7 @@ async def _get_document_browser(
         )
         result = await db.execute(stmt)
         config = result.scalars().first()
-        if not config or not config.credential_id:
+        if not config:
             logger.warning(
                 "permit_document_browser_config_not_found",
                 carrier_id=carrier_id,
@@ -735,12 +736,12 @@ async def _get_document_browser(
             return {
                 "success": False,
                 "error": "no_config",
-                "message": f"No active permit config with credential for '{permit_type}'",
+                "message": f"No active permit config for '{permit_type}'",
             }
 
         # Load credential
-        credential = await db.get(ClientCredential, config.credential_id)
-        if not credential or credential.client_id != carrier_id:
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
+        if not credential:
             logger.warning(
                 "permit_document_browser_credential_not_found",
                 carrier_id=carrier_id,
@@ -749,7 +750,10 @@ async def _get_document_browser(
             return {
                 "success": False,
                 "error": "no_credential",
-                "message": "Linked credential not found",
+                "message": (
+                    "No portal login found. Add it under Settings → Credentials "
+                    "and select this portal on it."
+                ),
             }
 
         # Load the carrier so we can fall back to its base state for the
@@ -2117,9 +2121,10 @@ async def _pay_ctc_past_due_fee(
     )
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.credential import ClientCredential
     from fleetmule_core.models.driver import Vehicle
     from sqlmodel import select
+
+    from src.services.permit_credential_service import resolve_permit_credential
 
     # ------------------------------------------------------------------
     # Phase 1: read all DB data, then close the session.
@@ -2146,19 +2151,22 @@ async def _pay_ctc_past_due_fee(
             CarrierPermitConfig.is_active == True,  # noqa: E712
         )
         config = (await db.execute(stmt)).scalars().first()
-        if not config or not config.credential_id:
+        if not config:
             return {
                 "success": False,
                 "error": "no_config",
-                "message": "No active California CTC permit config or credentials",
+                "message": "No active California CTC permit config",
             }
 
-        credential = await db.get(ClientCredential, config.credential_id)
-        if not credential or credential.client_id != carrier_id:
+        credential = await resolve_permit_credential(db, carrier_id, permit_type)
+        if not credential:
             return {
                 "success": False,
                 "error": "no_credential",
-                "message": "Linked credential not found",
+                "message": (
+                    "No California CTC portal login found. Add it under "
+                    "Settings → Credentials and select this portal on it."
+                ),
             }
         cred_username = credential.username
         cred_password = credential.password
