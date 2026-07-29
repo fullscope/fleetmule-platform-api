@@ -1,9 +1,13 @@
 from datetime import date, datetime
 from typing import Literal
 
-from fleetmule_core.models.carrier import AlertSeverity, AlertStatus
+from fleetmule_core.models.carrier import (
+    AlertAcknowledgmentAction,
+    AlertSeverity,
+    AlertStatus,
+)
 from fleetmule_core.schemas.compliance import BasicScoreItem
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 
@@ -21,6 +25,11 @@ class AlertRead(SQLModel):
     due_date: datetime | None = None
     resolved_at: datetime | None = None
     resolved_by: str | None = None
+    acknowledged_at: datetime | None = None
+    acknowledged_by_user_id: int | None = None
+    acknowledged_by_name: str | None = None
+    acknowledgment_note: str | None = None
+    acknowledged_severity: AlertSeverity | None = None
     metadata_: dict | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
@@ -39,10 +48,20 @@ class AlertRead(SQLModel):
 
 
 class AlertSummary(SQLModel):
+    """Counts for the alert dashboard widget and list tabs.
+
+    ``total`` and the per-severity counts cover **active** alerts only, which
+    is what the "needs attention" surfaces mean. ``acknowledged`` is reported
+    alongside so the Acknowledged tab can show a badge without a second call.
+    """
+
     total: int = 0
     critical: int = 0
     warning: int = 0
     info: int = 0
+    acknowledged: int = 0
+    # entity_type ("driver" | "vehicle" | "carrier") -> count of active alerts.
+    by_entity_type: dict[str, int] = {}
 
 
 class AlertGenerateResponse(SQLModel):
@@ -50,6 +69,59 @@ class AlertGenerateResponse(SQLModel):
     updated: int
     total_active: int
     auto_resolved: int = 0
+
+
+class AlertAcknowledge(BaseModel):
+    """Body for acknowledging or reopening a single alert."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class AlertBulkAcknowledge(BaseModel):
+    """Body for acknowledging many alerts at once.
+
+    ``note`` is required here (unlike the single-alert case): a bulk action
+    sweeps away a screenful of alerts at once, and without a stated reason the
+    resulting history is unreadable.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    alert_ids: list[int] = Field(min_length=1, max_length=200)
+    note: str = Field(min_length=1, max_length=2000)
+
+
+class AlertComment(BaseModel):
+    """Body for adding a comment to an alert without changing its status."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    note: str = Field(min_length=1, max_length=2000)
+
+
+class AlertAcknowledgmentRead(SQLModel):
+    id: int
+    alert_id: int
+    action: AlertAcknowledgmentAction
+    note: str | None = None
+    actor_user_id: int | None = None
+    actor_name: str | None = None
+    severity_at_action: AlertSeverity | None = None
+    created_at: datetime | None = None
+
+
+class AlertBulkAcknowledgeResponse(SQLModel):
+    """Result of a bulk acknowledge — partial success is expected.
+
+    A concurrent compliance scan can resolve some of the selected alerts
+    between the list request and this one, so each rejected alert is reported
+    individually instead of failing the whole batch.
+    """
+
+    acknowledged: list[AlertRead] = []
+    skipped: list[dict] = []
 
 
 class CarrierSafetyOverview(BaseModel):
