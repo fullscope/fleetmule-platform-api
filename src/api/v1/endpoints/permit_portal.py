@@ -1474,11 +1474,11 @@ async def _get_cookie_cache():
 async def _load_config_and_credential(
     db: AsyncSession, client_id: int, permit_type: PermitType
 ):
-    """Load the active CarrierPermitConfig and its linked credential.
+    """Load the active CarrierPermitConfig and the credential to log in with.
 
     Raises HTTP 404/422 when config or credential is missing.
     """
-    from fleetmule_core.models.credential import ClientCredential
+    from src.services.permit_credential_service import resolve_permit_credential
 
     stmt = select(CarrierPermitConfig).where(
         CarrierPermitConfig.client_id == client_id,
@@ -1495,19 +1495,14 @@ async def _load_config_and_credential(
                 "Create one via POST /config first."
             ),
         )
-    if not config.credential_id:
+    credential = await resolve_permit_credential(db, client_id, permit_type)
+    if not credential:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
-                "Permit config has no linked credential. "
-                "Set credential_id via PATCH /config/{config_id}."
+                "No portal login found for this permit. Add it under "
+                "Settings → Credentials and select this portal on it."
             ),
-        )
-    credential = await db.get(ClientCredential, config.credential_id)
-    if not credential or credential.client_id != client_id:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="Linked credential not found.",
         )
     return config, credential
 

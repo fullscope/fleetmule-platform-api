@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.credential import CredentialStatus
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -111,16 +112,30 @@ def _make_failure_result(
 
 
 def _make_db_execute(credential: MagicMock, cards: list | None = None):
-    """Return a patched db.execute that satisfies credential + card queries."""
+    """Return a patched db.execute that satisfies credential + card queries.
+
+    The credential goes through ``resolve_permit_credential``, which scans every
+    vault row for the carrier — so the ClientCredential query answers ``.all()``
+    with the mock, while the card query keeps answering with *cards*.
+    """
     if cards is None:
         cards = []
 
+    def _entity_name(stmt) -> str:
+        try:
+            return stmt.column_descriptions[0]["entity"].__name__
+        except Exception:
+            return ""
+
     async def fake_execute(stmt):
         r = MagicMock()
-        # credential query: .scalars().first()
+        is_credential_query = _entity_name(stmt) == "ClientCredential"
+        # credential query: .scalars().first() / .scalars().all()
         r.scalars.return_value.first.return_value = credential
         # card query: .scalars().all()
-        r.scalars.return_value.all.return_value = cards
+        r.scalars.return_value.all.return_value = (
+            [credential] if is_credential_query else cards
+        )
         # UserCarrierRole scalar query: .scalar_one_or_none()
         r.scalar_one_or_none.return_value = None
         return r
@@ -144,18 +159,36 @@ def _make_db_get(original_get, vehicle: Vehicle, carrier_obj: MagicMock):
     return fake_get
 
 
-def _make_mock_credential(username: str = "user", password: str = "pass") -> MagicMock:
+def _make_mock_credential(
+    username: str = "user",
+    password: str = "pass",
+    permit_type: PermitType = PermitType.new_mexico,
+) -> MagicMock:
+    """A vault row explicitly bound to *permit_type*'s portal."""
     cred = MagicMock()
+    cred.id = 1
     cred.username = username
     cred.password = password
     cred.totp_secret = None
+    cred.secondary_identifier = None
+    cred.notes = None
+    cred.permit_type = permit_type
+    cred.portal_name = f"{permit_type.value}_permit_portal"
+    cred.status = CredentialStatus.verified
     return cred
 
 
-def _make_mock_carrier(name: str = "Test Carrier", usdot: str = "8999001") -> MagicMock:
+def _make_mock_carrier(
+    name: str = "Test Carrier",
+    usdot: str = "8999001",
+    owner_id: int | None = None,
+) -> MagicMock:
     obj = MagicMock()
     obj.name = name
     obj.usdot_number = usdot
+    # A MagicMock owner_id would reach a real User.find(); the permit-card
+    # lookup is driven by the mocked card query instead.
+    obj.owner_id = owner_id
     return obj
 
 

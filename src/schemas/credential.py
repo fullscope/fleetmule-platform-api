@@ -1,12 +1,17 @@
 from datetime import datetime
 
 from fleetmule_core.models.credential import CredentialStatus
+from fleetmule_core.models.permit import PermitType
 from pydantic import ConfigDict, field_validator
 from sqlmodel import SQLModel
 
 
 class ClientCredentialCreate(SQLModel):
     portal_name: str
+    # Explicit state-permit-portal binding. Set it whenever the login is for a
+    # permit portal: it decides which login fields the UI collects and which
+    # credential the permit automation uses, independent of ``portal_name``.
+    permit_type: PermitType | None = None
     portal_url: str | None = None
     username: str
     secondary_identifier: str | None = None
@@ -26,6 +31,7 @@ class ClientCredentialUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
 
     portal_name: str | None = None
+    permit_type: PermitType | None = None
     portal_url: str | None = None
     username: str | None = None
     secondary_identifier: str | None = None
@@ -47,6 +53,7 @@ class ClientCredentialRead(SQLModel):
     id: int
     client_id: int
     portal_name: str
+    permit_type: PermitType | None = None
     portal_url: str | None = None
     username: str
     secondary_identifier: str | None = None
