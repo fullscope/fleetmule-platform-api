@@ -115,18 +115,22 @@ class InsuranceNotificationSettings(SQLModel):
 
 
 class DefaultProvidersSettings(SQLModel):
-    """Per-carrier default vendors for multi-provider screening services."""
+    """Per-carrier default vendors for multi-provider screening services.
 
-    mvr: Literal["tazworks", "quest", "accusource"] = "tazworks"
-    drug_test: Literal["medstop", "quest", "accusource"] = "medstop"
+    ``"disabled"`` means the carrier does not run that screening through
+    Fleetmule at all; every ordering endpoint for it returns an error.
+    """
+
+    mvr: Literal["tazworks", "quest", "accusource", "disabled"] = "tazworks"
+    drug_test: Literal["medstop", "quest", "accusource", "disabled"] = "medstop"
 
 
 class DefaultProvidersUpdate(SQLModel):
     """Partial update for screening provider defaults (unset fields ignored)."""
 
     model_config = ConfigDict(extra="ignore")
-    mvr: Literal["tazworks", "quest", "accusource"] | None = None
-    drug_test: Literal["medstop", "quest", "accusource"] | None = None
+    mvr: Literal["tazworks", "quest", "accusource", "disabled"] | None = None
+    drug_test: Literal["medstop", "quest", "accusource", "disabled"] | None = None
 
 
 class HiringPipelineSettings(SQLModel):
