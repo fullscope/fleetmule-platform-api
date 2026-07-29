@@ -1137,6 +1137,11 @@ async def get_permit_document(
     from fleetmule_core.models.driver import Vehicle
     from sqlalchemy.orm import selectinload
 
+    from src.services.permit_document_service import (
+        supersede_existing_permit_documents,
+    )
+    from src.services.permit_document_types import canonical_permit_document_type
+
     # Load and validate the vehicle
     vehicle = await db.get(Vehicle, request_body.vehicle_id)
     if not vehicle or vehicle.client_id != client.id:
@@ -1169,8 +1174,11 @@ async def get_permit_document(
     # Fetch the permit document PDF from the portal
     pdf_bytes = await portal_client.get_permit_document(vehicle.vin)
 
-    # Build S3 key and upload
-    doc_type = f"{portal_info.name} Permit"
+    # Build S3 key and upload. The document_type must be the canonical name
+    # (see src/services/permit_document_types.py) — the old
+    # f"{portal_info.name} Permit" form matched neither the vehicle's
+    # required-documents checklist nor the vehicle-list Permits count.
+    doc_type = canonical_permit_document_type(permit_type.value)
     filename = f"{permit_type.value}_permit_{date.today().isoformat()}.pdf"
     s3_key = f"clients/{client.id}/vehicle/{request_body.vehicle_id}/Permit/{filename}"
 
@@ -1185,6 +1193,16 @@ async def get_permit_document(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to upload file to storage",
         )
+
+    # Supersede any earlier permit document of this type on the vehicle so
+    # repeat fetches don't accumulate duplicate pending_review rows (same
+    # contract as the browser-automation and inventory-fetch paths).
+    await supersede_existing_permit_documents(
+        db,
+        client_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        permit_type=permit_type.value,
+    )
 
     # Create document record
     document = EntityDocument(

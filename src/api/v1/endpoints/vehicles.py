@@ -41,17 +41,31 @@ class UnassignDriver(BaseModel):
     notes: str | None = None
 
 
-# Canonical permit document_type names by permit_type — see
+# Accepted permit document_type names by permit_type — see
 # src/services/permit_document_types.py (single source of truth, also used
 # by the permit automation / document-attach services). A vehicle "has" a
 # portal's permit when it carries an EntityDocument whose type matches the
-# canonical name OR the legacy "{permit_type} Permit" form. A "{portal}
-# permit attempt" proof intentionally does NOT match.
+# canonical name, the legacy "{permit_type} Permit" form, or the legacy
+# "{portal display name} Permit" form. A "{portal} permit attempt" proof
+# intentionally does NOT match.
 
 
 async def _active_permit_types(db: AsyncSessionDep, client_id: int) -> list[str]:
-    """The carrier's active permit portal types (the permits-count denominator)."""
+    """The carrier's active permit portal types (the permits-count denominator).
+
+    Only portals that can actually produce a per-vehicle permit document
+    (``GET_DOCUMENT`` capability) are counted. A config for a portal that can
+    never yield a document — ``lease_agreement`` / ``irp``, which have registry
+    entries but no capabilities — would otherwise sit in the denominator
+    forever and make the column unreachable ("4 / 5" on a fully-permitted
+    vehicle).
+    """
+    from fleetmule_core.integrations.permits.registry import (
+        PortalCapability,
+        has_capability,
+    )
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
+    from fleetmule_core.models.permit import PermitType
     from sqlmodel import select
 
     rows = await db.execute(
@@ -60,7 +74,19 @@ async def _active_permit_types(db: AsyncSessionDep, client_id: int) -> list[str]
             CarrierPermitConfig.is_active == True,  # noqa: E712
         )
     )
-    return [str(t) for t in rows.scalars().all()]
+
+    active: list[str] = []
+    for raw in rows.scalars().all():
+        # The column may come back as a PermitType or as a plain string
+        # depending on the dialect's result processor — coerce before the
+        # registry lookup so a string never silently misses every capability.
+        try:
+            permit_type = PermitType(raw)
+        except ValueError:
+            continue
+        if has_capability(permit_type, PortalCapability.GET_DOCUMENT):
+            active.append(str(permit_type))
+    return active
 
 
 def _permit_doctype_map(active_types: list[str]) -> dict[str, str]:
