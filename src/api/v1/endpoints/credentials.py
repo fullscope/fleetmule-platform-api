@@ -31,6 +31,64 @@ logger = structlog.get_logger()
 _BASE32_ALPHABET = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
 
 
+def _validated_extra_fields(
+    service_id: str | None, extra: dict[str, str] | None
+) -> dict[str, str]:
+    """Whitelist ``extra_fields`` keys against the service's schema.
+
+    Unknown keys are an error, never silent passthrough: a typo'd key would
+    otherwise be encrypted into the blob and never read back by anything.
+
+    The error names the offending *keys* and the service, never any value —
+    these fields can hold secrets.
+    """
+    from fleetmule_core.credentials.schemas import allowed_extra_field_keys
+
+    if not extra:
+        return {}
+
+    allowed = allowed_extra_field_keys(service_id)
+    unknown = sorted(set(extra) - allowed)
+    if unknown:
+        detail = (
+            f"Unknown field(s) for this service: {', '.join(unknown)}."
+            if service_id
+            else (
+                f"Field(s) {', '.join(unknown)} require a service to be selected; "
+                "a generic credential has no extra fields."
+            )
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=detail
+        )
+    return dict(extra)
+
+
+def _detail_response(credential: ClientCredential) -> ClientCredentialDetailRead:
+    """Build the detail payload, withholding write-only secret values.
+
+    Mirrors the existing ``has_totp_secret`` treatment: a secret's presence is
+    reported, its value is not.
+    """
+    from fleetmule_core.credentials.schemas import get_service
+
+    response = ClientCredentialDetailRead.model_validate(credential)
+    response.has_totp_secret = bool(credential.totp_secret)
+
+    stored = credential.extra_fields_decrypted
+    service = get_service(credential.service_id)
+    secret_keys = (
+        {f.key for f in service.fields if f.secret and f.storage is None}
+        if service
+        else set()
+    )
+    response.extra_fields = {k: v for k, v in stored.items() if k not in secret_keys}
+    response.extra_field_secrets_set = sorted(
+        k for k in stored if k in secret_keys and stored[k]
+    )
+    return response
+
+
 def _sanitize_base32_secret(secret: str | None) -> str | None:
     """Normalise a TOTP secret into a pyotp-safe Base32 string.
 
@@ -216,7 +274,14 @@ async def create_credential(
     data["client_id"] = client.id
     data["submitted_by"] = current_user.id
 
+    # extra_fields arrives as a dict but the column stores an encrypted string,
+    # so it goes through the model's accessor rather than the constructor.
+    extra_fields = _validated_extra_fields(
+        data.get("service_id"), data.pop("extra_fields", None)
+    )
+
     credential = ClientCredential(**data)
+    credential.extra_fields_decrypted = extra_fields
 
     if (
         credential.status == CredentialStatus.submitted
@@ -231,9 +296,7 @@ async def create_credential(
         client_id=client.id,
         user_id=current_user.id,
     )
-    response_data = ClientCredentialDetailRead.model_validate(credential)
-    response_data.has_totp_secret = bool(credential.totp_secret)
-    return response_data
+    return _detail_response(credential)
 
 
 @router.get(
@@ -248,9 +311,7 @@ async def get_credential(
     credential: CredentialDep,
 ) -> Any:
     """Get a single credential with sensitive fields (password, mfa_backup_codes)."""
-    response_data = ClientCredentialDetailRead.model_validate(credential)
-    response_data.has_totp_secret = bool(credential.totp_secret)
-    return response_data
+    return _detail_response(credential)
 
 
 @router.get(
@@ -323,9 +384,24 @@ async def update_credential(
         "totp_secret": credential.totp_secret,
         "secondary_identifier": credential.secondary_identifier,
     }
+    old_extra_fields = credential.extra_fields_decrypted
+
+    # extra_fields is a dict destined for an encrypted string column, so it is
+    # applied via the accessor instead of the setattr loop below. Validate
+    # against the service the row will have *after* this update.
+    extra_fields_provided = "extra_fields" in update_data
+    new_extra_fields = update_data.pop("extra_fields", None)
+    if extra_fields_provided:
+        effective_service_id = update_data.get("service_id", credential.service_id)
+        new_extra_fields = _validated_extra_fields(
+            effective_service_id, new_extra_fields
+        )
 
     for field, value in update_data.items():
         setattr(credential, field, value)
+
+    if extra_fields_provided:
+        credential.extra_fields_decrypted = new_extra_fields
 
     # If status changed to verified, record who verified and when
     new_status = update_data.get("status")
@@ -349,6 +425,10 @@ async def update_credential(
         field in update_data and update_data[field] != old_value
         for field, old_value in old_login_fields.items()
     )
+    # Per-service values are login inputs too (account numbers, client codes),
+    # so changing one must invalidate a prior portal verification just the same.
+    if extra_fields_provided and new_extra_fields != old_extra_fields:
+        login_changed = True
 
     await credential.save(db)
 
@@ -378,9 +458,7 @@ async def update_credential(
         client_id=credential.client_id,
         user_id=current_user.id,
     )
-    response_data = ClientCredentialDetailRead.model_validate(credential)
-    response_data.has_totp_secret = bool(credential.totp_secret)
-    return response_data
+    return _detail_response(credential)
 
 
 @router.delete(

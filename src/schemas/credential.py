@@ -14,6 +14,10 @@ class ClientCredentialCreate(SQLModel):
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
     notes: str | None = None
+    # Registry slug; None means the generic/legacy branch. Keys in extra_fields
+    # are whitelisted against this service's schema by the endpoint.
+    service_id: str | None = None
+    extra_fields: dict[str, str] | None = None
     status: CredentialStatus = CredentialStatus.missing
     submitted_by: int | None = None
     submitted_at: datetime | None = None
@@ -33,6 +37,8 @@ class ClientCredentialUpdate(SQLModel):
     totp_secret: str | None = None
     mfa_backup_codes: str | None = None
     notes: str | None = None
+    service_id: str | None = None
+    extra_fields: dict[str, str] | None = None
     status: CredentialStatus | None = None
     submitted_by: int | None = None
     submitted_at: datetime | None = None
@@ -51,6 +57,7 @@ class ClientCredentialRead(SQLModel):
     username: str
     secondary_identifier: str | None = None
     notes: str | None = None
+    service_id: str | None = None
     status: CredentialStatus = CredentialStatus.missing
     is_system: bool = False
     submitted_by: int | None = None
@@ -74,6 +81,13 @@ class ClientCredentialDetailRead(ClientCredentialRead):
     password: str
     has_totp_secret: bool = False
     mfa_backup_codes: str | None = None
+
+    # Per-service values, non-secret keys only. Fields marked ``secret`` in the
+    # registry are write-only and are reported by name in
+    # ``extra_field_secrets_set`` instead — the same shape as has_totp_secret,
+    # so the form can show "already set" without the value leaving the server.
+    extra_fields: dict[str, str] = {}
+    extra_field_secrets_set: list[str] = []
 
 
 class CredentialTotpRead(SQLModel):
