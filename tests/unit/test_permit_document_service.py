@@ -229,6 +229,33 @@ class TestSupersedeExistingPermitDocuments:
         assert legacy_doc.status == DocumentStatus.expired
         assert new_doc.document_type == "Kentucky weight-distance tax permit"
 
+    async def test_supersede_does_not_touch_alias_documents(self, db):
+        """ "Clean air emissions certificate" COUNTS as the CA CTC permit, but
+        it is an operator's own upload under a different required-document
+        card — fetching a fresh CTC certificate must not expire it.
+        """
+        from fleetmule_core.models.document import (
+            DocumentStatus,
+            EntityDocument,
+            EntityType,
+        )
+
+        from src.services.permit_document_service import attach_permit_document
+
+        permit = _make_permit(permit_type=PermitType.california_ctc)
+        alias_doc = EntityDocument(
+            client_id=permit.client_id,
+            entity_type=EntityType.vehicle,
+            entity_id=permit.vehicle_id,
+            document_type="Clean air emissions certificate",
+        )
+        await alias_doc.save(db)
+
+        await attach_permit_document(db, permit, b"fresh pdf")
+
+        await db.refresh(alias_doc)
+        assert alias_doc.status == DocumentStatus.pending_review
+
     async def test_supersede_does_not_touch_rejected_documents(self, db):
         """A rejected document keeps its status — supersede must not
         overwrite an explicit human review decision.

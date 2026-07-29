@@ -3,10 +3,12 @@
 GET /api/v1/carriers/{client_id}/vehicles/ decorates each ``VehicleListItem``
 with ``permits_ready`` / ``permits_total``:
 
-* ``permits_total`` = number of active permit portals configured for the carrier.
+* ``permits_total`` = number of active permit portals configured for the carrier
+  that can actually produce a permit document (``GET_DOCUMENT`` capability).
 * ``permits_ready`` = number of those portals for which the vehicle already has a
-  real permit document on file (canonical or ``{permit_type} Permit`` doc type;
-  a ``permit attempt`` proof does NOT count).
+  real permit document on file — canonical, ``{permit_type} Permit``, or
+  ``{portal display name} Permit`` doc type; a ``permit attempt`` proof does NOT
+  count.
 * Both are ``None`` only when the carrier has no permit portals configured.
 
 The "permits" column is also server-sortable via the correlated count subquery.
@@ -185,6 +187,120 @@ class TestVehiclePermitCounts:
         vehicle = await _make_vehicle(db, carrier.id, "V-1")
         # Legacy naming produced by attach_permit_document: "oregon Permit".
         await _add_permit_doc(db, carrier.id, vehicle.id, "oregon Permit")
+
+        items = await _list_vehicles(client, carrier.id, admin_token)
+        assert items[0]["permits_ready"] == 1
+        assert items[0]["permits_total"] == 1
+
+    @pytest.mark.asyncio
+    async def test_legacy_portal_display_name_doctype_matches(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``{portal display name} Permit`` docs count as ready too.
+
+        This is the form the permit automation wrote before the canonical
+        mapping landed (and the sync-HTTP branch of get_permit_document kept
+        writing). Documents stored under it were invisible to the count, so a
+        fully-permitted vehicle showed e.g. "4 / 5" forever.
+        """
+        carrier = await _make_carrier(db, admin_user, "PC000012")
+        await _make_config(db, carrier.id, PermitType.kentucky)
+        await _make_config(db, carrier.id, PermitType.california_ctc)
+        vehicle = await _make_vehicle(db, carrier.id, "V-1")
+        await _add_permit_doc(db, carrier.id, vehicle.id, "Kentucky KYU Permit")
+        await _add_permit_doc(db, carrier.id, vehicle.id, "California CTC Permit")
+
+        items = await _list_vehicles(client, carrier.id, admin_token)
+        assert items[0]["permits_ready"] == 2
+        assert items[0]["permits_total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_portal_display_name_attempt_proof_still_does_not_count(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Accepting "{portal} Permit" must not also accept "{portal} permit
+        attempt" — the failure proof is a distinct document."""
+        carrier = await _make_carrier(db, admin_user, "PC000013")
+        await _make_config(db, carrier.id, PermitType.kentucky)
+        vehicle = await _make_vehicle(db, carrier.id, "V-1")
+        await _add_permit_doc(db, carrier.id, vehicle.id, "Kentucky KYU permit attempt")
+
+        items = await _list_vehicles(client, carrier.id, admin_token)
+        assert items[0]["permits_ready"] == 0
+        assert items[0]["permits_total"] == 1
+
+    @pytest.mark.asyncio
+    async def test_clean_air_certificate_counts_as_ca_ctc_permit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The CA CTC portal is CARB Clean Truck Check, so its certificate is
+        routinely filed under the "Clean air emissions certificate" required
+        document rather than the canonical name — and must still count."""
+        carrier = await _make_carrier(db, admin_user, "PC000015")
+        await _make_config(db, carrier.id, PermitType.kentucky)
+        await _make_config(db, carrier.id, PermitType.california_ctc)
+        vehicle = await _make_vehicle(db, carrier.id, "V-1")
+        await _add_permit_doc(
+            db, carrier.id, vehicle.id, "Kentucky weight-distance tax permit"
+        )
+        await _add_permit_doc(
+            db, carrier.id, vehicle.id, "Clean air emissions certificate"
+        )
+
+        items = await _list_vehicles(client, carrier.id, admin_token)
+        assert items[0]["permits_ready"] == 2
+        assert items[0]["permits_total"] == 2
+
+    @pytest.mark.asyncio
+    async def test_clean_air_certificate_does_not_count_without_ctc_config(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The alias only applies to carriers that configured the CTC portal."""
+        carrier = await _make_carrier(db, admin_user, "PC000016")
+        await _make_config(db, carrier.id, PermitType.kentucky)
+        vehicle = await _make_vehicle(db, carrier.id, "V-1")
+        await _add_permit_doc(
+            db, carrier.id, vehicle.id, "Clean air emissions certificate"
+        )
+
+        items = await _list_vehicles(client, carrier.id, admin_token)
+        assert items[0]["permits_ready"] == 0
+        assert items[0]["permits_total"] == 1
+
+    @pytest.mark.asyncio
+    async def test_portal_without_get_document_excluded_from_total(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A config for a portal that can never produce a permit document is
+        left out of the denominator, so the column stays reachable."""
+        carrier = await _make_carrier(db, admin_user, "PC000014")
+        await _make_config(db, carrier.id, PermitType.kentucky)
+        # No capabilities in the portal registry — nothing can ever satisfy it.
+        await _make_config(db, carrier.id, PermitType.irp)
+        vehicle = await _make_vehicle(db, carrier.id, "V-1")
+        await _add_permit_doc(
+            db, carrier.id, vehicle.id, "Kentucky weight-distance tax permit"
+        )
 
         items = await _list_vehicles(client, carrier.id, admin_token)
         assert items[0]["permits_ready"] == 1

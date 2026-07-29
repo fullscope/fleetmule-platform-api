@@ -46,14 +46,19 @@ async def supersede_existing_permit_documents(
     the automatic ``_expire_document_if_due`` compliance check. Old rows are
     kept (not deleted) for audit history.
 
-    Matches both the canonical document_type and the legacy
-    ``"{permit_type} Permit"`` form, case-insensitively — mirrors the
-    matching in ``src/api/v1/endpoints/vehicles.py`` so nothing already
-    stored under the legacy name is missed.
+    Matches the canonical document_type plus the legacy ``"{permit_type}
+    Permit"`` / ``"{portal display name} Permit"`` forms, case-insensitively,
+    so nothing this system previously wrote is missed.
+
+    Aliases are deliberately excluded (``include_aliases=False``): an alias
+    such as "Clean air emissions certificate" names a document an operator
+    filed themselves under a different required-document card. It counts as
+    the vehicle having the permit, but expiring it here would destroy a record
+    we never created.
 
     Returns the number of documents superseded.
     """
-    forms = permit_doc_types_for(permit_type)
+    forms = permit_doc_types_for(permit_type, include_aliases=False)
     stmt = select(EntityDocument).where(
         EntityDocument.client_id == client_id,
         EntityDocument.entity_type == EntityType.vehicle,
