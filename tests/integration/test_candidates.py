@@ -2,7 +2,7 @@
 Integration tests for the candidate advance endpoint.
 """
 
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.candidate import CandidateActivity
@@ -2460,3 +2460,294 @@ class TestMaybeAutoAdvance:
         )
 
         assert result == LifecycleStage.active
+
+
+# ---------------------------------------------------------------------------
+# PUT /{candidate_id}/orientation/result — structured form + PDF generation
+# ---------------------------------------------------------------------------
+
+
+class TestRecordOrientationResultFormPdf:
+    """Test PUT /api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/result"""
+
+    @pytest.mark.asyncio
+    async def test_record_orientation_result_without_form_data_skips_pdf(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Plain result + notes (no structured form fields) must not generate a PDF
+        or attach any document — stays backward-compatible with the old flow."""
+        c = await _make_client_with_membership(db, admin_user, usdot="OR100001")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Nofrom", last_name="Data"
+        )
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.put(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/orientation/result",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"result": "completed", "notes": "All good"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["orientation_status"] == "completed"
+        assert (data.get("orientation_notes") or {}).get("form") is None
+
+        mock_s3.upload_file.assert_not_called()
+
+        result = await db.exec(
+            select(EntityDocument).where(
+                EntityDocument.entity_id == candidate.id,
+                EntityDocument.document_type == "Orientation Summary",
+            )
+        )
+        assert result.one_or_none() is None
+
+    @pytest.mark.asyncio
+    async def test_record_orientation_result_with_form_data_generates_pdf(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Structured orientation form fields trigger PDF generation and attach
+        an ``Orientation Summary`` document, and the raw form is stored on
+        ``orientation_notes['form']``."""
+        c = await _make_client_with_membership(db, admin_user, usdot="OR100002")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Form", last_name="Filled"
+        )
+        candidate.license_number = "DL999999"
+        candidate.license_state = "TX"
+        await candidate.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        body = {
+            "result": "completed",
+            "notes": "Went well",
+            "instructor_name": "Jane Instructor",
+            "location": "HQ Terminal",
+            "duration_hours": 4.5,
+            "years_of_experience": 3.0,
+            "topics_covered": [
+                {"topic": "Hours of Service", "covered": True, "notes": None},
+            ],
+            "skill_ratings": [
+                {"category": "Backing", "rating": 4, "notes": None},
+            ],
+            "risk_classification": "low",
+            "instructor_signature": "Jane Instructor",
+            "instructor_signature_date": "07/31/2026",
+        }
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.put(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/orientation/result",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json=body,
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["orientation_status"] == "completed"
+        form = (data.get("orientation_notes") or {}).get("form")
+        assert form is not None
+        assert form["instructor_name"] == "Jane Instructor"
+        assert form["topics_covered"][0]["topic"] == "Hours of Service"
+
+        mock_s3.upload_file.assert_called_once()
+        pdf_bytes = mock_s3.upload_file.call_args[0][0]
+        assert pdf_bytes.startswith(b"%PDF")
+
+        result = await db.exec(
+            select(EntityDocument).where(
+                EntityDocument.entity_id == candidate.id,
+                EntityDocument.document_type == "Orientation Summary",
+            )
+        )
+        doc = result.one_or_none()
+        assert doc is not None
+        assert doc.document_type == "Orientation Summary"
+
+
+# ---------------------------------------------------------------------------
+# PUT /{candidate_id}/road-test/result — structured form + PDF generation
+# ---------------------------------------------------------------------------
+
+
+class TestRecordRoadTestResultFormPdf:
+    """Test PUT /api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/result"""
+
+    @pytest.mark.asyncio
+    async def test_record_road_test_result_without_form_data_skips_pdf(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Plain result + notes (no structured form fields) must not generate a PDF
+        or attach any document — stays backward-compatible with the old flow."""
+        c = await _make_client_with_membership(db, admin_user, usdot="RT100001")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Nofrom", last_name="Data"
+        )
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.put(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/road-test/result",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"result": "passed", "notes": "Smooth drive"},
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["road_test_status"] == "passed"
+        assert (data.get("road_test_notes") or {}).get("form") is None
+
+        mock_s3.upload_file.assert_not_called()
+
+        result = await db.exec(
+            select(EntityDocument).where(
+                EntityDocument.entity_id == candidate.id,
+                EntityDocument.document_type == "Road Test",
+            )
+        )
+        assert result.one_or_none() is None
+
+    @pytest.mark.asyncio
+    async def test_record_road_test_result_with_form_data_generates_pdf(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Structured road test form fields trigger PDF generation and attach a
+        ``Road Test`` document, and the raw form is stored on
+        ``road_test_notes['form']``."""
+        c = await _make_client_with_membership(db, admin_user, usdot="RT100002")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Form", last_name="Filled"
+        )
+        candidate.license_number = "DL888888"
+        candidate.license_state = "TX"
+        await candidate.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        body = {
+            "result": "passed",
+            "notes": "Great job",
+            "examiner_name": "John Examiner",
+            "vehicle_type": "Tractor",
+            "trailer_type": "Dry Van",
+            "unit_number": "UNIT-42",
+            "pre_trip_inspection": [
+                {"item": "Brakes", "result": "satisfactory", "notes": None},
+            ],
+            "on_road_skills": [
+                {"item": "Lane changes", "result": "satisfactory", "notes": None},
+            ],
+            "driving_habits": [
+                {"item": "Following distance", "result": "satisfactory", "notes": None},
+            ],
+            "remarks": "Solid performance overall",
+            "examiner_signature": "John Examiner",
+            "examiner_signature_date": "07/31/2026",
+        }
+
+        with patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ):
+            resp = await client.put(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/road-test/result",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json=body,
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["road_test_status"] == "passed"
+        form = (data.get("road_test_notes") or {}).get("form")
+        assert form is not None
+        assert form["examiner_name"] == "John Examiner"
+        assert form["pre_trip_inspection"][0]["item"] == "Brakes"
+
+        mock_s3.upload_file.assert_called_once()
+        pdf_bytes = mock_s3.upload_file.call_args[0][0]
+        assert pdf_bytes.startswith(b"%PDF")
+
+        result = await db.exec(
+            select(EntityDocument).where(
+                EntityDocument.entity_id == candidate.id,
+                EntityDocument.document_type == "Road Test",
+            )
+        )
+        doc = result.one_or_none()
+        assert doc is not None
+        assert doc.document_type == "Road Test"
+
+    @pytest.mark.asyncio
+    async def test_record_road_test_result_falls_back_to_candidate_license(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """When the form's own ``license_number`` is omitted, the PDF should fall
+        back to the candidate's ``license_number`` attribute."""
+        c = await _make_client_with_membership(db, admin_user, usdot="RT100003")
+        candidate = await _make_candidate(
+            db, c.id, first_name="Fallback", last_name="License"
+        )
+        candidate.license_number = "DL777777"
+        await candidate.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service.generate_road_test_pdf",
+            ) as mock_generate,
+        ):
+            mock_generate.return_value = b"%PDF-1.4 fake"
+            resp = await client.put(
+                f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/road-test/result",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"result": "passed", "examiner_name": "Someone"},
+            )
+
+        assert resp.status_code == 200
+        mock_generate.assert_called_once()
+        assert mock_generate.call_args.kwargs["license_number"] == "DL777777"
