@@ -22029,6 +22029,11 @@
       "operation_id": "record_orientation_result",
       "parameters_json_schema": {
         "properties": {
+          "accident_history_reviewed": {
+            "default": false,
+            "title": "Accident History Reviewed",
+            "type": "boolean"
+          },
           "candidate_id": {
             "anyOf": [
               {
@@ -22040,6 +22045,28 @@
             ],
             "title": "Candidate Id",
             "x-param-in": "path"
+          },
+          "cdl_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cdl Number"
+          },
+          "cdl_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cdl State"
           },
           "client_id": {
             "title": "Client Id",
@@ -22057,6 +22084,50 @@
             ],
             "title": "Driver Id",
             "x-param-in": "query"
+          },
+          "driver_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature"
+          },
+          "driver_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature Date"
+          },
+          "driving_history_notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driving History Notes"
+          },
+          "duration_hours": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Hours"
           },
           "env": {
             "anyOf": [
@@ -22076,6 +22147,61 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "instructor_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Name"
+          },
+          "instructor_narrative": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Narrative"
+          },
+          "instructor_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Signature"
+          },
+          "instructor_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Signature Date"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
           "notes": {
             "anyOf": [
               {
@@ -22087,6 +22213,44 @@
             ],
             "title": "Notes"
           },
+          "prior_carrier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prior Carrier"
+          },
+          "pti_notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pti Notes"
+          },
+          "pti_performance": {
+            "anyOf": [
+              {
+                "enum": [
+                  "satisfactory",
+                  "needs_improvement",
+                  "unsatisfactory"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pti Performance"
+          },
           "result": {
             "enum": [
               "completed",
@@ -22094,6 +22258,121 @@
             ],
             "title": "Result",
             "type": "string"
+          },
+          "risk_classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Risk Classification"
+          },
+          "session_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Date"
+          },
+          "skill_ratings": {
+            "items": {
+              "properties": {
+                "category": {
+                  "title": "Category",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "rating": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Rating"
+                }
+              },
+              "required": [
+                "category"
+              ],
+              "title": "OrientationSkillRating",
+              "type": "object"
+            },
+            "title": "Skill Ratings",
+            "type": "array"
+          },
+          "topics_covered": {
+            "items": {
+              "properties": {
+                "covered": {
+                  "default": false,
+                  "title": "Covered",
+                  "type": "boolean"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "topic": {
+                  "title": "Topic",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "topic"
+              ],
+              "title": "OrientationTopicItem",
+              "type": "object"
+            },
+            "title": "Topics Covered",
+            "type": "array"
+          },
+          "violation_history_reviewed": {
+            "default": false,
+            "title": "Violation History Reviewed",
+            "type": "boolean"
+          },
+          "years_of_experience": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Years Of Experience"
           }
         },
         "required": [
@@ -22143,6 +22422,71 @@
             "title": "Driver Id",
             "x-param-in": "query"
           },
+          "driver_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature"
+          },
+          "driver_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature Date"
+          },
+          "driving_habits": {
+            "items": {
+              "properties": {
+                "item": {
+                  "title": "Item",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "satisfactory",
+                        "unsatisfactory"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Result"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "title": "RoadTestChecklistItem",
+              "type": "object"
+            },
+            "title": "Driving Habits",
+            "type": "array"
+          },
           "env": {
             "anyOf": [
               {
@@ -22161,6 +22505,50 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "examiner_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Examiner Name"
+          },
+          "examiner_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Examiner Signature"
+          },
+          "examiner_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Examiner Signature Date"
+          },
+          "license_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Number"
+          },
           "notes": {
             "anyOf": [
               {
@@ -22172,6 +22560,103 @@
             ],
             "title": "Notes"
           },
+          "on_road_skills": {
+            "items": {
+              "properties": {
+                "item": {
+                  "title": "Item",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "satisfactory",
+                        "unsatisfactory"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Result"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "title": "RoadTestChecklistItem",
+              "type": "object"
+            },
+            "title": "On Road Skills",
+            "type": "array"
+          },
+          "pre_trip_inspection": {
+            "items": {
+              "properties": {
+                "item": {
+                  "title": "Item",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "satisfactory",
+                        "unsatisfactory"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Result"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "title": "RoadTestChecklistItem",
+              "type": "object"
+            },
+            "title": "Pre Trip Inspection",
+            "type": "array"
+          },
+          "remarks": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remarks"
+          },
           "result": {
             "enum": [
               "passed",
@@ -22179,6 +22664,39 @@
             ],
             "title": "Result",
             "type": "string"
+          },
+          "trailer_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trailer Type"
+          },
+          "unit_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit Number"
+          },
+          "vehicle_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Type"
           }
         },
         "required": [
