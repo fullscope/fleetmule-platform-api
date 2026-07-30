@@ -69,6 +69,11 @@ class CarrierIntegrationRead(SQLModel):
     company_name: str | None = None
     # Sourced from settings.quickmanage_client_id; only meaningful for QuickManage.
     quickmanage_client_id: str | None = None
+    # Samsara-only: whether a webhook is currently registered with Samsara.
+    # When True, safety events for this integration arrive via
+    # POST /webhooks/samsara/{token} instead of the interval poll.
+    webhook_registered: bool = False
+    last_webhook_at: datetime | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -93,10 +98,12 @@ class CarrierIntegrationRead(SQLModel):
                     "last_sync_summary",
                     "created_at",
                     "updated_at",
+                    "last_webhook_at",
                 )
             }
             base["company_name"] = settings_dict.get("company_name")
             base["quickmanage_client_id"] = settings_dict.get("quickmanage_client_id")
+            base["webhook_registered"] = bool(getattr(data, "samsara_webhook_id", None))
             return base
         return data
 

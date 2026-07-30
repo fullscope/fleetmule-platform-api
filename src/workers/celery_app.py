@@ -66,8 +66,22 @@ app.conf.beat_schedule = {
         "schedule": 1800.0,  # every 30 minutes
     },
     "poll-safety-event-sync": {
+        # Skips integrations with a registered Samsara webhook — those get
+        # safety events via POST /webhooks/samsara/{token} instead. This
+        # poll is the delivery path only for integrations that haven't (or
+        # can't) register a webhook.
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes
+    },
+    "poll-samsara-maintenance": {
+        # Driver auto-match + Samsara safety-score sync. Runs for every
+        # active Samsara integration regardless of webhook status — Samsara
+        # has no webhook for driver-roster or score changes, so this is the
+        # only delivery path for that data. Much slower than the safety-event
+        # cadence above: roster/score data doesn't need near-real-time
+        # freshness the way a new safety event does.
+        "task": "src.workers.tasks.samsara_maintenance_sync.poll_samsara_maintenance",
+        "schedule": 6 * 60 * 60.0,  # every 6 hours
     },
     "poll-imap-inboxes": {
         # Read incoming email for custom inboxes straight from their IMAP
@@ -152,6 +166,11 @@ app.conf.include = [
     # Telematics safety event sync
     "src.workers.tasks.safety_event_sync",
     "src.workers.tasks.safety_event_poll",
+    # Telematics safety event sync — triggered by Samsara webhook notifications
+    "src.workers.tasks.safety_event_webhook",
+    # Samsara driver auto-match + safety-score sync (runs independently of
+    # whether safety events themselves arrive via poll or webhook)
+    "src.workers.tasks.samsara_maintenance_sync",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
     # Datatruck TMS fleet sync (trucks, trailers, drivers)

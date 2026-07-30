@@ -33,6 +33,7 @@ from src.schemas.integration import (
     ValidateResult,
 )
 from src.schemas.safety_event import SyncResult
+from src.settings import get_settings
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -231,6 +232,33 @@ async def delete_integration(
 ) -> None:
     """Delete an integration."""
     integration = await _get_integration(db, client, integration_id)
+
+    # Best-effort remote cleanup so a disconnected carrier's Samsara org
+    # isn't left with a webhook pointing at us forever. Never blocks the
+    # actual delete — a Samsara-side failure here (revoked token, network
+    # blip, already-deleted resource) must not prevent the carrier from
+    # disconnecting.
+    if integration.samsara_webhook_id:
+        try:
+            encryption_svc = get_encryption_service()
+            token = encryption_svc.decrypt(integration.api_token_encrypted)
+            region = integration.region.value
+            samsara_svc = get_samsara_service()
+            if integration.samsara_alert_config_id:
+                await samsara_svc.delete_alert_configuration(
+                    token, region, integration.samsara_alert_config_id
+                )
+            await samsara_svc.delete_webhook(
+                token, region, integration.samsara_webhook_id
+            )
+        except Exception:
+            logger.warning(
+                "integration_delete_webhook_cleanup_failed",
+                integration_id=integration_id,
+                client_id=client.id,
+                exc_info=True,
+            )
+
     await integration.delete(db)
     logger.info(
         "integration_deleted",
@@ -496,3 +524,183 @@ async def trigger_sync(
         **{k: v for k, v in result.items() if k != "new_events"},
         "summary": integration.last_sync_summary,
     }
+
+
+# Samsara trigger IDs subscribed for the safety-event webhook — see
+# fleetmule_core.integrations.samsara.samsara_service.SamsaraService
+# .create_alert_configuration for why these two specifically (5033: "A
+# safety event occurred with a driver assigned", 5039: "A safety event
+# occurred"; both are the current non-deprecated safety-event triggers).
+_SAMSARA_SAFETY_EVENT_TRIGGER_IDS = [5033, 5039]
+
+
+@router.post(
+    "/{integration_id}/webhook",
+    response_model=CarrierIntegrationRead,
+    dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    tags=["agent:safety"],
+    operation_id="register_integration_webhook",
+)
+async def register_webhook(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    integration_id: int,
+) -> Any:
+    """Register a Samsara webhook + alert configuration for this integration.
+
+    One-time setup: creates a webhook pointed at this deployment's inbound
+    URL, then an alert configuration that fires it on the safety-event
+    triggers. Idempotent at the "already registered" level — if
+    ``samsara_webhook_id`` is already set, this returns the integration
+    unchanged rather than creating a duplicate registration in Samsara.
+
+    Requires a Samsara API token with Write Webhooks + Write Alerts scopes,
+    in addition to the read scopes needed for the polling sync — most
+    already-connected carriers' tokens will need to be re-issued with those
+    scopes before this can succeed.
+    """
+    integration = await _get_integration(db, client, integration_id)
+
+    if integration.provider != TelematicsProvider.samsara:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Webhook registration is only supported for Samsara integrations",
+        )
+
+    if integration.samsara_webhook_id:
+        logger.info(
+            "integration_webhook_already_registered",
+            integration_id=integration.id,
+            client_id=client.id,
+        )
+        return integration
+
+    base_url = get_settings().API_BASE_URL.rstrip("/")
+    if not base_url:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="APP_API_BASE_URL is not configured — cannot register a "
+            "publicly reachable webhook URL",
+        )
+
+    import secrets
+
+    encryption_svc = get_encryption_service()
+    token = encryption_svc.decrypt(integration.api_token_encrypted)
+    region = integration.region.value
+    samsara_svc = get_samsara_service()
+
+    webhook_token = secrets.token_urlsafe(32)
+    webhook_url = f"{base_url}/api/v1/webhooks/samsara/{webhook_token}"
+
+    try:
+        webhook = await samsara_svc.create_webhook(
+            token,
+            region,
+            name=f"FleetMule safety events — carrier {client.id}",
+            url=webhook_url,
+        )
+        alert_config = await samsara_svc.create_alert_configuration(
+            token,
+            region,
+            name=f"FleetMule safety events — carrier {client.id}",
+            webhook_id=webhook["id"],
+            trigger_type_ids=_SAMSARA_SAFETY_EVENT_TRIGGER_IDS,
+        )
+    except Exception as exc:
+        logger.error(
+            "integration_webhook_registration_failed",
+            integration_id=integration.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Samsara rejected the webhook registration — the API "
+            "token may be missing Write Webhooks / Write Alerts scopes.",
+        ) from exc
+
+    integration.samsara_webhook_id = webhook["id"]
+    integration.samsara_webhook_secret_encrypted = encryption_svc.encrypt(
+        webhook["secretKey"]
+    )
+    integration.samsara_alert_config_id = alert_config["id"]
+    integration.samsara_webhook_token = webhook_token
+    await integration.save(db)
+
+    logger.info(
+        "integration_webhook_registered",
+        integration_id=integration.id,
+        client_id=client.id,
+        user_id=current_user.id,
+        samsara_webhook_id=webhook["id"],
+        samsara_alert_config_id=alert_config["id"],
+    )
+    return integration
+
+
+@router.delete(
+    "/{integration_id}/webhook",
+    response_model=CarrierIntegrationRead,
+    dependencies=[Depends(require_carrier_permission("integrations.manage"))],
+    tags=["agent:safety"],
+    operation_id="deregister_integration_webhook",
+)
+async def deregister_webhook(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    integration_id: int,
+) -> Any:
+    """Remove the Samsara webhook + alert configuration for this integration.
+
+    Leaves the integration itself intact (falls back to polling-only). Best
+    effort against the Samsara API — local fields are always cleared even if
+    the remote delete fails, so a stale/already-deleted remote resource never
+    blocks disconnecting locally.
+    """
+    integration = await _get_integration(db, client, integration_id)
+
+    if not integration.samsara_webhook_id:
+        return integration
+
+    encryption_svc = get_encryption_service()
+    token = encryption_svc.decrypt(integration.api_token_encrypted)
+    region = integration.region.value
+    samsara_svc = get_samsara_service()
+
+    if integration.samsara_alert_config_id:
+        try:
+            await samsara_svc.delete_alert_configuration(
+                token, region, integration.samsara_alert_config_id
+            )
+        except Exception:
+            logger.warning(
+                "integration_alert_config_delete_failed",
+                integration_id=integration.id,
+                exc_info=True,
+            )
+
+    try:
+        await samsara_svc.delete_webhook(token, region, integration.samsara_webhook_id)
+    except Exception:
+        logger.warning(
+            "integration_webhook_delete_failed",
+            integration_id=integration.id,
+            exc_info=True,
+        )
+
+    integration.samsara_webhook_id = None
+    integration.samsara_webhook_secret_encrypted = None
+    integration.samsara_alert_config_id = None
+    integration.samsara_webhook_token = None
+    await integration.save(db)
+
+    logger.info(
+        "integration_webhook_deregistered",
+        integration_id=integration.id,
+        client_id=client.id,
+        user_id=current_user.id,
+    )
+    return integration
