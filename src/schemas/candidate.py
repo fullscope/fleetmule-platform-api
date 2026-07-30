@@ -598,6 +598,12 @@ class RejectApplicationRequest(SQLModel):
     reason: str | None = Field(default=None, max_length=500)
 
 
+class CandidateTransferRequest(SQLModel):
+    """Request body for the cross-carrier transfer endpoint."""
+
+    target_carrier_id: int
+
+
 class SendApplicationResponse(SQLModel):
     candidate: DriverRead
     warnings: list[str] = []

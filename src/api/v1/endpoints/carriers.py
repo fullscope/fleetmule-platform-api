@@ -278,7 +278,7 @@ async def _build_carrier_read_bulk(
 @router.get(
     "/",
     response_model=FleetPage[CarrierRead],
-    tags=["agent:settings"],
+    tags=["agent:settings", "agent:hiring"],
     operation_id="list_carriers",
 )
 async def list_carriers(
