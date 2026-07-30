@@ -45,6 +45,40 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 logger = structlog.get_logger(__name__)
 
 
+def compute_default_expected_aud(mcp_base_url: str, mcp_path: str) -> str:
+    """Derive the default audience FastMCP embeds in tokens it mints.
+
+    ``MCP_EXPECTED_AUD`` was observed as ``null`` on every single
+    ``mcp_aud_observed`` log line in production even though ``log_only``
+    mode was working as designed (never blocking) — nobody had ever set
+    ``APP_MCP_EXPECTED_AUD``. That value does **not** need to be a secret:
+    it is fully derivable from ``MCP_BASE_URL`` + ``MCP_PATH``, which are
+    already public settings (``MCP_BASE_URL`` is the server's own public
+    URL).
+
+    FastMCP's ``OAuthProxy`` (via ``AuthProvider._get_resource_url``) sets
+    the JWT ``aud`` claim it mints to::
+
+        f"{resource_base_url.rstrip('/')}/{mcp_path_arg.lstrip('/')}"
+
+    where ``resource_base_url`` defaults to the ``base_url`` passed to
+    ``GoogleProvider`` (``f"{MCP_BASE_URL}{MCP_PATH}"`` — see ``main.py``),
+    and ``mcp_path_arg`` is always ``"/"`` (the Streamable HTTP route's own
+    path, since ``http_app(path="/")`` is used). ``"/".lstrip("/")`` is
+    ``""``, so the formula collapses to
+    ``f"{MCP_BASE_URL}{MCP_PATH}".rstrip('/') + "/"`` — exactly one trailing
+    slash. This matches production logs verbatim, e.g.
+    ``observed_aud="https://api-sharp-elion.fleetmule.com/mcp/"`` for
+    ``MCP_BASE_URL="https://api-sharp-elion.fleetmule.com"`` and the default
+    ``MCP_PATH="/mcp"``.
+
+    Only used as a *default* when ``MCP_EXPECTED_AUD`` is unset — an
+    operator-supplied value always wins (see ``main.py``).
+    """
+    base_url = f"{mcp_base_url}{mcp_path}".rstrip("/")
+    return f"{base_url}/"
+
+
 def _decode_jwt_payload_unverified(token: str) -> dict | None:
     """Decode a JWT payload without signature verification.
 
