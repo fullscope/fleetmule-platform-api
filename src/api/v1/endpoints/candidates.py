@@ -4907,50 +4907,61 @@ async def record_orientation_result(
     has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
 
     if has_form_data:
-        driver_name = f"{candidate.last_name}, {candidate.first_name}"
-        if candidate.middle_name:
-            driver_name += f" {candidate.middle_name[0]}"
+        # PDF generation/attachment must never block recording the result
+        # itself: on any failure, log loudly and continue — the summary PDF
+        # can be regenerated later, a lost pass/fail result cannot.
+        try:
+            driver_name = f"{candidate.last_name}, {candidate.first_name}"
+            if candidate.middle_name:
+                driver_name += f" {candidate.middle_name[0]}"
 
-        now = datetime.now(UTC)
+            now = datetime.now(UTC)
 
-        pdf_bytes = await asyncio.to_thread(
-            pdf_service.generate_orientation_summary_pdf,
-            driver_name=driver_name,
-            cdl_number=body.cdl_number or candidate.license_number,
-            cdl_state=body.cdl_state or candidate.license_state,
-            carrier_name=client.name,
-            session_date=body.session_date or now.strftime("%m/%d/%Y"),
-            instructor_name=body.instructor_name,
-            location=body.location,
-            duration_hours=body.duration_hours,
-            years_of_experience=body.years_of_experience,
-            prior_carrier=body.prior_carrier,
-            accident_history_reviewed=body.accident_history_reviewed,
-            violation_history_reviewed=body.violation_history_reviewed,
-            driving_history_notes=body.driving_history_notes,
-            topics_covered=form_fields["topics_covered"],
-            pti_performance=body.pti_performance,
-            pti_notes=body.pti_notes,
-            skill_ratings=form_fields["skill_ratings"],
-            risk_classification=body.risk_classification,
-            instructor_narrative=body.instructor_narrative,
-            overall_result=body.result,
-            instructor_signature=body.instructor_signature,
-            instructor_signature_date=body.instructor_signature_date,
-            driver_signature=body.driver_signature,
-            driver_signature_date=body.driver_signature_date,
-        )
+            pdf_bytes = await asyncio.to_thread(
+                pdf_service.generate_orientation_summary_pdf,
+                driver_name=driver_name,
+                cdl_number=body.cdl_number or candidate.license_number,
+                cdl_state=body.cdl_state or candidate.license_state,
+                carrier_name=client.name,
+                session_date=body.session_date or now.strftime("%m/%d/%Y"),
+                instructor_name=body.instructor_name,
+                location=body.location,
+                duration_hours=body.duration_hours,
+                years_of_experience=body.years_of_experience,
+                prior_carrier=body.prior_carrier,
+                accident_history_reviewed=body.accident_history_reviewed,
+                violation_history_reviewed=body.violation_history_reviewed,
+                driving_history_notes=body.driving_history_notes,
+                topics_covered=form_fields["topics_covered"],
+                pti_performance=body.pti_performance,
+                pti_notes=body.pti_notes,
+                skill_ratings=form_fields["skill_ratings"],
+                risk_classification=body.risk_classification,
+                instructor_narrative=body.instructor_narrative,
+                overall_result=body.result,
+                instructor_signature=body.instructor_signature,
+                instructor_signature_date=body.instructor_signature_date,
+                driver_signature=body.driver_signature,
+                driver_signature_date=body.driver_signature_date,
+            )
 
-        filename = f"orientation_summary_{candidate.last_name}_{now:%Y%m%d}.pdf"
+            filename = f"orientation_summary_{candidate.last_name}_{now:%Y%m%d}.pdf"
 
-        await attach_screening_report(
-            db,
-            candidate,
-            pdf_bytes,
-            document_type="Orientation Summary",
-            filename=filename,
-            uploaded_by_id=str(current_user.id),
-        )
+            await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="Orientation Summary",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+        except Exception:
+            await db.rollback()
+            logger.exception(
+                "orientation_summary_pdf_failed",
+                candidate_id=candidate.id,
+                client_id=client.id,
+            )
 
     return await hiring_service.record_orientation_result(
         db,
@@ -5015,43 +5026,54 @@ async def record_road_test_result(
     has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
 
     if has_form_data:
-        driver_name = f"{candidate.last_name}, {candidate.first_name}"
-        if candidate.middle_name:
-            driver_name += f" {candidate.middle_name[0]}"
+        # PDF generation/attachment must never block recording the result
+        # itself: on any failure, log loudly and continue — the road test PDF
+        # can be regenerated later, a lost pass/fail result cannot.
+        try:
+            driver_name = f"{candidate.last_name}, {candidate.first_name}"
+            if candidate.middle_name:
+                driver_name += f" {candidate.middle_name[0]}"
 
-        now = datetime.now(UTC)
+            now = datetime.now(UTC)
 
-        pdf_bytes = await asyncio.to_thread(
-            pdf_service.generate_road_test_pdf,
-            driver_name=driver_name,
-            license_number=body.license_number or candidate.license_number,
-            carrier_name=client.name,
-            examiner_name=body.examiner_name,
-            vehicle_type=body.vehicle_type,
-            trailer_type=body.trailer_type,
-            unit_number=body.unit_number,
-            pre_trip_inspection=form_fields["pre_trip_inspection"],
-            on_road_skills=form_fields["on_road_skills"],
-            driving_habits=form_fields["driving_habits"],
-            overall_result=body.result,
-            remarks=body.remarks,
-            examiner_signature=body.examiner_signature,
-            examiner_signature_date=body.examiner_signature_date,
-            driver_signature=body.driver_signature,
-            driver_signature_date=body.driver_signature_date,
-            test_date=now.strftime("%m/%d/%Y"),
-        )
+            pdf_bytes = await asyncio.to_thread(
+                pdf_service.generate_road_test_pdf,
+                driver_name=driver_name,
+                license_number=body.license_number or candidate.license_number,
+                carrier_name=client.name,
+                examiner_name=body.examiner_name,
+                vehicle_type=body.vehicle_type,
+                trailer_type=body.trailer_type,
+                unit_number=body.unit_number,
+                pre_trip_inspection=form_fields["pre_trip_inspection"],
+                on_road_skills=form_fields["on_road_skills"],
+                driving_habits=form_fields["driving_habits"],
+                overall_result=body.result,
+                remarks=body.remarks,
+                examiner_signature=body.examiner_signature,
+                examiner_signature_date=body.examiner_signature_date,
+                driver_signature=body.driver_signature,
+                driver_signature_date=body.driver_signature_date,
+                test_date=now.strftime("%m/%d/%Y"),
+            )
 
-        filename = f"road_test_{candidate.last_name}_{now:%Y%m%d}.pdf"
+            filename = f"road_test_{candidate.last_name}_{now:%Y%m%d}.pdf"
 
-        await attach_screening_report(
-            db,
-            candidate,
-            pdf_bytes,
-            document_type="Road Test",
-            filename=filename,
-            uploaded_by_id=str(current_user.id),
-        )
+            await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="Road Test",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+        except Exception:
+            await db.rollback()
+            logger.exception(
+                "road_test_pdf_failed",
+                candidate_id=candidate.id,
+                client_id=client.id,
+            )
 
     return await hiring_service.record_road_test_result(
         db,
