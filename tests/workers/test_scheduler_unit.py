@@ -9,6 +9,7 @@ Covers:
 6. _poll_due_tasks_async dispatches execute_cron_agent.delay for cron_agent tasks
 7. _poll_due_tasks_async dispatches execute_automation.delay for non-cron_agent tasks
 8. _poll_due_tasks_async handles per-task errors without stopping the loop
+9. _calculate_next_run across every schedule_type, and one-time task retirement
 
 All tests use unittest.mock — no real DB or Redis is touched.
 asyncio_mode = "auto" — bare ``async def test_*`` functions work without decorator.
@@ -18,7 +19,9 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call, patch
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -107,7 +110,7 @@ def _make_core_module_mock(
     return MagicMock(
         ScheduledTask=scheduled_task_cls,
         ScheduledTaskRun=run_cls or MagicMock(),
-        ScheduledTaskStatus=MagicMock(active="active"),
+        ScheduledTaskStatus=MagicMock(active="active", completed="completed"),
         ScheduledTaskType=mock_type,
         RunStatus=MagicMock(pending="pending"),
         TriggeredBy=MagicMock(scheduler="scheduler"),
@@ -665,3 +668,175 @@ class TestPollDueTasksAsync:
         # All 3 tasks dispatched via execute_automation (not cron_agent)
         assert mock_automation_task.delay.call_count == 3
         mock_cron_agent_task.delay.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# 9. Schedule types — delegation to the shared core arithmetic
+# ---------------------------------------------------------------------------
+
+
+class TestCalculateNextRunScheduleTypes:
+    """_calculate_next_run must honour every schedule_type, not just interval.
+
+    It is a thin wrapper over src.services.schedule_service so the
+    poller and the REST endpoints can never disagree about when a task is next
+    due; these assert the wrapper actually delegates.
+    """
+
+    @staticmethod
+    def _task(**overrides):
+        fields = {
+            "schedule_type": "interval",
+            "interval_minutes": None,
+            "run_at_time": None,
+            "days_of_week": None,
+            "timezone": None,
+            "run_once_at": None,
+        }
+        fields.update(overrides)
+        return SimpleNamespace(**fields)
+
+    def test_daily_lands_on_the_configured_wall_clock_time(self):
+        from src.workers.tasks.scheduler import _calculate_next_run
+
+        task = self._task(
+            schedule_type="daily", run_at_time="06:30", timezone="America/Chicago"
+        )
+        result = _calculate_next_run(task)
+
+        assert result > datetime.now(UTC)
+        assert (
+            result.astimezone(ZoneInfo("America/Chicago")).strftime("%H:%M") == "06:30"
+        )
+
+    def test_weekly_lands_on_a_selected_weekday(self):
+        from src.workers.tasks.scheduler import _calculate_next_run
+
+        task = self._task(
+            schedule_type="weekly", run_at_time="09:00", days_of_week=[0, 4]
+        )
+        result = _calculate_next_run(task)
+
+        assert result.weekday() in (0, 4)
+        assert result.strftime("%H:%M") == "09:00"
+
+    def test_once_returns_the_configured_instant(self):
+        from src.workers.tasks.scheduler import _calculate_next_run
+
+        when = datetime.now(UTC) + timedelta(days=2)
+        task = self._task(schedule_type="once", run_once_at=when)
+
+        assert _calculate_next_run(task) == when
+
+    def test_spent_one_time_schedule_returns_none(self):
+        from src.workers.tasks.scheduler import _calculate_next_run
+
+        task = self._task(
+            schedule_type="once", run_once_at=datetime.now(UTC) - timedelta(minutes=1)
+        )
+
+        assert _calculate_next_run(task) is None
+
+
+class TestOneTimeTaskRetirement:
+    """A schedule with no next occurrence is retired after it is dispatched."""
+
+    async def test_task_is_marked_completed_when_next_run_is_none(self):
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        task = _make_mock_task(
+            task_id=9, client_id=13, task_type_value="compliance_scan"
+        )
+        run = _make_mock_run(run_id=99, scheduled_task_id=9)
+
+        mock_result = MagicMock()
+        mock_result.all.return_value = [task]
+
+        mock_db = AsyncMock()
+        mock_db.add = MagicMock()
+        mock_db.exec = AsyncMock(return_value=mock_result)
+        mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
+
+        mock_automation_task = MagicMock()
+        run_cls = MagicMock(return_value=run)
+        core_module = _make_core_module_mock(run_cls=run_cls)
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(mock_db),
+            ),
+            patch.dict(
+                "sys.modules",
+                {
+                    "fleetmule_core.models.scheduled_task": core_module,
+                    "sqlmodel": MagicMock(select=MagicMock(return_value=MagicMock())),
+                    "src.workers.tasks.agent_runner": MagicMock(
+                        execute_cron_agent=MagicMock()
+                    ),
+                    "src.workers.tasks.automation_runner": MagicMock(
+                        execute_automation=mock_automation_task
+                    ),
+                },
+            ),
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=None,
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        # The run still happens — retirement is about what comes *after* it.
+        mock_automation_task.delay.assert_called_once_with(task.id, run.id)
+        assert task.next_run_at is None
+        assert task.status == "completed"
+
+    async def test_recurring_task_status_is_left_alone(self):
+        """A schedule that still has a next occurrence stays active."""
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        task = _make_mock_task(
+            task_id=10, client_id=13, task_type_value="compliance_scan"
+        )
+        task.status = "active"
+        run = _make_mock_run(run_id=100, scheduled_task_id=10)
+
+        mock_result = MagicMock()
+        mock_result.all.return_value = [task]
+
+        mock_db = AsyncMock()
+        mock_db.add = MagicMock()
+        mock_db.exec = AsyncMock(return_value=mock_result)
+        mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
+
+        next_run = datetime.now(UTC) + timedelta(hours=1)
+        run_cls = MagicMock(return_value=run)
+        core_module = _make_core_module_mock(run_cls=run_cls)
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(mock_db),
+            ),
+            patch.dict(
+                "sys.modules",
+                {
+                    "fleetmule_core.models.scheduled_task": core_module,
+                    "sqlmodel": MagicMock(select=MagicMock(return_value=MagicMock())),
+                    "src.workers.tasks.agent_runner": MagicMock(
+                        execute_cron_agent=MagicMock()
+                    ),
+                    "src.workers.tasks.automation_runner": MagicMock(
+                        execute_automation=MagicMock()
+                    ),
+                },
+            ),
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=next_run,
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        assert task.next_run_at == next_run
+        assert task.status == "active"

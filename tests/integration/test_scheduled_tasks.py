@@ -1,5 +1,8 @@
 """Integration tests for the scheduled tasks (automations) endpoints."""
 
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -30,6 +33,16 @@ async def _make_carrier(db: AsyncSession, usdot: str = "1230001") -> Client:
     )
     await carrier.save(db)
     return carrier
+
+
+def _parse_ts(value: str) -> datetime:
+    """Parse an API timestamp, reading an offset-less value as UTC.
+
+    SQLite (the test database) drops tzinfo on ``DateTime(timezone=True)``
+    round-trips, so the serialized value carries no offset; PostgreSQL keeps it.
+    """
+    parsed = datetime.fromisoformat(value)
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None:
@@ -1112,3 +1125,567 @@ class TestEnsureDocumentAiBackfillTask:
         result = await db.execute(stmt)
         count = result.scalar_one()
         assert count == 1
+
+
+# ---------------------------------------------------------------------------
+# Schedule types — daily / weekly / once
+# ---------------------------------------------------------------------------
+
+
+class TestScheduleTypes:
+    """schedule_type=daily|weekly|once on create, and their validation."""
+
+    @pytest.mark.asyncio
+    async def test_create_daily_computes_wall_clock_next_run(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A daily schedule stores HH:MM + timezone and lands next_run_at on it."""
+        carrier = await _make_carrier(db, "1240001")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Morning Compliance Scan",
+                "task_type": "compliance_scan",
+                "schedule_type": "daily",
+                "run_at_time": "06:30",
+                "timezone": "America/Chicago",
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["schedule_type"] == "daily"
+        assert data["run_at_time"] == "06:30"
+        assert data["timezone"] == "America/Chicago"
+        assert data["interval_minutes"] is None
+        assert data["schedule_summary"] == "Daily at 06:30 (America/Chicago)"
+
+        next_run = _parse_ts(data["next_run_at"])
+        assert next_run > datetime.now(UTC)
+        # 06:30 America/Chicago is 11:30 or 12:30 UTC depending on DST.
+        assert next_run.astimezone(ZoneInfo("America/Chicago")).strftime("%H:%M") == (
+            "06:30"
+        )
+
+    @pytest.mark.asyncio
+    async def test_create_weekly_stores_and_sorts_weekdays(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """days_of_week is de-duplicated and sorted; next_run lands on a chosen day."""
+        carrier = await _make_carrier(db, "1240002")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Weekly KPI",
+                "task_type": "weekly_kpi_report",
+                "schedule_type": "weekly",
+                "run_at_time": "09:00",
+                "days_of_week": [4, 0, 4],
+                "timezone": "UTC",
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["days_of_week"] == [0, 4]
+        assert data["schedule_summary"] == "Weekly at 09:00 on Mon, Fri (UTC)"
+
+        next_run = _parse_ts(data["next_run_at"])
+        assert next_run.weekday() in (0, 4)
+        assert next_run.strftime("%H:%M") == "09:00"
+
+    @pytest.mark.asyncio
+    async def test_create_once_uses_run_once_at_verbatim(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A one-time automation's next_run_at is exactly its run_once_at."""
+        carrier = await _make_carrier(db, "1240003")
+        await _add_membership(db, admin_user, carrier)
+
+        when = datetime.now(UTC).replace(microsecond=0) + timedelta(days=3)
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "One-off FMCSA sync",
+                "task_type": "fmcsa_auto_sync",
+                "schedule_type": "once",
+                "run_once_at": when.isoformat(),
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["schedule_type"] == "once"
+        assert data["interval_minutes"] is None
+        assert _parse_ts(data["next_run_at"]) == when
+        assert _parse_ts(data["run_once_at"]) == when
+
+    @pytest.mark.asyncio
+    async def test_default_schedule_type_is_interval(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Omitting schedule_type keeps the pre-existing interval behaviour."""
+        carrier = await _make_carrier(db, "1240004")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Hourly Scan",
+                "task_type": "compliance_scan",
+                "interval_minutes": 60,
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["schedule_type"] == "interval"
+        assert data["interval_minutes"] == 60
+        assert data["schedule_summary"] == "Every 1h"
+
+    @pytest.mark.asyncio
+    async def test_list_endpoint_includes_schedule_summary(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The rendered summary is present on list reads, not just single reads."""
+        carrier = await _make_carrier(db, "1240013")
+        await _add_membership(db, admin_user, carrier)
+
+        await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Weekday briefing",
+                "task_type": "compliance_scan",
+                "schedule_type": "weekly",
+                "run_at_time": "07:15",
+                "days_of_week": [0, 1, 2, 3, 4],
+                "timezone": "UTC",
+            },
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        summaries = [item["schedule_summary"] for item in items]
+        assert "Weekly at 07:15 on Mon, Tue, Wed, Thu, Fri (UTC)" in summaries
+
+    @pytest.mark.asyncio
+    async def test_unused_schedule_fields_are_cleared_on_create(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Fields belonging to another schedule type never make it into the row."""
+        carrier = await _make_carrier(db, "1240005")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Daily with leftovers",
+                "task_type": "compliance_scan",
+                "schedule_type": "daily",
+                "run_at_time": "07:00",
+                # None of these belong to a daily schedule.
+                "interval_minutes": 15,
+                "days_of_week": [1, 2],
+                "run_once_at": (datetime.now(UTC) + timedelta(days=1)).isoformat(),
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        data = response.json()
+        assert data["interval_minutes"] is None
+        assert data["days_of_week"] is None
+        assert data["run_once_at"] is None
+
+    @pytest.mark.asyncio
+    async def test_interval_without_interval_minutes_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1240006")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"name": "No cadence", "task_type": "compliance_scan"},
+        )
+
+        assert response.status_code == 422
+        assert "interval_minutes is required" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_daily_without_run_at_time_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1240007")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Daily no time",
+                "task_type": "compliance_scan",
+                "schedule_type": "daily",
+            },
+        )
+
+        assert response.status_code == 422
+        assert "run_at_time is required" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_weekly_without_days_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1240008")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Weekly no days",
+                "task_type": "compliance_scan",
+                "schedule_type": "weekly",
+                "run_at_time": "09:00",
+                "days_of_week": [],
+            },
+        )
+
+        assert response.status_code == 422
+        assert "days_of_week is required" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_once_in_the_past_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1240009")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Already gone",
+                "task_type": "compliance_scan",
+                "schedule_type": "once",
+                "run_once_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat(),
+            },
+        )
+
+        assert response.status_code == 422
+        assert "must be in the future" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_unknown_timezone_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1240010")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Bad zone",
+                "task_type": "compliance_scan",
+                "schedule_type": "daily",
+                "run_at_time": "09:00",
+                "timezone": "Mars/Olympus_Mons",
+            },
+        )
+
+        assert response.status_code == 422
+        assert "not a recognised IANA timezone" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_cron_agent_daily_bypasses_the_12h_interval_floor(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A daily cron_agent is 24h apart, so the interval floor must not apply."""
+        carrier = await _make_carrier(db, "1240011")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Morning briefing",
+                "task_type": "cron_agent",
+                "agent_prompt": "Summarise overnight compliance changes.",
+                "schedule_type": "daily",
+                "run_at_time": "07:00",
+                "timezone": "America/Chicago",
+            },
+        )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["schedule_type"] == "daily"
+
+    @pytest.mark.asyncio
+    async def test_cron_agent_short_interval_still_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1240012")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Too eager",
+                "task_type": "cron_agent",
+                "agent_prompt": "Do a thing.",
+                "schedule_type": "interval",
+                "interval_minutes": 60,
+            },
+        )
+
+        assert response.status_code == 422
+        assert "minimum interval of 12 hours" in response.json()["detail"]
+
+
+class TestScheduleTypeUpdates:
+    """Switching an existing automation between schedule shapes."""
+
+    async def _create_interval_task(
+        self, client: AsyncClient, carrier_id: int, token: str
+    ) -> int:
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier_id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "name": "Interval task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 60,
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()["id"]
+
+    @pytest.mark.asyncio
+    async def test_switch_interval_to_weekly_clears_interval_minutes(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1241001")
+        await _add_membership(db, admin_user, carrier)
+        task_id = await self._create_interval_task(client, carrier.id, admin_token)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "schedule_type": "weekly",
+                "run_at_time": "09:00",
+                "days_of_week": [0, 4],
+                "timezone": "UTC",
+            },
+        )
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["schedule_type"] == "weekly"
+        assert data["interval_minutes"] is None
+        assert data["days_of_week"] == [0, 4]
+        assert _parse_ts(data["next_run_at"]).weekday() in (0, 4)
+
+    @pytest.mark.asyncio
+    async def test_switch_to_weekly_without_days_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "1241002")
+        await _add_membership(db, admin_user, carrier)
+        task_id = await self._create_interval_task(client, carrier.id, admin_token)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"schedule_type": "weekly", "run_at_time": "09:00"},
+        )
+
+        assert response.status_code == 422
+        assert "days_of_week is required" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_changing_only_run_at_time_recomputes_next_run(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A partial update validates the merged schedule, not just what was sent."""
+        carrier = await _make_carrier(db, "1241003")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Daily task",
+                "task_type": "compliance_scan",
+                "schedule_type": "daily",
+                "run_at_time": "06:00",
+                "timezone": "UTC",
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"run_at_time": "21:45"},
+        )
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["run_at_time"] == "21:45"
+        assert _parse_ts(data["next_run_at"]).strftime("%H:%M") == "21:45"
+
+    @pytest.mark.asyncio
+    async def test_resuming_a_paused_task_rearms_next_run(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """status → active recomputes next_run_at instead of firing on a stale one."""
+        carrier = await _make_carrier(db, "1241004")
+        await _add_membership(db, admin_user, carrier)
+        task_id = await self._create_interval_task(client, carrier.id, admin_token)
+
+        # Force a stale next_run_at, as a long-paused task would have.
+        task = await ScheduledTask.find(db, task_id)
+        task.status = ScheduledTaskStatus.paused
+        task.next_run_at = datetime.now(UTC) - timedelta(days=2)
+        await task.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "active"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert _parse_ts(response.json()["next_run_at"]) > datetime.now(UTC)
+
+    @pytest.mark.asyncio
+    async def test_reactivating_a_spent_one_time_task_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Re-arming a completed one-off needs a new future run_once_at."""
+        carrier = await _make_carrier(db, "1241005")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "One-off",
+                "task_type": "compliance_scan",
+                "schedule_type": "once",
+                "run_once_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        # Simulate the scheduler having consumed the single run.
+        task = await ScheduledTask.find(db, task_id)
+        task.status = ScheduledTaskStatus.completed
+        task.next_run_at = None
+        task.run_once_at = datetime.now(UTC) - timedelta(minutes=5)
+        await task.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "active"},
+        )
+
+        assert response.status_code == 422
+        assert "must be in the future" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_renaming_does_not_touch_the_schedule(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A non-schedule PATCH leaves next_run_at alone (and cannot 422)."""
+        carrier = await _make_carrier(db, "1241006")
+        await _add_membership(db, admin_user, carrier)
+        task_id = await self._create_interval_task(client, carrier.id, admin_token)
+
+        before = (
+            await client.get(
+                f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        ).json()["next_run_at"]
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"name": "Renamed"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["next_run_at"] == before
+
+    @pytest.mark.asyncio
+    async def test_out_of_range_weekday_is_reported_not_silently_dropped(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Validation runs on the raw input, before weekday normalisation."""
+        carrier = await _make_carrier(db, "1241007")
+        await _add_membership(db, admin_user, carrier)
+        task_id = await self._create_interval_task(client, carrier.id, admin_token)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "schedule_type": "weekly",
+                "run_at_time": "09:00",
+                # 7 is a common off-by-one for "Sunday" — 0=Monday … 6=Sunday.
+                "days_of_week": [0, 7],
+            },
+        )
+
+        assert response.status_code == 422
+        assert "between 0 (Monday) and 6 (Sunday)" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_changing_only_weekdays_normalizes_them(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """days_of_week is sorted and de-duplicated even without schedule_type."""
+        carrier = await _make_carrier(db, "1241008")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Weekly task",
+                "task_type": "compliance_scan",
+                "schedule_type": "weekly",
+                "run_at_time": "09:00",
+                "days_of_week": [0],
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"days_of_week": [5, 2, 5]},
+        )
+
+        assert response.status_code == 200, response.text
+        assert response.json()["days_of_week"] == [2, 5]

@@ -1,8 +1,10 @@
 from datetime import datetime
 
-from fleetmule_core.models.scheduled_task import ScheduledTaskType
-from pydantic import ConfigDict, model_validator
+from fleetmule_core.models.scheduled_task import ScheduledTaskType, ScheduleType
+from pydantic import ConfigDict, computed_field, model_validator
 from sqlmodel import Field, SQLModel
+
+from src.services.schedule_service import describe_schedule
 
 _TASK_TYPE_DESCRIPTION = (
     "Type of automation to run. Valid values: compliance_scan (scan drivers/"
@@ -18,10 +20,54 @@ _TASK_TYPE_DESCRIPTION = (
     "with descriptions and config schemas."
 )
 
+_SCHEDULE_TYPE_DESCRIPTION = (
+    "How the schedule repeats. Valid values: 'interval' (default — every "
+    "interval_minutes minutes; requires interval_minutes), 'daily' (once a day "
+    "at run_at_time; requires run_at_time), 'weekly' (at run_at_time on the "
+    "weekdays in days_of_week; requires both), 'once' (a single run at "
+    "run_once_at, after which the task's status becomes 'completed'; requires "
+    "run_once_at). Prefer 'daily'/'weekly' over an interval when the user asks "
+    "for a specific time of day ('every morning at 7', 'Mondays at 9am') — an "
+    "interval drifts relative to the clock, a wall-clock schedule does not. "
+    "Fields belonging to the other schedule types are ignored and cleared."
+)
+
 _INTERVAL_MINUTES_DESCRIPTION = (
-    "Minutes between automated runs. Must be a positive integer. Minimum "
-    "720 (12 hours) when task_type=cron_agent — smaller values are rejected "
-    "with a 422. No enforced minimum for other task types."
+    "Minutes between automated runs. Required when schedule_type=interval "
+    "(the default) and must be a positive integer; ignored and cleared for the "
+    "daily, weekly and once schedule types. Minimum 720 (12 hours) when "
+    "task_type=cron_agent — smaller values are rejected with a 422. No "
+    "enforced minimum for other task types."
+)
+
+_RUN_AT_TIME_DESCRIPTION = (
+    "Wall-clock time of day to run, as a 24-hour 'HH:MM' string (e.g. '06:30', "
+    "'18:00'). Required when schedule_type is 'daily' or 'weekly'; ignored "
+    "otherwise. Interpreted in the task's `timezone` (UTC when that is unset), "
+    "and it stays fixed across daylight-saving changes."
+)
+
+_DAYS_OF_WEEK_DESCRIPTION = (
+    "Weekdays to run on when schedule_type=weekly, as integers where "
+    "0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, "
+    "6=Sunday. At least one is required for weekly; ignored otherwise. "
+    "Example: [0, 2, 4] runs Monday/Wednesday/Friday at run_at_time. Weekdays "
+    "are de-duplicated and sorted on save."
+)
+
+_TIMEZONE_DESCRIPTION = (
+    "IANA timezone name (e.g. 'America/Chicago', 'America/New_York', 'UTC') "
+    "that run_at_time is interpreted in. Defaults to UTC when unset. Ask the "
+    "user for their timezone rather than guessing if they request a specific "
+    "time of day and none is already set on the task."
+)
+
+_RUN_ONCE_AT_DESCRIPTION = (
+    "The single instant to run at when schedule_type=once, as an ISO-8601 "
+    "datetime. Must be in the future. Include an explicit UTC offset (e.g. "
+    "'2026-08-14T13:30:00-05:00' or '2026-08-14T18:30:00Z'); a value with no "
+    "offset is read as UTC. After the run is dispatched the task's status "
+    "becomes 'completed' and it never fires again."
 )
 
 _DELIVERY_CHANNELS_DESCRIPTION = (
@@ -73,7 +119,20 @@ class ScheduledTaskCreate(SQLModel):
         default=None, description="Optional human-readable notes about this task."
     )
     task_type: ScheduledTaskType = Field(description=_TASK_TYPE_DESCRIPTION)
-    interval_minutes: int = Field(description=_INTERVAL_MINUTES_DESCRIPTION)
+    schedule_type: ScheduleType = Field(
+        default=ScheduleType.interval, description=_SCHEDULE_TYPE_DESCRIPTION
+    )
+    interval_minutes: int | None = Field(
+        default=None, description=_INTERVAL_MINUTES_DESCRIPTION
+    )
+    run_at_time: str | None = Field(default=None, description=_RUN_AT_TIME_DESCRIPTION)
+    days_of_week: list[int] | None = Field(
+        default=None, description=_DAYS_OF_WEEK_DESCRIPTION
+    )
+    timezone: str | None = Field(default=None, description=_TIMEZONE_DESCRIPTION)
+    run_once_at: datetime | None = Field(
+        default=None, description=_RUN_ONCE_AT_DESCRIPTION
+    )
     delivery_channels: list[str] = Field(
         default=["in_app"], description=_DELIVERY_CHANNELS_DESCRIPTION
     )
@@ -98,14 +157,34 @@ class ScheduledTaskUpdate(SQLModel):
     description: str | None = Field(
         default=None, description="Optional human-readable notes about this task."
     )
+    schedule_type: ScheduleType | None = Field(
+        default=None,
+        description=(
+            _SCHEDULE_TYPE_DESCRIPTION
+            + " Sending this switches the task's schedule shape: the fields "
+            "the new type requires must be sent alongside it (or already be "
+            "set on the task), and the fields it does not use are cleared."
+        ),
+    )
     interval_minutes: int | None = Field(
         default=None, description=_INTERVAL_MINUTES_DESCRIPTION
+    )
+    run_at_time: str | None = Field(default=None, description=_RUN_AT_TIME_DESCRIPTION)
+    days_of_week: list[int] | None = Field(
+        default=None, description=_DAYS_OF_WEEK_DESCRIPTION
+    )
+    timezone: str | None = Field(default=None, description=_TIMEZONE_DESCRIPTION)
+    run_once_at: datetime | None = Field(
+        default=None, description=_RUN_ONCE_AT_DESCRIPTION
     )
     status: str | None = Field(
         default=None,
         description=(
-            "Lifecycle status. Valid values: active, paused, disabled. Use "
-            "'paused' to temporarily stop runs without deleting the task. "
+            "Lifecycle status. Valid values: active, paused, disabled, "
+            "completed. Use 'paused' to temporarily stop runs without deleting "
+            "the task. 'completed' is set by the scheduler on a "
+            "schedule_type=once task after its single run — setting it back to "
+            "'active' re-arms the task, which needs a future run_once_at. "
             "System-managed tasks (is_system=true) can ONLY have this field "
             "updated — all other fields are rejected with a 403."
         ),
@@ -132,7 +211,12 @@ class ScheduledTaskRead(SQLModel):
     name: str
     description: str | None
     task_type: str
-    interval_minutes: int
+    schedule_type: str
+    interval_minutes: int | None
+    run_at_time: str | None
+    days_of_week: list[int] | None
+    timezone: str | None
+    run_once_at: datetime | None
     status: str
     delivery_channels: list[str]
     telegram_chat_ids: list[str] | None
@@ -145,6 +229,19 @@ class ScheduledTaskRead(SQLModel):
     is_system: bool
     created_at: datetime | None
     updated_at: datetime | None
+
+    @computed_field(
+        description=(
+            "Human-readable one-line rendering of the schedule fields above, "
+            "e.g. 'Every 6h', 'Daily at 06:30 (America/Chicago)', 'Weekly at "
+            "09:00 on Mon, Fri (America/Chicago)', 'Once at 2026-08-14 18:30 "
+            "UTC'. Read-only — derived from schedule_type and its companion "
+            "fields. Quote this when telling a user when an automation runs."
+        )
+    )
+    @property
+    def schedule_summary(self) -> str:
+        return describe_schedule(self)
 
 
 class ScheduledTaskRunRead(SQLModel):
