@@ -4892,7 +4892,66 @@ async def record_orientation_result(
     candidate: DriverDep,
     body: OrientationResultRequest,
 ) -> Any:
-    """Record orientation result (completed or no_show)."""
+    """Record orientation result (completed or no_show).
+
+    When the structured orientation form carries any data, generates a
+    Post-Orientation Summary PDF and attaches it to the candidate's document
+    profile before recording the result.
+    """
+    from fleetmule_core.services.docs.pdf import pdf_service
+    from fleetmule_core.services.screening_report_service import (
+        attach_screening_report,
+    )
+
+    form_fields = body.model_dump(exclude={"result", "notes"})
+    has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
+
+    if has_form_data:
+        driver_name = f"{candidate.last_name}, {candidate.first_name}"
+        if candidate.middle_name:
+            driver_name += f" {candidate.middle_name[0]}"
+
+        now = datetime.now(UTC)
+
+        pdf_bytes = await asyncio.to_thread(
+            pdf_service.generate_orientation_summary_pdf,
+            driver_name=driver_name,
+            cdl_number=body.cdl_number or candidate.license_number,
+            cdl_state=body.cdl_state or candidate.license_state,
+            carrier_name=client.name,
+            session_date=body.session_date or now.strftime("%m/%d/%Y"),
+            instructor_name=body.instructor_name,
+            location=body.location,
+            duration_hours=body.duration_hours,
+            years_of_experience=body.years_of_experience,
+            prior_carrier=body.prior_carrier,
+            accident_history_reviewed=body.accident_history_reviewed,
+            violation_history_reviewed=body.violation_history_reviewed,
+            driving_history_notes=body.driving_history_notes,
+            topics_covered=form_fields["topics_covered"],
+            pti_performance=body.pti_performance,
+            pti_notes=body.pti_notes,
+            skill_ratings=form_fields["skill_ratings"],
+            risk_classification=body.risk_classification,
+            instructor_narrative=body.instructor_narrative,
+            overall_result=body.result,
+            instructor_signature=body.instructor_signature,
+            instructor_signature_date=body.instructor_signature_date,
+            driver_signature=body.driver_signature,
+            driver_signature_date=body.driver_signature_date,
+        )
+
+        filename = f"orientation_summary_{candidate.last_name}_{now:%Y%m%d}.pdf"
+
+        await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type="Orientation Summary",
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
+        )
+
     return await hiring_service.record_orientation_result(
         db,
         actor=current_user,
@@ -4900,6 +4959,7 @@ async def record_orientation_result(
         candidate=candidate,
         result=body.result,
         notes=body.notes,
+        form_data=form_fields if has_form_data else None,
     )
 
 
@@ -4940,7 +5000,59 @@ async def record_road_test_result(
     candidate: DriverDep,
     body: RoadTestResultRequest,
 ) -> Any:
-    """Record road test result (passed or failed)."""
+    """Record road test result (passed or failed).
+
+    When the structured road test form carries any data, generates a Driver's
+    Road Test Examination PDF (49 CFR 391.31) and attaches it to the
+    candidate's document profile before recording the result.
+    """
+    from fleetmule_core.services.docs.pdf import pdf_service
+    from fleetmule_core.services.screening_report_service import (
+        attach_screening_report,
+    )
+
+    form_fields = body.model_dump(exclude={"result", "notes"})
+    has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
+
+    if has_form_data:
+        driver_name = f"{candidate.last_name}, {candidate.first_name}"
+        if candidate.middle_name:
+            driver_name += f" {candidate.middle_name[0]}"
+
+        now = datetime.now(UTC)
+
+        pdf_bytes = await asyncio.to_thread(
+            pdf_service.generate_road_test_pdf,
+            driver_name=driver_name,
+            license_number=body.license_number or candidate.license_number,
+            carrier_name=client.name,
+            examiner_name=body.examiner_name,
+            vehicle_type=body.vehicle_type,
+            trailer_type=body.trailer_type,
+            unit_number=body.unit_number,
+            pre_trip_inspection=form_fields["pre_trip_inspection"],
+            on_road_skills=form_fields["on_road_skills"],
+            driving_habits=form_fields["driving_habits"],
+            overall_result=body.result,
+            remarks=body.remarks,
+            examiner_signature=body.examiner_signature,
+            examiner_signature_date=body.examiner_signature_date,
+            driver_signature=body.driver_signature,
+            driver_signature_date=body.driver_signature_date,
+            test_date=now.strftime("%m/%d/%Y"),
+        )
+
+        filename = f"road_test_{candidate.last_name}_{now:%Y%m%d}.pdf"
+
+        await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type="Road Test",
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
+        )
+
     return await hiring_service.record_road_test_result(
         db,
         actor=current_user,
@@ -4948,6 +5060,7 @@ async def record_road_test_result(
         candidate=candidate,
         result=body.result,
         notes=body.notes,
+        form_data=form_fields if has_form_data else None,
     )
 
 
