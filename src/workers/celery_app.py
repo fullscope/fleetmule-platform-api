@@ -65,6 +65,14 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_sync.sweep_stale_hut_requests",
         "schedule": 1800.0,  # every 30 minutes
     },
+    "sweep-stale-inventory-fetches": {
+        # Close "fetch inventory" runs no worker is executing any more (revoked
+        # while queued, or the browser worker died mid-run). Without this they
+        # sit "Queued…"/"in progress" forever and 409 every later fetch for that
+        # portal. 5 min matches the zombie-run reaper above.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "poll-safety-event-sync": {
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes
@@ -172,6 +180,13 @@ app.conf.include = [
 ]
 
 app.conf.task_routes = {
+    # The two permit sweepers are DB-only and exist to clean up after a browser
+    # worker that is wedged, dead, or an hour deep in a single fetch — exactly
+    # when the `permits` queue (served by one `--pool=solo` worker shared with
+    # `clearinghouse`) is not draining. Keep them on the default queue so they
+    # still run then. Exact task names take precedence over the glob below.
+    "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches": {"queue": "celery"},
+    "src.workers.tasks.permit_sync.sweep_stale_hut_requests": {"queue": "celery"},
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},

@@ -186,6 +186,27 @@ async def lifespan(app: FastAPI):
 
             await ensure_document_ai_backfill_for_existing_carriers(db)
 
+            # Close "fetch inventory" runs nothing is executing any more. A
+            # deploy both creates them (workers are killed mid-run) and is when
+            # an operator expects a stuck portal to come back: until the run is
+            # closed the card sits on "Queued…"/"Cancelling…" and every new
+            # fetch for that portal is refused as a duplicate. The beat sweeper
+            # does this on a timer; doing it here too means recovery doesn't
+            # wait on beat, or on beat being healthy at all.
+            from src.services.permit_fetch_service import sweep_stale_fetches
+
+            try:
+                closed = await sweep_stale_fetches(db)
+                if closed:
+                    logger.info(
+                        "permit_stale_fetches_closed_at_startup",
+                        count=len(closed),
+                        fetch_ids=[f.id for f, _ in closed],
+                    )
+            except Exception:
+                # Never let housekeeping keep the API from coming up.
+                logger.warning("permit_stale_fetch_cleanup_failed", exc_info=True)
+
             if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 

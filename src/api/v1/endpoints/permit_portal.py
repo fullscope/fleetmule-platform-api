@@ -57,6 +57,11 @@ from src.schemas.permit import (
     StartInventoryFetchRequest,
     SyncResultRead,
 )
+from src.services.permit_fetch_service import (
+    ACTIVE_FETCH_STATUSES,
+    close_stale_fetch,
+    stale_reason,
+)
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
@@ -472,10 +477,26 @@ async def start_inventory_fetch(
         )
         .order_by(PermitInventoryFetch.id.desc())
     )
-    if existing_result.scalars().first() is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="An inventory fetch is already in progress for this portal.",
+    for existing in existing_result.scalars().all():
+        reason = stale_reason(existing)
+        if reason is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="An inventory fetch is already in progress for this portal.",
+            )
+        # Wreckage from a run nothing is executing any more (revoked while
+        # queued, or a worker that died mid-fetch). Close it instead of letting
+        # it lock the portal out forever — the beat sweeper does the same, this
+        # just spares the operator the wait.
+        close_stale_fetch(existing, reason)
+        await existing.save(db)
+        logger.info(
+            "permit_inventory_fetch_stale_closed",
+            client_id=client.id,
+            permit_type=permit_type,
+            fetch_id=existing.id,
+            reason=reason,
+            status=str(existing.status),
         )
 
     # Throttle repeat triggers: at most one fetch per portal every 10 minutes,
@@ -492,7 +513,10 @@ async def start_inventory_fetch(
         .limit(1)
     )
     recent = recent_result.scalars().first()
-    if recent is not None:
+    # A cancelled run is exempt: cancelling is how the operator frees the portal
+    # up, so charging them the full window afterwards would defeat it. (The run
+    # they stopped did a fraction of the portal work a completed one does.)
+    if recent is not None and recent.status != PermitFetchStatus.cancelled:
         last_triggered = recent.started_at or recent.created_at
         if last_triggered is not None:
             if last_triggered.tzinfo is None:
@@ -643,31 +667,58 @@ async def cancel_inventory_fetch(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Request cancellation of an in-progress fetch.
+    """Cancel a fetch run and return the portal to normal immediately.
 
-    Sets the cooperative ``cancel_requested`` flag the worker polls between
-    units (the ``--pool=solo`` browser worker can't be hard-revoked mid-unit).
+    The run is closed in this request — same for every portal, queued or
+    running — so the operator gets the portal back at once rather than watching
+    "Cancelling…" while a browser session unwinds. Stopping the work itself is
+    cooperative: the ``cancel_requested`` flag is what a worker mid-run polls
+    between units and inside every long portal call (the ``--pool=solo`` browser
+    worker can't be hard-revoked mid-unit).
     """
     fetch = await db.get(PermitInventoryFetch, fetch_id)
     if not fetch or fetch.client_id != client.id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Fetch not found"
         )
-    if fetch.status in (PermitFetchStatus.pending, PermitFetchStatus.in_progress):
-        # New York sits ``in_progress`` while it waits for OSCAR's CSV email with
-        # no worker polling the cancel flag, so close it as cancelled directly.
-        # (Set the cooperative flag too, so if the brief ingest phase happens to
-        # be running, it also stops.) A CSV that lands afterwards is dropped by
-        # the ingest task's idempotency guard.
+    if fetch.status in ACTIVE_FETCH_STATUSES:
+        # Cancelling closes the run here and now — for every portal and from
+        # either active state — so the portal is available again the moment the
+        # operator clicks, instead of hanging on "Cancelling…" while a worker
+        # winds down a browser session (or, if the task was revoked before it
+        # ever ran, forever).
+        #
+        # The flag is what actually stops the work: a worker mid-run polls it
+        # between units and inside every long portal call, tears its browser
+        # down, and rewrites the same ``cancelled`` state with whatever counts
+        # it managed to persist. A worker that never claimed the task leaves the
+        # row correctly closed. Either way the run never reopens — the worker
+        # refuses to reopen a closed row, and ``_save_fetch`` will not let a
+        # progress write overwrite a terminal status.
         fetch.cancel_requested = True
+        fetch.status = PermitFetchStatus.cancelled
+        fetch.completed_at = datetime.now(UTC)
         # A cancel supersedes any error from an earlier run on this (reused) row,
         # so the UI never shows a stale/misleading message after cancelling.
         fetch.error_message = None
         fetch.failure_summary = None
-        if fetch.permit_type == PermitType.new_york:
-            fetch.status = PermitFetchStatus.cancelled
-            fetch.completed_at = datetime.now(UTC)
         await fetch.save(db)
+
+        # Mirror it onto the config the portal card reads, so its sync banner
+        # clears too — "back to normal" has to include the error left behind by
+        # whatever the operator was cancelling out of.
+        config_result = await db.execute(
+            select(CarrierPermitConfig).where(
+                CarrierPermitConfig.client_id == client.id,
+                CarrierPermitConfig.permit_type == fetch.permit_type,
+            )
+        )
+        config = config_result.scalars().first()
+        if config is not None:
+            config.last_sync_status = "cancelled"
+            config.last_sync_error = None
+            await config.save(db)
+
         # Best-effort revoke so a still-queued task never starts.
         try:
             from src.workers.celery_app import app as celery_app
@@ -680,6 +731,13 @@ async def cancel_inventory_fetch(
                 fetch_id=fetch_id,
                 error=str(exc)[:200],
             )
+        logger.info(
+            "permit_inventory_fetch_cancelled",
+            client_id=client.id,
+            permit_type=str(fetch.permit_type),
+            fetch_id=fetch_id,
+            user_id=current_user.id,
+        )
     return fetch
 
 
