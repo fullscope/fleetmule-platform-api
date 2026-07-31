@@ -9,14 +9,14 @@ from fleetmule_core.models.credential import ClientCredential, CredentialStatus
 
 
 async def _mk(db, carrier, **over):
-    d = dict(
-        client_id=carrier.id,
-        portal_name="motive",
-        username="VAULT_CID",
-        password="VAULT_SECRET",
-        portal_url="https://vault.example/cb",
-        status=CredentialStatus.verified,
-    )
+    d = {
+        "client_id": carrier.id,
+        "portal_name": "motive",
+        "username": "VAULT_CID",
+        "password": "VAULT_SECRET",
+        "portal_url": "https://vault.example/cb",
+        "status": CredentialStatus.verified,
+    }
     d.update(over)
     c = ClientCredential(**d)
     await c.save(db)
