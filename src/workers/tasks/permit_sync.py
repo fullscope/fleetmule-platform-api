@@ -407,6 +407,7 @@ async def _fetch_full_inventory(
     from sqlmodel import select
 
     from src.services.permit_credential_service import resolve_permit_credential
+    from src.services.permit_fetch_service import CLOSED_FETCH_STATUSES
 
     portal_label = _portal_label(permit_type)
 
@@ -415,6 +416,24 @@ async def _fetch_full_inventory(
         if not fetch or fetch.client_id != carrier_id:
             logger.warning("permit_fetch_no_job_row", fetch_id=fetch_id)
             return {"success": False, "error": "Fetch record not found"}
+
+        # The run was already closed while this task sat in the queue — the user
+        # cancelled it, or the sweeper wrote it off after nothing picked the task
+        # up. Reopening it would run a second fetch against a portal whose row
+        # has since been replaced, so leave it alone.
+        if fetch.status in CLOSED_FETCH_STATUSES:
+            logger.info(
+                "permit_fetch_skipped_closed_row",
+                fetch_id=fetch_id,
+                status=str(fetch.status),
+            )
+            return {"success": False, "status": str(fetch.status)}
+
+        # A cancel that landed while the task sat in the queue wins outright:
+        # don't resurrect the row to ``in_progress`` only to cancel it a few
+        # steps later.
+        if fetch.cancel_requested:
+            return await _finalize_cancelled(db, fetch, portal_label)
 
         fetch.status = PermitFetchStatus.in_progress
         fetch.started_at = datetime.now(UTC)
@@ -776,6 +795,7 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
     from sqlmodel import select
 
     from src.services.permit_credential_service import resolve_permit_credential
+    from src.services.permit_fetch_service import CLOSED_FETCH_STATUSES
     from src.services.permit_hut_service import hut_reply_address
 
     permit_type = "new_york"
@@ -786,6 +806,18 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
         if not fetch or fetch.client_id != carrier_id:
             logger.warning("permit_hut_request_no_job_row", fetch_id=fetch_id)
             return {"success": False, "error": "Fetch record not found"}
+
+        # Closed while the task sat in the queue (cancelled, or swept) — don't
+        # reopen it as ``in_progress`` and fire a second OSCAR request.
+        if fetch.status in CLOSED_FETCH_STATUSES:
+            logger.info(
+                "permit_hut_request_skipped_closed_row",
+                fetch_id=fetch_id,
+                status=str(fetch.status),
+            )
+            return {"success": False, "status": str(fetch.status)}
+        if fetch.cancel_requested:
+            return await _finalize_cancelled(db, fetch, portal_label)
 
         fetch.status = PermitFetchStatus.in_progress
         fetch.started_at = datetime.now(UTC)
@@ -881,6 +913,12 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
         # ``started_at`` as the request time so the timeout is measured from it.
         fetch.status = PermitFetchStatus.in_progress
         await _save_fetch(db, fetch)
+        # One last look for a cancel that landed between the check above and
+        # this write: nothing polls a New York fetch once it is parked waiting
+        # for the CSV, so a resurrected row would sit "in progress" until the
+        # email-timeout sweeper eventually failed it hours later.
+        if await _check_fetch_cancelled(fetch_id):
+            return await _finalize_cancelled(db, fetch, portal_label)
         logger.info(
             "permit_hut_request_submitted",
             fetch_id=fetch_id,
@@ -1157,6 +1195,48 @@ async def _sweep_stale_hut_requests() -> dict:
 
     if swept:
         logger.info("permit_hut_sweep_failed_stale", count=swept)
+    return {"swept": swept}
+
+
+@app.task(
+    name="src.workers.tasks.permit_sync.sweep_stale_inventory_fetches",
+    soft_time_limit=120,
+    time_limit=180,
+)
+def sweep_stale_inventory_fetches() -> dict:
+    """Beat task: close inventory-fetch runs that no worker is executing.
+
+    A run is only moved out of ``pending``/``in_progress`` by the task that owns
+    it, so a task that never ran (revoked while queued, worker down, message
+    lost on a restart) or that died mid-run leaves the row live forever — the
+    UI shows "Queued…" indefinitely and every later fetch for that portal gets
+    a 409. This is the backstop that closes them.
+    """
+    return run_async(_sweep_stale_inventory_fetches())
+
+
+async def _sweep_stale_inventory_fetches() -> dict:
+    from src.services.permit_fetch_service import sweep_stale_fetches
+
+    swept: dict[str, int] = {}
+
+    async with get_async_db() as db:
+        # The closing itself is shared with the API's startup reconciliation;
+        # telling the requester about it is this path's job.
+        for fetch, reason in await sweep_stale_fetches(db):
+            logger.info(
+                "permit_fetch_sweep_closed_stale",
+                fetch_id=fetch.id,
+                carrier_id=fetch.client_id,
+                permit_type=str(fetch.permit_type),
+                status=str(fetch.status),
+                reason=reason,
+            )
+            await _maybe_notify(fetch, _portal_label(str(fetch.permit_type)))
+            swept[reason] = swept.get(reason, 0) + 1
+
+    if swept:
+        logger.info("permit_fetch_swept_stale", counts=swept)
     return {"swept": swept}
 
 
@@ -1877,12 +1957,9 @@ async def _update_config_sync_status(
 
 def _portal_label(permit_type: str) -> str:
     """Human-readable portal name from the registry (falls back to the enum)."""
-    try:
-        from fleetmule_core.integrations.permits.registry import get_portal
+    from src.services.permit_fetch_service import portal_label
 
-        return get_portal(permit_type).name
-    except Exception:
-        return permit_type.replace("_", " ").title()
+    return portal_label(permit_type)
 
 
 def _normalize_portal_vehicle(raw: dict) -> dict:
@@ -1984,15 +2061,45 @@ async def _check_fetch_cancelled(fetch_id: int) -> bool:
         return bool(row and row.cancel_requested)
 
 
+async def _closed_fetch_status(fetch_id: int):
+    """The run's terminal status as committed, or ``None`` while it is live.
+
+    Read on a fresh session for the same reason as the cancel probe: the
+    worker's own session is holding the stale ``in_progress`` copy of this row.
+    """
+    from fleetmule_core.models.permit import PermitInventoryFetch
+
+    from src.services.permit_fetch_service import CLOSED_FETCH_STATUSES
+
+    async with get_async_db() as cdb:
+        row = await cdb.get(PermitInventoryFetch, fetch_id)
+        if row is not None and row.status in CLOSED_FETCH_STATUSES:
+            return row.status
+    return None
+
+
 class _FetchCancelled(Exception):
     """Internal signal: the user cancelled while a portal browser op was in flight."""
 
 
 async def _watch_for_cancel(fetch_id: int, poll_interval: float) -> None:
-    """Resolve once the fetch's ``cancel_requested`` flag is observed set."""
+    """Resolve once the fetch's ``cancel_requested`` flag is observed set.
+
+    A failed poll must never end the watcher: :func:`_await_or_cancel` reads its
+    completion as "the user cancelled", so a dropped database connection during
+    a long browser call would abort the fetch — and report it as cancelled —
+    when nobody cancelled anything. Keep polling instead.
+    """
     while True:
-        if await _check_fetch_cancelled(fetch_id):
-            return
+        try:
+            if await _check_fetch_cancelled(fetch_id):
+                return
+        except Exception as exc:
+            logger.warning(
+                "permit_fetch_cancel_poll_failed",
+                fetch_id=fetch_id,
+                error=str(exc)[:200],
+            )
         await asyncio.sleep(poll_interval)
 
 
@@ -2056,7 +2163,37 @@ async def _save_fetch(db, fetch) -> None:
     or a precise portal failure gets replaced by the database error that
     happened while trying to record it. So retry once against a brand-new
     session and copy the job state onto the row it loads.
+
+    Also the one choke point for a second rule: a run that has been closed stays
+    closed. Cancelling returns the portal to "available" immediately, while this
+    row still carries ``in_progress`` in memory until the worker's next poll —
+    so a progress write landing in between would flip the UI back to "Fetching…"
+    for a beat. It adopts the terminal status instead of overwriting it, and the
+    cancel poll stops the run a moment later.
     """
+    from fleetmule_core.models.permit import PermitFetchStatus
+
+    from src.services.permit_fetch_service import ACTIVE_FETCH_STATUSES
+
+    if fetch.status in ACTIVE_FETCH_STATUSES:
+        # Best effort — a probe that cannot reach the database must not stop the
+        # write it was guarding (that write is the one thing keeping the run from
+        # looking stuck).
+        closed_status = None
+        with contextlib.suppress(Exception):
+            closed_status = await _closed_fetch_status(fetch.id)
+        if closed_status is not None:
+            logger.info(
+                "permit_fetch_progress_write_yielded_to_close",
+                fetch_id=fetch.id,
+                status=str(closed_status),
+            )
+            fetch.status = closed_status
+            if closed_status == PermitFetchStatus.cancelled:
+                # Whoever closed it already wrote the user-facing outcome.
+                fetch.error_message = None
+                fetch.failure_summary = None
+
     try:
         await fetch.save(db)
         return
@@ -2139,6 +2276,16 @@ async def _finalize_failed(
     the worker logs — it is never shown to the operator.
     """
     from fleetmule_core.models.permit import PermitFetchStatus
+
+    # A cancel that already closed this run outranks the failure it was about to
+    # report: the operator stopped it on purpose, and a red banner appearing
+    # seconds after the portal went back to "available" reads as a new problem.
+    # Best effort — an unreachable database must not cost us the failure write.
+    closed_status = None
+    with contextlib.suppress(Exception):
+        closed_status = await _closed_fetch_status(fetch.id)
+    if closed_status == PermitFetchStatus.cancelled:
+        return await _finalize_cancelled(db, fetch, portal_label)
 
     headline = failure.headline()
     fetch.status = PermitFetchStatus.failed
