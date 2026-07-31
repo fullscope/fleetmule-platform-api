@@ -14,7 +14,12 @@ import re
 from datetime import UTC, datetime
 
 import structlog
-from fleetmule_core.integrations.permits.http_base import PermitOperationError
+from fleetmule_core.integrations.permits.http_base import (
+    PermitFailureSummary,
+    PermitOperationError,
+    failure_summary_from_exception,
+    looks_like_technical_text,
+)
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -29,13 +34,110 @@ def _failure_result(exc: PermitOperationError) -> dict:
     the full structured summary, while ``error``/``message`` stay populated for
     the existing toast/branching fallbacks.
     """
-    summary = exc.summary
+    return _summary_result(exc.summary)
+
+
+def _summary_result(summary: PermitFailureSummary) -> dict:
+    """Task result dict carrying a structured failure summary."""
     return {
         "success": False,
         "error": summary.category,
-        "message": summary.detail,
+        # A portal-side outage leads with "the portal is having issues, try
+        # later" — its step-level detail only reads like a fault of ours.
+        # Anything else keeps the specifics, which is what the operator acts on.
+        "message": summary.headline() if summary.portal_issue else summary.detail,
         "failure": summary.to_dict(),
     }
+
+
+# ── Inventory-fetch failure summaries ─────────────────────────────────────────
+# Every way an inventory fetch can end badly is expressed as a structured
+# ``PermitFailureSummary`` and stored on the job row, so the settings UI renders
+# the same precise failure modal it shows for a failed "get permit document".
+# Raw exception text (Playwright dumps, "TOTP code rejected on attempt 3", …)
+# never reaches this copy — ``failure_summary_from_exception`` keeps it as
+# evidence for support instead.
+
+
+def _safe_detail(message: str | None, fallback: str) -> str:
+    """Return *message* when it reads as user-facing copy, else *fallback*.
+
+    Guards the one path where the body text comes from outside this module (the
+    portal automation's own ``message``), so a raw portal/exception string can
+    never end up in the failure modal.
+    """
+    text = (message or "").strip()
+    if not text or len(text) > 300 or looks_like_technical_text(text):
+        return fallback
+    return text
+
+
+def _no_config_failure(portal_label: str) -> PermitFailureSummary:
+    return PermitFailureSummary(
+        title=f"{portal_label} portal is not set up",
+        detail=(
+            "This carrier has no active configuration for the portal, so there "
+            "is no inventory to fetch."
+        ),
+        category="not_configured",
+        suggested_action=(
+            "Set the portal up under Settings → Integrations → Permits, then "
+            "run Fetch Inventory again."
+        ),
+    )
+
+
+def _no_credential_failure(portal_label: str) -> PermitFailureSummary:
+    return PermitFailureSummary(
+        title=f"No {portal_label} portal login found",
+        detail="Fetching the inventory needs this carrier's portal login.",
+        category="missing_credentials",
+        suggested_action=(
+            "Add the login under Settings → Credentials, select this portal on "
+            "it, then run Fetch Inventory again."
+        ),
+    )
+
+
+def _unsupported_failure(portal_label: str) -> PermitFailureSummary:
+    return PermitFailureSummary(
+        title=f"Inventory fetch is not available for {portal_label}",
+        detail="This portal does not support pulling a full vehicle inventory.",
+        category="unsupported_operation",
+    )
+
+
+def _login_failure(exc: BaseException, portal_label: str) -> PermitFailureSummary:
+    """Summarize a sign-in that never completed.
+
+    ``portal_issue`` is deliberately left unset: an unexpected login error can
+    be a wrong/expired login just as easily as a portal-side problem, and the
+    modal's banner must not blame the portal for something the operator can fix.
+    """
+    return failure_summary_from_exception(
+        exc,
+        title=f"Could not sign in to the {portal_label} portal",
+        category="login_failed",
+        suggested_action=(
+            "Check the portal login under Settings → Credentials and try again. "
+            "If the login is correct, the portal may be temporarily unavailable "
+            "— retry in a few minutes."
+        ),
+    )
+
+
+def _list_failure(exc: BaseException, portal_label: str) -> PermitFailureSummary:
+    """Summarize a failure to read the portal's vehicle list (post sign-in)."""
+    return failure_summary_from_exception(
+        exc,
+        title=f"Could not read the {portal_label} inventory",
+        category="portal_error",
+        portal_issue=(f"The {portal_label} portal did not return the vehicle list."),
+        suggested_action=(
+            "Run Fetch Inventory again in a few minutes. If it keeps failing, "
+            "the portal is likely down or under maintenance."
+        ),
+    )
 
 
 # ── sync_permit_inventory ──────────────────────────────────────────────────────
@@ -132,6 +234,7 @@ async def _sync_inventory(
 
         # 4. Establish session (use Redis cookie cache when available)
         cache = await _get_cookie_cache()
+        await _release_db(db)
         try:
             await portal_client.ensure_session(
                 cookie_cache=cache,
@@ -146,7 +249,7 @@ async def _sync_inventory(
                 category=exc.summary.category,
             )
             await _update_config_sync_status(
-                carrier_id, permit_type, "failed", exc.summary.detail
+                carrier_id, permit_type, "failed", exc.summary.headline()
             )
             return _failure_result(exc)
         finally:
@@ -154,6 +257,7 @@ async def _sync_inventory(
                 await cache._redis.aclose()
 
         # 5. List vehicles from portal
+        await _release_db(db)
         try:
             portal_vehicles = await portal_client.list_vehicles()
         except PermitOperationError as exc:
@@ -164,7 +268,7 @@ async def _sync_inventory(
                 category=exc.summary.category,
             )
             await _update_config_sync_status(
-                carrier_id, permit_type, "failed", exc.summary.detail
+                carrier_id, permit_type, "failed", exc.summary.headline()
             )
             return _failure_result(exc)
 
@@ -283,7 +387,7 @@ def fetch_full_inventory(
             exc_info=True,
         )
         # No retries: mark the job failed so the UI stops showing "in progress".
-        run_async(_mark_fetch_failed(fetch_id, carrier_id, permit_type, str(exc)))
+        run_async(_mark_fetch_failed(fetch_id, carrier_id, permit_type, exc))
         raise
 
 
@@ -315,7 +419,8 @@ async def _fetch_full_inventory(
         fetch.status = PermitFetchStatus.in_progress
         fetch.started_at = datetime.now(UTC)
         fetch.error_message = None
-        await fetch.save(db)
+        fetch.failure_summary = None
+        await _save_fetch(db, fetch)
 
         # 1. Load config + credential
         stmt = select(CarrierPermitConfig).where(
@@ -327,19 +432,13 @@ async def _fetch_full_inventory(
         config = result.scalars().first()
         if not config:
             return await _finalize_failed(
-                db, fetch, "No active permit config for this portal", portal_label
+                db, fetch, _no_config_failure(portal_label), portal_label
             )
 
         credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
             return await _finalize_failed(
-                db,
-                fetch,
-                (
-                    "No portal login found. Add it under Settings → Credentials "
-                    "and select this portal on it."
-                ),
-                portal_label,
+                db, fetch, _no_credential_failure(portal_label), portal_label
             )
 
         # 2. Instantiate the portal client. New Mexico runs on its browser
@@ -352,10 +451,7 @@ async def _fetch_full_inventory(
         )
         if portal_client is None or not hasattr(portal_client, "list_vehicles"):
             return await _finalize_failed(
-                db,
-                fetch,
-                f"Full inventory fetch is not supported for {portal_label} yet.",
-                portal_label,
+                db, fetch, _unsupported_failure(portal_label), portal_label
             )
 
         # Honor a cancel that arrived while the task sat in the queue, before
@@ -369,6 +465,7 @@ async def _fetch_full_inventory(
         #    browser the login opened — uniform across every portal type.
         if isinstance(portal_client, BaseHTTPPermitClient):
             cache = await _get_cookie_cache()
+            await _release_db(db)
             try:
                 await _await_or_cancel(
                     portal_client.ensure_session(
@@ -380,13 +477,12 @@ async def _fetch_full_inventory(
                 )
             except _FetchCancelled:
                 return await _finalize_cancelled(db, fetch, portal_label)
-            except PermitOperationError as exc:
-                return await _finalize_failed(
-                    db, fetch, exc.summary.detail, portal_label
-                )
             except Exception as exc:
+                # A PermitOperationError already carries the portal's own
+                # explanation; anything else is automation noise the operator
+                # can't act on, so it is summarized generically.
                 return await _finalize_failed(
-                    db, fetch, f"Portal login failed: {str(exc)[:200]}", portal_label
+                    db, fetch, _login_failure(exc, portal_label), portal_label
                 )
             finally:
                 if cache and hasattr(cache, "_redis"):
@@ -400,20 +496,16 @@ async def _fetch_full_inventory(
         # 4. List all units on the portal. Wrap the (long, browser-backed) call
         #    in a cancel race so an in-flight fetch can be aborted mid-op:
         #    cancelling it unwinds Playwright's cleanup and closes the browser.
+        await _release_db(db)
         try:
             raw_vehicles = await _await_or_cancel(
                 portal_client.list_vehicles(), fetch_id
             )
         except _FetchCancelled:
             return await _finalize_cancelled(db, fetch, portal_label)
-        except PermitOperationError as exc:
-            return await _finalize_failed(db, fetch, exc.summary.detail, portal_label)
         except Exception as exc:
             return await _finalize_failed(
-                db,
-                fetch,
-                f"Failed to list portal inventory: {str(exc)[:200]}",
-                portal_label,
+                db, fetch, _list_failure(exc, portal_label), portal_label
             )
 
         # De-duplicate the portal units, then persist the snapshot + download
@@ -424,7 +516,6 @@ async def _fetch_full_inventory(
         return await _persist_portal_inventory(
             db,
             fetch,
-            config,
             carrier_id,
             permit_type,
             raw_vehicles,
@@ -436,7 +527,6 @@ async def _fetch_full_inventory(
 async def _persist_portal_inventory(
     db,
     fetch,
-    config,
     carrier_id: int,
     permit_type: str,
     raw_vehicles: list[dict],
@@ -486,7 +576,7 @@ async def _persist_portal_inventory(
 
     total = len(raw_vehicles)
     fetch.total_count = total
-    await fetch.save(db)
+    await _save_fetch(db, fetch)
 
     # 6. Build local-vehicle lookups (VIN first, unit number as fallback)
     v_result = await db.execute(select(Vehicle).where(Vehicle.client_id == carrier_id))
@@ -567,7 +657,10 @@ async def _persist_portal_inventory(
             existing_permits[vehicle.id] = permit
 
             # Download and store the permit PDF for this unit. Cancellable so a
-            # mid-download abort closes the browser and stops promptly.
+            # mid-download abort closes the browser and stops promptly, and the
+            # DB connection is released first — a browser portal opens a whole
+            # Playwright session per document.
+            await _release_db(db)
             try:
                 pdf_bytes = await _await_or_cancel(
                     _download_permit_doc(portal_client, vin, unit), fetch_id
@@ -600,7 +693,7 @@ async def _persist_portal_inventory(
             fetch.processed_count = processed
             fetch.matched_count = matched_count
             fetch.document_count = document_count
-            await fetch.save(db)
+            await _save_fetch(db, fetch)
 
     # 7. Finalize the job
     fetch.processed_count = processed
@@ -610,14 +703,15 @@ async def _persist_portal_inventory(
     fetch.status = (
         PermitFetchStatus.cancelled if cancelled else PermitFetchStatus.completed
     )
-    await fetch.save(db)
+    await _save_fetch(db, fetch)
 
-    config.last_sync_at = datetime.now(UTC)
-    config.last_sync_status = "cancelled" if cancelled else "success"
-    config.last_sync_error = None
-    await config.save(db)
+    # Mirrored onto the config through the same fresh-session helper the failure
+    # path uses, so a connection dropped during the run can't lose it either.
+    await _update_config_sync_status(
+        carrier_id, permit_type, "cancelled" if cancelled else "success", None
+    )
 
-    await _maybe_notify(db, fetch, portal_label)
+    await _maybe_notify(fetch, portal_label)
 
     logger.info(
         "permit_fetch_persist_completed",
@@ -671,7 +765,7 @@ def request_hut_vehicle_list(
             error=str(exc),
             exc_info=True,
         )
-        run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", str(exc)))
+        run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", exc))
         raise
 
 
@@ -696,7 +790,8 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
         fetch.status = PermitFetchStatus.in_progress
         fetch.started_at = datetime.now(UTC)
         fetch.error_message = None
-        await fetch.save(db)
+        fetch.failure_summary = None
+        await _save_fetch(db, fetch)
 
         # Load config + credential.
         stmt = select(CarrierPermitConfig).where(
@@ -707,18 +802,12 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
         config = (await db.execute(stmt)).scalars().first()
         if not config:
             return await _finalize_failed(
-                db, fetch, "No active permit config for this portal", portal_label
+                db, fetch, _no_config_failure(portal_label), portal_label
             )
         credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
             return await _finalize_failed(
-                db,
-                fetch,
-                (
-                    "No portal login found. Add it under Settings → Credentials "
-                    "and select this portal on it."
-                ),
-                portal_label,
+                db, fetch, _no_credential_failure(portal_label), portal_label
             )
 
         # Honor a cancel that arrived while the task sat in the queue.
@@ -728,14 +817,12 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
         automation = _get_browser_automation(permit_type, credential, config)
         if automation is None or not hasattr(automation, "request_vehicle_list"):
             return await _finalize_failed(
-                db,
-                fetch,
-                "HUT vehicle-list request is not supported for this portal.",
-                portal_label,
+                db, fetch, _unsupported_failure(portal_label), portal_label
             )
 
         # Routed back by carrier id (the fetch is one-per-carrier), not fetch id.
         reply_email = hut_reply_address(carrier_id)
+        await _release_db(db)
         try:
             result = await _await_or_cancel(
                 automation.request_vehicle_list(reply_email), fetch_id
@@ -746,15 +833,42 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
             return await _finalize_failed(
                 db,
                 fetch,
-                f"Failed to request HUT vehicle list: {str(exc)[:200]}",
+                failure_summary_from_exception(
+                    exc,
+                    title=f"Could not request the {portal_label} vehicle list",
+                    category="portal_error",
+                    portal_issue=(
+                        f"The {portal_label} portal did not accept the "
+                        "vehicle-list request."
+                    ),
+                    suggested_action=(
+                        "Run Fetch Inventory again in a few minutes. If it keeps "
+                        "failing, the portal is likely down or under maintenance."
+                    ),
+                ),
                 portal_label,
             )
 
         if not result or not result.get("success"):
-            msg = (result or {}).get(
-                "message"
-            ) or "OSCAR rejected the vehicle-list request."
-            return await _finalize_failed(db, fetch, msg, portal_label)
+            return await _finalize_failed(
+                db,
+                fetch,
+                PermitFailureSummary(
+                    title=f"{portal_label} rejected the vehicle-list request",
+                    # The automation's own message when it reads as copy for a
+                    # person; never a raw portal/exception string.
+                    detail=_safe_detail(
+                        (result or {}).get("message"),
+                        "The portal did not accept the vehicle-list request.",
+                    ),
+                    category="portal_rejected",
+                    portal_issue=(
+                        f"The {portal_label} portal turned down the request."
+                    ),
+                    suggested_action="Run Fetch Inventory again in a few minutes.",
+                ),
+                portal_label,
+            )
 
         # If the user cancelled while the OSCAR request was completing, honor it
         # rather than resurrecting the job to ``in_progress`` (the request
@@ -766,7 +880,7 @@ async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
         # completes it, or the beat sweeper fails it after the timeout). Keep
         # ``started_at`` as the request time so the timeout is measured from it.
         fetch.status = PermitFetchStatus.in_progress
-        await fetch.save(db)
+        await _save_fetch(db, fetch)
         logger.info(
             "permit_hut_request_submitted",
             fetch_id=fetch_id,
@@ -888,17 +1002,57 @@ async def _ingest_hut_vehicle_list(
             )
         except Exception as exc:
             return await _finalize_failed(
-                db, fetch, f"Failed to download HUT CSV: {str(exc)[:200]}", portal_label
+                db,
+                fetch,
+                failure_summary_from_exception(
+                    exc,
+                    title=f"Could not open the {portal_label} vehicle-list email",
+                    category="attachment_unavailable",
+                    suggested_action=(
+                        "Run Fetch Inventory again to request a new vehicle list."
+                    ),
+                ),
+                portal_label,
             )
         if not csv_bytes:
             return await _finalize_failed(
-                db, fetch, "HUT CSV attachment was empty or unavailable.", portal_label
+                db,
+                fetch,
+                PermitFailureSummary(
+                    title=f"The {portal_label} vehicle-list email had no data",
+                    detail=(
+                        "The portal's email arrived but the attached vehicle "
+                        "list was empty."
+                    ),
+                    category="attachment_empty",
+                    portal_issue=(
+                        f"The {portal_label} portal sent an empty vehicle list."
+                    ),
+                    suggested_action=(
+                        "Run Fetch Inventory again to request a new vehicle list."
+                    ),
+                ),
+                portal_label,
             )
         try:
             raw_vehicles = parse_hut_vehicle_list_csv(csv_bytes)
         except Exception as exc:
             return await _finalize_failed(
-                db, fetch, f"Failed to parse HUT CSV: {str(exc)[:200]}", portal_label
+                db,
+                fetch,
+                failure_summary_from_exception(
+                    exc,
+                    title=f"Could not read the {portal_label} vehicle list",
+                    category="attachment_unreadable",
+                    portal_issue=(
+                        f"The {portal_label} portal's vehicle list was not in "
+                        "the expected format."
+                    ),
+                    suggested_action=(
+                        "Run Fetch Inventory again to request a new vehicle list."
+                    ),
+                ),
+                portal_label,
             )
 
         # Load config + credential (the NY automation downloads the permit PDFs).
@@ -910,18 +1064,12 @@ async def _ingest_hut_vehicle_list(
         config = (await db.execute(stmt)).scalars().first()
         if not config:
             return await _finalize_failed(
-                db, fetch, "No active permit config for this portal", portal_label
+                db, fetch, _no_config_failure(portal_label), portal_label
             )
         credential = await resolve_permit_credential(db, carrier_id, permit_type)
         if not credential:
             return await _finalize_failed(
-                db,
-                fetch,
-                (
-                    "No portal login found. Add it under Settings → Credentials "
-                    "and select this portal on it."
-                ),
-                portal_label,
+                db, fetch, _no_credential_failure(portal_label), portal_label
             )
 
         # The fetch is already ``in_progress`` (it has been since phase 1); the
@@ -937,7 +1085,6 @@ async def _ingest_hut_vehicle_list(
         return await _persist_portal_inventory(
             db,
             fetch,
-            config,
             carrier_id,
             permit_type,
             raw_vehicles,
@@ -987,14 +1134,24 @@ async def _sweep_stale_hut_requests() -> dict:
         )
         stale = result.scalars().all()
         for fetch in stale:
+            portal_label = _portal_label(str(fetch.permit_type))
             await _finalize_failed(
                 db,
                 fetch,
-                (
-                    f"OSCAR did not return the HUT vehicle list within "
-                    f"{timeout_hours} hours. Please run Fetch Inventory again."
+                PermitFailureSummary(
+                    title=f"{portal_label} never sent the vehicle list",
+                    detail=(
+                        "The vehicle-list request was submitted, but the portal "
+                        f"did not email the list within {timeout_hours} hours."
+                    ),
+                    category="portal_timeout",
+                    portal_issue=(
+                        f"The {portal_label} portal did not return the vehicle "
+                        "list in time."
+                    ),
+                    suggested_action="Run Fetch Inventory again to re-request it.",
                 ),
-                _portal_label(str(fetch.permit_type)),
+                portal_label,
             )
             swept += 1
 
@@ -1093,6 +1250,7 @@ async def _list_vehicles_browser(
 
         if isinstance(portal_client, BaseHTTPPermitClient):
             cache = await _get_cookie_cache()
+            await _release_db(db)
             try:
                 await portal_client.ensure_session(
                     cookie_cache=cache,
@@ -1123,6 +1281,7 @@ async def _list_vehicles_browser(
                 if cache and hasattr(cache, "_redis"):
                     await cache._redis.aclose()
 
+        await _release_db(db)
         try:
             raw_vehicles = await portal_client.list_vehicles()
         except PermitOperationError as exc:
@@ -1252,6 +1411,7 @@ async def _add_vehicle(
             return {"success": False, "error": f"No client for {permit_type}"}
 
         cache = await _get_cookie_cache()
+        await _release_db(db)
         try:
             await portal_client.ensure_session(
                 cookie_cache=cache,
@@ -1395,6 +1555,7 @@ async def _remove_vehicle(
         # and have no cookie-backed session to establish.
         if isinstance(portal_client, BaseHTTPPermitClient):
             cache = await _get_cookie_cache()
+            await _release_db(db)
             try:
                 await portal_client.ensure_session(
                     cookie_cache=cache,
@@ -1413,6 +1574,10 @@ async def _remove_vehicle(
             finally:
                 if cache:
                     await cache._redis.aclose()
+
+        # The snapshot row is deleted below, after a removal that runs a browser
+        # for minutes on some portals — don't hold the connection through it.
+        await _release_db(db)
         try:
             op_result = await portal_client.remove_vehicle(vin, portal_vehicle_guid)
         except PermitOperationError as exc:
@@ -1564,6 +1729,7 @@ async def _verify_credentials(
         # or ensure_session() — verify via a login-only browser flow instead.
         browser_automation = _get_browser_automation(permit_type, credential, config)
         if browser_automation is not None:
+            await _release_db(db)
             result = await browser_automation.verify_credentials()
             if result.success:
                 await _mark_verified()
@@ -1588,6 +1754,7 @@ async def _verify_credentials(
         # Oregon WMT: ensure_session() is a no-op (browser-only client).
         # Use login_via_browser() which actually tests credentials.
         if permit_type == "oregon":
+            await _release_db(db)
             try:
                 await portal_client.login_via_browser()
                 await _mark_verified()
@@ -1618,6 +1785,7 @@ async def _verify_credentials(
                 return {"success": False, "error": str(exc)}
 
         cache = await _get_cookie_cache()
+        await _release_db(db)
         try:
             await portal_client.ensure_session(
                 cookie_cache=cache,
@@ -1653,6 +1821,31 @@ async def _verify_credentials(
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
+
+
+async def _release_db(db) -> None:
+    """Hand the worker's DB connection back before a long portal call.
+
+    Worker sessions run on a ``NullPool`` engine, so a session keeps one raw
+    asyncpg connection checked out for as long as it holds a transaction — and
+    ``CRUDMixin.save`` leaves a fresh transaction open behind its ``refresh()``.
+    Portal work (a browser login, ``list_vehicles``, a per-unit PDF download)
+    then runs for minutes with that connection sitting idle-in-transaction,
+    which is long enough for Postgres or the network to drop it. The next write
+    dies with ``InterfaceError: connection is closed`` — and that write is
+    usually the one recording *why* the run failed, so the real portal error is
+    lost and the operator sees a raw SQLAlchemy dump instead.
+
+    Committing here ends the transaction and releases the connection; the next
+    statement transparently checks out a new one, and ``expire_on_commit=False``
+    keeps the already-loaded rows usable across the gap.
+    """
+    try:
+        await db.commit()
+    except Exception as exc:
+        logger.warning("permit_db_release_failed", error=str(exc)[:200])
+        with contextlib.suppress(Exception):
+            await db.rollback()
 
 
 async def _update_config_sync_status(
@@ -1836,8 +2029,66 @@ async def _await_or_cancel(coro, fetch_id: int, *, poll_interval: float = 2.0):
     raise _FetchCancelled()
 
 
-async def _maybe_notify(db, fetch, portal_label: str) -> None:
-    """Raise the in-app "fetch done" alert when the requester asked for one."""
+# Job-progress columns copied onto a freshly loaded row when the worker's own
+# connection dies mid-run (see :func:`_save_fetch`). ``cancel_requested`` is
+# deliberately absent: it belongs to the cancel endpoint, and this in-memory row
+# may predate a cancel that landed while the portal call was running.
+_FETCH_STATE_COLUMNS = (
+    "status",
+    "error_message",
+    "failure_summary",
+    "started_at",
+    "completed_at",
+    "total_count",
+    "processed_count",
+    "matched_count",
+    "document_count",
+)
+
+
+async def _save_fetch(db, fetch) -> None:
+    """Persist the fetch row, retrying on a fresh session if the write fails.
+
+    :func:`_release_db` keeps the worker from holding a connection across a
+    portal call, but the connection can still be dropped from the other side
+    (a database restart, a proxy timing out a long-running task). Losing *this*
+    write is the expensive failure: the job is left stuck showing "in progress",
+    or a precise portal failure gets replaced by the database error that
+    happened while trying to record it. So retry once against a brand-new
+    session and copy the job state onto the row it loads.
+    """
+    try:
+        await fetch.save(db)
+        return
+    except Exception as exc:
+        logger.warning(
+            "permit_fetch_save_retrying_on_new_session",
+            fetch_id=fetch.id,
+            error=str(exc)[:200],
+        )
+
+    # The caller's session is deliberately left alone — rolling it back would
+    # expire every row loaded on it, and re-reading one goes straight back to
+    # the connection that just died. A failed save leaves ``fetch`` holding the
+    # values we set, so they can simply be copied onto a row read fresh.
+    from fleetmule_core.models.permit import PermitInventoryFetch
+
+    async with get_async_db() as fresh_db:
+        row = await fresh_db.get(PermitInventoryFetch, fetch.id)
+        if row is None:
+            logger.warning("permit_fetch_save_row_gone", fetch_id=fetch.id)
+            return
+        for column in _FETCH_STATE_COLUMNS:
+            setattr(row, column, getattr(fetch, column))
+        await row.save(fresh_db)
+
+
+async def _maybe_notify(fetch, portal_label: str) -> None:
+    """Raise the in-app "fetch done" alert when the requester asked for one.
+
+    Runs on its own short-lived session: the alert is the last thing a run does,
+    and the caller's session may be the one that just failed to write.
+    """
     if not fetch.notify_on_complete or not fetch.requested_by:
         return
     from fleetmule_core.services.notification_service import (
@@ -1846,38 +2097,60 @@ async def _maybe_notify(db, fetch, portal_label: str) -> None:
 
     try:
         status_value = getattr(fetch.status, "value", None) or str(fetch.status)
-        await notify_permit_fetch_completed(
-            db,
-            user_id=fetch.requested_by,
-            client_id=fetch.client_id,
-            permit_type=str(fetch.permit_type),
-            status=status_value,
-            matched_count=fetch.matched_count,
-            total_count=fetch.total_count,
-            document_count=fetch.document_count,
-            portal_label=portal_label,
-            error_message=fetch.error_message,
-        )
-        await db.commit()
+        # Headline + specifics from the structured failure — both are curated,
+        # user-facing copy (the raw error stays in ``evidence`` and the logs).
+        # A portal-side outage is the exception: its headline already says all
+        # the operator can act on, and the step-level detail ("the single
+        # sign-on redirect never finished") only reads like our bug.
+        summary = fetch.failure_summary or {}
+        detail = summary.get("detail")
+        error_message = fetch.error_message
+        if error_message and detail and not summary.get("portal_issue"):
+            error_message = f"{error_message} — {detail}"
+        async with get_async_db() as db:
+            await notify_permit_fetch_completed(
+                db,
+                user_id=fetch.requested_by,
+                client_id=fetch.client_id,
+                permit_type=str(fetch.permit_type),
+                status=status_value,
+                matched_count=fetch.matched_count,
+                total_count=fetch.total_count,
+                document_count=fetch.document_count,
+                portal_label=portal_label,
+                error_message=error_message,
+            )
+            await db.commit()
     except Exception as exc:
         logger.warning(
             "permit_fetch_notify_failed", fetch_id=fetch.id, error=str(exc)[:200]
         )
 
 
-async def _finalize_failed(db, fetch, message: str, portal_label: str) -> dict:
-    """Mark the job failed, mirror status onto the config, and notify."""
+async def _finalize_failed(
+    db, fetch, failure: PermitFailureSummary, portal_label: str
+) -> dict:
+    """Mark the job failed, mirror status onto the config, and notify.
+
+    Only the summary's user-facing copy is persisted: ``error_message`` gets the
+    one-line headline (used by the banners and the notification) and
+    ``failure_summary`` the whole structured summary the UI renders in its
+    failure modal. Raw exception text stays in the summary's ``evidence`` and
+    the worker logs — it is never shown to the operator.
+    """
     from fleetmule_core.models.permit import PermitFetchStatus
 
+    headline = failure.headline()
     fetch.status = PermitFetchStatus.failed
-    fetch.error_message = message[:2000]
+    fetch.error_message = headline[:2000]
+    fetch.failure_summary = failure.to_dict()
     fetch.completed_at = datetime.now(UTC)
-    await fetch.save(db)
+    await _save_fetch(db, fetch)
     await _update_config_sync_status(
-        fetch.client_id, str(fetch.permit_type), "failed", message
+        fetch.client_id, str(fetch.permit_type), "failed", headline
     )
-    await _maybe_notify(db, fetch, portal_label)
-    return {"success": False, "error": message}
+    await _maybe_notify(fetch, portal_label)
+    return _summary_result(failure)
 
 
 async def _finalize_cancelled(db, fetch, portal_label: str) -> dict:
@@ -1893,21 +2166,33 @@ async def _finalize_cancelled(db, fetch, portal_label: str) -> dict:
     # A cancel supersedes any error from an earlier run on this (reused) row —
     # don't leave a stale/misleading message behind.
     fetch.error_message = None
+    fetch.failure_summary = None
     fetch.completed_at = datetime.now(UTC)
-    await fetch.save(db)
+    await _save_fetch(db, fetch)
     await _update_config_sync_status(
         fetch.client_id, str(fetch.permit_type), "cancelled", None
     )
-    await _maybe_notify(db, fetch, portal_label)
+    await _maybe_notify(fetch, portal_label)
     logger.info("permit_fetch_full_inventory_cancelled", fetch_id=fetch.id)
     return {"success": False, "status": "cancelled"}
 
 
 async def _mark_fetch_failed(
-    fetch_id: int, carrier_id: int, permit_type: str, message: str
+    fetch_id: int, carrier_id: int, permit_type: str, exc: BaseException
 ) -> None:
     """Fail-safe for an unexpected task crash (bubbled out of the async impl)."""
     from fleetmule_core.models.permit import PermitFetchStatus, PermitInventoryFetch
+
+    portal_label = _portal_label(permit_type)
+    failure = failure_summary_from_exception(
+        exc,
+        title=f"{portal_label} inventory fetch failed",
+        category="unexpected_error",
+        suggested_action=(
+            "Run Fetch Inventory again. If it keeps failing, the portal is "
+            "likely unavailable — the technical details have been logged."
+        ),
+    )
 
     async with get_async_db() as db:
         fetch = await db.get(PermitInventoryFetch, fetch_id)
@@ -1921,11 +2206,14 @@ async def _mark_fetch_failed(
         ):
             return
         fetch.status = PermitFetchStatus.failed
-        fetch.error_message = message[:2000]
+        fetch.error_message = failure.headline()[:2000]
+        fetch.failure_summary = failure.to_dict()
         fetch.completed_at = datetime.now(UTC)
-        await fetch.save(db)
-        await _maybe_notify(db, fetch, _portal_label(permit_type))
-    await _update_config_sync_status(carrier_id, permit_type, "failed", message)
+        await _save_fetch(db, fetch)
+        await _maybe_notify(fetch, portal_label)
+    await _update_config_sync_status(
+        carrier_id, permit_type, "failed", failure.headline()
+    )
 
 
 def _get_portal_client(permit_type: str, credential, config):

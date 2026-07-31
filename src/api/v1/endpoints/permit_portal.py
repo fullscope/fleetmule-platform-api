@@ -533,6 +533,7 @@ async def start_inventory_fetch(
         fetch.requested_by = current_user.id
         fetch.cancel_requested = False
         fetch.error_message = None
+        fetch.failure_summary = None
         fetch.started_at = None
         fetch.completed_at = None
         fetch.total_count = 0
@@ -662,6 +663,7 @@ async def cancel_inventory_fetch(
         # A cancel supersedes any error from an earlier run on this (reused) row,
         # so the UI never shows a stale/misleading message after cancelling.
         fetch.error_message = None
+        fetch.failure_summary = None
         if fetch.permit_type == PermitType.new_york:
             fetch.status = PermitFetchStatus.cancelled
             fetch.completed_at = datetime.now(UTC)
@@ -1260,8 +1262,10 @@ async def verify_portal_credentials(
 ) -> Any:
     """Test portal credentials.
 
-    For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200.
-    For browser portals (e.g. Oregon, NM, NY): dispatches Celery task, returns 202.
+    For HTTP-only portals: runs synchronously, returns 200.
+    For browser/hybrid portals (Oregon, NM, NY, Kentucky): dispatches a Celery
+    task and returns 202 — callers must poll the task status. Kentucky is
+    hybrid (browser SSO login, then HTTP), so it takes the async path.
     Returns HTTP 404 if the portal does not support AUTHENTICATE.
     Returns HTTP 422 if no active permit config or credential is found.
     """

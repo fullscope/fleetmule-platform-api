@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fleetmule_core.integrations.permits.http_base import PermitFailureSummary
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
 from fleetmule_core.models.credential import ClientCredential
@@ -121,6 +122,25 @@ def _db_ctx(db: AsyncSession):
     @asynccontextmanager
     async def mock_get_async_db():
         yield db
+
+    return mock_get_async_db
+
+
+def _second_session_ctx(db: AsyncSession):
+    """``get_async_db`` stand-in yielding a *distinct* session, as in production.
+
+    The worker's reconnect path only helps if the retry lands on a session other
+    than the one that died, so tests of it can't reuse the caller's session.
+    Bound to the same connection to stay inside the test transaction.
+    """
+
+    @asynccontextmanager
+    async def mock_get_async_db():
+        other = AsyncSession(bind=await db.connection(), expire_on_commit=False)
+        try:
+            yield other
+        finally:
+            await other.close()
 
     return mock_get_async_db
 
@@ -270,8 +290,89 @@ class TestFetchFullInventoryFailure:
         assert result["success"] is False
         await db.refresh(fetch)
         assert fetch.status == PermitFetchStatus.failed
-        assert fetch.error_message
-        assert "config" in fetch.error_message.lower()
+        # The run stores a structured, user-facing failure the UI renders in its
+        # permit failure modal.
+        assert fetch.failure_summary
+        assert fetch.failure_summary["category"] == "not_configured"
+        assert fetch.failure_summary["suggested_action"]
+        assert fetch.error_message == fetch.failure_summary["title"]
+
+    async def test_portal_exception_is_not_surfaced_raw(self, db):
+        """A raw portal/automation exception never reaches the user-facing copy."""
+        carrier = await _create_carrier(db, "FT000009")
+        await _create_config_and_credential(db, carrier.id)
+        fetch = await _create_fetch(db, carrier.id)
+
+        raw = "TOTP code input not found on attempt 3"
+
+        class _ExplodingClient(_FakePortalClient):
+            async def list_vehicles(self):
+                raise RuntimeError(raw)
+
+        portal_client = _ExplodingClient(vehicles=[])
+
+        from src.workers.tasks.permit_sync import _fetch_full_inventory
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=portal_client),
+        ):
+            result = await _fetch_full_inventory(
+                fetch.id, carrier.id, "kentucky", user_id=None
+            )
+
+        assert result["success"] is False
+        await db.refresh(fetch)
+        assert fetch.status == PermitFetchStatus.failed
+        summary = fetch.failure_summary
+        assert summary
+        # Headline, body and action are curated copy; the exception text is kept
+        # only as evidence for support.
+        assert raw not in fetch.error_message
+        assert raw not in summary["title"]
+        assert raw not in summary["detail"]
+        assert raw in summary["evidence"]["raw_error"]
+        assert summary["portal_issue"]
+
+    async def test_portal_side_failure_reads_as_a_portal_outage(self, db):
+        """A portal-caused run failure blames the portal, not us, and says retry.
+
+        ``error_message`` is the one line the settings banner and the "fetch
+        done" notification show. For a portal-side failure the step-level title
+        ("could not read the inventory") reads like a Fleetmule bug, so the
+        portal-issue line is what gets persisted; the full title and detail stay
+        in ``failure_summary`` for the modal.
+        """
+        carrier = await _create_carrier(db, "FT000011")
+        config = await _create_config_and_credential(db, carrier.id)
+        fetch = await _create_fetch(db, carrier.id)
+
+        class _ExplodingClient(_FakePortalClient):
+            async def list_vehicles(self):
+                raise RuntimeError("portal returned a 502")
+
+        from src.workers.tasks.permit_sync import _fetch_full_inventory
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=_ExplodingClient(vehicles=[])),
+        ):
+            await _fetch_full_inventory(fetch.id, carrier.id, "kentucky", user_id=None)
+
+        await db.refresh(fetch)
+        assert fetch.error_message == (
+            "The Kentucky KYU portal did not return the vehicle list "
+            "— please try again later."
+        )
+        # The specifics are still there for the modal.
+        assert (
+            fetch.failure_summary["title"]
+            == "Could not read the Kentucky KYU inventory"
+        )
+
+        # The settings banner reads off the config, so it says the same thing.
+        await db.refresh(config)
+        assert config.last_sync_error == fetch.error_message
 
 
 class TestFetchFullInventoryCancellation:
@@ -311,6 +412,75 @@ class TestFetchFullInventoryCancellation:
             .all()
         )
         assert snap == []
+
+
+class TestTerminalWriteSurvivesDroppedConnection:
+    """A portal run outlives its DB connection; the write that records the
+    outcome must not be the thing that loses it."""
+
+    async def test_failure_is_recorded_when_the_connection_died(self, db):
+        """A dead connection on the failure write is retried on a fresh session.
+
+        The worker holds one connection for the whole task while the portal
+        login/listing runs for minutes, so the terminal write is the one that
+        discovers the connection is gone. Before this was handled, the
+        ``InterfaceError`` replaced the portal's own failure with a raw
+        SQLAlchemy dump — and left the job showing "in progress".
+        """
+        from sqlalchemy.exc import InterfaceError
+
+        from src.workers.tasks.permit_sync import _finalize_failed
+
+        carrier = await _create_carrier(db, "FT000010")
+        fetch = await _create_fetch(db, carrier.id)
+        fetch.status = PermitFetchStatus.in_progress
+        await fetch.save(db)
+
+        failure = PermitFailureSummary(
+            title="Kentucky login could not finish single sign-on",
+            detail="Sign-in was accepted but the SSO redirect never finished.",
+            category="sso_incomplete",
+            suggested_action="Retry in a minute.",
+        )
+
+        real_save = PermitInventoryFetch.save
+        saves = []
+
+        async def _die_on_first_save(self, session):
+            saves.append(session)
+            if len(saves) == 1:
+                raise InterfaceError(
+                    "UPDATE permit_inventory_fetches SET status=$1",
+                    {},
+                    Exception("connection is closed"),
+                )
+            return await real_save(self, session)
+
+        with (
+            patch(_PATCH_DB, _second_session_ctx(db)),
+            patch.object(PermitInventoryFetch, "save", _die_on_first_save),
+        ):
+            result = await _finalize_failed(db, fetch, failure, "Kentucky KYU")
+
+        assert result["error"] == "sso_incomplete"
+        # Retried, and on a different session than the one that died.
+        assert len(saves) == 2
+        assert saves[1] is not saves[0]
+
+        # The instance stays usable after the retry — callers read it for the
+        # completion alert and the next progress write.
+        assert fetch.status == PermitFetchStatus.failed
+        assert fetch.error_message == failure.title
+
+        # Re-read from the database (not the identity map) — the point of the
+        # retry is that the row itself carries the outcome.
+        await db.refresh(fetch)
+        assert fetch.status == PermitFetchStatus.failed
+        assert fetch.completed_at is not None
+        # The portal's own failure survived, not the database error.
+        assert fetch.error_message == failure.title
+        assert fetch.failure_summary["category"] == "sso_incomplete"
+        assert "connection is closed" not in (fetch.error_message or "")
 
 
 pytestmark = pytest.mark.asyncio
