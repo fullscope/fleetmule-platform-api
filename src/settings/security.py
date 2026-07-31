@@ -82,8 +82,14 @@ class SecuritySettings(BaseSettings):
     # Override via env vars:
     #   APP_WEBHOOK_RATE_LIMIT=30/minute        (Checkr, TazWorks, Resend)
     #   APP_WEBHOOK_RATE_LIMIT_SMS=60/minute    (AgentPhone SMS — higher volume)
+    #   APP_WEBHOOK_RATE_LIMIT_TELEMATICS=300/minute
     WEBHOOK_RATE_LIMIT: str = "30/minute"
     WEBHOOK_RATE_LIMIT_SMS: str = "60/minute"
+    # Telematics safety-event webhooks (Motive). A whole fleet's events land
+    # on one endpoint and arrive in bursts, so the general 30/minute limit is
+    # far too tight: a 429 is a 4xx, which puts Motive into a ~7-hour retry
+    # ladder (1 min / 1 h / 6 h) and delays every event behind it.
+    WEBHOOK_RATE_LIMIT_TELEMATICS: str = "300/minute"
 
     # ── Public application rate limits ──────────────────────────────────────
     # Per-IP limit for driver application form auto-save (PATCH fields).
