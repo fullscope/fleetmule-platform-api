@@ -22,6 +22,7 @@ from fleetmule_core.constants.required_documents import (
     PSP_REPORT_DOC_TYPE,
 )
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.datatruck.datatruck_service import (
@@ -56,7 +57,12 @@ from fleetmule_core.models.driver_application import (
     Violation,
 )
 from fleetmule_core.models.pev import PevRequest
-from fleetmule_core.services import datatruck_sync_service, hiring_service
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
+from fleetmule_core.services import (
+    client_service,
+    datatruck_sync_service,
+    hiring_service,
+)
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -84,6 +90,7 @@ from src.schemas.candidate import (
     AdvanceResult,
     AiReviewAcceptedResponse,
     CandidateDetailRead,
+    CandidateTransferRequest,
     CdlDocumentItem,
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
@@ -677,6 +684,73 @@ async def restore_candidate(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+
+
+@router.post(
+    "/{candidate_id}/transfer",
+    response_model=DriverRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="transfer_candidate",
+)
+async def transfer_candidate(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: CandidateTransferRequest,
+) -> Any:
+    """Copy a candidate to another carrier and archive it here.
+
+    The destination carrier gets a fresh lead-stage candidate with the
+    profile, application data and documents copied across. Nothing is sent —
+    the destination sends its own application and consent links afterwards.
+    """
+    try:
+        target = await client_service.resolve_for_user(
+            db, current_user, hint=body.target_carrier_id
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Carrier with id={body.target_carrier_id} does not exist",
+        ) from None
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No access to the destination carrier",
+        ) from None
+
+    if not await has_carrier_permission(db, current_user, target.id, "hiring.manage"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"You need hiring permission on '{target.name}' "
+                "to transfer candidates into it"
+            ),
+        )
+
+    try:
+        created = await hiring_service.transfer_candidate(
+            db,
+            actor=current_user,
+            source_client_id=client.id,
+            target_client_id=target.id,
+            candidate=candidate,
+            source_name=client.name,
+            target_name=target.name,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+
+    # The service only flushes, so the transfer is not durable until this
+    # commit — do not return before it.
+    await db.commit()
+    return created
 
 
 @router.post(
