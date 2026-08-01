@@ -1825,8 +1825,19 @@ async def run_mvr(
     """Initiate an MVR check using the carrier's configured default provider.
 
     Prefer ``POST .../mvr/tazworks/order`` or ``POST .../mvr/accusource/order``.
+    Rejected when the carrier set ``default_providers.mvr`` to ``disabled``.
     """
-    from fleetmule_core.services.provider_defaults import resolve_default_providers
+    from fleetmule_core.services.provider_defaults import (
+        require_mvr_enabled,
+        resolve_default_providers,
+    )
+
+    # Fail before the delinquency/charge gate so a disabled carrier never
+    # reaches billing.
+    try:
+        require_mvr_enabled(client.settings)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
 
     mvr_provider = resolve_default_providers(client.settings)["mvr"]
     return await _run_mvr_and_debit(
@@ -4248,7 +4259,17 @@ async def schedule_drug_test(
     body: DrugTestScheduleRequest,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Send scheduling link and update drug test status to scheduled."""
+    """Send scheduling link and update drug test status to scheduled.
+
+    Rejected when the carrier set ``default_providers.drug_test`` to ``disabled``.
+    """
+    from fleetmule_core.services.provider_defaults import require_drug_test_enabled
+
+    try:
+        require_drug_test_enabled(client.settings)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
     return await hiring_service.schedule_drug_test(
         db,
         actor=current_user,
@@ -4274,7 +4295,17 @@ async def record_drug_test_result(
     candidate: DriverDep,
     body: DrugTestResultRequest,
 ) -> Any:
-    """Record drug test result (passed/failed/cancelled)."""
+    """Record drug test result (passed/failed/cancelled).
+
+    Rejected when the carrier set ``default_providers.drug_test`` to ``disabled``.
+    """
+    from fleetmule_core.services.provider_defaults import require_drug_test_enabled
+
+    try:
+        require_drug_test_enabled(client.settings)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
     return await hiring_service.record_drug_test_result(
         db,
         actor=current_user,
