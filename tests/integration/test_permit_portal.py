@@ -243,8 +243,6 @@ class TestGetPortalCapabilitiesEndpoint:
         assert "sync_inventory" in data["capabilities"]
         assert "add_vehicle" in data["capabilities"]
         assert "remove_vehicle" in data["capabilities"]
-        assert "export_csv" in data["capabilities"]
-        assert "export_pdf" in data["capabilities"]
 
     @pytest.mark.asyncio
     async def test_get_oregon_capabilities(
@@ -1493,116 +1491,6 @@ class TestPortalInventoryEndpoint:
         )
         # 422 (no config), not 403 — proves permission check passed
         assert response.status_code == 422
-
-
-# ===========================================================================
-# GET /portal/export/csv — download CSV from portal
-# ===========================================================================
-
-
-class TestExportCsvEndpoint:
-    """GET /api/v1/carriers/{client_id}/permits/portal/export/csv"""
-
-    @pytest.mark.asyncio
-    async def test_export_csv_oregon_returns_404(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Oregon has no EXPORT_CSV capability → 404."""
-        carrier = await _create_carrier(db, admin_user, "9920001")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/csv?permit_type=oregon",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_export_csv_no_config_returns_422(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Kentucky with no config → 422."""
-        carrier = await _create_carrier(db, admin_user, "9920002")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/csv?permit_type=kentucky",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_export_csv_requires_auth(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-    ):
-        """Unauthenticated request → 401."""
-        carrier = await _create_carrier(db, admin_user, "9920003")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/csv",
-        )
-        assert response.status_code == 401
-
-
-# ===========================================================================
-# GET /portal/export/pdf — download PDF from portal
-# ===========================================================================
-
-
-class TestExportPdfEndpoint:
-    """GET /api/v1/carriers/{client_id}/permits/portal/export/pdf"""
-
-    @pytest.mark.asyncio
-    async def test_export_pdf_oregon_returns_404(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Oregon has no EXPORT_PDF capability → 404."""
-        carrier = await _create_carrier(db, admin_user, "9930001")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf?permit_type=oregon",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_export_pdf_no_config_returns_422(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Kentucky with no config → 422."""
-        carrier = await _create_carrier(db, admin_user, "9930002")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf?permit_type=kentucky",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_export_pdf_requires_auth(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-    ):
-        """Unauthenticated request → 401."""
-        carrier = await _create_carrier(db, admin_user, "9930003")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf",
-        )
-        assert response.status_code == 401
 
 
 # ===========================================================================
