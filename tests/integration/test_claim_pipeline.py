@@ -1256,3 +1256,425 @@ class TestClaimAnalyze:
 
         assert resp.status_code == 403
         mock_analyze.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Case matters — matter types, seeded workflows, stage-plan editing
+# ---------------------------------------------------------------------------
+
+
+def _matter_types_url(carrier_id: int) -> str:
+    return f"/api/v1/carriers/{carrier_id}/compliance/claims/matter-types"
+
+
+def _claims_url(carrier_id: int, incident_id: int) -> str:
+    return f"/api/v1/carriers/{carrier_id}/compliance/incidents/{incident_id}/claims"
+
+
+class TestMatterTypes:
+    @pytest.mark.asyncio
+    async def test_list_returns_every_predefined_matter_type_with_its_workflow(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTR001")
+        await _grant_owner(db, admin_user, carrier)
+
+        resp = await client.get(
+            _matter_types_url(carrier.id), headers=_auth(admin_token)
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert {t["value"] for t in body} == {
+            "auto_liability",
+            "cargo_damage",
+            "physical_damage",
+            "criminal_charges",
+            "driver_injury",
+            "insurance_claim",
+        }
+        # Every type suggests a workflow, and each workflow ends at "closed".
+        for template in body:
+            assert template["steps"], template["value"]
+            assert template["steps"][-1]["stage"] == "closed"
+
+    @pytest.mark.asyncio
+    async def test_criminal_charges_is_tagged_legal_not_insurance(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTR002")
+        await _grant_owner(db, admin_user, carrier)
+
+        resp = await client.get(
+            _matter_types_url(carrier.id), headers=_auth(admin_token)
+        )
+        by_value = {t["value"]: t for t in resp.json()}
+        assert by_value["criminal_charges"]["handling"] == "legal"
+        assert by_value["auto_liability"]["handling"] == "insurance"
+
+    @pytest.mark.asyncio
+    async def test_matter_workflows_differ_per_type(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Each matter type gets its own suggested workflow — criminal charges
+        go through counsel and court, not an adjuster."""
+        carrier = await _carrier(db, "MTR003")
+        await _grant_owner(db, admin_user, carrier)
+
+        resp = await client.get(
+            _matter_types_url(carrier.id), headers=_auth(admin_token)
+        )
+        by_value = {t["value"]: t for t in resp.json()}
+        criminal = [s["stage"] for s in by_value["criminal_charges"]["steps"]]
+        auto = [s["stage"] for s in by_value["auto_liability"]["steps"]]
+        assert "legal_counsel" in criminal
+        assert "court_proceedings" in criminal
+        assert "adjuster_engagement" not in criminal
+        assert "adjuster_engagement" in auto
+        assert criminal != auto
+
+    @pytest.mark.asyncio
+    async def test_list_without_view_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier = await _carrier(db, "MTR004")
+        await _grant_owner(db, admin_user, carrier)
+        await _grant_membership_only(db, test_user, carrier)
+
+        resp = await client.get(
+            _matter_types_url(carrier.id), headers=_auth(test_token)
+        )
+        assert resp.status_code == 403
+
+
+class TestCreateCaseMatter:
+    @pytest.mark.asyncio
+    async def test_create_seeds_the_matter_type_workflow(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTC001")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+
+        resp = await client.post(
+            _claims_url(carrier.id, inc.id),
+            json={"claim_type": "Trailer rollover", "matter_type": "physical_damage"},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["matter_type"] == "physical_damage"
+        assert [s["stage"] for s in body["stage_plan"]] == [
+            "intake",
+            "assessment",
+            "adjuster_engagement",
+            "estimating",
+            "repair",
+            "resolution",
+            "closed",
+        ]
+        # Starts on the first step, with `stage` mirroring it.
+        assert body["current_step_id"] == body["stage_plan"][0]["id"]
+        assert body["stage"] == "intake"
+        assert all(s["state"] == "pending" for s in body["stage_plan"])
+
+    @pytest.mark.asyncio
+    async def test_create_criminal_charges_defaults_handling_to_legal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTC002")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+
+        resp = await client.post(
+            _claims_url(carrier.id, inc.id),
+            json={"claim_type": "Reckless driving", "matter_type": "criminal_charges"},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["handling"] == "legal"
+
+    @pytest.mark.asyncio
+    async def test_create_without_matter_type_falls_back_to_generic_workflow(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTC003")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+
+        resp = await client.post(
+            _claims_url(carrier.id, inc.id),
+            json={"claim_type": "Untyped"},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["matter_type"] is None
+        assert body["handling"] == "insurance"
+        assert [s["stage"] for s in body["stage_plan"]] == [
+            "intake",
+            "investigation",
+            "adjuster_engagement",
+            "estimating",
+            "negotiation",
+            "resolution",
+            "closed",
+        ]
+
+
+class TestStagePlanEditing:
+    async def _matter(
+        self, client: AsyncClient, carrier_id: int, incident_id: int, token: str, **kw
+    ) -> dict:
+        resp = await client.post(
+            _claims_url(carrier_id, incident_id),
+            json={"claim_type": "Test matter", **kw},
+            headers=_auth(token),
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    @pytest.mark.asyncio
+    async def test_rename_skip_and_mark_not_applicable_persist(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTP001")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        matter = await self._matter(
+            client, carrier.id, inc.id, admin_token, matter_type="cargo_damage"
+        )
+
+        plan = matter["stage_plan"]
+        plan[1]["label"] = "Warehouse inspection"
+        plan[2]["state"] = "skipped"
+        plan[3]["state"] = "not_applicable"
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, matter["id"]),
+            json={"stage_plan": plan},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        saved = resp.json()["stage_plan"]
+        assert saved[1]["label"] == "Warehouse inspection"
+        assert saved[2]["state"] == "skipped"
+        assert saved[3]["state"] == "not_applicable"
+
+    @pytest.mark.asyncio
+    async def test_custom_stage_can_be_added(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTP002")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        matter = await self._matter(
+            client, carrier.id, inc.id, admin_token, matter_type="auto_liability"
+        )
+
+        plan = list(matter["stage_plan"])
+        plan.insert(
+            2,
+            {
+                "id": "custom-1",
+                "stage": "investigation",
+                "label": "Subpoena dashcam footage",
+                "state": "pending",
+                "custom": True,
+            },
+        )
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, matter["id"]),
+            json={"stage_plan": plan},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        saved = resp.json()["stage_plan"]
+        assert saved[2]["label"] == "Subpoena dashcam footage"
+        assert saved[2]["custom"] is True
+        assert len(saved) == len(matter["stage_plan"]) + 1
+
+    @pytest.mark.asyncio
+    async def test_moving_back_a_step_logs_stage_reverted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """New information mid-matter means stepping back — that has to be
+        recorded as a revert, not an advance."""
+        carrier = await _carrier(db, "MTP003")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        matter = await self._matter(
+            client, carrier.id, inc.id, admin_token, matter_type="driver_injury"
+        )
+        plan = matter["stage_plan"]
+
+        forward = await client.patch(
+            _base(carrier.id, inc.id, matter["id"]),
+            json={"current_step_id": plan[3]["id"]},
+            headers=_auth(admin_token),
+        )
+        assert forward.status_code == 200, forward.text
+        assert forward.json()["stage"] == plan[3]["stage"]
+
+        back = await client.patch(
+            _base(carrier.id, inc.id, matter["id"]),
+            json={"current_step_id": plan[1]["id"]},
+            headers=_auth(admin_token),
+        )
+        assert back.status_code == 200, back.text
+        assert back.json()["current_step_id"] == plan[1]["id"]
+        assert back.json()["stage"] == plan[1]["stage"]
+
+        events = (
+            await db.exec(
+                select(ClaimEvent)
+                .where(ClaimEvent.claim_id == matter["id"])
+                .order_by(ClaimEvent.id)
+            )
+        ).all()
+        assert [e.event_type for e in events] == [
+            ClaimEventType.stage_advanced,
+            ClaimEventType.stage_reverted,
+        ]
+        assert events[1].payload["to_label"] == plan[1]["label"]
+
+    @pytest.mark.asyncio
+    async def test_legacy_claim_without_a_plan_gets_one_on_first_edit(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Claims created before case matters have an empty plan; editing one
+        materializes the generic workflow at its current stage."""
+        carrier = await _carrier(db, "MTP004")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, stage=ClaimStage.negotiation)
+        assert claim.stage_plan == []
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, claim.id),
+            json={"liability": "disputed"},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert [s["stage"] for s in body["stage_plan"]] == [
+            "intake",
+            "investigation",
+            "adjuster_engagement",
+            "estimating",
+            "negotiation",
+            "resolution",
+            "closed",
+        ]
+        # Materializing a plan must not move the claim or log a stage event.
+        assert body["stage"] == "negotiation"
+        events = (
+            await db.exec(select(ClaimEvent).where(ClaimEvent.claim_id == claim.id))
+        ).all()
+        assert events == []
+
+    @pytest.mark.asyncio
+    async def test_pipeline_read_materializes_a_plan_for_legacy_claims(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTP005")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, stage=ClaimStage.estimating)
+
+        resp = await client.get(
+            f"{_base(carrier.id, inc.id, claim.id)}/pipeline",
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        read = resp.json()["claim"]
+        assert len(read["stage_plan"]) == 7
+        current = next(
+            s for s in read["stage_plan"] if s["id"] == read["current_step_id"]
+        )
+        assert current["stage"] == "estimating"
+        # Read-only: nothing was written back to the row.
+        await db.refresh(claim)
+        assert claim.stage_plan == []
+
+    @pytest.mark.asyncio
+    async def test_invalid_plan_entries_are_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTP006")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        matter = await self._matter(
+            client, carrier.id, inc.id, admin_token, matter_type="auto_liability"
+        )
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, matter["id"]),
+            json={
+                "stage_plan": [
+                    {
+                        "id": "s1",
+                        "stage": "not_a_real_stage",
+                        "label": "Nope",
+                        "state": "pending",
+                        "custom": True,
+                    }
+                ]
+            },
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 422
