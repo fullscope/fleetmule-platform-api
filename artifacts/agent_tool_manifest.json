@@ -1,5 +1,5 @@
 {
-  "entry_count": 407,
+  "entry_count": 405,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -10162,116 +10162,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/export",
       "summary": "Export Incidents"
-    },
-    {
-      "agent_domains": [
-        "fleet"
-      ],
-      "method": "GET",
-      "operation_id": "export_portal_csv",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "permit_type": {
-            "default": "kentucky",
-            "enum": [
-              "oregon",
-              "new_mexico",
-              "new_york",
-              "kentucky",
-              "california_ctc",
-              "lease_agreement",
-              "irp"
-            ],
-            "title": "PermitType",
-            "type": "string",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/permits/portal/export/csv",
-      "summary": "Export Portal Csv"
-    },
-    {
-      "agent_domains": [
-        "fleet"
-      ],
-      "method": "GET",
-      "operation_id": "export_portal_pdf",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "permit_type": {
-            "default": "kentucky",
-            "enum": [
-              "oregon",
-              "new_mexico",
-              "new_york",
-              "kentucky",
-              "california_ctc",
-              "lease_agreement",
-              "irp"
-            ],
-            "title": "PermitType",
-            "type": "string",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/permits/portal/export/pdf",
-      "summary": "Export Portal Pdf"
     },
     {
       "agent_domains": [
@@ -28893,7 +28783,8 @@
                         "enum": [
                           "medstop",
                           "quest",
-                          "accusource"
+                          "accusource",
+                          "disabled"
                         ],
                         "type": "string"
                       },
@@ -28909,7 +28800,8 @@
                         "enum": [
                           "tazworks",
                           "quest",
-                          "accusource"
+                          "accusource",
+                          "disabled"
                         ],
                         "type": "string"
                       },
