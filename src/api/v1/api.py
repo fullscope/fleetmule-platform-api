@@ -36,6 +36,7 @@ from src.api.v1.endpoints import (
     incidents,
     insurance_contacts,
     integrations,
+    mcp_connectors,
     molly_memories,
     notification_automations,
     notification_preferences,
@@ -128,6 +129,14 @@ api_router.include_router(
     user_connections.callback_router,
     prefix="/connections",
     tags=["user_connections"],
+)
+# Per-user custom MCP servers — same policy as connections: no agent:* tags
+# on ANY of these routes, so Molly can never manage the servers it is later
+# handed tools from.
+api_router.include_router(
+    mcp_connectors.router,
+    prefix="/users/me/mcp-connectors",
+    tags=["mcp_connectors"],
 )
 # Carrier-owner monthly platform subscription + owner usage analytics. Same
 # owner-keyed surface as the balance; hidden from the MCP surface (payment).
