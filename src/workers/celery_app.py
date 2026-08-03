@@ -119,6 +119,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
         "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
     },
+    "prompt-evolution-daily-pass": {
+        # Analyses Molly turn telemetry, files bug candidates, and drafts
+        # prompt-improvement PRs. No-ops unless the GitHub App credentials
+        # are configured (APP_PROMPT_EVOLUTION__*).
+        "task": "src.workers.tasks.prompt_evolution_pass.run_prompt_evolution_pass",
+        "schedule": crontab(hour=9, minute=15),  # after the nightly batch jobs
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -177,6 +184,8 @@ app.conf.include = [
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
     "src.workers.tasks.subscription_scan",
     "src.workers.tasks.quest_sites",
+    # Prompt evolution — daily telemetry analysis + proposal drafting
+    "src.workers.tasks.prompt_evolution_pass",
 ]
 
 app.conf.task_routes = {

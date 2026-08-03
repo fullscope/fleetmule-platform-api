@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from fleetmule_core.settings import QuestEspConfig
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -216,6 +216,65 @@ class FmcsaPspConfig(BaseModel):
 
 
 # ------------------------------------------------------------------
+# Prompt evolution config (nested model)
+# ------------------------------------------------------------------
+class PromptEvolutionConfig(BaseModel):
+    """Daily prompt-evolution pass: GitHub App + Logfire read access.
+
+    The pass runs only when both GitHub App fields are set — there is no
+    separate enable flag, credential presence is the switch.
+
+    Only credentials live here. The target repository and the analysis
+    window are module constants in ``services.prompt_evolution.pipeline``
+    and ``signals`` respectively — neither is safe to turn without also
+    moving the detection thresholds, so exposing them as env vars would
+    offer a knob that quietly breaks the loop (see their comments).
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_PROMPT_EVOLUTION__GITHUB_CLIENT_ID  — GitHub App client id able to
+                                                  push branches + open PRs on
+                                                  the agents repo
+        APP_PROMPT_EVOLUTION__GITHUB_PRIVATE_KEY — the App's PEM private key.
+                                                  Real newlines or escaped
+                                                  ``\\n`` both work; see the
+                                                  validator below for why.
+        APP_PROMPT_EVOLUTION__LOGFIRE_READ_TOKEN — optional read token for
+                                                  enriching bug candidates
+                                                  with recent trace details
+    """
+
+    github_client_id: str = ""
+    github_private_key: SecretStr = SecretStr("")
+    logfire_read_token: SecretStr = SecretStr("")
+
+    @field_validator("github_private_key", mode="before")
+    @classmethod
+    def _unescape_pem_newlines(cls, value: Any) -> Any:
+        r"""Turn escaped ``\n`` sequences back into real newlines.
+
+        A PEM key is multi-line, and the usual way to carry one in a single
+        env var is to escape its newlines. ``.env`` files get unescaped by
+        the dotenv loader, but a value injected straight into the container
+        environment (ECS task definition, Secrets Manager) arrives with the
+        backslashes intact — and a PEM whose newlines are two literal
+        characters does not parse, failing at JWT-signing time with an
+        opaque "could not parse the provided public key".
+
+        Normalising here means both forms work and neither the deployment
+        method nor the person pasting the key has to know the difference.
+        """
+        if isinstance(value, str) and "\\n" in value:
+            return value.replace("\\n", "\n")
+        return value
+
+    @property
+    def github_configured(self) -> bool:
+        return bool(
+            self.github_client_id and self.github_private_key.get_secret_value()
+        )
+
+
+# ------------------------------------------------------------------
 # Permit portal config (nested model)
 # ------------------------------------------------------------------
 class PermitsConfig(BaseModel):
@@ -303,6 +362,11 @@ class ThirdPartySettings(BaseSettings):
 
     # Permit portals (NY OSCAR HUT vehicle-list email routing + timeout)
     permits: PermitsConfig = Field(default_factory=PermitsConfig)
+
+    # Prompt evolution — daily pass proposing global-prompt edits via PR
+    prompt_evolution: PromptEvolutionConfig = Field(
+        default_factory=PromptEvolutionConfig
+    )
 
     # Compliance — FMCSA
     FMCSA_WEBKEY: SecretStr = SecretStr("")
