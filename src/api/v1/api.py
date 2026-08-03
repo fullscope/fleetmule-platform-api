@@ -69,6 +69,7 @@ from src.api.v1.endpoints import (
     uc_webhook_telegram,
     uc_ws,
     usage,
+    user_connections,
     users,
     vehicles,
     webhooks,
@@ -112,6 +113,21 @@ api_router.include_router(
     billing.router,
     prefix="/users/me/billing",
     tags=["billing"],
+)
+# Per-user external tool connections (Google Workspace) — user-scoped like
+# billing. No agent:* tags on ANY of these routes: agents must not be able to
+# list, mint tokens for, or sever a user's connections via the MCP surface.
+api_router.include_router(
+    user_connections.router,
+    prefix="/users/me/connections",
+    tags=["user_connections"],
+)
+# Unauthenticated OAuth landing for Google's browser redirect — identity
+# comes from the signed state token, not a bearer JWT.
+api_router.include_router(
+    user_connections.callback_router,
+    prefix="/connections",
+    tags=["user_connections"],
 )
 # Carrier-owner monthly platform subscription + owner usage analytics. Same
 # owner-keyed surface as the balance; hidden from the MCP surface (payment).
