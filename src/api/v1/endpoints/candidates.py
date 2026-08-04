@@ -3590,7 +3590,8 @@ async def get_accusource_drug_prefill(
         _raise_domain_error(exc)
     from dataclasses import asdict
 
-    return AccuSourceDrugPrefillResponse(**asdict(prefill))
+    data = asdict(prefill)
+    return AccuSourceDrugPrefillResponse(**data)
 
 
 @router.post(
@@ -4749,9 +4750,8 @@ async def backfill_mvr_pdf(
 ) -> Any:
     """Backfill the MVR PDF for a previously-completed order (per stored provider)."""
     from fleetmule_core.integrations.accusource import (
-        AccuSourceClient,
         AccuSourceCredentialsError,
-        resolve_accusource_credentials,
+        build_accusource_client,
     )
     from fleetmule_core.services.mvr_service import get_tazworks_mvr_service
     from fleetmule_core.services.mvr_service.accusource_provider import (
@@ -4773,12 +4773,9 @@ async def backfill_mvr_pdf(
         service_label = "TazWorks"
     elif provider == "accusource":
         try:
-            creds = await resolve_accusource_credentials(db, client.id)
+            mvr_service = AccuSourceMVRService(client=build_accusource_client())
         except AccuSourceCredentialsError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        mvr_service = AccuSourceMVRService(
-            client=AccuSourceClient.from_credentials(creds)
-        )
         unavailable_detail = "AccuSource report not available yet — try again shortly."
         service_label = "AccuSource"
     else:
@@ -4853,9 +4850,8 @@ async def backfill_drug_pdf(
     """Backfill drug-report PDF explicitly per provider (AccuSource only today)."""
     from fleetmule_core.integrations.accusource import (
         AccuSourceCredentialsError,
-        resolve_accusource_credentials,
+        build_accusource_client,
     )
-    from fleetmule_core.integrations.accusource.client import AccuSourceClient
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
     notes = dict(candidate.drug_test_notes or {})
@@ -4889,10 +4885,9 @@ async def backfill_drug_pdf(
         )
 
     try:
-        creds = await resolve_accusource_credentials(db, client.id)
+        as_client = build_accusource_client()
     except AccuSourceCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    as_client = AccuSourceClient.from_credentials(creds)
     pdf_bytes = None
     report_url = notes.get("drug_report_url")
     try:

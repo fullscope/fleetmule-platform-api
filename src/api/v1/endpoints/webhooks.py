@@ -576,6 +576,7 @@ _ACCUSOURCE_MVR_STATUS_MAP: dict[str, str] = {
 _SERVICE_COMPLETE_STATUSES = frozenset({"completed", "complete"})
 _MVR_TERMINAL_ADJUDICATED = frozenset({"clear", "consider", "error", "cancelled"})
 _DRUG_PRE_RESULT = frozenset({None, "scheduled", "pending"})
+# Must match DrugTestStatus / PG enum drugteststatus (no cancelled).
 _DRUG_LOOKUP_STATUSES = [
     "scheduled",
     "pending",
@@ -583,17 +584,31 @@ _DRUG_LOOKUP_STATUSES = [
     "passed",
     "failed",
 ]
+# Profile-status phrases that mean collection is underway (not yet results).
+_DRUG_SCHEDULED_STATUS_HINTS = (
+    "schedul",
+    "collection",
+    "at lab",
+    "specimen",
+    "waiting for donor",
+    "donor scheduled",
+)
 
 
 def _is_service_complete(status: str) -> bool:
     return status.strip().lower() in _SERVICE_COMPLETE_STATUSES
 
 
+def _drug_profile_status_implies_scheduled(raw: str) -> bool:
+    text = raw.strip().lower()
+    return any(hint in text for hint in _DRUG_SCHEDULED_STATUS_HINTS)
+
+
 async def _resolve_service_channel(payload: dict, client=None) -> str | None:
     """Map AccuSource service_id/service_name → 'mvr' | 'drug' | None.
 
-    When *client* is provided, use that carrier-scoped client's service catalog.
-    Never call the env singleton here — that would mix tenant OAuth.
+    When *client* is provided, use the platform AccuSource client's service
+    catalog to match numeric service ids.
     """
     from fleetmule_core.integrations.accusource.client import AccuSourceClient
 
@@ -632,9 +647,8 @@ async def _find_drivers_by_accusource_profile(
     """Return list of (driver, channel) for a profile_id — tenant-safe.
 
     AccuSource ``profile_id`` values are small sequential integers scoped
-    *per AccuSource account*, and OAuth credentials are per-carrier — so two
-    different carriers using AccuSource can legitimately collide on the same
-    profile_id. Never fan out and mutate more than one driver per channel:
+    *per AccuSource account* (platform-wide OAuth). Never fan out and mutate
+    more than one driver per channel:
 
       - MVR lookups are scoped to ``Driver.mvr_provider == "accusource"``.
       - Drug lookups are scoped to ``drug_test_notes.provider == "accusource"``.
@@ -644,9 +658,9 @@ async def _find_drivers_by_accusource_profile(
         ``drug_test_service/accusource_provider.py``), it is applied
         authoritatively at the query level.
       - If, after scoping, a channel still resolves to more than one driver
-        (e.g. two carriers both on AccuSource with a colliding profile_id and
-        no usable hint), that channel is treated as ambiguous: it is logged
-        and excluded from the returned matches — never mutated.
+        (e.g. colliding profile_id with no usable hint), that channel is
+        treated as ambiguous: it is logged and excluded from the returned
+        matches — never mutated.
     """
     pid = str(profile_id)
 
@@ -851,19 +865,22 @@ async def _process_accusource_webhook(
     """Background task: apply AccuSource webhook to driver MVR / drug fields.
 
     Status semantics (SourceDirect API V2):
-      - service_status_change + MVR service Completed → mvr_status=report_ready
-      - final_report_ready / profile_completed (MVR) → report_ready + PDF + AI
-      - drug_report_ready → drug_test_status=results_ready
+      - service_status_change + Completed → service finished (no report URL
+        in payload). MVR → mvr_status=report_ready; drug stores status only
+        until drug_report_ready.
+      - final_report_ready → report_ready + PDF URL + attach + AI
+      - drug_report_ready → drug_test_status=results_ready + PDF
         (NOT passed — API has no pass/fail boolean; verdict is in the PDF)
+      - profile_status_change (drug) stores AccuSource status; may advance to
+        ``scheduled`` when the status text implies collection is underway
       - Adjudication (AI / manual) sets clear|consider / passed|failed
 
-    AccuSource OAuth for PDF/API calls is resolved per matched driver's carrier
-    (fresh client each time) — never the process-wide env singleton.
+    AccuSource OAuth is platform-wide (env). PDF fetches use a fresh client.
     """
     from fleetmule_core.db.session import async_session_factory
     from fleetmule_core.integrations.accusource import (
         AccuSourceCredentialsError,
-        build_accusource_client_for_carrier,
+        build_accusource_client,
     )
 
     profile_id = payload.get("profile_id")
@@ -887,27 +904,22 @@ async def _process_accusource_webhook(
             )
             return
 
-        # Per-request cache keyed by carrier — never process-wide.
-        carrier_clients: dict[int, object] = {}
-
-        async def _client_for(driver):
-            carrier_id = driver.client_id
-            if carrier_id not in carrier_clients:
-                carrier_clients[carrier_id] = await build_accusource_client_for_carrier(
-                    db, carrier_id
-                )
-            return carrier_clients[carrier_id]
-
         channel_client = None
         try:
-            channel_client = await _client_for(matches[0][0])
+            channel_client = build_accusource_client()
         except AccuSourceCredentialsError as exc:
             logger.warning(
                 "accusource_webhook_credentials_missing",
                 profile_id=pid,
-                carrier_id=matches[0][0].client_id,
                 error=str(exc),
             )
+
+        def _client_for(_driver):
+            if channel_client is None:
+                raise AccuSourceCredentialsError(
+                    "AccuSource is not configured on this server."
+                )
+            return channel_client
 
         service_channel = await _resolve_service_channel(payload, client=channel_client)
 
@@ -925,33 +937,29 @@ async def _process_accusource_webhook(
                     notes["accusource_status"] = raw
                     notes["accusource_status_id"] = payload.get("status_id")
                     driver.drug_test_notes = notes
+                    if (
+                        driver.drug_test_status == "pending"
+                        and _drug_profile_status_implies_scheduled(raw)
+                    ):
+                        driver.drug_test_status = "scheduled"
                 await driver.save(db)
             return
 
         if event_type == "service_status_change":
+            # AccuSource docs: payload has status "Completed", service_id /
+            # service_name — no report URL. Final PDF arrives via
+            # final_report_ready / drug_report_ready.
             service_name = str(payload.get("service_name") or "")
             status = str(payload.get("status") or "")
-            report_url = payload.get("report_url") or payload.get("final_report_url")
 
             for driver, match_channel in matches:
                 channel = service_channel or match_channel
                 notes = dict(driver.drug_test_notes or {})
 
                 if channel == "mvr" and _is_service_complete(status):
-                    await _mark_mvr_report_ready(driver, report_url)
+                    # Service finished; PDF/report URL comes later.
+                    await _mark_mvr_report_ready(driver, report_url=None)
                     await driver.save(db)
-                    try:
-                        as_client = await _client_for(driver)
-                    except AccuSourceCredentialsError as exc:
-                        logger.warning(
-                            "accusource_webhook_pdf_skipped_no_creds",
-                            driver_id=driver.id,
-                            error=str(exc),
-                        )
-                    else:
-                        await _attach_mvr_pdf(db, driver, as_client, pid, report_url)
-                    if driver.mvr_report_document_id:
-                        _dispatch_mvr_ai_review(driver)
 
                 elif channel == "drug":
                     events = list(notes.get("service_events") or [])
@@ -965,23 +973,15 @@ async def _process_accusource_webhook(
                     )
                     notes["service_events"] = events
                     if _is_service_complete(status):
-                        notes = await _mark_drug_results_ready(
-                            driver, notes, pid, report_url
-                        )
+                        notes["accusource_status"] = status or "Completed"
+                        notes["accusource_status_id"] = payload.get("status_id")
+                        # Do not advance to results_ready — wait for
+                        # drug_report_ready (payload includes drug_report_url).
+                        driver.drug_test_notes = notes
                         await driver.save(db)
-                        try:
-                            as_client = await _client_for(driver)
-                        except AccuSourceCredentialsError as exc:
-                            logger.warning(
-                                "accusource_webhook_pdf_skipped_no_creds",
-                                driver_id=driver.id,
-                                error=str(exc),
-                            )
-                        else:
-                            await _attach_drug_pdf(
-                                db, driver, as_client, notes, pid, report_url
-                            )
                     else:
+                        if driver.drug_test_status == "pending":
+                            notes["accusource_status"] = status or service_name
                         driver.drug_test_notes = notes
                         await driver.save(db)
 
@@ -998,7 +998,7 @@ async def _process_accusource_webhook(
                 await _mark_mvr_report_ready(driver, report_url)
                 await driver.save(db)
                 try:
-                    as_client = await _client_for(driver)
+                    as_client = _client_for(driver)
                 except AccuSourceCredentialsError as exc:
                     logger.warning(
                         "accusource_webhook_pdf_skipped_no_creds",
@@ -1036,7 +1036,7 @@ async def _process_accusource_webhook(
                 notes = await _mark_drug_results_ready(driver, notes, pid, report_url)
                 await driver.save(db)
                 try:
-                    as_client = await _client_for(driver)
+                    as_client = _client_for(driver)
                 except AccuSourceCredentialsError as exc:
                     logger.warning(
                         "accusource_webhook_pdf_skipped_no_creds",
