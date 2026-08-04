@@ -147,7 +147,7 @@ async def get_quest_esp_credentials_status(
     db: AsyncSessionDep,
     client: ClientDep,
 ) -> QuestEspCredentialsStatusResponse:
-    """Return whether this carrier has Quest ESP SOAP credentials (vault or env)."""
+    """Return whether TPA env login and this carrier's LabAccount/unit codes are set."""
     from fleetmule_core.integrations.quest_esp.credentials import (
         QuestEspCredentialsError,
         resolve_quest_esp_credentials,
@@ -155,13 +155,22 @@ async def get_quest_esp_credentials_status(
 
     try:
         creds = await resolve_quest_esp_credentials(db, client.id)
-    except QuestEspCredentialsError:
-        return QuestEspCredentialsStatusResponse(configured=False)
+    except QuestEspCredentialsError as exc:
+        return QuestEspCredentialsStatusResponse(
+            configured=False,
+            suggested_action=exc.suggested_action,
+        )
 
     return QuestEspCredentialsStatusResponse(
-        configured=bool(creds.username and creds.password),
+        configured=bool(
+            creds.username
+            and creds.password
+            and creds.lab_account
+            and creds.default_unit_codes
+        ),
         source=creds.source,
         lab_account=creds.lab_account or None,
+        unit_codes=list(creds.default_unit_codes) or None,
         environment=creds.environment or None,
     )
 

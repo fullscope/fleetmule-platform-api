@@ -1332,91 +1332,88 @@ async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Quest ESP inbound OrderStatus / OrderResult (REST XML body)
+# Quest ESP inbound OrderStatus / OrderResult (unified endpoint, REST XML body)
+#
+# Per ESP spec §4.41, one ResponseURL receives both OrderStatus (§3.1) and
+# OrderResult (§3.2) messages. Dispatch is based on the XML root element only.
 # ---------------------------------------------------------------------------
 
 
-def _quest_webhook_authorized(request: Request) -> bool:
-    """Validate shared secret via header, query, or HTTP basic against config."""
-    from fleetmule_core.integrations.quest_esp import get_quest_esp_client
-
-    client = get_quest_esp_client()
-    secret = (client.webhook_secret or "").strip()
-    username = (client.username or "").strip()
-    password = (client.password or "").strip()
-
-    # Dev mode: no secret configured → accept (log warning)
-    if not secret and not (username and password):
-        logger.warning("quest_webhook_auth_skipped_no_secret")
-        return True
-
-    header_secret = (
-        request.headers.get("X-Quest-Webhook-Secret")
-        or request.headers.get("X-Webhook-Secret")
-        or ""
-    ).strip()
-    query_secret = (request.query_params.get("secret") or "").strip()
-    if secret and (
-        hmac.compare_digest(header_secret, secret)
-        or hmac.compare_digest(query_secret, secret)
-    ):
-        return True
-
-    auth = request.headers.get("Authorization") or ""
-    if username and password and auth.startswith("Basic "):
-        import base64
-
-        try:
-            decoded = base64.b64decode(auth[6:]).decode("utf-8")
-            user, _, pwd = decoded.partition(":")
-            if hmac.compare_digest(user, username) and hmac.compare_digest(
-                pwd, password
-            ):
-                return True
-        except Exception:
-            return False
-    return False
-
-
-@router.post("/quest/order-status")
+@router.post("/quest")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def quest_order_status_webhook(
+async def quest_webhook(
     request: Request,
     db: AsyncSessionDep,
 ) -> Any:
-    """Inbound Quest ProcessOrderStatus (REST XML)."""
+    """Unified Quest ESP webhook (ESP spec §3.1 / §3.2).
+
+    Receives both OrderStatus and OrderResult XML in the request body and
+    dispatches on the root element. No shared-secret query/header is required.
+    """
     raw = await request.body()
-    if not _quest_webhook_authorized(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
     xml_text = raw.decode("utf-8", errors="replace")
-    from fleetmule_core.services.quest_webhook_service import process_quest_order_status
 
-    event = await process_quest_order_status(db, xml_text)
-    return {
-        "status": "received",
-        "event_id": event.id,
-        "driver_id": event.driver_id,
-        "error": event.error,
-    }
+    from xml.etree import ElementTree as ET
 
+    from fleetmule_core.integrations.quest_esp.xml_parse import (
+        parse_inbound_order_result,
+        parse_inbound_order_status,
+    )
+    from fleetmule_core.services.quest_webhook_service import (
+        process_quest_order_result,
+        process_quest_order_status,
+    )
 
-@router.post("/quest/order-result")
-@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def quest_order_result_webhook(
-    request: Request,
-    db: AsyncSessionDep,
-) -> Any:
-    """Inbound Quest ProcessOrderResult (REST XML)."""
-    raw = await request.body()
-    if not _quest_webhook_authorized(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    xml_text = raw.decode("utf-8", errors="replace")
-    from fleetmule_core.services.quest_webhook_service import process_quest_order_result
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        logger.warning("quest_webhook_parse_error", error=str(exc))
+        raise HTTPException(status_code=400, detail="Invalid XML") from exc
 
-    event = await process_quest_order_result(db, xml_text)
-    return {
-        "status": "received",
-        "event_id": event.id,
-        "driver_id": event.driver_id,
-        "error": event.error,
-    }
+    root_tag = root.tag.rsplit("}", 1)[-1] if "}" in root.tag else root.tag
+
+    try:
+        if root_tag == "OrderStatus":
+            data = parse_inbound_order_status(xml_text)
+            logger.info(
+                "quest_webhook_received_status",
+                quest_order_id=data.get("QuestOrderID"),
+                reference_test_id=data.get("ReferenceTestID"),
+                status=data.get("OrderStatusID"),
+            )
+            event = await process_quest_order_status(db, xml_text)
+            return {
+                "message_type": "OrderStatus",
+                "received": True,
+                "event_id": event.id,
+                "driver_id": event.driver_id,
+                "error": event.error,
+            }
+
+        if root_tag == "OrderResult":
+            data = parse_inbound_order_result(xml_text)
+            logger.info(
+                "quest_webhook_received_result",
+                quest_order_id=data.get("QuestOrderID"),
+                reference_test_id=data.get("ReferenceTestID"),
+                result=data.get("OrderResultID"),
+            )
+            event = await process_quest_order_result(db, xml_text)
+            return {
+                "message_type": "OrderResult",
+                "received": True,
+                "event_id": event.id,
+                "driver_id": event.driver_id,
+                "error": event.error,
+            }
+
+        logger.warning("quest_webhook_unknown_root_element", root_tag=root_tag)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown root element: {root_tag}. Expected OrderStatus or OrderResult.",
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("quest_webhook_unhandled_error", error=str(exc))
+        raise HTTPException(status_code=500, detail="Internal server error") from exc

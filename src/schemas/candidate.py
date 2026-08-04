@@ -224,16 +224,12 @@ class QuestDrugPrefillResponse(SQLModel):
     primary_id: str = ""
     phone: str = ""
     email: str = ""
-    gender: str = ""
-    address1: str = ""
-    address2: str = ""
-    city: str = ""
-    state: str = ""
-    postal_code: str = ""
     is_dot: bool = True
+    testing_authority: str = "FMCSA"
     reason_for_test: str = "Pre-Employment"
     unit_codes: list[str] = Field(default_factory=list)
     collection_site_id: str = ""
+    postal_code: str = ""
     end_datetime: str | None = None
     end_datetime_timezone_id: str = "1"
     lab_account: str = ""
@@ -251,14 +247,8 @@ class QuestDrugOrderBody(SQLModel):
     primary_id: str | None = None
     phone: str | None = None
     email: str | None = None
-    gender: str | None = None
-    address1: str | None = None
-    address2: str | None = None
-    city: str | None = None
-    state: str | None = None
-    postal_code: str | None = None
     is_dot: bool | None = None
-    reason_for_test: str | None = None
+    testing_authority: str | None = None  # ESP §4.47 when DOT
     unit_codes: list[str] | None = None
     collection_site_id: str | None = None
     end_datetime: str | None = None  # wall-clock ISO without TZ (YYYY-MM-DDTHH:MM)
@@ -302,15 +292,15 @@ class QuestCollectionSiteListResponse(SQLModel):
 
 
 class QuestCollectionSiteSyncResponse(SQLModel):
-    """Result of pulling Quest collection sites with carrier vault credentials."""
+    """Result of pulling Quest collection sites with platform credentials."""
 
-    client_id: int
+    client_id: int | None = None
     full: bool = False
-    mode: str = "update"  # full | update | update_fallback
+    mode: str = "update"  # full | update | update_fallback | full_queued
     since: str | None = None
     parsed: int = 0
     upserted: int = 0
-    credential_source: str = "carrier_credential"
+    credential_source: str = "env"
     message: str | None = None
     queued: bool = False
     task_id: str | None = None

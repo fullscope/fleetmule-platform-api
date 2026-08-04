@@ -112,9 +112,11 @@ class AccuSourceCredentialsStatusResponse(SQLModel):
 
 
 class QuestEspCredentialsStatusResponse(SQLModel):
-    """Whether the carrier has usable Quest ESP SOAP credentials (vault or env)."""
+    """Whether Quest ESP TPA + carrier LabAccount/unit codes are configured."""
 
     configured: bool
-    source: str | None = None  # carrier_credential | env
+    source: str | None = None  # env+carrier_credential
     lab_account: str | None = None
+    unit_codes: list[str] | None = None
     environment: str | None = None
+    suggested_action: str | None = None

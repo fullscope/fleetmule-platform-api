@@ -3736,7 +3736,7 @@ async def order_quest_drug_test(
     candidate: DriverDep,
     body: QuestDrugOrderBody | None = Body(default=None),
 ) -> Any:
-    """Create a Quest ESP drug order (admin manages site/appointment via UI)."""
+    """Create a Quest ESP drug order (collection site selected on the order form)."""
     from datetime import date as date_cls
     from datetime import datetime as datetime_cls
 
@@ -3782,6 +3782,23 @@ async def order_quest_drug_test(
                 status_code=400,
                 detail="end_datetime_timezone_id must be 1–8 (Quest ESP §4.17)",
             )
+        from fleetmule_core.integrations.quest_esp.constants import (
+            QUEST_TESTING_AUTHORITIES,
+        )
+
+        authority = (body.testing_authority or "").strip().upper() or None
+        if (
+            body.is_dot is not False
+            and authority
+            and authority not in QUEST_TESTING_AUTHORITIES
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "testing_authority must be one of: "
+                    + ", ".join(QUEST_TESTING_AUTHORITIES)
+                ),
+            )
         options = QuestDrugOrderOptions(
             first_name=body.first_name,
             middle_name=body.middle_name,
@@ -3790,14 +3807,8 @@ async def order_quest_drug_test(
             primary_id=body.primary_id,
             phone=body.phone,
             email=body.email,
-            gender=body.gender,
-            address1=body.address1,
-            address2=body.address2,
-            city=body.city,
-            state=body.state,
-            postal_code=body.postal_code,
             is_dot=body.is_dot,
-            reason_for_test=body.reason_for_test,
+            testing_authority=authority,
             unit_codes=body.unit_codes,
             collection_site_id=body.collection_site_id,
             end_datetime=end_dt,
@@ -3862,6 +3873,22 @@ async def get_quest_drug_ui_url(
         raise HTTPException(
             status_code=400,
             detail="No Quest order on this candidate — order a drug test first",
+        )
+
+    # ESP §2.2 — DisplayURL only while Ordered / Scheduled.
+    from fleetmule_core.integrations.quest_esp.status import is_quest_order_editable
+
+    if not is_quest_order_editable(
+        quest_status=notes.get("quest_status"),
+        quest_result_id=notes.get("quest_result_id"),
+        drug_test_status=getattr(candidate, "drug_test_status", None),
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Quest order can only be updated while Ordered or Scheduled "
+                "(before a result is received)"
+            ),
         )
 
     try:
@@ -3991,16 +4018,19 @@ async def cancel_quest_drug_test(
     if not quest_order_id and not reference_test_id:
         raise HTTPException(status_code=400, detail="No Quest order to cancel")
 
-    status_now = (notes.get("quest_status") or "").upper()
-    if status_now and status_now not in {
-        "ORDERED",
-        "SITESELECTED",
-        "PENDINGFAX",
-        "",
-    }:
+    from fleetmule_core.integrations.quest_esp.status import is_quest_order_editable
+
+    if not is_quest_order_editable(
+        quest_status=notes.get("quest_status"),
+        quest_result_id=notes.get("quest_result_id"),
+        drug_test_status=getattr(candidate, "drug_test_status", None),
+    ):
         raise HTTPException(
             status_code=400,
-            detail=f"Quest order cannot be cancelled in status {status_now}",
+            detail=(
+                "Quest order can only be cancelled while Ordered or Scheduled "
+                "(before a result is received)"
+            ),
         )
 
     try:
@@ -4017,7 +4047,6 @@ async def cancel_quest_drug_test(
     notes["quest_status"] = "CANCELLED"
     notes["terminal_no_result"] = True
     candidate.drug_test_notes = notes
-    # Explicit admin CancelOrder — clear status for reopen (per plan)
     candidate.drug_test_status = None
     await candidate.save(db)
     return QuestDrugOrderResponse(
@@ -4041,14 +4070,20 @@ async def list_quest_collection_sites(
     is_dot: bool = True,
     state: str | None = None,
     q: str | None = None,
+    postal_code: str | None = None,
     limit: int = 50,
 ) -> Any:
     """List cached Quest collection sites for the admin site picker.
 
     Filters ``IsActive`` and NIDA (DOT) vs SAP (non-DOT) per plan.
+    ``q`` matches name, city, state, site code, address, and ZIP.
+    ``postal_code`` narrows to ZIP / ZIP+4 (digit-prefix match).
     """
+    import re
+
     from fleetmule_core.models.quest import QuestCollectionSite
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
+    from sqlalchemy import func, or_
     from sqlmodel import select
 
     try:
@@ -4066,17 +4101,73 @@ async def list_quest_collection_sites(
         stmt = stmt.where(QuestCollectionSite.sap_collections.is_(True))
     if state:
         stmt = stmt.where(QuestCollectionSite.state == state.strip().upper())
-    if q:
-        like = f"%{q.strip()}%"
-        stmt = stmt.where(
-            (QuestCollectionSite.name.ilike(like))  # type: ignore[union-attr]
-            | (QuestCollectionSite.city.ilike(like))  # type: ignore[union-attr]
-            | (QuestCollectionSite.site_code.ilike(like))  # type: ignore[union-attr]
-            | (QuestCollectionSite.postal_code.ilike(like))  # type: ignore[union-attr]
+
+    def _zip_digits(raw: str) -> str:
+        return re.sub(r"\D", "", raw or "")
+
+    def _looks_like_zip(raw: str) -> bool:
+        """True when the query is primarily a ZIP / ZIP+4."""
+        digits = _zip_digits(raw)
+        if len(digits) < 3:
+            return False
+        compact = re.sub(r"[\s\-]", "", raw or "")
+        return bool(compact) and len(digits) >= max(3, int(len(compact) * 0.7))
+
+    def _postal_match_clauses(zip_raw: str):
+        """Match stored ZIP / ZIP+4 even when punctuation differs."""
+        digits = _zip_digits(zip_raw)
+        if len(digits) < 3:
+            return []
+        prefix = digits[:5]
+        postal_digits = func.regexp_replace(
+            func.coalesce(QuestCollectionSite.postal_code, ""),
+            r"[^0-9]",
+            "",
+            "g",
         )
-    stmt = stmt.order_by(QuestCollectionSite.city, QuestCollectionSite.name).limit(
-        min(max(limit, 1), 200)
-    )
+        return [
+            QuestCollectionSite.postal_code.ilike(f"{prefix}%"),  # type: ignore[union-attr]
+            QuestCollectionSite.postal_code.ilike(f"%{prefix}%"),  # type: ignore[union-attr]
+            postal_digits.like(f"{digits}%"),
+            postal_digits.like(f"{prefix}%"),
+        ]
+
+    zip_filter = (postal_code or "").strip()
+    if zip_filter:
+        zip_clauses = _postal_match_clauses(zip_filter)
+        if zip_clauses:
+            stmt = stmt.where(or_(*zip_clauses))
+        else:
+            like = f"%{zip_filter}%"
+            stmt = stmt.where(QuestCollectionSite.postal_code.ilike(like))  # type: ignore[union-attr]
+
+    text_q = (q or "").strip()
+    zip_like_q = _looks_like_zip(text_q) if text_q else False
+    if text_q:
+        like = f"%{text_q}%"
+        clauses = [
+            QuestCollectionSite.name.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.city.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.state.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.site_code.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.address1.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.postal_code.ilike(like),  # type: ignore[union-attr]
+        ]
+        if zip_like_q:
+            clauses.extend(_postal_match_clauses(text_q))
+        stmt = stmt.where(or_(*clauses))
+
+    order_cols = [QuestCollectionSite.city, QuestCollectionSite.name]
+    # Prefer ZIP-prefix hits when the operator typed a ZIP-like query.
+    if zip_filter or zip_like_q:
+        digits = _zip_digits(zip_filter or text_q)
+        prefix = digits[:5] if digits else ""
+        if prefix:
+            order_cols.insert(
+                0,
+                QuestCollectionSite.postal_code.ilike(f"{prefix}%").desc(),  # type: ignore[union-attr]
+            )
+    stmt = stmt.order_by(*order_cols).limit(min(max(limit, 1), 200))
     rows = list((await db.execute(stmt)).scalars().all())
     return QuestCollectionSiteListResponse(
         sites=[
@@ -4118,11 +4209,10 @@ async def sync_quest_collection_sites(
         ),
     ),
 ) -> Any:
-    """Pull Quest collection sites using this carrier's vault credentials.
+    """Pull Quest collection sites using platform TPA Quest ESP credentials.
 
-    Does not use ``APP_QUEST_ESP__USERNAME`` / ``PASSWORD``. LabAccount and
-    unit codes come from hardcoded ``QuestEspConfig`` defaults; ESP / sites
-    URLs from ``APP_QUEST_ESP__API_BASE_URL`` / ``APP_QUEST_ESP__SITES_URL``.
+    ESP / sites URLs follow ``APP_ENV``. LabAccount is per-carrier and not
+    required for the site dump.
 
     Quest documents FullRetrieve as resource-intensive and off-hours only;
     during business hours their gateway often returns HTTP 504. Interactive
@@ -4145,9 +4235,19 @@ async def sync_quest_collection_sites(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # Full catalog pull: prefer Celery so the HTTP request does not sit on
-    # Quest's F5 for minutes (and often 504 during business hours).
-    if full:
+    # Empty cache must FullRetrieve (Guide §2.1); UpdateRetrieve is incremental
+    # only. Prefer Celery for non-empty full pulls so HTTP doesn't sit on Quest.
+    from fleetmule_core.models.quest import QuestCollectionSite
+    from sqlmodel import func, select
+
+    site_count = (
+        await db.execute(select(func.count()).select_from(QuestCollectionSite))
+    ).scalar_one()
+    empty_cache = int(site_count or 0) == 0
+    if empty_cache:
+        full = True
+
+    if full and not empty_cache:
         try:
             from src.workers.tasks.quest_sites import sync_quest_sites_for_carrier
 
@@ -4159,9 +4259,8 @@ async def sync_quest_collection_sites(
                 queued=True,
                 task_id=str(async_result.id),
                 message=(
-                    "Full site sync queued. Quest requires FullRetrieve outside "
-                    "business hours — check Celery worker logs. Meanwhile you can "
-                    "leave the site blank and pick in Quest ESP."
+                    "Full site sync queued. Quest asks that FullRetrieve run "
+                    "outside business hours — check Celery worker logs."
                 ),
             )
         except Exception as exc:
@@ -4183,11 +4282,16 @@ async def sync_quest_collection_sites(
         ) from exc
     except QuestEspError as exc:
         detail = str(exc)
-        if "504" in detail or "Gateway Timeout" in detail:
+        if (
+            "504" in detail
+            or "Gateway Timeout" in detail
+            or "Transmission Processing" in detail
+        ):
             detail = (
-                "Quest FullRetrieve timed out (HTTP 504). Their docs require "
-                "FullRetrieve outside business hours. Use incremental Sync sites, "
-                "or leave site blank and pick in Quest ESP."
+                "Quest collection-site dump failed "
+                "(timeout or Transmission Processing Failure). "
+                "Their FullRetrieve is meant for off-hours — retry later, "
+                "or place the order without a collection site (donor picks via Quest)."
             )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
