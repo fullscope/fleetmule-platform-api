@@ -4,6 +4,7 @@ from typing import Any
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.notification import NotificationType, UserNotification
 from sqlmodel import func, select
 
@@ -93,6 +94,36 @@ def _visible_notifications_filter(carrier_ids: list[int]) -> "sa.ColumnElement[b
     return UserNotification.client_id.is_(None)
 
 
+async def _carrier_name_map(
+    db: AsyncSessionDep, carrier_ids: set[int]
+) -> dict[int, str]:
+    """Resolve carrier_id -> name for the given ids, for display purposes.
+
+    Callers only ever pass ids already confirmed visible via
+    ``_visible_notifications_filter`` — i.e. non-deleted carriers the caller
+    currently belongs to (``get_carrier_ids`` now excludes soft-deleted
+    carriers) — so no additional ``deleted_at`` filter is needed here.
+    """
+    if not carrier_ids:
+        return {}
+    result = await db.execute(
+        select(Client.id, Client.name).where(Client.id.in_(carrier_ids))
+    )
+    return dict(result.all())
+
+
+def _to_notification_read(
+    notification: UserNotification, name_map: dict[int, str]
+) -> NotificationRead:
+    data = notification.model_dump()
+    data["carrier_name"] = (
+        name_map.get(notification.client_id)
+        if notification.client_id is not None
+        else None
+    )
+    return NotificationRead(**data)
+
+
 @router.get(
     "/", response_model=FleetPage[NotificationRead], operation_id="list_notifications"
 )
@@ -152,7 +183,11 @@ async def list_notifications(
         default_column=UserNotification.created_at,
     )
 
-    return await paginate(db, stmt)
+    page = await paginate(db, stmt)
+    carrier_ids_present = {n.client_id for n in page.items if n.client_id is not None}
+    name_map = await _carrier_name_map(db, carrier_ids_present)
+    page.items = [_to_notification_read(n, name_map) for n in page.items]
+    return page
 
 
 @router.get(
@@ -337,7 +372,10 @@ async def mark_as_read(
         notification.is_read = True
         notification.read_at = datetime.now(UTC)
         await notification.save(db)
-    return notification
+    name_map = await _carrier_name_map(
+        db, {notification.client_id} if notification.client_id is not None else set()
+    )
+    return _to_notification_read(notification, name_map)
 
 
 @router.post(
