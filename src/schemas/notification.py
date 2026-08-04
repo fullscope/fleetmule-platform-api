@@ -20,6 +20,7 @@ class NotificationRead(SQLModel):
     entity_name: str | None = None
     read_at: datetime | None = None
     created_at: datetime | None = None
+    carrier_name: str | None = None
 
     @field_validator("type", mode="before")
     @classmethod
