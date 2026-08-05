@@ -21,7 +21,7 @@ from src.services.esign_auto_fill_catalog import (
 logger = structlog.get_logger(__name__)
 
 MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
-DEFAULT_MAX_AI_DETECT_PAGES = 15
+DEFAULT_MAX_AI_DETECT_PAGES = 50
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
 OVERLAY_AI_RENDER_DPI = 150

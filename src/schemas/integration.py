@@ -114,6 +114,16 @@ class ValidateResult(SQLModel):
     # "Read Safety Events & Scores"). Empty list when valid. None for
     # non-Samsara providers.
     missing_scopes: list[str] | None = None
+    # Samsara-only: whether the carrier's Samsara org has zero driver profiles.
+    # True  — connection is fine but the roster is confirmed empty. Samsara
+    #         computes driver safety scores per driver, so with no drivers it
+    #         produces none and no score can ever reach Fleetmule. This is a
+    #         warning, NOT a scope problem — `valid` stays True and the fix is
+    #         to add drivers in Samsara, not to edit token scopes.
+    # False — at least one driver exists.
+    # None  — unknown: the drivers probe failed/was indeterminate, or the
+    #         pinned fleetmule-core predates the flag.
+    driver_roster_empty: bool | None = None
 
 
 class DatatruckSyncResult(SQLModel):

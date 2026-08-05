@@ -1,5 +1,5 @@
 {
-  "entry_count": 405,
+  "entry_count": 406,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -4833,6 +4833,26 @@
                         }
                       ],
                       "title": "Coverage Limit"
+                    },
+                    "matter_type": {
+                      "anyOf": [
+                        {
+                          "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                          "enum": [
+                            "auto_liability",
+                            "cargo_damage",
+                            "physical_damage",
+                            "criminal_charges",
+                            "driver_injury",
+                            "insurance_claim"
+                          ],
+                          "title": "MatterType",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "title": "IncidentClaimCreate",
@@ -5483,6 +5503,26 @@
             "title": "Incident Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "matter_type": {
+            "anyOf": [
+              {
+                "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                "enum": [
+                  "auto_liability",
+                  "cargo_damage",
+                  "physical_damage",
+                  "criminal_charges",
+                  "driver_injury",
+                  "insurance_claim"
+                ],
+                "title": "MatterType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -15394,6 +15434,48 @@
         "fleet"
       ],
       "method": "GET",
+      "operation_id": "list_claim_matter_types",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/claims/matter-types",
+      "summary": "List Claim Matter Types"
+    },
+    {
+      "agent_domains": [
+        "compliance",
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "GET",
       "operation_id": "list_claim_stakeholders",
       "parameters_json_schema": {
         "properties": {
@@ -18438,6 +18520,18 @@
             "type": "integer",
             "x-param-in": "query"
           },
+          "postal_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Postal Code",
+            "x-param-in": "query"
+          },
           "q": {
             "anyOf": [
               {
@@ -20910,39 +21004,6 @@
               {
                 "description": "Optional overrides for Quest ESP CreateOrder.",
                 "properties": {
-                  "address1": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Address1"
-                  },
-                  "address2": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Address2"
-                  },
-                  "city": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "City"
-                  },
                   "collection_site_id": {
                     "anyOf": [
                       {
@@ -21023,17 +21084,6 @@
                     ],
                     "title": "First Name"
                   },
-                  "gender": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Gender"
-                  },
                   "is_dot": {
                     "anyOf": [
                       {
@@ -21089,17 +21139,6 @@
                     ],
                     "title": "Phone"
                   },
-                  "postal_code": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Postal Code"
-                  },
                   "primary_id": {
                     "anyOf": [
                       {
@@ -21111,23 +21150,12 @@
                     ],
                     "title": "Primary Id"
                   },
-                  "reason_for_test": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Reason For Test"
-                  },
                   "save_to_fleetmule": {
                     "default": false,
                     "title": "Save To Fleetmule",
                     "type": "boolean"
                   },
-                  "state": {
+                  "testing_authority": {
                     "anyOf": [
                       {
                         "type": "string"
@@ -21136,7 +21164,7 @@
                         "type": "null"
                       }
                     ],
-                    "title": "State"
+                    "title": "Testing Authority"
                   },
                   "unit_codes": {
                     "anyOf": [
@@ -29488,6 +29516,17 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "current_step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Step Id"
+          },
           "deductible_amount": {
             "anyOf": [
               {
@@ -29559,6 +29598,26 @@
               }
             ]
           },
+          "matter_type": {
+            "anyOf": [
+              {
+                "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                "enum": [
+                  "auto_liability",
+                  "cargo_damage",
+                  "physical_damage",
+                  "criminal_charges",
+                  "driver_injury",
+                  "insurance_claim"
+                ],
+                "title": "MatterType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "settlement_amount": {
             "anyOf": [
               {
@@ -29577,11 +29636,17 @@
           "stage": {
             "anyOf": [
               {
+                "description": "Stage *kinds*. A case matter's workflow is an ordered list of steps, each\nreferencing one of these kinds — the kind decides which operations the UI\noffers, while the step's display label is per-matter and user-editable.",
                 "enum": [
                   "intake",
                   "investigation",
+                  "assessment",
                   "adjuster_engagement",
+                  "legal_counsel",
                   "estimating",
+                  "medical",
+                  "repair",
+                  "court_proceedings",
                   "negotiation",
                   "resolution",
                   "closed"
@@ -29593,6 +29658,73 @@
                 "type": "null"
               }
             ]
+          },
+          "stage_plan": {
+            "anyOf": [
+              {
+                "items": {
+                  "description": "One step of a case matter's working workflow.",
+                  "properties": {
+                    "custom": {
+                      "default": false,
+                      "title": "Custom",
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "title": "Id",
+                      "type": "string"
+                    },
+                    "label": {
+                      "title": "Label",
+                      "type": "string"
+                    },
+                    "stage": {
+                      "description": "Stage *kinds*. A case matter's workflow is an ordered list of steps, each\nreferencing one of these kinds — the kind decides which operations the UI\noffers, while the step's display label is per-matter and user-editable.",
+                      "enum": [
+                        "intake",
+                        "investigation",
+                        "assessment",
+                        "adjuster_engagement",
+                        "legal_counsel",
+                        "estimating",
+                        "medical",
+                        "repair",
+                        "court_proceedings",
+                        "negotiation",
+                        "resolution",
+                        "closed"
+                      ],
+                      "title": "ClaimStage",
+                      "type": "string"
+                    },
+                    "state": {
+                      "default": "pending",
+                      "description": "Per-claim state of a single workflow step.",
+                      "enum": [
+                        "pending",
+                        "done",
+                        "skipped",
+                        "not_applicable"
+                      ],
+                      "title": "MatterStepState",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "stage",
+                    "label"
+                  ],
+                  "title": "MatterStageStep",
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Plan"
           }
         },
         "required": [
@@ -31334,6 +31466,26 @@
                         }
                       ],
                       "title": "Coverage Limit"
+                    },
+                    "matter_type": {
+                      "anyOf": [
+                        {
+                          "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                          "enum": [
+                            "auto_liability",
+                            "cargo_damage",
+                            "physical_damage",
+                            "criminal_charges",
+                            "driver_injury",
+                            "insurance_claim"
+                          ],
+                          "title": "MatterType",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "title": "IncidentClaimCreate",

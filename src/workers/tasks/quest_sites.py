@@ -1,7 +1,6 @@
 """Celery tasks: sync Quest ESP collection sites (full + incremental).
 
-Uses each carrier's Quest vault credentials (Integrations → Credentials),
-never ``APP_QUEST_ESP__USERNAME`` / ``PASSWORD``.
+Uses platform Quest credentials (``APP_QUEST_ESP__USERNAME`` / ``PASSWORD``).
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ def sync_quest_sites_incremental() -> None:
 
 @app.task(name="src.workers.tasks.quest_sites.sync_quest_sites_for_carrier")
 def sync_quest_sites_for_carrier(client_id: int, full: bool = True) -> dict:
-    """Sync sites using one carrier's vault Quest credentials."""
+    """Sync sites (platform credentials; ``client_id`` kept for task signature)."""
     return run_async(_sync_one(client_id=int(client_id), full=bool(full)))
 
 

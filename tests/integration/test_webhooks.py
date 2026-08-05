@@ -1735,8 +1735,7 @@ class TestAccusourceWebhook:
                 _make_tw_session_factory(db),
             ),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
                 return_value=mock_client,
             ),
             patch(
@@ -1798,8 +1797,7 @@ class TestAccusourceWebhook:
                 _make_tw_session_factory(db),
             ),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
                 return_value=mock_client,
             ),
             patch(
@@ -1886,8 +1884,7 @@ class TestAccusourceWebhook:
                 _make_tw_session_factory(db),
             ),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
                 return_value=mock_client,
             ),
         ):
@@ -1913,6 +1910,7 @@ class TestAccusourceWebhook:
         db: AsyncSession,
         test_carrier: Client,
     ):
+        """service_status_change has no report URL — only marks Completed."""
         driver = Driver(
             client_id=test_carrier.id,
             first_name="Grace",
@@ -1930,7 +1928,7 @@ class TestAccusourceWebhook:
             return_value={"mvr": 42, "drug_screen": 99}
         )
         mock_client.download_report_url = AsyncMock(return_value=_FAKE_PDF)
-        mock_client.get_report_pdf = AsyncMock(return_value=None)
+        mock_client.get_report_pdf = AsyncMock(return_value=_FAKE_PDF)
 
         with (
             patch(
@@ -1942,15 +1940,14 @@ class TestAccusourceWebhook:
                 _make_tw_session_factory(db),
             ),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
                 return_value=mock_client,
             ),
             patch(
                 "fleetmule_core.services.screening_report_service.attach_screening_report",
                 new_callable=AsyncMock,
                 return_value=("s3-key", 77),
-            ),
+            ) as mock_attach,
             patch(
                 "src.workers.tasks.screening_ai_review.run_screening_ai_review",
             ) as mock_ai,
@@ -1961,9 +1958,13 @@ class TestAccusourceWebhook:
                     "type": "service_status_change",
                     "payload": {
                         "profile_id": int(_AS_PROFILE_ID),
-                        "service_id": 42,
+                        "first_name": "Grace",
+                        "last_name": "Hopper",
+                        "status_id": 1,
                         "status": "Completed",
-                        "report_url": "https://example.com/mvr.pdf",
+                        "service_name": "MVR",
+                        "service_id": 42,
+                        "client_id": str(driver.id),
                     },
                 },
             )
@@ -1972,8 +1973,12 @@ class TestAccusourceWebhook:
         await db.refresh(driver)
         assert driver.mvr_status == "report_ready"
         assert driver.mvr_result is None
-        assert driver.mvr_report_document_id == 77
-        mock_ai.delay.assert_called_once()
+        assert driver.mvr_report_url is None
+        assert driver.mvr_report_document_id is None
+        mock_attach.assert_not_called()
+        mock_ai.delay.assert_not_called()
+        mock_client.get_report_pdf.assert_not_called()
+        mock_client.download_report_url.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_drug_report_ready_without_url_still_results_ready(
@@ -2009,8 +2014,7 @@ class TestAccusourceWebhook:
                 _make_tw_session_factory(db),
             ),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
                 return_value=mock_client,
             ),
             patch(
@@ -2105,8 +2109,7 @@ class TestAccusourceWebhook:
             ),
             patch("src.api.v1.endpoints.webhooks.logger", mock_logger),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
             ) as mock_build_client,
         ):
             resp = await client.post(
@@ -2129,8 +2132,7 @@ class TestAccusourceWebhook:
         assert driver_b.mvr_status == "pending"
         assert driver_b.mvr_report_document_id is None
 
-        # Never fetched carrier credentials for either carrier — no PDF /
-        # report data ever crossed a tenant boundary.
+        # Ambiguous match — no AccuSource client / PDF work should run.
         mock_build_client.assert_not_called()
 
         ambiguous_calls = [
@@ -2197,8 +2199,7 @@ class TestAccusourceWebhook:
                 _make_tw_session_factory(db),
             ),
             patch(
-                "fleetmule_core.integrations.accusource.build_accusource_client_for_carrier",
-                new_callable=AsyncMock,
+                "fleetmule_core.integrations.accusource.build_accusource_client",
                 return_value=mock_client,
             ) as mock_build_client,
             patch(
@@ -2229,7 +2230,5 @@ class TestAccusourceWebhook:
         assert driver_b.mvr_status == "pending"
         assert driver_b.mvr_report_document_id is None
 
-        # The client built for the PDF fetch must be scoped to carrier A only.
-        mock_build_client.assert_called_once()
-        called_carrier_id = mock_build_client.call_args.args[-1]
-        assert called_carrier_id == test_carrier.id
+        # Platform AccuSource client used once for the hinted driver only.
+        mock_build_client.assert_called_once_with()

@@ -292,6 +292,17 @@ async def validate_integration(
                 scope_results = await samsara_svc.check_scopes(
                     token, integration.region.value
                 )
+                # `driver_roster_empty` rides along in the same dict but is NOT
+                # a scope probe — it reports whether the carrier's Samsara org
+                # has any driver profiles. Pop it out before the scope maths
+                # below, which treat every remaining key as a probe result.
+                # Leaving it in would be actively wrong: a healthy carrier with
+                # drivers yields False, which `missing_scopes`/`valid` would
+                # read as a failed scope and report as a broken token; while an
+                # empty roster yields True and would pass as fully valid.
+                # `.pop(..., None)` also covers a pinned fleetmule-core that
+                # predates the flag — the key is simply absent.
+                driver_roster_empty = scope_results.pop("driver_roster_empty", None)
                 missing_scopes = [
                     _SAMSARA_SCOPE_NAMES.get(key, key)
                     for key, ok in scope_results.items()
@@ -330,6 +341,7 @@ async def validate_integration(
                     valid=valid,
                     scopes=scope_results,
                     missing_scopes=missing_scopes,
+                    driver_roster_empty=driver_roster_empty,
                     user_id=current_user.id,
                 )
                 return ValidateResult(
@@ -337,6 +349,7 @@ async def validate_integration(
                     error=error,
                     scopes=scope_results,
                     missing_scopes=missing_scopes,
+                    driver_roster_empty=driver_roster_empty,
                 )
 
             # Fallback: pinned fleetmule-core version predates check_scopes().
