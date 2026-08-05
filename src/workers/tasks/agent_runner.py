@@ -11,6 +11,10 @@ from datetime import UTC, datetime
 
 import structlog
 
+from src.workers.agent_support import (
+    build_unattended_run_model,
+    ensure_worker_agents_configured,
+)
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 from src.workers.tasks.automation_runner import _ZOMBIE_THRESHOLD_SECONDS
@@ -154,83 +158,6 @@ async def _run_agent_with_retry(agent, prompt: str, *, deps, **run_kwargs):
 
     # Should never reach here, but satisfy the type checker
     raise last_exc  # type: ignore[misc]
-
-
-def _ensure_worker_agents_configured() -> None:
-    """Configure fleetmule_agents in this worker process if not already done.
-
-    Celery workers never run the FastAPI lifespan, so fleetmule_agents is
-    configured lazily here on first cron_agent execution rather than at
-    ``worker_process_init`` — cadence is >=720 min, so paying the
-    configuration cost once on first use is irrelevant, and workers that
-    never run an AI Agent automation never pay it at all.
-    """
-    from src.agents_setup import (  # noqa: PLC0415
-        configure_agents,
-        is_agents_configured,
-    )
-
-    if is_agents_configured():
-        return
-    if not configure_agents():
-        raise _CronPreflightError(
-            "AI agents not configured on worker — check APP_CHAT_ENABLED / "
-            "APP_AGENTS_CONFIG"
-        )
-
-
-def _build_cron_run_model(model_spec: str):
-    """Build the per-run ``FallbackModel``: smart model first, chain fallback.
-
-    ``chain`` is built fresh via ``build_chat_model_chain()`` (NOT the
-    ``lru_cache``-memoised ``get_chat_model_chain()`` accessor) because this
-    coroutine may run inside a freshly-created event loop per Celery task —
-    reusing a cached chain built on a different (possibly closed) loop would
-    strand its httpx clients.
-
-    Falls back to the chain alone (no smart leg) if the smart model fails to
-    build (missing API key, bad spec, etc.) — a degraded run beats no run.
-    """
-    import httpx
-    from fleetmule_agents.core.config import _current_config
-    from fleetmule_agents.core.model_factory import _build_single_model
-    from fleetmule_core.services.chat.model_chain import build_chat_model_chain
-    from fleetmule_core.services.chat.retrying_model import RetryingModel
-    from fleetmule_core.settings import get_settings as get_core_settings
-    from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior
-    from pydantic_ai.models.fallback import FallbackModel
-
-    chain = build_chat_model_chain()
-
-    # Every leg the FallbackModel might fall through from must also appear in
-    # RetryingModel's own retry set — keep in sync with
-    # fleetmule_core.services.chat.model_chain.build_chat_model_chain().
-    fallback_on = (
-        ModelAPIError,
-        UnexpectedModelBehavior,
-        asyncio.TimeoutError,
-        httpx.TimeoutException,
-        httpx.ConnectError,
-        httpx.RemoteProtocolError,
-    )
-
-    try:
-        core_settings = get_core_settings()
-        smart = RetryingModel(
-            _build_single_model(_current_config(), "orchestrator", model_spec),
-            # Same retry knobs as the chain legs (see build_chat_model_chain)
-            # so the smart leg isn't quietly less resilient than the fallback.
-            max_attempts=core_settings.CHAT_PER_MODEL_RETRIES,
-            backoff_ms=core_settings.CHAT_RETRY_BACKOFF_MS,
-        )
-        return FallbackModel(smart, chain, fallback_on=fallback_on)
-    except Exception:
-        logger.warning(
-            "cron_agent_smart_model_build_failed",
-            model_spec=model_spec,
-            exc_info=True,
-        )
-        return chain
 
 
 @app.task(
@@ -388,7 +315,7 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
 
         try:
             # ── Preflight: fleetmule_agents configured on this worker ──────
-            _ensure_worker_agents_configured()
+            ensure_worker_agents_configured()
 
             client = await db.get(Client, task.client_id)
             client_name = client.name if client else "Unknown"
@@ -450,7 +377,7 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 system_prompt_prefix=prefix,
                 surface="web",
             )
-            run_model = _build_cron_run_model(settings.CRON_AGENT_MODEL)
+            run_model = build_unattended_run_model(settings.CRON_AGENT_MODEL)
 
             # api_base_url/bot_api_key feed the Tier-2 auto-generated REST
             # tools (real HTTP back to the API). Source the URL from the
