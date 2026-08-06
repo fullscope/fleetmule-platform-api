@@ -43,7 +43,7 @@ from fleetmule_core.models.incident import (
     IncidentVehicleRole,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
-from fleetmule_core.services import claim_matter_service
+from fleetmule_core.services import claim_matter_service, incident_service
 from fleetmule_core.services.docs.pdf import pdf_service
 from sqlmodel import func, select
 
@@ -90,22 +90,6 @@ MAX_SCAN_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 # ──────────────────────────────────────────────────────────────────
 # Helpers
 # ──────────────────────────────────────────────────────────────────
-
-
-async def _generate_incident_number(db: AsyncSessionDep, client_id: int) -> str:
-    """Generate a default human-friendly incident number for the carrier."""
-    year = datetime.now(UTC).year
-    prefix = f"INC-{year}-"
-    stmt = (
-        select(func.count())
-        .select_from(Incident)
-        .where(Incident.client_id == client_id)
-    )
-    result = await db.exec(stmt)
-    count = result.one() if hasattr(result, "one") else result.scalar() or 0
-    if isinstance(count, tuple):
-        count = count[0]
-    return f"{prefix}{int(count) + 1:05d}"
 
 
 def _driver_display_name(driver: Driver | None) -> str | None:
@@ -1265,7 +1249,9 @@ async def create_incident(
     supplied_number = payload.pop("incident_number", None)
     if isinstance(supplied_number, str):
         supplied_number = supplied_number.strip() or None
-    incident_number = supplied_number or await _generate_incident_number(db, client.id)
+    incident_number = supplied_number or await incident_service.generate_incident_number(
+        db, client.id
+    )
 
     if payload.get("driver_id") is not None:
         await _validate_driver_belongs_to_carrier(db, client.id, payload["driver_id"])

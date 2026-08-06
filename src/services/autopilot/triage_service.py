@@ -1,0 +1,843 @@
+"""Triage orchestrator — the front door every inbound message passes through.
+
+This is the layer that turns "a message arrived" into "the right thing
+happened", and it is deliberately thin: each step it coordinates lives
+somewhere it can be tested on its own.
+
+    ingest → classify → persist verdict → ask the decision engine → act → log
+
+What it owns is the *order* and the *guards*:
+
+* Only inbound, content-bearing messages are triaged. An operator's own reply is
+  already covered by the conversation-analysis pass, and re-triaging it would
+  double-count every pattern.
+* Classification is persisted before any action is taken, so a message that
+  fails downstream still shows up in the queue with Molly's reading of it.
+* The decision engine — not this module — decides whether to act. Every action
+  is preceded by ``resolve_disposition`` and followed by an action event, which
+  is what makes the ladder learn and the activity log complete.
+* Claims hand off wholesale to ``claim_autopilot``, which runs the multi-step
+  workflow (§9). Everything else takes the generic single-action path.
+
+The commit boundary belongs to the Celery task that calls ``triage_message``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+
+import structlog
+from fleetmule_core.models.autopilot import (
+    AutopilotActionEvent,
+    AutopilotActionType,
+    AutopilotActor,
+    AutopilotPatternRule,
+    MessageCategory,
+    MessageClassification,
+)
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.services.autopilot import config_service, pattern_service, taxonomy
+from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
+from sqlalchemy import case
+from sqlmodel import col, desc, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.events.dispatcher import UcEventDispatcher
+from src.events.types import UcEventType
+from src.services.autopilot import claim_autopilot, document_filing
+from src.services.autopilot.attachments import message_attachment_names
+from src.services.autopilot.classifier import (
+    ClassificationError,
+    MessageTriageOutput,
+    classify_message,
+)
+from src.services.autopilot.escalation import notify_rule_transition
+from src.services.unifiedchat_service.usage_tracking import (
+    track_autopilot_triage_tokens,
+)
+
+logger = structlog.get_logger(__name__)
+
+__all__ = ["TriageResult", "record_manual_action", "triage_message"]
+
+#: How many earlier messages of the thread are shown to the classifier. Enough
+#: to tell "new claim" from "reply about a claim", not enough to re-read the
+#: whole history on every message.
+_THREAD_CONTEXT_MESSAGES = 4
+_THREAD_CONTEXT_CHARS = 400
+
+#: How many of the carrier's previously-used subtypes are offered back to the
+#: classifier as preferred slugs. This is what keeps subtypes stable, which is
+#: what makes the ladder able to count anything at all.
+_KNOWN_SUBTYPE_LIMIT = 40
+
+
+@dataclass
+class TriageResult:
+    """Outcome of triaging one message, for the log and the caller's event."""
+
+    classification_id: int | None = None
+    category: str = MessageCategory.unclassified.value
+    subtype: str = "unknown"
+    confidence: float = 0.0
+    disposition: str = "manual"
+    actions_taken: list[str] = field(default_factory=list)
+    claim_id: int | None = None
+    task_id: int | None = None
+    document_id: int | None = None
+    escalated: bool = False
+    skipped_reason: str | None = None
+
+
+# ──────────────────────────────────────────────
+# Entry point
+# ──────────────────────────────────────────────
+
+
+async def triage_message(
+    db: AsyncSession,
+    *,
+    message_id: int,
+    dispatcher: UcEventDispatcher | None = None,
+) -> TriageResult:
+    """Classify one message and act on it as far as policy allows."""
+    result = TriageResult()
+
+    message = await UcMessage.find(db, message_id)
+    if message is None:
+        result.skipped_reason = "message_not_found"
+        return result
+
+    if message.message_type != "incoming":
+        # Outgoing operator replies and system activity markers are not triage
+        # input: the conversation-analysis pass already reads outgoing content
+        # for commitments, and counting them here would inflate every pattern.
+        result.skipped_reason = "not_incoming"
+        return result
+
+    conversation = await UcConversation.find(db, message.conversation_id)
+    if conversation is None:
+        result.skipped_reason = "conversation_not_found"
+        return result
+
+    carrier_id = message.carrier_id or conversation.carrier_id
+    if carrier_id is None:
+        # The platform (NULL-carrier) inbox has no carrier to scope rules,
+        # tasks, claims or notifications to.
+        result.skipped_reason = "no_carrier"
+        return result
+
+    policy = await config_service.resolve(db, carrier_id)
+
+    try:
+        verdict, usage = await classify_message(
+            body=_render_body(message),
+            channel=message.channel_type or "unknown",
+            sender=_sender_label(message),
+            subject=_subject(message),
+            attachments=message_attachment_names(message),
+            thread_context=await _thread_context(db, conversation.id, message.id),
+            known_subtypes=await _known_subtypes(db, carrier_id),
+            today=datetime.now(UTC).date(),
+        )
+    except ClassificationError as exc:
+        # A classification failure must never swallow the message. It is already
+        # in the inbox; leave it for a human and let Celery retry the reading.
+        logger.warning(
+            "autopilot_triage_classification_failed",
+            carrier_id=carrier_id,
+            message_id=message_id,
+            error=str(exc),
+        )
+        raise
+
+    classification = await _persist_classification(
+        db,
+        carrier_id=carrier_id,
+        message=message,
+        conversation=conversation,
+        verdict=verdict,
+        policy=policy,
+    )
+    result.classification_id = classification.id
+    result.category = classification.category.value
+    result.subtype = classification.subtype
+    result.confidence = classification.confidence
+
+    await _track_usage(
+        db,
+        carrier_id=carrier_id,
+        conversation=conversation,
+        message=message,
+        usage=usage,
+    )
+
+    if classification.category is MessageCategory.claims:
+        await _handle_claims(
+            db,
+            carrier_id=carrier_id,
+            message=message,
+            conversation=conversation,
+            classification=classification,
+            policy=policy,
+            result=result,
+        )
+    else:
+        await _handle_generic(
+            db,
+            carrier_id=carrier_id,
+            message=message,
+            conversation=conversation,
+            classification=classification,
+            policy=policy,
+            result=result,
+        )
+
+    if dispatcher is not None:
+        await _dispatch(dispatcher, carrier_id, conversation, result)
+
+    logger.info(
+        "autopilot_triage_processed",
+        carrier_id=carrier_id,
+        message_id=message_id,
+        conversation_id=conversation.id,
+        category=result.category,
+        subtype=result.subtype,
+        confidence=result.confidence,
+        disposition=result.disposition,
+        actions=result.actions_taken,
+        claim_id=result.claim_id,
+        escalated=result.escalated,
+    )
+    return result
+
+
+# ──────────────────────────────────────────────
+# Category handlers
+# ──────────────────────────────────────────────
+
+
+async def _handle_claims(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    message: UcMessage,
+    conversation: UcConversation,
+    classification: MessageClassification,
+    policy: AutopilotPolicy,
+    result: TriageResult,
+) -> None:
+    """Route a claims-category message into the full claim workflow.
+
+    The disposition check still runs, and still governs: a carrier with claim
+    autopilot switched off, or a message under the confidence floor, gets a
+    queue entry and nothing else. What is different about claims is only that a
+    *passing* message does not have to wait for the ladder — ``create_claim`` is
+    a bootstrap pattern (see ``taxonomy.BOOTSTRAP_PATTERNS``).
+    """
+    disposition = await pattern_service.resolve_disposition(
+        db,
+        carrier_id=carrier_id,
+        category=MessageCategory.claims,
+        subtype=classification.subtype,
+        action_type=AutopilotActionType.create_claim,
+        confidence=classification.confidence,
+        policy=policy,
+        allow_bootstrap=policy.claim_autopilot_enabled,
+    )
+    result.disposition = disposition.mode
+
+    if not disposition.acts:
+        logger.info(
+            "autopilot_claim_left_for_human",
+            carrier_id=carrier_id,
+            message_id=message.id,
+            reason=disposition.reason,
+        )
+        return
+
+    claim_result = await claim_autopilot.process_claim_message(
+        db,
+        carrier_id=carrier_id,
+        message=message,
+        conversation=conversation,
+        classification=classification,
+        policy=policy,
+    )
+    result.claim_id = claim_result.claim_id
+    result.task_id = claim_result.task_id
+    result.escalated = claim_result.escalated
+    if claim_result.created_claim:
+        result.actions_taken.append("create_claim")
+    if claim_result.event_ids:
+        result.actions_taken.append("append_claim_event")
+    if claim_result.task_created:
+        result.actions_taken.append("create_task")
+    if claim_result.escalated:
+        result.actions_taken.append("escalate")
+    if claim_result.resolution_detected:
+        result.actions_taken.append("prepare_resolution")
+
+
+async def _handle_generic(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    message: UcMessage,
+    conversation: UcConversation,
+    classification: MessageClassification,
+    policy: AutopilotPolicy,
+    result: TriageResult,
+) -> None:
+    """Apply a learned rule for this subtype, if this carrier has earned one.
+
+    Non-claims categories have no bootstrap behaviour by design: where a rate
+    confirmation goes is a judgment call that differs per carrier, and guessing
+    it before the ladder has watched the team make that call five times is
+    exactly the "black box" failure the PRD warns about. So this acts only when
+    a promoted rule exists, and otherwise leaves the classified message in the
+    queue where a human's action will feed the ladder.
+
+    A pattern that is only *suggested* is still looked up, and the disposition
+    reported back is ``suggest`` rather than ``manual`` — the inbox needs to know
+    there is a one-click option for this message, which is the whole point of the
+    middle rung. Nothing is executed and no action event is written: an offer the
+    operator has not accepted is not a decision, and recording it would let Molly
+    count its own suggestions toward promotion.
+    """
+    rule = await _candidate_rule(db, carrier_id, classification)
+    if rule is None:
+        result.disposition = "manual"
+        return
+
+    disposition = await pattern_service.resolve_disposition(
+        db,
+        carrier_id=carrier_id,
+        category=classification.category,
+        subtype=classification.subtype,
+        # The rule's own action — the lookup is restricted to actions this
+        # module can actually execute (see ``_EXECUTORS``), so these cannot
+        # disagree.
+        action_type=rule.action_type,
+        destination=rule.destination,
+        confidence=classification.confidence,
+        policy=policy,
+        allow_bootstrap=False,
+    )
+    result.disposition = disposition.mode
+    if not disposition.acts:
+        return
+
+    executor = _EXECUTORS[rule.action_type]
+    await executor(
+        db,
+        carrier_id=carrier_id,
+        message=message,
+        conversation=conversation,
+        classification=classification,
+        rule=rule,
+        disposition=disposition,
+        policy=policy,
+        result=result,
+    )
+
+
+async def _execute_route(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    message: UcMessage,
+    conversation: UcConversation,
+    classification: MessageClassification,
+    rule,
+    disposition,
+    policy: AutopilotPolicy,
+    result: TriageResult,
+) -> None:
+    """Assign the conversation to the person the learned rule names."""
+    destination = rule.destination
+    assignee_id = _assignee_from(destination, rule.config)
+    if assignee_id is None:
+        # An active rule whose destination we cannot turn into a user (a role
+        # with nobody in it, a removed member). Acting would silently drop the
+        # message, so fall back to the queue and say why.
+        logger.info(
+            "autopilot_route_destination_unresolved",
+            carrier_id=carrier_id,
+            pattern_key=rule.pattern_key,
+            destination=destination,
+        )
+        result.disposition = "manual"
+        return
+
+    previous_assignee = conversation.assignee_id
+    conversation.assignee_id = assignee_id
+    db.add(conversation)
+    await db.flush()
+
+    await _record_and_notify(
+        db,
+        carrier_id=carrier_id,
+        classification=classification,
+        action_type=AutopilotActionType.route,
+        destination=destination,
+        message=message,
+        conversation=conversation,
+        disposition=disposition,
+        policy=policy,
+        payload={
+            "conversation_id": conversation.id,
+            "assignee_id": assignee_id,
+            # Kept so one-click undo can put the conversation back exactly.
+            "previous_assignee_id": previous_assignee,
+        },
+        summary=f"Routed to {destination}",
+    )
+    result.actions_taken.append("route")
+
+
+async def _execute_file_document(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    message: UcMessage,
+    conversation: UcConversation,
+    classification: MessageClassification,
+    rule,
+    disposition,
+    policy: AutopilotPolicy,
+    result: TriageResult,
+) -> None:
+    """File the message's attachments onto the driver or vehicle they concern.
+
+    Resolution comes first and fails closed: without an exact, unambiguous
+    match there is no record to file against, and filing a drug test result on
+    the wrong driver puts a false positive in a DOT-inspectable file. An
+    unresolved message goes to the queue, where a human names the driver.
+    """
+    fields = classification.extracted_fields or {}
+    entity = await document_filing.resolve_entity(
+        db, carrier_id=carrier_id, fields=fields
+    )
+    if entity is None:
+        logger.info(
+            "autopilot_file_document_entity_unresolved",
+            carrier_id=carrier_id,
+            message_id=message.id,
+            subtype=classification.subtype,
+        )
+        result.disposition = "manual"
+        return
+
+    filing = await document_filing.file_message_documents(
+        db,
+        carrier_id=carrier_id,
+        message=message,
+        subtype=classification.subtype,
+        entity=entity,
+        summary=fields.get("summary"),
+    )
+    if filing.document_id is None:
+        logger.info(
+            "autopilot_file_document_nothing_filed",
+            carrier_id=carrier_id,
+            message_id=message.id,
+            reason=filing.skipped_reason,
+        )
+        result.disposition = "manual"
+        return
+
+    result.document_id = filing.document_id
+    await _record_and_notify(
+        db,
+        carrier_id=carrier_id,
+        classification=classification,
+        action_type=AutopilotActionType.file_document,
+        destination=rule.destination,
+        message=message,
+        conversation=conversation,
+        disposition=disposition,
+        policy=policy,
+        payload={
+            "document_id": filing.document_id,
+            "entity_type": entity.entity_type.value,
+            "entity_id": entity.entity_id,
+            "files": filing.filenames,
+        },
+        summary=f"Filed {filing.filed} file(s) to {entity.label}",
+    )
+    result.actions_taken.append("file_document")
+
+
+#: Which actions this path can execute, and how. The lookup below is restricted
+#: to these keys, so a learned pattern for an action with no executor is counted
+#: and shown in the Rule Manager but never fires something else in its place.
+_EXECUTORS = {
+    AutopilotActionType.route: _execute_route,
+    AutopilotActionType.file_document: _execute_file_document,
+}
+
+
+async def _record_and_notify(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    classification: MessageClassification,
+    action_type: AutopilotActionType,
+    destination: str,
+    message: UcMessage,
+    conversation: UcConversation,
+    disposition,
+    policy: AutopilotPolicy,
+    payload: dict,
+    summary: str,
+) -> None:
+    """Log an executed autopilot action and announce any ladder transition."""
+    _event, _rule, transition = await pattern_service.record_action(
+        db,
+        carrier_id=carrier_id,
+        category=classification.category,
+        subtype=classification.subtype,
+        action_type=action_type,
+        destination=destination,
+        performed_by=AutopilotActor.molly,
+        policy=policy,
+        message_id=message.id,
+        conversation_id=conversation.id,
+        classification_id=classification.id,
+        ran_from_rule=True,
+        in_grace_window=disposition.in_grace,
+        result=payload,
+        summary=summary,
+    )
+    if transition is not None:
+        await notify_rule_transition(db, carrier_id=carrier_id, transition=transition)
+
+
+async def _candidate_rule(
+    db: AsyncSession, carrier_id: int, classification: MessageClassification
+):
+    """The carrier's best active-or-suggested executable rule for this subtype.
+
+    Looked up by prefix rather than by full key because the destination is part
+    of the key and is precisely what we are trying to find out. Restricted to
+    the actions in ``_EXECUTORS``: a learned ``create_task`` pattern is real and
+    counted, but matching it here would run a *route* in its place.
+
+    Active rules sort ahead of suggested ones, then the most-repeated first, so a
+    pattern the carrier has already approved always wins over one still being
+    offered. ``resolve_disposition`` makes the final call about whether the rule
+    that comes back may actually run.
+    """
+    from fleetmule_core.models.autopilot import AutopilotRuleStatus
+
+    prefix = f"{classification.category.value}:{classification.subtype}:"
+    result = await db.exec(
+        select(AutopilotPatternRule)
+        .where(
+            AutopilotPatternRule.carrier_id == carrier_id,
+            col(AutopilotPatternRule.status).in_(
+                (AutopilotRuleStatus.active, AutopilotRuleStatus.suggested)
+            ),
+            col(AutopilotPatternRule.action_type).in_(tuple(_EXECUTORS)),
+            col(AutopilotPatternRule.pattern_key).startswith(prefix),
+        )
+        .order_by(
+            # Postgres and SQLite both order enums as text, and "active" sorts
+            # before "suggested" alphabetically — but relying on that would be a
+            # trap the day a status is renamed. Order explicitly instead.
+            case(
+                (AutopilotPatternRule.status == AutopilotRuleStatus.active, 0),
+                else_=1,
+            ),
+            desc(AutopilotPatternRule.occurrence_count),
+        )
+        .limit(1)
+    )
+    return result.first()
+
+
+def _assignee_from(destination: str, config: dict | None) -> int | None:
+    """Turn a normalized destination token into a user id, or None.
+
+    ``user:<id>`` is direct. Anything else (a role, a team, a Telegram group)
+    needs a resolved user recorded on the rule's config at promotion time —
+    resolving a role to a person at execution time would silently pick a
+    different colleague as membership changes, which is not what the carrier
+    approved.
+    """
+    if destination.startswith("user:"):
+        try:
+            return int(destination.split(":", 1)[1])
+        except (ValueError, IndexError):
+            return None
+    resolved = (config or {}).get("assignee_id")
+    try:
+        return int(resolved) if resolved is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+# ──────────────────────────────────────────────
+# Human actions (the other half of the ladder)
+# ──────────────────────────────────────────────
+
+
+async def record_manual_action(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    classification: MessageClassification,
+    action_type: AutopilotActionType,
+    destination: str = "none",
+    user_id: int | None = None,
+    result_payload: dict | None = None,
+    summary: str | None = None,
+) -> tuple[
+    AutopilotActionEvent, AutopilotPatternRule, pattern_service.LadderTransition | None
+]:
+    """Log what a human did with a triaged message.
+
+    This is the input the whole learning ladder runs on. Molly's own actions are
+    the smaller half — most patterns are learned by watching an operator make
+    the same call for the fifth time, which is why the Unified Inbox's quick
+    actions call this whether or not Molly suggested anything.
+
+    Returns ``(event, rule, transition)`` straight from the ladder so the caller
+    can surface a fresh suggestion in the same response.
+    """
+    policy = await config_service.resolve(db, carrier_id)
+    event, rule, transition = await pattern_service.record_action(
+        db,
+        carrier_id=carrier_id,
+        category=classification.category,
+        subtype=classification.subtype,
+        action_type=action_type,
+        destination=destination,
+        performed_by=AutopilotActor.human,
+        policy=policy,
+        actor_user_id=user_id,
+        message_id=classification.message_id,
+        conversation_id=classification.conversation_id,
+        classification_id=classification.id,
+        result=result_payload or {},
+        summary=summary,
+    )
+    if transition is not None:
+        await notify_rule_transition(db, carrier_id=carrier_id, transition=transition)
+    return event, rule, transition
+
+
+# ──────────────────────────────────────────────
+# Persistence & context
+# ──────────────────────────────────────────────
+
+
+async def _persist_classification(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    message: UcMessage,
+    conversation: UcConversation,
+    verdict: MessageTriageOutput,
+    policy: AutopilotPolicy,
+) -> MessageClassification:
+    """Upsert the message's verdict.
+
+    Keyed on ``message_id`` (unique), so a Celery retry or a manual re-run
+    replaces the verdict rather than stacking a second one — the classification
+    a rule fired on must always be the current one.
+    """
+    existing_result = await db.exec(
+        select(MessageClassification).where(
+            MessageClassification.message_id == message.id
+        )
+    )
+    row = existing_result.one_or_none() or MessageClassification(
+        carrier_id=carrier_id,
+        message_id=message.id,
+        conversation_id=conversation.id,
+    )
+
+    row.category = verdict.category
+    row.subtype = taxonomy.normalize_subtype(verdict.subtype)
+    row.confidence = verdict.confidence
+    row.extracted_fields = _fields_payload(verdict)
+    row.model_version = _model_version(verdict)
+    row.reasoning = verdict.reasoning
+    row.above_confidence_floor = verdict.confidence >= policy.confidence_floor
+
+    db.add(row)
+    await db.flush()
+    await db.refresh(row)
+    return row
+
+
+def _fields_payload(verdict: MessageTriageOutput) -> dict:
+    """Flatten the verdict's extraction into the stored JSON shape.
+
+    Claims get their typed object spread flat alongside the summary and urgency
+    so ``claim_autopilot`` reads one dict; other categories get their name/value
+    pairs collapsed into the same shape. One representation downstream, whatever
+    the category.
+    """
+    payload: dict = {
+        "summary": verdict.summary,
+        "urgency": verdict.urgency,
+    }
+    if verdict.claim is not None:
+        claim = verdict.claim.model_dump(mode="json", exclude_none=True)
+        payload.update(claim)
+    for item in verdict.fields:
+        name = (item.name or "").strip()
+        if name and name not in payload:
+            payload[name] = item.value
+    return payload
+
+
+def _model_version(verdict: MessageTriageOutput) -> str:
+    from src.services.autopilot.classifier import CLASSIFIER_MODEL_SPEC
+
+    return f"google:{CLASSIFIER_MODEL_SPEC}"
+
+
+def _render_body(message: UcMessage) -> str:
+    """The text the classifier reads, including call transcripts.
+
+    A voice call carries its content under ``content_attributes["data"]`` rather
+    than in ``content``. The full transcript is preferred; the generated call
+    summary is the fallback for a call whose transcription is still pending or
+    failed, since "the adjuster called about claim X" is plenty to classify on.
+    """
+    if message.content_type == "voice_call":
+        data = (message.content_attributes or {}).get("data") or {}
+        transcript = data.get("transcript") or {}
+        dialogue = (transcript.get("dialogue") or "").strip()
+        if dialogue:
+            return f"(call transcript)\n{dialogue}"
+        # The blob written by ``calls/summary_service`` — its own "summary" key
+        # holds the narrative text.
+        summary_blob = data.get("summary") or {}
+        return str(summary_blob.get("summary") or "").strip()
+    return (message.content or "").strip()
+
+
+def _subject(message: UcMessage) -> str | None:
+    attrs = message.content_attributes or {}
+    subject = attrs.get("subject") or attrs.get("email_subject")
+    return str(subject) if subject else None
+
+
+def _sender_label(message: UcMessage) -> str:
+    parts = [p for p in (message.sender_name, message.sender_email) if p]
+    return " ".join(parts) if parts else "unknown sender"
+
+
+async def _thread_context(
+    db: AsyncSession, conversation_id: int, exclude_message_id: int
+) -> str | None:
+    """A short digest of the thread's earlier messages, oldest first."""
+    result = await db.exec(
+        select(UcMessage)
+        .where(
+            UcMessage.conversation_id == conversation_id,
+            UcMessage.id != exclude_message_id,
+            UcMessage.message_type != "activity",
+        )
+        .order_by(desc(UcMessage.created_at), desc(UcMessage.id))
+        .limit(_THREAD_CONTEXT_MESSAGES)
+    )
+    rows = list(reversed(list(result.all())))
+    if not rows:
+        return None
+    lines = []
+    for m in rows:
+        body = (m.content or "").strip().replace("\n", " ")[:_THREAD_CONTEXT_CHARS]
+        if not body:
+            continue
+        direction = "them" if m.message_type == "incoming" else "us"
+        stamp = m.created_at.date().isoformat() if m.created_at else "?"
+        lines.append(f"[{stamp}] ({direction}) {body}")
+    return "\n".join(lines) or None
+
+
+async def _known_subtypes(db: AsyncSession, carrier_id: int) -> list[str]:
+    """Subtypes this carrier has produced before, most-recent first.
+
+    Feeding these back is the cheapest thing that makes the ladder work: a model
+    that invents ``claim-notice-new`` today and ``new-claim-notice`` tomorrow
+    splits one pattern across two keys, and neither ever reaches five.
+    """
+    result = await db.exec(
+        select(MessageClassification.subtype)
+        .where(
+            MessageClassification.carrier_id == carrier_id,
+            MessageClassification.category != MessageCategory.unclassified,
+        )
+        .order_by(desc(MessageClassification.created_at))
+        .limit(_KNOWN_SUBTYPE_LIMIT * 5)
+    )
+    seen: list[str] = []
+    for subtype in result.all():
+        value = str(subtype)
+        if value and value != "unknown" and value not in seen:
+            seen.append(value)
+        if len(seen) >= _KNOWN_SUBTYPE_LIMIT:
+            break
+    return seen
+
+
+async def _track_usage(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    conversation: UcConversation,
+    message: UcMessage,
+    usage: dict,
+) -> None:
+    try:
+        await track_autopilot_triage_tokens(
+            db,
+            carrier_id=carrier_id,
+            input_tokens=usage["input_tokens"],
+            output_tokens=usage["output_tokens"],
+            model_spec=usage["model_spec"],
+            inbox_id=conversation.inbox_id,
+            conversation_id=conversation.id,
+            message_id=message.id,
+        )
+    except Exception:
+        logger.warning(
+            "autopilot_triage_usage_track_failed",
+            conversation_id=conversation.id,
+            exc_info=True,
+        )
+
+
+async def _dispatch(
+    dispatcher: UcEventDispatcher,
+    carrier_id: int,
+    conversation: UcConversation,
+    result: TriageResult,
+) -> None:
+    """Tell the frontend a conversation changed, so the inbox refreshes."""
+    payload: dict = {
+        "carrier_id": carrier_id,
+        "conversation_id": conversation.id,
+        "event": UcEventType.CONVERSATION_UPDATED.value,
+        "autopilot": {
+            "classification_id": result.classification_id,
+            "category": result.category,
+            "subtype": result.subtype,
+            "confidence": result.confidence,
+            "disposition": result.disposition,
+            "actions": result.actions_taken,
+        },
+    }
+    if result.claim_id is not None:
+        payload["claim_id"] = result.claim_id
+    if result.escalated:
+        payload["escalated"] = True
+    await dispatcher.dispatch(UcEventType.CONVERSATION_UPDATED, payload)

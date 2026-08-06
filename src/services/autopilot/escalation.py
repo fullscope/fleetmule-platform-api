@@ -1,0 +1,201 @@
+"""Out-of-band escalation for Tier B deadlines.
+
+The Unified Inbox and the task list are pull surfaces: they work when somebody
+looks. A claim response deadline cannot depend on somebody looking, so this is
+the push. It deliberately reuses the existing notification fan-out
+(``notify_client_users_rbac`` plus the automation dispatch chain) rather than
+inventing a second delivery path — the ``claim_response_due`` event is
+configured with in-app, email *and* Telegram on by default, which is what makes
+it louder than an ordinary queue item without any special-case plumbing.
+
+Two callers:
+
+* ``claim_autopilot`` — at intake, when the notice itself arrives with a
+  deadline already inside the escalation window.
+* ``claim_sla`` — on the sweep, when a claim has gone quiet as its deadline
+  approaches.
+
+Both go through ``escalate_claim_deadline``, so the message an operator sees is
+identical whichever path fired, and the caller stamps
+``claim.sla_last_escalated_at`` afterwards to enforce the repeat interval.
+"""
+
+from __future__ import annotations
+
+import structlog
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.incident import Incident, IncidentClaim
+from fleetmule_core.models.notification import NotificationPriority
+from fleetmule_core.models.notification_preferences import NotificationEventType
+from fleetmule_core.services import notification_service
+from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+logger = structlog.get_logger(__name__)
+
+__all__ = ["escalate_claim_deadline", "notify_rule_transition"]
+
+
+def _deadline_phrase(hours_left: float) -> str:
+    """Human phrasing for how much time is left, including 'overdue'."""
+    if hours_left < 0:
+        overdue = abs(hours_left)
+        if overdue >= 48:
+            return f"overdue by {int(overdue // 24)} days"
+        return f"overdue by {int(overdue)} hours"
+    if hours_left < 1:
+        return "due within the hour"
+    if hours_left < 48:
+        return f"due in {int(hours_left)} hours"
+    return f"due in {int(hours_left // 24)} days"
+
+
+async def escalate_claim_deadline(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    claim: IncidentClaim,
+    deadline,
+    hours_left: float,
+    reason: str,
+    policy: AutopilotPolicy,
+) -> int:
+    """Alert the people responsible for a claim whose deadline is closing in.
+
+    Returns how many notifications were created. Never raises: an escalation
+    that fails to send must not roll back the claim work that produced it — the
+    claim, its timeline entry and its task are more valuable than the alert, and
+    the SLA sweep will try again on its next pass.
+    """
+    incident = await Incident.find(db, claim.incident_id)
+    carrier = await Carrier.find(db, carrier_id)
+    label = claim.claim_number or (
+        incident.incident_number if incident else f"#{claim.id}"
+    )
+    phrase = _deadline_phrase(hours_left)
+
+    title = f"Claim {label} response {phrase}"
+    message = (
+        f"The response on claim {label} is {phrase} "
+        f"(deadline {deadline.date().isoformat()}). "
+        "Nothing has been sent yet. Open the claim to respond or reassign it."
+    )
+    action_url = (
+        f"/incidents/{claim.incident_id}?claim={claim.id}"
+        if claim.incident_id
+        else "/incidents"
+    )
+
+    try:
+        notifications = await notification_service.notify_client_users_rbac(
+            client_id=carrier_id,
+            event_type=NotificationEventType.claim_response_due,
+            title=title,
+            message=message,
+            db=db,
+            priority=NotificationPriority.high,
+            action_url=action_url,
+            entity_type="incident",
+            entity_id=claim.incident_id,
+            entity_name=carrier.name if carrier else None,
+        )
+    except Exception:
+        logger.warning(
+            "claim_escalation_failed",
+            carrier_id=carrier_id,
+            claim_id=claim.id,
+            reason=reason,
+            exc_info=True,
+        )
+        return 0
+
+    logger.info(
+        "claim_escalated",
+        carrier_id=carrier_id,
+        claim_id=claim.id,
+        claim_number=claim.claim_number,
+        hours_left=int(hours_left),
+        reason=reason,
+        recipients=len(notifications),
+        escalation_window_hours=policy.escalation_window_hours,
+    )
+    return len(notifications)
+
+
+async def notify_rule_transition(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    transition,
+) -> int:
+    """Tell the carrier's admins that a learned rule changed stage.
+
+    Only the three transitions a human needs to act on or know about are sent —
+    a rule reaching ``suggested`` (there is a decision to make), reaching
+    ``active`` (it is running, and revertible for the length of its grace
+    window), and being demoted (it stopped running and needs confirming).
+    Everything else is visible in the Rule Manager without a notification.
+
+    Best-effort, like the escalation path: a notification failure must not undo
+    a ladder transition that has already been persisted.
+    """
+    from fleetmule_core.models.autopilot import AutopilotRuleStatus
+
+    to_status = transition.to_status
+    if to_status is AutopilotRuleStatus.suggested and transition.reason.startswith(
+        "demoted"
+    ):
+        event_type = NotificationEventType.autopilot_rule_demoted
+        title = "Molly paused a learned rule"
+        message = (
+            f"The rule for {transition.pattern_key} was overridden repeatedly "
+            "and has been paused until you confirm it is still right."
+        )
+    elif to_status is AutopilotRuleStatus.suggested:
+        event_type = NotificationEventType.autopilot_rule_suggested
+        title = "Molly noticed a repeated action"
+        message = (
+            f"Your team has handled {transition.pattern_key} the same way "
+            f"{transition.occurrence_count} times. Turn it into a rule?"
+        )
+    elif to_status is AutopilotRuleStatus.active:
+        event_type = NotificationEventType.autopilot_rule_activated
+        title = "Molly started running a learned rule"
+        message = (
+            f"The rule for {transition.pattern_key} is now active after "
+            f"{transition.occurrence_count} repetitions. It is flagged for "
+            "review and one click from being reverted."
+        )
+    else:
+        return 0
+
+    try:
+        notifications = await notification_service.notify_client_users_rbac(
+            client_id=carrier_id,
+            event_type=event_type,
+            title=title,
+            message=message,
+            db=db,
+            priority=NotificationPriority.normal,
+            action_url="/settings?tab=automations&subtab=autopilot",
+            entity_type="autopilot_rule",
+            entity_id=transition.pattern_rule_id,
+        )
+    except Exception:
+        logger.warning(
+            "autopilot_rule_transition_notify_failed",
+            carrier_id=carrier_id,
+            pattern_key=transition.pattern_key,
+            exc_info=True,
+        )
+        return 0
+
+    logger.info(
+        "autopilot_rule_transition_notified",
+        carrier_id=carrier_id,
+        pattern_key=transition.pattern_key,
+        to_status=to_status.value,
+        reason=transition.reason,
+        recipients=len(notifications),
+    )
+    return len(notifications)

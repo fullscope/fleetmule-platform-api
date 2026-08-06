@@ -15,6 +15,7 @@ from src.api.v1.endpoints import (
     admin_usage,
     announcements,
     auth,
+    autopilot,
     billing,
     bot_dms,
     bot_groups,
@@ -314,6 +315,14 @@ api_router.include_router(
     carrier_memories.router,
     prefix="/carriers/{client_id}/memories",
     tags=["molly"],
+)
+# autopilot: Molly's inbox triage — learned rules, activity log, triage queue.
+# Tagged agent:compliance so the compliance sub-agent can read the triage queue
+# and the rule ladder; every state-changing route is gated on autopilot.manage.
+api_router.include_router(
+    autopilot.router,
+    prefix="/carriers/{client_id}/autopilot",
+    tags=["molly", "autopilot", "agent:compliance"],
 )
 # permits: fleet manages vehicle permits
 api_router.include_router(

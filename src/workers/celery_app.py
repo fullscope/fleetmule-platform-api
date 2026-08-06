@@ -119,6 +119,14 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
         "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
     },
+    # Molly Autopilot: catch claims drifting toward their response deadline.
+    # Hourly rather than daily because the escalation window is measured in
+    # hours — a daily pass would let a claim sit for most of its final day.
+    # The per-carrier repeat interval keeps it from re-alerting every hour.
+    "sweep-claim-deadlines-hourly": {
+        "task": "src.workers.tasks.autopilot.sweep_claim_deadlines",
+        "schedule": 3600.0,
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -151,6 +159,8 @@ app.conf.include = [
     "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
+    #
+    "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
