@@ -1071,16 +1071,11 @@ async def accusource_webhook(
 
         {"type": "final_report_ready"|"drug_report_ready"|..., "payload": {...}}
 
-    Auth: ``Authorization`` header or ``?secret=`` matching
-    ``APP_ACCUSOURCE__WEBHOOK_SECRET`` (same pattern as TazWorks).
+    Auth: ``?secret=`` query param matching ``APP_ACCUSOURCE__WEBHOOK_SECRET``.
     """
     webhook_secret = get_settings().accusource.webhook_secret.get_secret_value()
     if webhook_secret:
-        provided = request.headers.get("authorization", "").strip()
-        if provided.lower().startswith("bearer "):
-            provided = provided[7:].strip()
-        if not provided:
-            provided = request.query_params.get("secret", "")
+        provided = request.query_params.get("secret", "")
         if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
             logger.warning("accusource_webhook_invalid_secret")
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
