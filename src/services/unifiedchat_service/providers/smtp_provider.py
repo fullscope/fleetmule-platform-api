@@ -8,7 +8,8 @@ swap providers without changing its call sites.
 
 SMTP credentials are persisted encrypted on
 ``UcInbox.additional_attributes.channels.email`` and decrypted here only at
-send time.
+send time.  An inbox connected through the one-click Gmail/Outlook flow
+authenticates with SASL XOAUTH2 instead of a password.
 """
 
 from __future__ import annotations
@@ -23,10 +24,15 @@ from typing import Any
 import structlog
 from fleetmule_core.models.uc_inbox import UcInbox
 
+from src.services.unifiedchat_service.email_oauth import (
+    build_xoauth2_string,
+    ensure_access_token,
+)
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     decrypt_secret,
     get_channel_config,
+    has_email_oauth,
     resolve_email_endpoints,
 )
 
@@ -38,41 +44,69 @@ class SmtpConfigError(Exception):
 
 
 class SmtpSendResult:
-    """Mirrors the ``message_id``/``id`` shape of AgentMail's send result."""
+    """Mirrors the ``message_id``/``id`` shape of AgentMail's send result.
 
-    def __init__(self, message_id: str) -> None:
+    ``oauth_token_refreshed`` reports that the send renewed the inbox's OAuth
+    access token in memory, so the caller knows to persist the row — see
+    :meth:`SmtpEmailService.send_unifiedchat_email`.
+    """
+
+    def __init__(self, message_id: str, *, oauth_token_refreshed: bool = False) -> None:
         self.message_id = message_id
         self.id = message_id
+        self.oauth_token_refreshed = oauth_token_refreshed
 
 
 def has_smtp_config(inbox: UcInbox) -> bool:
-    """Return True when the inbox has the minimum SMTP fields to send."""
+    """Return True when the inbox has the minimum SMTP fields to send.
+
+    A connected OAuth mailbox satisfies the credential half without a stored
+    password — the token is minted per send.
+    """
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
     endpoints = resolve_email_endpoints(cfg)
+    has_credential = bool(cfg.get("smtp_password_encrypted")) or has_email_oauth(inbox)
     return bool(
         endpoints.get("smtp_host")
         and endpoints.get("smtp_port")
         and cfg.get("username")
-        and cfg.get("smtp_password_encrypted")
+        and has_credential
     )
 
 
 def _resolve_smtp_config(inbox: UcInbox) -> dict[str, Any]:
+    """Resolve endpoint + credentials for a send.
+
+    Blocking on the OAuth path (may hit the provider's token endpoint), and
+    it mutates ``inbox`` when a token is renewed — the returned
+    ``oauth_refreshed`` flag rides back out on the send result so the caller
+    can save the row.
+    """
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
     endpoints = resolve_email_endpoints(cfg)
     host = endpoints.get("smtp_host")
     port = endpoints.get("smtp_port")
     username = cfg.get("username")
-    password = decrypt_secret(cfg.get("smtp_password_encrypted"))
-    if not (host and port and username and password):
+
+    access_token = ""
+    oauth_refreshed = False
+    if has_email_oauth(inbox):
+        access_token, oauth_refreshed = ensure_access_token(inbox)
+        password = ""
+    else:
+        password = decrypt_secret(cfg.get("smtp_password_encrypted"))
+
+    if not (host and port and username and (access_token or password)):
         raise SmtpConfigError(
-            "Inbox is missing required SMTP host/port/username/password"
+            "Inbox is missing required SMTP host/port/username/credentials"
         )
     return {
         "host": host,
         "port": int(port),
         "username": username,
         "password": password,
+        "access_token": access_token,
+        "oauth_refreshed": oauth_refreshed,
         "use_tls": bool(cfg.get("use_tls", True)),
         "from_address": cfg.get("from_address") or username,
         "from_name": cfg.get("from_name") or "",
@@ -91,7 +125,8 @@ class SmtpEmailService:
         attachments: list[dict] | None = None,
         in_reply_to: str | None = None,
     ) -> tuple[SmtpSendResult, list[dict] | None]:
-        cfg = _resolve_smtp_config(inbox)
+        # Resolution can hit the OAuth token endpoint — keep it off the loop.
+        cfg = await asyncio.to_thread(_resolve_smtp_config, inbox)
         domain = cfg["from_address"].split("@")[-1] or "localhost"
         message_id = make_msgid(domain=domain)
 
@@ -145,22 +180,45 @@ class SmtpEmailService:
             to=to,
             message_id=message_id,
         )
-        return SmtpSendResult(message_id), sent_attachments
+        return (
+            SmtpSendResult(
+                message_id, oauth_token_refreshed=bool(cfg["oauth_refreshed"])
+            ),
+            sent_attachments,
+        )
 
     @staticmethod
-    def _send_sync(cfg: dict[str, Any], msg: EmailMessage) -> None:
+    def _authenticate(smtp: smtplib.SMTP, cfg: dict[str, Any]) -> None:
+        """Log in with XOAUTH2 when the inbox is OAuth-connected, else password.
+
+        ``SMTP.login`` runs its own EHLO; ``SMTP.auth`` does not, and it reads
+        the mechanism list EHLO populates — so the OAuth branch has to greet
+        the server itself first.
+        """
+        if cfg["access_token"]:
+            smtp.ehlo()
+            # smtplib base64-encodes the authobject's return value itself.
+            initial_response = build_xoauth2_string(
+                cfg["username"], cfg["access_token"]
+            )
+            smtp.auth("XOAUTH2", lambda challenge=None: initial_response)
+            return
+        smtp.login(cfg["username"], cfg["password"])
+
+    @classmethod
+    def _send_sync(cls, cfg: dict[str, Any], msg: EmailMessage) -> None:
         host = cfg["host"]
         port = cfg["port"]
         # Port 465 is implicit TLS; everything else uses STARTTLS when use_tls.
         if port == 465:
             with smtplib.SMTP_SSL(host, port, timeout=130) as smtp:
-                smtp.login(cfg["username"], cfg["password"])
+                cls._authenticate(smtp, cfg)
                 smtp.send_message(msg)
         else:
             with smtplib.SMTP(host, port, timeout=130) as smtp:
                 if cfg["use_tls"]:
                     smtp.starttls()
-                smtp.login(cfg["username"], cfg["password"])
+                cls._authenticate(smtp, cfg)
                 smtp.send_message(msg)
 
 

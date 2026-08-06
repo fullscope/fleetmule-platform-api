@@ -51,12 +51,25 @@ PHONE_PROVIDER_TWILIO = "twilio"
 PHONE_PROVIDER_RINGCENTRAL = "ringcentral"
 PHONE_PROVIDERS: tuple[str, ...] = (PHONE_PROVIDER_TWILIO, PHONE_PROVIDER_RINGCENTRAL)
 
+# How the email channel authenticates against IMAP/SMTP.
+#   ``password`` — operator-entered username + (app) password.  The original
+#     manual path; still the fallback for providers with no OAuth app or for
+#     self-hosted mail servers.
+#   ``oauth``    — tokens obtained via the one-click Gmail/Outlook consent
+#     flow (see ``email_oauth.py``); IMAP/SMTP authenticate with XOAUTH2.
+EMAIL_AUTH_PASSWORD = "password"
+EMAIL_AUTH_OAUTH = "oauth"
+
 # Sensitive sub-keys per channel (without the ``_encrypted`` suffix).
 # Phone holds both Twilio and RingCentral secrets so a single mask/encrypt
 # pass covers either provider — only the fields the operator filled in are
 # ever non-empty for a given inbox.
 _SECRET_FIELDS: dict[str, tuple[str, ...]] = {
-    CHANNEL_EMAIL: ("smtp_password",),
+    CHANNEL_EMAIL: (
+        "smtp_password",
+        "oauth_access_token",
+        "oauth_refresh_token",
+    ),
     CHANNEL_TELEGRAM: ("bot_token", "secret_key"),
     CHANNEL_PHONE: (
         "twilio_auth_token",
@@ -441,6 +454,61 @@ def get_email_password(inbox: UcInbox) -> str:
     return decrypt_secret(cfg.get("smtp_password_encrypted"))
 
 
+# ---------------------------------------------------------------------------
+# Email OAuth helpers
+# ---------------------------------------------------------------------------
+
+
+def get_email_auth_method(inbox: UcInbox) -> str:
+    """Return how this inbox authenticates to IMAP/SMTP.
+
+    ``oauth`` only when the connect flow actually persisted a refresh token —
+    an ``auth_method`` left over from a half-finished consent would otherwise
+    send the providers down the XOAUTH2 path with nothing to refresh.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    if (cfg.get("auth_method") or EMAIL_AUTH_PASSWORD).lower() != EMAIL_AUTH_OAUTH:
+        return EMAIL_AUTH_PASSWORD
+    if not cfg.get("oauth_refresh_token_encrypted"):
+        return EMAIL_AUTH_PASSWORD
+    return EMAIL_AUTH_OAUTH
+
+
+def has_email_oauth(inbox: UcInbox) -> bool:
+    """True when the inbox holds a usable OAuth grant for its mailbox."""
+    return get_email_auth_method(inbox) == EMAIL_AUTH_OAUTH
+
+
+def get_email_oauth_refresh_token(inbox: UcInbox) -> str:
+    """Decrypt the stored OAuth refresh token (empty when not connected)."""
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    return decrypt_secret(cfg.get("oauth_refresh_token_encrypted"))
+
+
+def clear_email_oauth(inbox: UcInbox) -> None:
+    """Drop the OAuth grant and fall the inbox back to password auth.
+
+    Empty strings route through :func:`_apply_secrets`'s explicit-clear branch,
+    so the stored ciphertexts are removed rather than re-encrypted as blanks.
+    The operator's ``username``/``server_type`` are left in place — they are
+    the starting point for the manual form they'll land back on.
+    """
+    set_channel_config(
+        inbox,
+        CHANNEL_EMAIL,
+        {
+            "auth_method": EMAIL_AUTH_PASSWORD,
+            "oauth_provider": "",
+            "oauth_access_token": "",
+            "oauth_refresh_token": "",
+            "oauth_expires_at": 0,
+            "oauth_account_email": "",
+            "oauth_connected_at": "",
+            "oauth_scopes": "",
+        },
+    )
+
+
 def get_email_imap_uid(inbox: UcInbox) -> int:
     """Return the highest IMAP UID already ingested for this inbox.
 
@@ -476,20 +544,26 @@ __all__ = [
     "CHANNEL_PHONE",
     "CHANNEL_TELEGRAM",
     "CHANNELS_KEY",
+    "EMAIL_AUTH_OAUTH",
+    "EMAIL_AUTH_PASSWORD",
     "EMAIL_SERVER_PRESETS",
     "PHONE_PROVIDER_RINGCENTRAL",
     "PHONE_PROVIDER_TWILIO",
     "PHONE_PROVIDERS",
     "SECRET_MASK",
     "build_forwarding_address",
+    "clear_email_oauth",
     "decrypt_secret",
     "encrypt_secret",
     "ensure_email_carrier_uid",
     "generate_carrier_uid",
     "get_channel_config",
     "get_channels_view",
+    "get_email_auth_method",
     "get_email_imap_uid",
+    "get_email_oauth_refresh_token",
     "get_email_password",
+    "has_email_oauth",
     "get_phone_credentials",
     "get_phone_provider",
     "get_ringcentral_credentials",

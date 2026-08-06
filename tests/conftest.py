@@ -113,6 +113,25 @@ def _mock_celery_send_task(monkeypatch):
     monkeypatch.setattr(celery.current_app, "send_task", lambda *a, **kw: None)
 
 
+@pytest.fixture
+def google_email_oauth_app(monkeypatch, test_settings):
+    """Register a platform Google OAuth app for the duration of one test.
+
+    Shared by the unit and integration suites for the one-click mailbox
+    connection. ``test_settings`` is session-scoped, so the mutation must be
+    undone — monkeypatch restores each attribute at teardown, which matters
+    because a leaked client id would make "no provider configured" assertions
+    in other tests pass or fail depending on ordering.
+    """
+    from pydantic import SecretStr
+
+    cfg = test_settings.unifiedchat.email_oauth
+    monkeypatch.setattr(cfg, "google_client_id", "test-client-id")
+    monkeypatch.setattr(cfg, "google_client_secret", SecretStr("test-client-secret"))
+    monkeypatch.setattr(test_settings, "API_BASE_URL", "https://api.example.com")
+    return cfg
+
+
 @pytest.fixture(scope="function", autouse=True)
 def mock_get_settings(test_settings):
     """Patch get_settings() globally so all code uses test settings.

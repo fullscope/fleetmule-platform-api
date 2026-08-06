@@ -11,6 +11,7 @@ from __future__ import annotations
 from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 
 from src.services.unifiedchat_service.providers import imap_provider
@@ -499,3 +500,60 @@ class TestFetchNewEmails:
         ):
             # Must not raise despite logout() failing in the finally block.
             assert imap_provider.fetch_new_emails(inbox) == []
+
+
+class TestFetchNewEmailsOAuth:
+    """A mailbox connected through the one-click flow logs in with XOAUTH2
+    instead of a password; everything after the handshake is unchanged."""
+
+    def _cfg(self) -> dict:
+        return {
+            # Endpoints come from the Gmail preset, as with the manual path.
+            "server_type": "gmail",
+            "username": "ops@carrier.com",
+            "auth_method": "oauth",
+            "oauth_provider": "google",
+            "oauth_refresh_token_encrypted": "ciphertext",
+            "imap_last_uid": 5,
+        }
+
+    def _conn_mock(self) -> MagicMock:
+        conn = MagicMock()
+        conn.select.return_value = ("OK", [b"1"])
+        conn.uid.return_value = ("OK", [b""])  # no new mail
+        return conn
+
+    def test_authenticates_with_xoauth2_and_never_calls_login(self):
+        inbox = _make_inbox(self._cfg())
+        conn = self._conn_mock()
+
+        with (
+            patch(f"{_MODULE}.ensure_access_token", return_value=("tok-1", False)),
+            patch(f"{_MODULE}.imaplib.IMAP4_SSL", return_value=conn) as ssl_cls,
+        ):
+            assert imap_provider.fetch_new_emails(inbox) == []
+
+        conn.login.assert_not_called()
+        mechanism, authobject = conn.authenticate.call_args.args
+        assert mechanism == "XOAUTH2"
+        # imaplib base64-encodes the authobject's bytes itself.
+        assert authobject(b"") == b"user=ops@carrier.com\x01auth=Bearer tok-1\x01\x01"
+        assert ssl_cls.call_args.args[0] == "imap.gmail.com"
+
+    def test_token_failure_surfaces_before_the_socket_opens(self):
+        """A refresh failure must not leave a half-open IMAP connection."""
+        from src.services.unifiedchat_service.email_oauth import EmailOAuthError
+
+        inbox = _make_inbox(self._cfg())
+
+        with (
+            patch(
+                f"{_MODULE}.ensure_access_token",
+                side_effect=EmailOAuthError("revoked"),
+            ),
+            patch(f"{_MODULE}.imaplib.IMAP4_SSL") as ssl_cls,
+        ):
+            with pytest.raises(EmailOAuthError):
+                imap_provider.fetch_new_emails(inbox)
+
+        ssl_cls.assert_not_called()

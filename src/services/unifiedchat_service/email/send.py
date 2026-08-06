@@ -396,6 +396,11 @@ class SendEmailService:
                 attachments=attachments,
                 in_reply_to=in_reply_to,
             )
+            if getattr(result, "oauth_token_refreshed", False):
+                # The send renewed the mailbox's OAuth access token on the
+                # in-memory row; persist it so the next send/poll reuses it
+                # instead of minting another.
+                await self.transport_inbox.save(self.db)
             return (
                 result,
                 sent,

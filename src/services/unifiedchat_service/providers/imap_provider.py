@@ -11,9 +11,11 @@ store the attachment proxy could fetch from later (unlike AgentMail /
 Resend), so each part's bytes are uploaded immediately and the resulting
 ``s3_key`` is recorded on the message's attachment metadata.
 
-Credentials are the same username/password used for SMTP, stored encrypted
-on ``UcInbox.additional_attributes.channels.email`` and decrypted here only
-at fetch time.
+Credentials are the same ones used for SMTP, stored encrypted on
+``UcInbox.additional_attributes.channels.email`` and decrypted here only at
+fetch time.  An inbox connected through the one-click Gmail/Outlook flow
+authenticates with SASL XOAUTH2 instead of a password; everything after the
+login handshake is identical.
 """
 
 from __future__ import annotations
@@ -29,11 +31,16 @@ import structlog
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_inbox import UcInbox
 
+from src.services.unifiedchat_service.email_oauth import (
+    build_xoauth2_string,
+    ensure_access_token,
+)
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     get_channel_config,
     get_email_imap_uid,
     get_email_password,
+    has_email_oauth,
     resolve_email_endpoints,
     set_email_imap_uid,
 )
@@ -54,14 +61,15 @@ _IMAP_TIMEOUT_SECONDS = 30
 
 
 def has_imap_config(inbox: UcInbox) -> bool:
-    """Return True when the inbox has the minimum IMAP fields to poll."""
+    """Return True when the inbox has the minimum IMAP fields to poll.
+
+    A connected OAuth mailbox satisfies the credential half without a stored
+    password — the token is minted per fetch.
+    """
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
     endpoints = resolve_email_endpoints(cfg)
-    return bool(
-        endpoints.get("imap_host")
-        and cfg.get("username")
-        and cfg.get("smtp_password_encrypted")
-    )
+    has_credential = bool(cfg.get("smtp_password_encrypted")) or has_email_oauth(inbox)
+    return bool(endpoints.get("imap_host") and cfg.get("username") and has_credential)
 
 
 def _decode_header(value: str | None) -> str:
@@ -188,14 +196,22 @@ def fetch_new_emails(inbox: UcInbox) -> list[dict]:
     caller can persist it) and returns ``[]`` rather than ingesting the
     carrier's entire mailbox history.  Each returned payload carries an
     ``imap_uid`` the caller advances the watermark to after processing.
+
+    An OAuth-connected inbox may also have its access token renewed here,
+    which is written to the same in-memory row — the caller's post-fetch save
+    covers both mutations.
     """
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
     endpoints = resolve_email_endpoints(cfg)
     host = endpoints.get("imap_host")
     port = int(endpoints.get("imap_port") or _DEFAULT_IMAP_PORT)
     username = cfg.get("username")
-    password = get_email_password(inbox)
-    if not (host and username and password):
+    use_oauth = has_email_oauth(inbox)
+    # Minted before the socket opens so a refresh failure surfaces as a plain
+    # config error instead of a half-open IMAP connection.
+    access_token = ensure_access_token(inbox)[0] if use_oauth else ""
+    password = "" if use_oauth else get_email_password(inbox)
+    if not (host and username and (access_token or password)):
         return []
 
     last_uid = get_email_imap_uid(inbox)
@@ -203,7 +219,12 @@ def fetch_new_emails(inbox: UcInbox) -> list[dict]:
 
     conn = imaplib.IMAP4_SSL(host, port, timeout=_IMAP_TIMEOUT_SECONDS)
     try:
-        conn.login(username, password)
+        if use_oauth:
+            # imaplib base64-encodes whatever the authobject returns.
+            auth_string = build_xoauth2_string(username, access_token)
+            conn.authenticate("XOAUTH2", lambda _challenge: auth_string.encode())
+        else:
+            conn.login(username, password)
         conn.select("INBOX")
 
         if last_uid <= 0:
