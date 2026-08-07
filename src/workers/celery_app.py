@@ -111,6 +111,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
         "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
     },
+    "scan-subscription-chase-daily": {
+        # Chase owners using the platform with no subscription and no free-use
+        # window.  Beat runs on UTC (see `timezone` above), so 10:00 UTC is
+        # 2:00 AM PST — and 3:00 AM PDT while the US is on daylight time.
+        "task": "src.workers.tasks.subscription_chase.scan_subscription_chase",
+        "schedule": crontab(hour=10, minute=0),
+    },
     "sync-quest-sites-incremental": {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
         "schedule": crontab(hour=5, minute=15),  # Daily ~off-hours UTC
@@ -176,6 +183,8 @@ app.conf.include = [
     "src.workers.tasks.delinquency_scan",
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
     "src.workers.tasks.subscription_scan",
+    # Billing — daily chase of owners using the platform without a subscription
+    "src.workers.tasks.subscription_chase",
     "src.workers.tasks.quest_sites",
 ]
 
