@@ -3849,7 +3849,11 @@ async def get_quest_drug_ui_url(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Return a short-lived Quest DisplayURL (open immediately in the browser)."""
+    """Return a short-lived Quest DisplayURL (open immediately in the browser).
+
+    Allowed when Settings ``drug_test`` is ``quest``, or when this candidate
+    already has an in-flight Quest order (``drug_test_notes.provider``).
+    """
     from fleetmule_core.integrations.quest_esp import QuestEspError
     from fleetmule_core.integrations.quest_esp.credentials import (
         QuestEspCredentialsError,
@@ -3857,15 +3861,16 @@ async def get_quest_drug_ui_url(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = candidate.drug_test_notes or {}
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    notes = candidate.drug_test_notes or {}
     if notes.get("provider") and notes.get("provider") != "quest":
         raise HTTPException(status_code=400, detail="Candidate drug order is not Quest")
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
@@ -3940,10 +3945,12 @@ async def get_quest_drug_document(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = candidate.drug_test_notes or {}
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
@@ -3954,7 +3961,6 @@ async def get_quest_drug_document(
             detail=f"Unsupported document type. Allowed: {sorted(QUEST_DOC_TYPES)}",
         )
 
-    notes = candidate.drug_test_notes or {}
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
     reference_test_id = (notes.get("reference_test_id") or "").strip() or None
     if not quest_order_id and not reference_test_id:
@@ -4005,15 +4011,16 @@ async def cancel_quest_drug_test(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = dict(candidate.drug_test_notes or {})
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    notes = dict(candidate.drug_test_notes or {})
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
     reference_test_id = (notes.get("reference_test_id") or "").strip() or None
     if not quest_order_id and not reference_test_id:
@@ -4088,9 +4095,11 @@ async def list_quest_collection_sites(
     from sqlmodel import select
 
     try:
+        notes = candidate.drug_test_notes or {}
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
