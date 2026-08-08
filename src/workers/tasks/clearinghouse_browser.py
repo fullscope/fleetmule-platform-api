@@ -38,6 +38,17 @@ _GENERIC_TECHNICAL_ERROR = (
 
 _LOGIN_FAILURE_ERROR = "Automated login to the Clearinghouse portal failed."
 
+# Shown when the query reached FMCSA but its tracking UUID could not be
+# captured (primary extraction AND identity-based recovery both failed). The
+# query EXISTS at FMCSA — resubmitting burns another query token — so the copy
+# has to steer the user away from re-running while the consent poll reconciles
+# the id on its next cycle.
+QUERY_ID_MISSING_MESSAGE = (
+    "The query was submitted to the FMCSA Clearinghouse, but its tracking ID "
+    "could not be captured. Do not resubmit — Fleetmule will reconcile it "
+    "automatically."
+)
+
 _NO_QUERY_TOKENS_ERROR = (
     "The Clearinghouse account has no remaining query tokens. Purchase "
     "more queries in the FMCSA portal."
@@ -334,7 +345,29 @@ async def _run_check(
             ClearinghouseStatus(result.submission_status),
         )
 
-        driver.clearinghouse_error_message = None
+        # The query landed at FMCSA but we never captured its UUID, so nothing
+        # can track it yet. It must still be persisted in its real submitted
+        # state (never error/failed — that invites a duplicate submission and a
+        # wasted query token); the consent poll reconciles the id by driver
+        # identity on a later cycle. A completed query needs no tracking id, so
+        # only submissions still awaiting resolution are flagged.
+        awaiting_resolution = (
+            result.submission_status != ClearinghouseSubmissionStatus.completed.value
+        )
+        query_id_missing = awaiting_resolution and (
+            not result.query_id or bool(getattr(result, "query_id_missing", False))
+        )
+        if query_id_missing:
+            logger.error(
+                "clearinghouse_query_id_missing_after_submit",
+                driver_id=driver.id,
+                query_type=query_type,
+                submission_status=result.submission_status,
+            )
+
+        driver.clearinghouse_error_message = (
+            QUERY_ID_MISSING_MESSAGE if query_id_missing else None
+        )
         if qt == ClearinghouseQueryType.limited:
             driver.clearinghouse_limited_submission_status = result.submission_status
             driver.clearinghouse_limited_result = result.result
@@ -416,12 +449,20 @@ async def _run_check(
         activity = CandidateActivity(
             driver_id=driver.id,
             type="clearinghouse_queried",
-            description=(f"FMCSA Clearinghouse {query_type} check completed"),
+            description=(
+                f"FMCSA Clearinghouse {query_type} check completed"
+                if not query_id_missing
+                else (
+                    f"FMCSA Clearinghouse {query_type} query submitted — "
+                    "tracking ID not captured, pending automatic reconciliation"
+                )
+            ),
             metadata_={
                 "query_type": query_type,
                 "method": "clearinghouse_check",
                 "submission_status": result.submission_status,
                 "result": result.result,
+                "query_id_missing": query_id_missing,
             },
             actor_id=user_id,
         )
@@ -443,6 +484,23 @@ async def _run_check(
                     driver_id=driver.id,
                     exc_info=True,
                 )
+
+        if query_id_missing:
+            # NOT a plain success: the submission landed but is untrackable.
+            # ``success=False`` keeps the UI from showing a clean result, while
+            # ``submitted``/``do_not_resubmit`` make it explicit that the query
+            # is live at FMCSA and re-running would waste a query token.
+            return {
+                "success": False,
+                "submitted": True,
+                "do_not_resubmit": True,
+                "query_id_missing": True,
+                "pending_reconciliation": True,
+                "message": QUERY_ID_MISSING_MESSAGE,
+                "submission_status": result.submission_status,
+                "result": result.result,
+                "query_id": None,
+            }
 
         return {
             "success": result.success,

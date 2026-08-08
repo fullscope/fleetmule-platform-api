@@ -98,10 +98,10 @@ class MedStopCredentialsStatusResponse(SQLModel):
 
 
 class AccuSourceCredentialsStatusResponse(SQLModel):
-    """AccuSource OAuth status plus resolved company catalog fields.
+    """Platform AccuSource OAuth status plus resolved company catalog fields.
 
     Service ids and accounting code are loaded live from AccuSource
-    ``company/details`` / ``company/accountingCodes`` when OAuth is configured.
+    ``company/details`` / ``company/accountingCodes`` when OAuth env is set.
     """
 
     configured: bool
@@ -112,9 +112,11 @@ class AccuSourceCredentialsStatusResponse(SQLModel):
 
 
 class QuestEspCredentialsStatusResponse(SQLModel):
-    """Whether the carrier has usable Quest ESP SOAP credentials (vault or env)."""
+    """Whether Quest ESP TPA + carrier LabAccount/unit codes are configured."""
 
     configured: bool
-    source: str | None = None  # carrier_credential | env
+    source: str | None = None  # env+carrier_credential
     lab_account: str | None = None
+    unit_codes: list[str] | None = None
     environment: str | None = None
+    suggested_action: str | None = None

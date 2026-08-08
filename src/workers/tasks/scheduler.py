@@ -1,6 +1,6 @@
 """Celery Beat periodic task — polls DB for due scheduled tasks and dispatches them."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import structlog
 
@@ -13,9 +13,16 @@ LOCK_KEY = "poll_due_tasks:lock"
 LOCK_TTL_SECONDS = 50  # shorter than the 60s Beat interval
 
 
-def _calculate_next_run(task) -> datetime:
-    """Calculate the next run time based on interval_minutes."""
-    return datetime.now(UTC) + timedelta(minutes=task.interval_minutes)
+def _calculate_next_run(task) -> datetime | None:
+    """Next UTC instant *task* should run, or ``None`` when the schedule is spent.
+
+    Thin wrapper over ``src.services.schedule_service`` so the
+    interval / daily / weekly / once arithmetic stays identical to what the
+    ``scheduled-tasks`` REST endpoints compute at write time.
+    """
+    from src.services.schedule_service import compute_next_run
+
+    return compute_next_run(task)
 
 
 @app.task(
@@ -97,6 +104,12 @@ async def _poll_due_tasks_async():
                 # crash between the two writes cannot leave next_run_at in the
                 # past and trigger a duplicate run on the next poll.
                 task.next_run_at = _calculate_next_run(task)
+                if task.next_run_at is None:
+                    # Schedule is spent — a one-time automation that has now
+                    # fired. Retire it so the poller stops reconsidering it
+                    # (a NULL next_run_at already falls out of the WHERE
+                    # clause; the status makes the reason legible in the UI).
+                    task.status = ScheduledTaskStatus.completed
                 db.add(task)
 
                 await db.commit()
@@ -117,6 +130,8 @@ async def _poll_due_tasks_async():
                     task_id=task.id,
                     run_id=run.id,
                     task_type=str(task.task_type),
+                    schedule_type=str(task.schedule_type),
+                    next_run_at=task.next_run_at,
                 )
             except Exception:
                 logger.error(

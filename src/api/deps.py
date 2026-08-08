@@ -883,6 +883,13 @@ async def get_carrier_ids(
     user_carrier_roles membership to access carrier data.  The admin bypass
     has been removed — carrier access is membership-only for everyone.
 
+    Soft-deleted carriers are excluded: a ``user_carrier_roles`` row is never
+    cleaned up when its carrier is soft-deleted, so without this filter a
+    deleted carrier's id would stay in scope forever, leaking access (e.g.
+    "phantom" notifications for a carrier the user can no longer see or open)
+    — matching the ``Client.deleted_at.is_(None)`` pattern used by every
+    other carrier-membership check (see ``deps/rbac.py``).
+
     Returns a list of carrier_ids the current user is a member of.
     An empty list means the user has no carrier memberships.
     """
@@ -890,8 +897,11 @@ async def get_carrier_ids(
     from sqlmodel import select
 
     result = await db.execute(
-        select(distinct(UserCarrierRole.carrier_id)).where(
-            UserCarrierRole.user_id == current_user.id
+        select(distinct(UserCarrierRole.carrier_id))
+        .join(Client, Client.id == UserCarrierRole.carrier_id)
+        .where(
+            UserCarrierRole.user_id == current_user.id,
+            Client.deleted_at.is_(None),
         )
     )
     return list(result.scalars().all())

@@ -7,11 +7,19 @@ building, the per-unit document download shim, and the portal-label lookup.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from fleetmule_core.integrations.permits.http_base import (
     PermitFailureSummary,
     PermitOperationError,
 )
+from fleetmule_core.models.permit import (
+    PermitFetchStatus,
+    PermitInventoryFetch,
+    PermitType,
+)
 
+from src.services.permit_fetch_service import close_stale_fetch, stale_reason
 from src.workers.tasks.permit_sync import (
     _dedupe_portal_vehicles,
     _download_permit_doc,
@@ -236,3 +244,115 @@ class TestDownloadPermitDoc:
                 raise RuntimeError("network exploded")
 
         assert await _download_permit_doc(BoomClient(), "VIN1", "U-1") is None
+
+
+# ---------------------------------------------------------------------------
+# stale_reason / close_stale_fetch
+# ---------------------------------------------------------------------------
+
+
+def _fetch(**kwargs) -> PermitInventoryFetch:
+    """An unsaved job row; ``created_at`` defaults to now unless overridden."""
+    kwargs.setdefault("client_id", 1)
+    kwargs.setdefault("permit_type", PermitType.kentucky)
+    return PermitInventoryFetch(**kwargs)
+
+
+def _ago(**kwargs) -> datetime:
+    return datetime.now(UTC) - timedelta(**kwargs)
+
+
+class TestStaleReason:
+    def test_terminal_run_is_never_stale(self):
+        assert stale_reason(_fetch(status=PermitFetchStatus.completed)) is None
+        assert (
+            stale_reason(
+                _fetch(status=PermitFetchStatus.cancelled, cancel_requested=True)
+            )
+            is None
+        )
+
+    def test_freshly_queued_run_is_not_stale(self):
+        assert stale_reason(_fetch(status=PermitFetchStatus.pending)) is None
+
+    def test_queued_run_no_worker_claimed_is_stale(self):
+        fetch = _fetch(status=PermitFetchStatus.pending, created_at=_ago(hours=3))
+        assert stale_reason(fetch) == "never_started"
+
+    def test_queued_run_waiting_its_turn_is_not_stale(self):
+        """The browser worker is single-slot: an hour behind another portal run
+        is normal, not wreckage."""
+        fetch = _fetch(status=PermitFetchStatus.pending, created_at=_ago(minutes=90))
+        assert stale_reason(fetch) is None
+
+    def test_cancel_a_worker_is_still_acknowledging_is_not_stale(self):
+        """A live run writes progress as it winds down, bumping updated_at."""
+        fetch = _fetch(
+            status=PermitFetchStatus.in_progress,
+            cancel_requested=True,
+            started_at=_ago(minutes=40),
+            updated_at=_ago(seconds=30),
+        )
+        assert stale_reason(fetch) is None
+
+    def test_cancel_nothing_acknowledged_is_stale(self):
+        fetch = _fetch(
+            status=PermitFetchStatus.pending,
+            cancel_requested=True,
+            created_at=_ago(minutes=30),
+            updated_at=_ago(minutes=25),
+        )
+        assert stale_reason(fetch) == "cancel_unacknowledged"
+
+    def test_run_past_the_task_time_limit_is_stale(self):
+        fetch = _fetch(
+            status=PermitFetchStatus.in_progress, started_at=_ago(minutes=90)
+        )
+        assert stale_reason(fetch) == "worker_lost"
+
+    def test_long_but_live_run_is_not_stale(self):
+        fetch = _fetch(
+            status=PermitFetchStatus.in_progress, started_at=_ago(minutes=50)
+        )
+        assert stale_reason(fetch) is None
+
+    def test_new_york_parked_awaiting_its_csv_email_is_not_stale(self):
+        """NY holds in_progress for hours by design — sweep_stale_hut_requests
+        owns its timeout."""
+        fetch = _fetch(
+            permit_type=PermitType.new_york,
+            status=PermitFetchStatus.in_progress,
+            started_at=_ago(hours=6),
+        )
+        assert stale_reason(fetch) is None
+
+    def test_naive_timestamp_is_read_as_utc(self):
+        """SQLite hands back naive datetimes; they must not blow up the math."""
+        fetch = _fetch(
+            status=PermitFetchStatus.pending,
+            created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=3),
+        )
+        assert stale_reason(fetch) == "never_started"
+
+
+class TestCloseStaleFetch:
+    def test_uncancelled_run_closes_as_failed_with_a_summary(self):
+        fetch = _fetch(status=PermitFetchStatus.pending, created_at=_ago(hours=3))
+        close_stale_fetch(fetch, "never_started")
+        assert fetch.status == PermitFetchStatus.failed
+        assert fetch.failure_summary["category"] == "worker_unavailable"
+        assert "Kentucky KYU" in fetch.error_message
+        assert fetch.completed_at is not None
+        # A late delivery of the original task must bail on this flag.
+        assert fetch.cancel_requested is True
+
+    def test_cancelled_run_closes_as_cancelled_without_an_error(self):
+        fetch = _fetch(
+            status=PermitFetchStatus.pending,
+            cancel_requested=True,
+            error_message="stale message from an earlier run",
+        )
+        close_stale_fetch(fetch, "cancel_unacknowledged")
+        assert fetch.status == PermitFetchStatus.cancelled
+        assert fetch.error_message is None
+        assert fetch.failure_summary is None

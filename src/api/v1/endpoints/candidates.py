@@ -22,6 +22,7 @@ from fleetmule_core.constants.required_documents import (
     PSP_REPORT_DOC_TYPE,
 )
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.datatruck.datatruck_service import (
@@ -56,7 +57,12 @@ from fleetmule_core.models.driver_application import (
     Violation,
 )
 from fleetmule_core.models.pev import PevRequest
-from fleetmule_core.services import datatruck_sync_service, hiring_service
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
+from fleetmule_core.services import (
+    client_service,
+    datatruck_sync_service,
+    hiring_service,
+)
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -84,6 +90,7 @@ from src.schemas.candidate import (
     AdvanceResult,
     AiReviewAcceptedResponse,
     CandidateDetailRead,
+    CandidateTransferRequest,
     CdlDocumentItem,
     CdlReviewUpdate,
     ClearinghouseQueryRequest,
@@ -677,6 +684,73 @@ async def restore_candidate(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+
+
+@router.post(
+    "/{candidate_id}/transfer",
+    response_model=DriverRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="transfer_candidate",
+)
+async def transfer_candidate(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: CandidateTransferRequest,
+) -> Any:
+    """Copy a candidate to another carrier and archive it here.
+
+    The destination carrier gets a fresh lead-stage candidate with the
+    profile, application data and documents copied across. Nothing is sent —
+    the destination sends its own application and consent links afterwards.
+    """
+    try:
+        target = await client_service.resolve_for_user(
+            db, current_user, hint=body.target_carrier_id
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Carrier with id={body.target_carrier_id} does not exist",
+        ) from None
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No access to the destination carrier",
+        ) from None
+
+    if not await has_carrier_permission(db, current_user, target.id, "hiring.manage"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"You need hiring permission on '{target.name}' "
+                "to transfer candidates into it"
+            ),
+        )
+
+    try:
+        created = await hiring_service.transfer_candidate(
+            db,
+            actor=current_user,
+            source_client_id=client.id,
+            target_client_id=target.id,
+            candidate=candidate,
+            source_name=client.name,
+            target_name=target.name,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    except DomainPermissionDenied:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
+        ) from None
+
+    # The service only flushes, so the transfer is not durable until this
+    # commit — do not return before it.
+    await db.commit()
+    return created
 
 
 @router.post(
@@ -1751,8 +1825,19 @@ async def run_mvr(
     """Initiate an MVR check using the carrier's configured default provider.
 
     Prefer ``POST .../mvr/tazworks/order`` or ``POST .../mvr/accusource/order``.
+    Rejected when the carrier set ``default_providers.mvr`` to ``disabled``.
     """
-    from fleetmule_core.services.provider_defaults import resolve_default_providers
+    from fleetmule_core.services.provider_defaults import (
+        require_mvr_enabled,
+        resolve_default_providers,
+    )
+
+    # Fail before the delinquency/charge gate so a disabled carrier never
+    # reaches billing.
+    try:
+        require_mvr_enabled(client.settings)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
 
     mvr_provider = resolve_default_providers(client.settings)["mvr"]
     return await _run_mvr_and_debit(
@@ -3505,7 +3590,8 @@ async def get_accusource_drug_prefill(
         _raise_domain_error(exc)
     from dataclasses import asdict
 
-    return AccuSourceDrugPrefillResponse(**asdict(prefill))
+    data = asdict(prefill)
+    return AccuSourceDrugPrefillResponse(**data)
 
 
 @router.post(
@@ -3651,7 +3737,7 @@ async def order_quest_drug_test(
     candidate: DriverDep,
     body: QuestDrugOrderBody | None = Body(default=None),
 ) -> Any:
-    """Create a Quest ESP drug order (admin manages site/appointment via UI)."""
+    """Create a Quest ESP drug order (collection site selected on the order form)."""
     from datetime import date as date_cls
     from datetime import datetime as datetime_cls
 
@@ -3697,6 +3783,23 @@ async def order_quest_drug_test(
                 status_code=400,
                 detail="end_datetime_timezone_id must be 1–8 (Quest ESP §4.17)",
             )
+        from fleetmule_core.integrations.quest_esp.constants import (
+            QUEST_TESTING_AUTHORITIES,
+        )
+
+        authority = (body.testing_authority or "").strip().upper() or None
+        if (
+            body.is_dot is not False
+            and authority
+            and authority not in QUEST_TESTING_AUTHORITIES
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "testing_authority must be one of: "
+                    + ", ".join(QUEST_TESTING_AUTHORITIES)
+                ),
+            )
         options = QuestDrugOrderOptions(
             first_name=body.first_name,
             middle_name=body.middle_name,
@@ -3705,14 +3808,8 @@ async def order_quest_drug_test(
             primary_id=body.primary_id,
             phone=body.phone,
             email=body.email,
-            gender=body.gender,
-            address1=body.address1,
-            address2=body.address2,
-            city=body.city,
-            state=body.state,
-            postal_code=body.postal_code,
             is_dot=body.is_dot,
-            reason_for_test=body.reason_for_test,
+            testing_authority=authority,
             unit_codes=body.unit_codes,
             collection_site_id=body.collection_site_id,
             end_datetime=end_dt,
@@ -3752,7 +3849,11 @@ async def get_quest_drug_ui_url(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Return a short-lived Quest DisplayURL (open immediately in the browser)."""
+    """Return a short-lived Quest DisplayURL (open immediately in the browser).
+
+    Allowed when Settings ``drug_test`` is ``quest``, or when this candidate
+    already has an in-flight Quest order (``drug_test_notes.provider``).
+    """
     from fleetmule_core.integrations.quest_esp import QuestEspError
     from fleetmule_core.integrations.quest_esp.credentials import (
         QuestEspCredentialsError,
@@ -3760,15 +3861,16 @@ async def get_quest_drug_ui_url(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = candidate.drug_test_notes or {}
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    notes = candidate.drug_test_notes or {}
     if notes.get("provider") and notes.get("provider") != "quest":
         raise HTTPException(status_code=400, detail="Candidate drug order is not Quest")
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
@@ -3777,6 +3879,22 @@ async def get_quest_drug_ui_url(
         raise HTTPException(
             status_code=400,
             detail="No Quest order on this candidate — order a drug test first",
+        )
+
+    # ESP §2.2 — DisplayURL only while Ordered / Scheduled.
+    from fleetmule_core.integrations.quest_esp.status import is_quest_order_editable
+
+    if not is_quest_order_editable(
+        quest_status=notes.get("quest_status"),
+        quest_result_id=notes.get("quest_result_id"),
+        drug_test_status=getattr(candidate, "drug_test_status", None),
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Quest order can only be updated while Ordered or Scheduled "
+                "(before a result is received)"
+            ),
         )
 
     try:
@@ -3827,10 +3945,12 @@ async def get_quest_drug_document(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = candidate.drug_test_notes or {}
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
@@ -3841,7 +3961,6 @@ async def get_quest_drug_document(
             detail=f"Unsupported document type. Allowed: {sorted(QUEST_DOC_TYPES)}",
         )
 
-    notes = candidate.drug_test_notes or {}
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
     reference_test_id = (notes.get("reference_test_id") or "").strip() or None
     if not quest_order_id and not reference_test_id:
@@ -3892,30 +4011,34 @@ async def cancel_quest_drug_test(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = dict(candidate.drug_test_notes or {})
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    notes = dict(candidate.drug_test_notes or {})
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
     reference_test_id = (notes.get("reference_test_id") or "").strip() or None
     if not quest_order_id and not reference_test_id:
         raise HTTPException(status_code=400, detail="No Quest order to cancel")
 
-    status_now = (notes.get("quest_status") or "").upper()
-    if status_now and status_now not in {
-        "ORDERED",
-        "SITESELECTED",
-        "PENDINGFAX",
-        "",
-    }:
+    from fleetmule_core.integrations.quest_esp.status import is_quest_order_editable
+
+    if not is_quest_order_editable(
+        quest_status=notes.get("quest_status"),
+        quest_result_id=notes.get("quest_result_id"),
+        drug_test_status=getattr(candidate, "drug_test_status", None),
+    ):
         raise HTTPException(
             status_code=400,
-            detail=f"Quest order cannot be cancelled in status {status_now}",
+            detail=(
+                "Quest order can only be cancelled while Ordered or Scheduled "
+                "(before a result is received)"
+            ),
         )
 
     try:
@@ -3932,7 +4055,6 @@ async def cancel_quest_drug_test(
     notes["quest_status"] = "CANCELLED"
     notes["terminal_no_result"] = True
     candidate.drug_test_notes = notes
-    # Explicit admin CancelOrder — clear status for reopen (per plan)
     candidate.drug_test_status = None
     await candidate.save(db)
     return QuestDrugOrderResponse(
@@ -3956,20 +4078,28 @@ async def list_quest_collection_sites(
     is_dot: bool = True,
     state: str | None = None,
     q: str | None = None,
+    postal_code: str | None = None,
     limit: int = 50,
 ) -> Any:
     """List cached Quest collection sites for the admin site picker.
 
     Filters ``IsActive`` and NIDA (DOT) vs SAP (non-DOT) per plan.
+    ``q`` matches name, city, state, site code, address, and ZIP.
+    ``postal_code`` narrows to ZIP / ZIP+4 (digit-prefix match).
     """
+    import re
+
     from fleetmule_core.models.quest import QuestCollectionSite
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
+    from sqlalchemy import func, or_
     from sqlmodel import select
 
     try:
+        notes = candidate.drug_test_notes or {}
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
@@ -3981,17 +4111,73 @@ async def list_quest_collection_sites(
         stmt = stmt.where(QuestCollectionSite.sap_collections.is_(True))
     if state:
         stmt = stmt.where(QuestCollectionSite.state == state.strip().upper())
-    if q:
-        like = f"%{q.strip()}%"
-        stmt = stmt.where(
-            (QuestCollectionSite.name.ilike(like))  # type: ignore[union-attr]
-            | (QuestCollectionSite.city.ilike(like))  # type: ignore[union-attr]
-            | (QuestCollectionSite.site_code.ilike(like))  # type: ignore[union-attr]
-            | (QuestCollectionSite.postal_code.ilike(like))  # type: ignore[union-attr]
+
+    def _zip_digits(raw: str) -> str:
+        return re.sub(r"\D", "", raw or "")
+
+    def _looks_like_zip(raw: str) -> bool:
+        """True when the query is primarily a ZIP / ZIP+4."""
+        digits = _zip_digits(raw)
+        if len(digits) < 3:
+            return False
+        compact = re.sub(r"[\s\-]", "", raw or "")
+        return bool(compact) and len(digits) >= max(3, int(len(compact) * 0.7))
+
+    def _postal_match_clauses(zip_raw: str):
+        """Match stored ZIP / ZIP+4 even when punctuation differs."""
+        digits = _zip_digits(zip_raw)
+        if len(digits) < 3:
+            return []
+        prefix = digits[:5]
+        postal_digits = func.regexp_replace(
+            func.coalesce(QuestCollectionSite.postal_code, ""),
+            r"[^0-9]",
+            "",
+            "g",
         )
-    stmt = stmt.order_by(QuestCollectionSite.city, QuestCollectionSite.name).limit(
-        min(max(limit, 1), 200)
-    )
+        return [
+            QuestCollectionSite.postal_code.ilike(f"{prefix}%"),  # type: ignore[union-attr]
+            QuestCollectionSite.postal_code.ilike(f"%{prefix}%"),  # type: ignore[union-attr]
+            postal_digits.like(f"{digits}%"),
+            postal_digits.like(f"{prefix}%"),
+        ]
+
+    zip_filter = (postal_code or "").strip()
+    if zip_filter:
+        zip_clauses = _postal_match_clauses(zip_filter)
+        if zip_clauses:
+            stmt = stmt.where(or_(*zip_clauses))
+        else:
+            like = f"%{zip_filter}%"
+            stmt = stmt.where(QuestCollectionSite.postal_code.ilike(like))  # type: ignore[union-attr]
+
+    text_q = (q or "").strip()
+    zip_like_q = _looks_like_zip(text_q) if text_q else False
+    if text_q:
+        like = f"%{text_q}%"
+        clauses = [
+            QuestCollectionSite.name.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.city.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.state.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.site_code.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.address1.ilike(like),  # type: ignore[union-attr]
+            QuestCollectionSite.postal_code.ilike(like),  # type: ignore[union-attr]
+        ]
+        if zip_like_q:
+            clauses.extend(_postal_match_clauses(text_q))
+        stmt = stmt.where(or_(*clauses))
+
+    order_cols = [QuestCollectionSite.city, QuestCollectionSite.name]
+    # Prefer ZIP-prefix hits when the operator typed a ZIP-like query.
+    if zip_filter or zip_like_q:
+        digits = _zip_digits(zip_filter or text_q)
+        prefix = digits[:5] if digits else ""
+        if prefix:
+            order_cols.insert(
+                0,
+                QuestCollectionSite.postal_code.ilike(f"{prefix}%").desc(),  # type: ignore[union-attr]
+            )
+    stmt = stmt.order_by(*order_cols).limit(min(max(limit, 1), 200))
     rows = list((await db.execute(stmt)).scalars().all())
     return QuestCollectionSiteListResponse(
         sites=[
@@ -4033,11 +4219,10 @@ async def sync_quest_collection_sites(
         ),
     ),
 ) -> Any:
-    """Pull Quest collection sites using this carrier's vault credentials.
+    """Pull Quest collection sites using platform TPA Quest ESP credentials.
 
-    Does not use ``APP_QUEST_ESP__USERNAME`` / ``PASSWORD``. LabAccount and
-    unit codes come from hardcoded ``QuestEspConfig`` defaults; ESP / sites
-    URLs from ``APP_QUEST_ESP__API_BASE_URL`` / ``APP_QUEST_ESP__SITES_URL``.
+    ESP / sites URLs follow ``APP_ENV``. LabAccount is per-carrier and not
+    required for the site dump.
 
     Quest documents FullRetrieve as resource-intensive and off-hours only;
     during business hours their gateway often returns HTTP 504. Interactive
@@ -4060,9 +4245,19 @@ async def sync_quest_collection_sites(
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    # Full catalog pull: prefer Celery so the HTTP request does not sit on
-    # Quest's F5 for minutes (and often 504 during business hours).
-    if full:
+    # Empty cache must FullRetrieve (Guide §2.1); UpdateRetrieve is incremental
+    # only. Prefer Celery for non-empty full pulls so HTTP doesn't sit on Quest.
+    from fleetmule_core.models.quest import QuestCollectionSite
+    from sqlmodel import func, select
+
+    site_count = (
+        await db.execute(select(func.count()).select_from(QuestCollectionSite))
+    ).scalar_one()
+    empty_cache = int(site_count or 0) == 0
+    if empty_cache:
+        full = True
+
+    if full and not empty_cache:
         try:
             from src.workers.tasks.quest_sites import sync_quest_sites_for_carrier
 
@@ -4074,9 +4269,8 @@ async def sync_quest_collection_sites(
                 queued=True,
                 task_id=str(async_result.id),
                 message=(
-                    "Full site sync queued. Quest requires FullRetrieve outside "
-                    "business hours — check Celery worker logs. Meanwhile you can "
-                    "leave the site blank and pick in Quest ESP."
+                    "Full site sync queued. Quest asks that FullRetrieve run "
+                    "outside business hours — check Celery worker logs."
                 ),
             )
         except Exception as exc:
@@ -4098,11 +4292,16 @@ async def sync_quest_collection_sites(
         ) from exc
     except QuestEspError as exc:
         detail = str(exc)
-        if "504" in detail or "Gateway Timeout" in detail:
+        if (
+            "504" in detail
+            or "Gateway Timeout" in detail
+            or "Transmission Processing" in detail
+        ):
             detail = (
-                "Quest FullRetrieve timed out (HTTP 504). Their docs require "
-                "FullRetrieve outside business hours. Use incremental Sync sites, "
-                "or leave site blank and pick in Quest ESP."
+                "Quest collection-site dump failed "
+                "(timeout or Transmission Processing Failure). "
+                "Their FullRetrieve is meant for off-hours — retry later, "
+                "or place the order without a collection site (donor picks via Quest)."
             )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -4174,7 +4373,17 @@ async def schedule_drug_test(
     body: DrugTestScheduleRequest,
     background_tasks: BackgroundTasks,
 ) -> Any:
-    """Send scheduling link and update drug test status to scheduled."""
+    """Send scheduling link and update drug test status to scheduled.
+
+    Rejected when the carrier set ``default_providers.drug_test`` to ``disabled``.
+    """
+    from fleetmule_core.services.provider_defaults import require_drug_test_enabled
+
+    try:
+        require_drug_test_enabled(client.settings)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
     return await hiring_service.schedule_drug_test(
         db,
         actor=current_user,
@@ -4200,7 +4409,17 @@ async def record_drug_test_result(
     candidate: DriverDep,
     body: DrugTestResultRequest,
 ) -> Any:
-    """Record drug test result (passed/failed/cancelled)."""
+    """Record drug test result (passed/failed/cancelled).
+
+    Rejected when the carrier set ``default_providers.drug_test`` to ``disabled``.
+    """
+    from fleetmule_core.services.provider_defaults import require_drug_test_enabled
+
+    try:
+        require_drug_test_enabled(client.settings)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
     return await hiring_service.record_drug_test_result(
         db,
         actor=current_user,
@@ -4540,9 +4759,8 @@ async def backfill_mvr_pdf(
 ) -> Any:
     """Backfill the MVR PDF for a previously-completed order (per stored provider)."""
     from fleetmule_core.integrations.accusource import (
-        AccuSourceClient,
         AccuSourceCredentialsError,
-        resolve_accusource_credentials,
+        build_accusource_client,
     )
     from fleetmule_core.services.mvr_service import get_tazworks_mvr_service
     from fleetmule_core.services.mvr_service.accusource_provider import (
@@ -4564,12 +4782,9 @@ async def backfill_mvr_pdf(
         service_label = "TazWorks"
     elif provider == "accusource":
         try:
-            creds = await resolve_accusource_credentials(db, client.id)
+            mvr_service = AccuSourceMVRService(client=build_accusource_client())
         except AccuSourceCredentialsError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        mvr_service = AccuSourceMVRService(
-            client=AccuSourceClient.from_credentials(creds)
-        )
         unavailable_detail = "AccuSource report not available yet — try again shortly."
         service_label = "AccuSource"
     else:
@@ -4644,9 +4859,8 @@ async def backfill_drug_pdf(
     """Backfill drug-report PDF explicitly per provider (AccuSource only today)."""
     from fleetmule_core.integrations.accusource import (
         AccuSourceCredentialsError,
-        resolve_accusource_credentials,
+        build_accusource_client,
     )
-    from fleetmule_core.integrations.accusource.client import AccuSourceClient
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
     notes = dict(candidate.drug_test_notes or {})
@@ -4680,10 +4894,9 @@ async def backfill_drug_pdf(
         )
 
     try:
-        creds = await resolve_accusource_credentials(db, client.id)
+        as_client = build_accusource_client()
     except AccuSourceCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    as_client = AccuSourceClient.from_credentials(creds)
     pdf_bytes = None
     report_url = notes.get("drug_report_url")
     try:
@@ -4892,7 +5105,77 @@ async def record_orientation_result(
     candidate: DriverDep,
     body: OrientationResultRequest,
 ) -> Any:
-    """Record orientation result (completed or no_show)."""
+    """Record orientation result (completed or no_show).
+
+    When the structured orientation form carries any data, generates a
+    Post-Orientation Summary PDF and attaches it to the candidate's document
+    profile before recording the result.
+    """
+    from fleetmule_core.services.docs.pdf import pdf_service
+    from fleetmule_core.services.screening_report_service import (
+        attach_screening_report,
+    )
+
+    form_fields = body.model_dump(exclude={"result", "notes"})
+    has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
+
+    if has_form_data:
+        # PDF generation/attachment must never block recording the result
+        # itself: on any failure, log loudly and continue — the summary PDF
+        # can be regenerated later, a lost pass/fail result cannot.
+        try:
+            driver_name = f"{candidate.last_name}, {candidate.first_name}"
+            if candidate.middle_name:
+                driver_name += f" {candidate.middle_name[0]}"
+
+            now = datetime.now(UTC)
+
+            pdf_bytes = await asyncio.to_thread(
+                pdf_service.generate_orientation_summary_pdf,
+                driver_name=driver_name,
+                cdl_number=body.cdl_number or candidate.license_number,
+                cdl_state=body.cdl_state or candidate.license_state,
+                carrier_name=client.name,
+                session_date=body.session_date or now.strftime("%m/%d/%Y"),
+                instructor_name=body.instructor_name,
+                location=body.location,
+                duration_hours=body.duration_hours,
+                years_of_experience=body.years_of_experience,
+                prior_carrier=body.prior_carrier,
+                accident_history_reviewed=body.accident_history_reviewed,
+                violation_history_reviewed=body.violation_history_reviewed,
+                driving_history_notes=body.driving_history_notes,
+                topics_covered=form_fields["topics_covered"],
+                pti_performance=body.pti_performance,
+                pti_notes=body.pti_notes,
+                skill_ratings=form_fields["skill_ratings"],
+                risk_classification=body.risk_classification,
+                instructor_narrative=body.instructor_narrative,
+                overall_result=body.result,
+                instructor_signature=body.instructor_signature,
+                instructor_signature_date=body.instructor_signature_date,
+                driver_signature=body.driver_signature,
+                driver_signature_date=body.driver_signature_date,
+            )
+
+            filename = f"orientation_summary_{candidate.last_name}_{now:%Y%m%d}.pdf"
+
+            await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="Orientation Summary",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+        except Exception:
+            await db.rollback()
+            logger.exception(
+                "orientation_summary_pdf_failed",
+                candidate_id=candidate.id,
+                client_id=client.id,
+            )
+
     return await hiring_service.record_orientation_result(
         db,
         actor=current_user,
@@ -4900,6 +5183,7 @@ async def record_orientation_result(
         candidate=candidate,
         result=body.result,
         notes=body.notes,
+        form_data=form_fields if has_form_data else None,
     )
 
 
@@ -4940,7 +5224,70 @@ async def record_road_test_result(
     candidate: DriverDep,
     body: RoadTestResultRequest,
 ) -> Any:
-    """Record road test result (passed or failed)."""
+    """Record road test result (passed or failed).
+
+    When the structured road test form carries any data, generates a Driver's
+    Road Test Examination PDF (49 CFR 391.31) and attaches it to the
+    candidate's document profile before recording the result.
+    """
+    from fleetmule_core.services.docs.pdf import pdf_service
+    from fleetmule_core.services.screening_report_service import (
+        attach_screening_report,
+    )
+
+    form_fields = body.model_dump(exclude={"result", "notes"})
+    has_form_data = any(v not in (None, [], "", False) for v in form_fields.values())
+
+    if has_form_data:
+        # PDF generation/attachment must never block recording the result
+        # itself: on any failure, log loudly and continue — the road test PDF
+        # can be regenerated later, a lost pass/fail result cannot.
+        try:
+            driver_name = f"{candidate.last_name}, {candidate.first_name}"
+            if candidate.middle_name:
+                driver_name += f" {candidate.middle_name[0]}"
+
+            now = datetime.now(UTC)
+
+            pdf_bytes = await asyncio.to_thread(
+                pdf_service.generate_road_test_pdf,
+                driver_name=driver_name,
+                license_number=body.license_number or candidate.license_number,
+                carrier_name=client.name,
+                examiner_name=body.examiner_name,
+                vehicle_type=body.vehicle_type,
+                trailer_type=body.trailer_type,
+                unit_number=body.unit_number,
+                pre_trip_inspection=form_fields["pre_trip_inspection"],
+                on_road_skills=form_fields["on_road_skills"],
+                driving_habits=form_fields["driving_habits"],
+                overall_result=body.result,
+                remarks=body.remarks,
+                examiner_signature=body.examiner_signature,
+                examiner_signature_date=body.examiner_signature_date,
+                driver_signature=body.driver_signature,
+                driver_signature_date=body.driver_signature_date,
+                test_date=now.strftime("%m/%d/%Y"),
+            )
+
+            filename = f"road_test_{candidate.last_name}_{now:%Y%m%d}.pdf"
+
+            await attach_screening_report(
+                db,
+                candidate,
+                pdf_bytes,
+                document_type="Road Test",
+                filename=filename,
+                uploaded_by_id=str(current_user.id),
+            )
+        except Exception:
+            await db.rollback()
+            logger.exception(
+                "road_test_pdf_failed",
+                candidate_id=candidate.id,
+                client_id=client.id,
+            )
+
     return await hiring_service.record_road_test_result(
         db,
         actor=current_user,
@@ -4948,6 +5295,7 @@ async def record_road_test_result(
         candidate=candidate,
         result=body.result,
         notes=body.notes,
+        form_data=form_fields if has_form_data else None,
     )
 
 

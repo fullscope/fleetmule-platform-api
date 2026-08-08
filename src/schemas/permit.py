@@ -393,7 +393,12 @@ class PermitInventoryFetchRead(SQLModel):
     processed_count: int = 0
     matched_count: int = 0
     document_count: int = 0
+    # One-line, user-facing headline for a failed run.
     error_message: str | None = None
+    # Structured failure (``PermitFailureSummary.to_dict()``) for a failed run —
+    # what the UI renders in its permit failure modal. Null on older runs, which
+    # predate the column, and on runs that did not fail.
+    failure_summary: dict | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime | None = None

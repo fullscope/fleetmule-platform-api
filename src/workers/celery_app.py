@@ -65,6 +65,14 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_sync.sweep_stale_hut_requests",
         "schedule": 1800.0,  # every 30 minutes
     },
+    "sweep-stale-inventory-fetches": {
+        # Close "fetch inventory" runs no worker is executing any more (revoked
+        # while queued, or the browser worker died mid-run). Without this they
+        # sit "Queued…"/"in progress" forever and 409 every later fetch for that
+        # portal. 5 min matches the zombie-run reaper above.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches",
+        "schedule": 300.0,  # every 5 minutes
+    },
     "poll-safety-event-sync": {
         # Skips integrations with a registered Samsara webhook — those get
         # safety events via POST /webhooks/samsara/{token} instead. This
@@ -105,6 +113,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
+    # Motive is webhook-driven — there is deliberately NO event-polling entry
+    # here. This job only refreshes driver mappings, which Motive safety
+    # events depend on (webhooks carry driver_id with no name).
+    "poll-motive-driver-sync": {
+        "task": "src.workers.tasks.motive_driver_sync.poll_motive_driver_sync",
+        "schedule": crontab(hour=3, minute=30),  # Run daily at 3:30 AM UTC
+    },
+    "sweep-motive-webhook-events": {
+        "task": "src.workers.tasks.motive_retention.sweep_motive_webhook_events",
+        "schedule": crontab(hour=4, minute=30),  # Run daily at 4:30 AM UTC
+    },
     "nightly-driver-score-recompute": {
         "task": "src.workers.tasks.driver_scoring_sync.nightly_recompute_driver_scores",
         "schedule": crontab(hour=2, minute=0),  # Run daily at 2:00 AM UTC
@@ -116,6 +135,13 @@ app.conf.beat_schedule = {
     "scan-subscriptions-daily": {
         "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
         "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
+    },
+    "scan-subscription-chase-daily": {
+        # Chase owners using the platform with no subscription and no free-use
+        # window.  Beat runs on UTC (see `timezone` above), so 10:00 UTC is
+        # 2:00 AM PST — and 3:00 AM PDT while the US is on daylight time.
+        "task": "src.workers.tasks.subscription_chase.scan_subscription_chase",
+        "schedule": crontab(hour=10, minute=0),
     },
     "sync-quest-sites-incremental": {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
@@ -173,6 +199,11 @@ app.conf.include = [
     "src.workers.tasks.samsara_maintenance_sync",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
+    # Motive telematics — webhook-driven safety events (no polling), plus
+    # driver-mapping sync and webhook-ledger retention.
+    "src.workers.tasks.motive_safety_event",
+    "src.workers.tasks.motive_driver_sync",
+    "src.workers.tasks.motive_retention",
     # Datatruck TMS fleet sync (trucks, trailers, drivers)
     "src.workers.tasks.datatruck_sync",
     "src.workers.tasks.datatruck_poll",
@@ -187,10 +218,19 @@ app.conf.include = [
     "src.workers.tasks.delinquency_scan",
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
     "src.workers.tasks.subscription_scan",
+    # Billing — daily chase of owners using the platform without a subscription
+    "src.workers.tasks.subscription_chase",
     "src.workers.tasks.quest_sites",
 ]
 
 app.conf.task_routes = {
+    # The two permit sweepers are DB-only and exist to clean up after a browser
+    # worker that is wedged, dead, or an hour deep in a single fetch — exactly
+    # when the `permits` queue (served by one `--pool=solo` worker shared with
+    # `clearinghouse`) is not draining. Keep them on the default queue so they
+    # still run then. Exact task names take precedence over the glob below.
+    "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches": {"queue": "celery"},
+    "src.workers.tasks.permit_sync.sweep_stale_hut_requests": {"queue": "celery"},
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},

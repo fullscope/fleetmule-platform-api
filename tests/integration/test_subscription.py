@@ -2128,3 +2128,227 @@ class TestConfigClearsCustomPrice:
         assert res.status_code == 200
         assert res.json()["repriced_subscription"] is False
         assert len(fake.modify_calls) == 0
+
+
+class _FakeAnchorStripe:
+    """Stripe stub recording billing-anchor moves on a fresh subscription."""
+
+    configured = True
+
+    def __init__(self, *, fail: bool = False):
+        self.fail = fail
+        self.anchor_calls: list[dict] = []
+
+    def get_subscription(self, subscription_id):
+        return {}
+
+    def set_billing_cycle_anchor(self, *, subscription_id, anchor_at):
+        self.anchor_calls.append(
+            {"subscription_id": subscription_id, "anchor_at": anchor_at}
+        )
+        if self.fail:
+            raise RuntimeError("stripe down")
+        return {"id": subscription_id}
+
+
+async def _activate_via_checkout(
+    db: AsyncSession, user_id: int, *, stripe_subscription_id: str = "sub_anchor"
+) -> None:
+    event = {
+        "type": "checkout.session.completed",
+        "data": {
+            "object": {
+                "mode": "subscription",
+                "subscription": stripe_subscription_id,
+                "metadata": {
+                    "user_id": str(user_id),
+                    "custom": "1",
+                    "billing_interval": "month",
+                },
+            }
+        },
+    }
+    await subscription_webhook.process_stripe_event(db, event)
+
+
+class TestFreeUseBillingAnchor:
+    """A late subscriber keeps the billing date their free period ended on.
+
+    Platform access isn't blocked when free use lapses, so paying from the day
+    they finally subscribe would hand them the gap for free.  Checkout still
+    collects the full period price; only the renewal date moves back.
+    """
+
+    async def test_first_activation_anchors_to_the_free_period_end(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8881200")
+        await give_carrier_access(db, test_user, carrier)
+        now = datetime.now(UTC)
+        ended = now - timedelta(days=10)
+        await subscription_service.set_free_use(
+            db, test_user.id, start_at=now - timedelta(days=40), end_at=ended
+        )
+        fake = _FakeAnchorStripe()
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        )
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        await _activate_via_checkout(db, test_user.id)
+
+        assert len(fake.anchor_calls) == 1
+        anchor = fake.anchor_calls[0]["anchor_at"]
+        assert fake.anchor_calls[0]["subscription_id"] == "sub_anchor"
+        # Next monthly anniversary of the free-period end, in the future.
+        assert anchor.day == ended.day
+        assert anchor > now
+        assert anchor - now < timedelta(days=32)
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        # SQLite drops tzinfo on the round-trip; the instant is what matters.
+        assert sub.current_period_end.replace(tzinfo=UTC) == anchor
+        assert str(sub.status) == "active"
+
+    async def test_no_anchor_without_a_lapsed_free_period(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8881201")
+        await give_carrier_access(db, test_user, carrier)
+        fake = _FakeAnchorStripe()
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        )
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        await _activate_via_checkout(db, test_user.id, stripe_subscription_id="sub_nfp")
+
+        assert fake.anchor_calls == []
+
+    async def test_open_free_period_is_not_anchored(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8881202")
+        await give_carrier_access(db, test_user, carrier)
+        now = datetime.now(UTC)
+        await subscription_service.set_free_use(
+            db,
+            test_user.id,
+            start_at=now - timedelta(days=1),
+            end_at=now + timedelta(days=20),
+        )
+        fake = _FakeAnchorStripe()
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        )
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        await _activate_via_checkout(db, test_user.id, stripe_subscription_id="sub_ofp")
+
+        assert fake.anchor_calls == []
+
+    async def test_re_subscribe_keeps_the_existing_cycle(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8881203")
+        await give_carrier_access(db, test_user, carrier)
+        now = datetime.now(UTC)
+        await subscription_service.set_free_use(
+            db,
+            test_user.id,
+            start_at=now - timedelta(days=40),
+            end_at=now - timedelta(days=10),
+        )
+        # Previously subscribed → started_at already stamped.
+        sub = await subscription_service.get_or_create_subscription(db, test_user.id)
+        sub.started_at = now - timedelta(days=200)
+        await sub.save(db)
+        fake = _FakeAnchorStripe()
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        )
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        await _activate_via_checkout(db, test_user.id, stripe_subscription_id="sub_re")
+
+        assert fake.anchor_calls == []
+
+    async def test_stripe_failure_still_activates(
+        self, db: AsyncSession, test_user, monkeypatch
+    ):
+        carrier = await _make_carrier(db, usdot="8881204")
+        await give_carrier_access(db, test_user, carrier)
+        now = datetime.now(UTC)
+        await subscription_service.set_free_use(
+            db,
+            test_user.id,
+            start_at=now - timedelta(days=40),
+            end_at=now - timedelta(days=10),
+        )
+        fake = _FakeAnchorStripe(fail=True)
+        monkeypatch.setattr(
+            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        )
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        await _activate_via_checkout(
+            db, test_user.id, stripe_subscription_id="sub_fail"
+        )
+
+        assert len(fake.anchor_calls) == 1
+        sub = await subscription_service.get_subscription(db, test_user.id)
+        assert str(sub.status) == "active"
+        assert sub.current_period_end is None
+
+
+class TestSubscriptionChaseSweep:
+    """The daily "you're using the platform unpaid" sweep, api side."""
+
+    async def test_chases_unsubscribed_owner_and_delegate(
+        self, db: AsyncSession, test_user
+    ):
+        carrier = await _make_carrier(db, usdot="8881210")
+        carrier.owner_id = test_user.id
+        await carrier.save(db)
+        await _assign_carrier_role(db, test_user, carrier.id, "carrier_owner")
+        delegate = await _make_user(db, "chase_delegate@example.com")
+        await _assign_carrier_role(db, delegate, carrier.id, "carrier_admin")
+        await _assign_carrier_role(db, delegate, carrier.id, "billing_manager")
+
+        notified = await subscription_service.evaluate_subscription_chase(db)
+        assert notified == 1
+
+        rows = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.type == NotificationType.subscription_required,
+                    UserNotification.client_id == carrier.id,
+                )
+            )
+        ).all()
+        # Billing-category fan-out: the owner plus the Admin + Billing Manager.
+        assert {r.user_id for r in rows} == {test_user.id, delegate.id}
+
+    async def test_subscribed_owner_is_not_chased(self, db: AsyncSession, test_user):
+        carrier = await _make_carrier(db, usdot="8881211")
+        carrier.owner_id = test_user.id
+        await carrier.save(db)
+        sub = await subscription_service.get_or_create_subscription(db, test_user.id)
+        sub.status = SubscriptionStatus.active
+        await sub.save(db)
+
+        assert await subscription_service.evaluate_subscription_chase(db) == 0
+
+    async def test_task_skips_when_subscription_disabled(self, monkeypatch):
+        from src.workers.tasks import subscription_chase
+
+        monkeypatch.setattr(
+            subscription_chase,
+            "get_async_db",
+            None,  # must not be reached when the flag is off
+            raising=False,
+        )
+        settings = SimpleNamespace(SUBSCRIPTION_ENABLED=False)
+        monkeypatch.setattr("src.settings.get_settings", lambda: settings)
+
+        result = await subscription_chase._async_scan()
+        assert result == {"notified_count": 0, "skipped": True}

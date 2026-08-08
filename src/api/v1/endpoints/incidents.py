@@ -43,6 +43,7 @@ from fleetmule_core.models.incident import (
     IncidentVehicleRole,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services import claim_matter_service
 from fleetmule_core.services.docs.pdf import pdf_service
 from sqlmodel import func, select
 
@@ -207,7 +208,7 @@ async def _serialize_incident(db: AsyncSessionDep, incident: Incident) -> Incide
     )
 
     claims = [
-        IncidentClaimRead.model_validate(c.model_dump())
+        IncidentClaimRead.model_validate(claim_matter_service.read_payload(c))
         for c in (
             await db.exec(
                 select(IncidentClaim).where(IncidentClaim.incident_id == incident.id)
@@ -414,6 +415,7 @@ async def _replace_claims(
         row = IncidentClaim(
             incident_id=incident_id, **item.model_dump(exclude_unset=True)
         )
+        claim_matter_service.seed_workflow(row)
         db.add(row)
 
 
@@ -663,7 +665,9 @@ async def list_incidents(
             ).all()
             for c in claim_rows:
                 claims_map.setdefault(c.incident_id, []).append(
-                    IncidentClaimRead.model_validate(c.model_dump())
+                    IncidentClaimRead.model_validate(
+                        claim_matter_service.read_payload(c)
+                    )
                 )
 
         out: list[IncidentRead] = []
@@ -720,9 +724,9 @@ _CSV_COLUMNS: list[tuple[str, str]] = [
     ("Cargo Type", "cargo_type"),
     ("Cargo Condition", "cargo_condition"),
     ("Description", "description"),
-    ("Claim Count", "claim_count"),
-    ("Claim Types", "claim_types"),
-    ("Claim Stages", "claim_stages"),
+    ("Case Matter Count", "claim_count"),
+    ("Case Matter Types", "claim_types"),
+    ("Case Matter Stages", "claim_stages"),
     ("Total Coverage Limit", "total_coverage_limit"),
     ("Total Deductible", "total_deductible"),
     ("Total Settlement", "total_settlement"),
@@ -772,12 +776,19 @@ def _format_export_value_pdf(value: Any) -> str:
     return str(_enum_value(value))
 
 
-# The granular claim ``stage`` collapses to three report statuses.
+# The granular claim ``stage`` collapses to three report statuses. Listed
+# exhaustively so a newly added stage kind is a visible omission rather than a
+# silent fall-through to "in-progress".
 _CLAIM_STAGE_TO_STATUS: dict[str, str] = {
     "intake": "open",
     "investigation": "in-progress",
+    "assessment": "in-progress",
     "adjuster_engagement": "in-progress",
+    "legal_counsel": "in-progress",
     "estimating": "in-progress",
+    "medical": "in-progress",
+    "repair": "in-progress",
+    "court_proceedings": "in-progress",
     "negotiation": "in-progress",
     "resolution": "in-progress",
     "closed": "closed",
@@ -1418,10 +1429,11 @@ async def create_incident_claim(
     claim = IncidentClaim(
         incident_id=incident.id, **data.model_dump(exclude_unset=True)
     )
+    claim_matter_service.seed_workflow(claim)
     db.add(claim)
     await db.commit()
     await db.refresh(claim)
-    return IncidentClaimRead.model_validate(claim.model_dump())
+    return IncidentClaimRead.model_validate(claim_matter_service.read_payload(claim))
 
 
 # ──────────────────────────────────────────────────────────────────

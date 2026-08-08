@@ -53,6 +53,52 @@ class AgentMailConfig(BaseModel):
     inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
 
 
+class MotiveConfig(BaseModel):
+    """Motive telematics integration — deployment-level URLs only.
+
+    Motive OAuth **app credentials are per-carrier**, not platform-level: each
+    carrier registers their own OAuth application in the Motive developer
+    portal and enters its client_id/client_secret under
+    Settings → Integrations → Credentials. They are stored encrypted on that
+    carrier's integration row, so rotating one carrier's secret cannot affect
+    any other carrier.
+
+    Only the two URLs live here, because they describe *this deployment*
+    rather than any one carrier:
+
+    Env vars:
+        APP_MOTIVE__ENABLED         Master switch (default False). Leave off to
+                                    deploy the code dark.
+        APP_MOTIVE__REDIRECT_URI    OAuth callback for this deployment. Each
+                                    carrier must register this exact URL
+                                    against their own Motive app, or Motive
+                                    rejects the authorize request.
+        APP_MOTIVE__WEBHOOK_BASE_URL
+                                    Public base URL Motive posts to. The
+                                    per-carrier routing token is appended:
+                                    ``{base}/api/v1/webhooks/motive/{token}``.
+                                    Falls back to ``APP_API_BASE_URL``.
+    """
+
+    #: Dark-launch switch. When False the connect/registration endpoints
+    #: return 503 and the inbound webhook acks-and-drops, so the code can ship
+    #: (including migrations) before Motive is offered to anyone. Ingestion is
+    #: disabled too, so a webhook registered during testing cannot quietly
+    #: write events after the flag is turned off.
+    enabled: bool = False
+    redirect_uri: str = ""
+    webhook_base_url: str = ""
+
+    @property
+    def configured(self) -> bool:
+        """Whether this deployment can host the Motive OAuth flow at all.
+
+        Per-carrier client credentials are checked separately, at connect
+        time — this only reports the deployment-level prerequisites.
+        """
+        return bool(self.enabled and self.redirect_uri)
+
+
 # ------------------------------------------------------------------
 # UnifiedChat provider config (nested models)
 # ------------------------------------------------------------------
@@ -161,18 +207,11 @@ class TazWorksConfig(BaseModel):
 
 
 class AccuSourceConfig(BaseModel):
-    """AccuSource SourceDirect API V2 — API-side config.
+    """AccuSource webhook secret for the API process.
 
-    The API only needs the webhook secret, used by the AccuSource webhook
-    handler to verify inbound deliveries. All other AccuSource settings
-    (client credentials, base/token URLs, service/package IDs, accounting
-    code) live in fleetmule-core's ``AccuSourceConfig`` and drive the
-    outbound API client via ``get_accusource_client()`` — they are not read
-    here, so they are intentionally not duplicated. ``extra="ignore"`` lets
-    the core-scoped ``APP_ACCUSOURCE__*`` env vars coexist harmlessly.
-
-    Env vars (APP_ prefix + __ nested delimiter):
-        APP_ACCUSOURCE__WEBHOOK_SECRET
+    OAuth and API hosts live in fleetmule-core ``AccuSourceConfig``
+    (``APP_ACCUSOURCE__*``, including ``API_BASE_URL_*`` / ``TOKEN_URL_*``).
+    ``extra="ignore"`` lets those env vars coexist here.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -300,6 +339,9 @@ class ThirdPartySettings(BaseSettings):
     # Email providers
     resend: ResendConfig = Field(default_factory=ResendConfig)
     agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
+
+    # Telematics — Motive (OAuth app credentials; see MotiveConfig docstring)
+    motive: MotiveConfig = Field(default_factory=MotiveConfig)
 
     # Permit portals (NY OSCAR HUT vehicle-list email routing + timeout)
     permits: PermitsConfig = Field(default_factory=PermitsConfig)

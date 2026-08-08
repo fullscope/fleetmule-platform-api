@@ -19,6 +19,7 @@ import pytest
 from src.mcp.aud_binding_middleware import (
     AudBindingMiddleware,
     _decode_jwt_payload_unverified,
+    compute_default_expected_aud,
 )
 
 # ---------------------------------------------------------------------------
@@ -432,3 +433,51 @@ class TestSecuritySettingsAudFields:
 
         s = SecuritySettings(MCP_EXPECTED_AUD=None)
         assert s.MCP_EXPECTED_AUD is None
+
+
+# ===========================================================================
+# compute_default_expected_aud — default audience derivation (main.py wiring)
+# ===========================================================================
+
+
+class TestComputeDefaultExpectedAud:
+    def test_matches_production_observed_aud(self):
+        """Exact repro of the CloudWatch log line that motivated this helper.
+
+        observed_aud="https://api-sharp-elion.fleetmule.com/mcp/" with
+        MCP_BASE_URL="https://api-sharp-elion.fleetmule.com" and the default
+        MCP_PATH="/mcp".
+        """
+        result = compute_default_expected_aud(
+            "https://api-sharp-elion.fleetmule.com", "/mcp"
+        )
+        assert result == "https://api-sharp-elion.fleetmule.com/mcp/"
+
+    def test_appends_exactly_one_trailing_slash(self):
+        result = compute_default_expected_aud("https://api.fleetmule.com", "/mcp")
+        assert result.endswith("/")
+        assert not result.endswith("//")
+
+    def test_matches_main_py_base_url_construction_exactly(self):
+        """The helper must concatenate identically to how main.py builds the
+        GoogleProvider ``base_url`` — ``f"{MCP_BASE_URL}{MCP_PATH}"`` — with
+        no extra normalization. If an operator's ``MCP_BASE_URL`` carries a
+        trailing slash, that same quirk (double slash) shows up in *both*
+        GoogleProvider's own minted ``aud`` and our derived default, so the
+        two never drift out of sync — which is the property under test here,
+        not "clean" output.
+        """
+        base_url = "https://api.fleetmule.com/"
+        mcp_path = "/mcp"
+        result = compute_default_expected_aud(base_url, mcp_path)
+        assert result == f"{base_url}{mcp_path}".rstrip("/") + "/"
+
+    def test_handles_custom_mcp_path(self):
+        result = compute_default_expected_aud(
+            "https://api.fleetmule.com", "/custom-mcp-path"
+        )
+        assert result == "https://api.fleetmule.com/custom-mcp-path/"
+
+    def test_returns_string(self):
+        result = compute_default_expected_aud("https://api.fleetmule.com", "/mcp")
+        assert isinstance(result, str)

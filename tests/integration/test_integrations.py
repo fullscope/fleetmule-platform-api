@@ -808,6 +808,203 @@ class TestIntegrationsValidateSamsaraScopesEndpoint:
         mock_svc.validate_token.assert_awaited_once()
 
 
+class TestValidateDriverRosterEmpty:
+    """POST .../validate — the `driver_roster_empty` passthrough.
+
+    check_scopes() returns `driver_roster_empty` in the same dict as the scope
+    probes, but it is NOT a probe result. The endpoint must pop it out before
+    computing missing_scopes/indeterminate/valid, otherwise a healthy carrier
+    (roster not empty -> False) reads as a failed scope, and an empty roster
+    (-> True) passes as fully valid. These tests pin that behaviour down.
+    """
+
+    @pytest.mark.asyncio
+    async def test_empty_roster_is_reported_but_connection_stays_valid(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ASR GROUP case: token is fine, org has zero drivers.
+
+        Must report valid=True with driver_roster_empty=True, and must NOT
+        claim a missing scope — telling the carrier to fix token scopes here
+        would send them down entirely the wrong path.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1620001")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": True,
+                    "driver_roster_empty": True,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data["driver_roster_empty"] is True
+        assert data["missing_scopes"] == []
+        # the flag must not leak into the scope probe results
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_populated_roster_does_not_read_as_failed_scope(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Regression guard: driver_roster_empty=False must not be mistaken
+        for a failed scope probe.
+
+        This is the SOFIA LOGISTICS case (79 drivers in Samsara). If the flag
+        is left in the scope dict, `ok is False` sweeps it into missing_scopes
+        and `all(ok is True)` turns valid False — breaking Test Connection for
+        every carrier whose integration actually works.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1620002")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": True,
+                    "driver_roster_empty": False,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("error") is None
+        assert data["driver_roster_empty"] is False
+        assert data["missing_scopes"] == []
+        assert data["scopes"] == {
+            "vehicles": True,
+            "drivers": True,
+            "safety_events": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_genuine_scope_failure_still_reported_with_roster_unknown(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A real 401/403 on the drivers probe keeps its missing-scope
+        reporting, with driver_roster_empty unknown (None)."""
+        carrier = await _make_carrier(db, admin_user, usdot="1620003")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": False,
+                    "safety_events": True,
+                    "driver_roster_empty": None,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is False
+        assert data["missing_scopes"] == ["Read Drivers"]
+        assert data["driver_roster_empty"] is None
+
+    @pytest.mark.asyncio
+    async def test_stale_core_pin_without_flag_degrades_gracefully(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The fleetmule-core pin is not bumped in lockstep with this repo, so
+        at runtime check_scopes() may return no `driver_roster_empty` key at
+        all. That must degrade to None, never raise — a KeyError here would
+        500 the Test Connection button, which is worse than the missing
+        warning.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="1620004")
+        integration = await _make_integration(
+            db, carrier, encrypted_token=_make_valid_encrypted_token()
+        )
+
+        with patch(
+            "src.api.v1.endpoints.integrations.get_samsara_service"
+        ) as mock_factory:
+            mock_svc = MagicMock()
+            mock_svc.check_scopes = AsyncMock(
+                return_value={
+                    "vehicles": True,
+                    "drivers": True,
+                    "safety_events": True,
+                }
+            )
+            mock_factory.return_value = mock_svc
+
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}/validate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["valid"] is True
+        assert data.get("driver_roster_empty") is None
+        assert data["missing_scopes"] == []
+
+
 class TestIntegrationsSyncEndpoint:
     """Test POST /api/v1/carriers/{client_id}/integrations/{integration_id}/sync"""
 

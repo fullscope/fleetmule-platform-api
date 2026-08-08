@@ -29,22 +29,10 @@ _PROFILE_ID = "60703"
 
 
 def _patch_resolved_accusource_client(mock_as):
-    """Mock vault/env resolve + AccuSourceClient.from_credentials."""
-    return (
-        patch(
-            "fleetmule_core.integrations.accusource.credentials.resolve_accusource_credentials",
-            new_callable=AsyncMock,
-            return_value=MagicMock(
-                client_id="test-id",
-                client_secret="test-secret",
-                api_base_url=None,
-                source="env",
-            ),
-        ),
-        patch(
-            "fleetmule_core.integrations.accusource.client.AccuSourceClient.from_credentials",
-            return_value=mock_as,
-        ),
+    """Mock platform AccuSource client construction."""
+    return patch(
+        "fleetmule_core.integrations.accusource.build_accusource_client",
+        return_value=mock_as,
     )
 
 
@@ -114,7 +102,7 @@ class TestBackfillDrugPdf:
         mock_s3.upload_file = MagicMock(return_value=True)
 
         with (
-            *_patch_resolved_accusource_client(mock_as),
+            _patch_resolved_accusource_client(mock_as),
             patch(
                 "fleetmule_core.integrations.s3.get_s3_service",
                 return_value=mock_s3,
@@ -215,7 +203,7 @@ class TestBackfillDrugPdf:
         mock_as.download_report_url = AsyncMock(return_value=None)
         mock_as.get_drug_report_pdf = AsyncMock(return_value=None)
 
-        with (*_patch_resolved_accusource_client(mock_as),):
+        with _patch_resolved_accusource_client(mock_as):
             resp = await client.post(
                 f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/backfill-drug-pdf",
                 headers={"Authorization": f"Bearer {admin_token}"},

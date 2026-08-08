@@ -1,4 +1,3 @@
-from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -7,7 +6,9 @@ from fleetmule_core.models.scheduled_task import (
     RunStatus,
     ScheduledTask,
     ScheduledTaskRun,
+    ScheduledTaskStatus,
     ScheduledTaskType,
+    ScheduleType,
     TriggeredBy,
 )
 from sqlmodel import func, select
@@ -25,6 +26,12 @@ from src.schemas.scheduled_task import (
     ScheduledTaskRunRead,
     ScheduledTaskUpdate,
     TaskTypeInfo,
+)
+from src.services.schedule_service import (
+    ScheduleValidationError,
+    clear_unused_schedule_fields,
+    compute_next_run,
+    validate_schedule,
 )
 
 router = APIRouter()
@@ -75,6 +82,57 @@ TASK_TYPES = [
         "config_schema": None,
     },
 ]
+
+# A cron_agent run is a full Molly orchestrator invocation, so its cadence is
+# capped as a cost control. Only the interval schedule can breach it — daily,
+# weekly and once are all ≥ 24h apart by construction.
+CRON_AGENT_MIN_INTERVAL_MINUTES = 720
+
+# Fields that together define when a task runs. Touching any of them
+# re-validates the schedule and recomputes next_run_at.
+_SCHEDULE_FIELDS = frozenset(
+    {
+        "schedule_type",
+        "interval_minutes",
+        "run_at_time",
+        "days_of_week",
+        "timezone",
+        "run_once_at",
+    }
+)
+
+
+def _validate_schedule_or_422(task: ScheduledTask) -> None:
+    """Validate *task*'s effective schedule, surfacing problems as 422s."""
+    try:
+        validate_schedule(
+            schedule_type=task.schedule_type,
+            interval_minutes=task.interval_minutes,
+            run_at_time=task.run_at_time,
+            days_of_week=task.days_of_week,
+            timezone=task.timezone,
+            run_once_at=task.run_once_at,
+        )
+    except ScheduleValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    if (
+        task.task_type == ScheduledTaskType.cron_agent
+        and task.schedule_type == ScheduleType.interval
+        and (task.interval_minutes or 0) < CRON_AGENT_MIN_INTERVAL_MINUTES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "cron_agent tasks require a minimum interval of 12 hours "
+                f"({CRON_AGENT_MIN_INTERVAL_MINUTES} minutes). Use "
+                "schedule_type=daily or weekly to run at a fixed time of day "
+                "instead."
+            ),
+        )
 
 
 @router.get(
@@ -166,13 +224,19 @@ async def list_scheduled_tasks(
     operation_id="create_scheduled_task",
     summary="Create a scheduled task (automation) for a carrier",
     description=(
-        "Creates a new scheduled task that runs on an interval. See the "
-        "task_type field description (or call list_task_types) for the full "
-        "list of valid types. Special rules for task_type=cron_agent: "
-        "agent_prompt is required (max 2000 chars), interval_minutes must be "
-        "at least 720 (12 hours), and a carrier may have at most 3 cron_agent "
-        "tasks — violating any of these returns 422. The response includes "
-        "the computed next_run_at."
+        "Creates a new scheduled task. See the task_type field description (or "
+        "call list_task_types) for the full list of valid types. The schedule "
+        "is set by schedule_type: 'interval' (every interval_minutes), 'daily' "
+        "(at run_at_time each day), 'weekly' (at run_at_time on the weekdays "
+        "in days_of_week, 0=Monday … 6=Sunday) or 'once' (a single run at "
+        "run_once_at). run_at_time is interpreted in the task's timezone (an "
+        "IANA name; UTC when unset). A schedule missing a field its type "
+        "requires returns 422. Special rules for task_type=cron_agent: "
+        "agent_prompt is required (max 2000 chars), an interval schedule must "
+        "be at least 720 minutes (12 hours) — daily/weekly/once are always "
+        "far enough apart — and a carrier may have at most 3 cron_agent tasks. "
+        "The response includes the computed next_run_at and a human-readable "
+        "schedule_summary."
     ),
 )
 async def create_scheduled_task(
@@ -196,12 +260,6 @@ async def create_scheduled_task(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="agent_prompt must not exceed 2000 characters",
             )
-        # Enforce minimum interval of 720 minutes (12 hours) for cron_agent
-        if data.get("interval_minutes") and data["interval_minutes"] < 720:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="cron_agent tasks require a minimum interval of 12 hours (720 minutes)",
-            )
         # Enforce max 3 cron_agents per client
         count_stmt = select(func.count(ScheduledTask.id)).where(
             ScheduledTask.client_id == client.id,
@@ -215,26 +273,26 @@ async def create_scheduled_task(
                 detail="Maximum of 3 cron_agent tasks allowed per client",
             )
 
-    # Calculate initial next_run_at
-    interval_minutes = data.get("interval_minutes")
-    next_run_at = (
-        datetime.now(UTC) + timedelta(minutes=interval_minutes)
-        if interval_minutes
-        else None
-    )
-
     task = ScheduledTask(
         client_id=client.id,
         created_by=current_user.id,
-        next_run_at=next_run_at,
         **data,
     )
+    # Validate first, then drop whatever schedule fields this schedule_type
+    # does not use. Validating the raw input means an out-of-range weekday is
+    # reported rather than silently normalised away.
+    _validate_schedule_or_422(task)
+    clear_unused_schedule_fields(task)
+    task.next_run_at = compute_next_run(task)
+
     await task.save(db)
     logger.info(
         "scheduled_task_created",
         task_id=task.id,
         client_id=client.id,
         task_type=task.task_type,
+        schedule_type=str(task.schedule_type),
+        next_run_at=task.next_run_at,
     )
     return task
 
@@ -272,10 +330,15 @@ async def get_scheduled_task(
     description=(
         "Partial update — only send the fields you want to change; "
         "task_type cannot be changed after creation (delete and recreate "
-        "instead). Changing interval_minutes recalculates next_run_at "
-        "immediately. If the task is system-managed (is_system=true), only "
-        "the status field may be updated (pause/resume) — any other field "
-        "returns 403."
+        "instead). Touching any schedule field (schedule_type, "
+        "interval_minutes, run_at_time, days_of_week, timezone, run_once_at) "
+        "re-validates the whole schedule and recomputes next_run_at from now; "
+        "sending schedule_type also clears the fields the new type does not "
+        "use. Setting status back to 'active' likewise re-arms the task from "
+        "now, so resuming a paused automation waits for its next slot instead "
+        "of firing immediately. If the task is system-managed "
+        "(is_system=true), only the status field may be updated "
+        "(pause/resume) — any other field returns 403."
     ),
 )
 async def update_scheduled_task(
@@ -305,13 +368,24 @@ async def update_scheduled_task(
     for field, value in update_data.items():
         setattr(task, field, value)
 
-    # Recalculate next_run_at if interval_minutes changed
-    if "interval_minutes" in update_data:
-        task.next_run_at = datetime.now(UTC) + timedelta(
-            minutes=update_data["interval_minutes"]
-        )
+    reactivated = (
+        str(update_data.get("status", "")).lower() == ScheduledTaskStatus.active.value
+    )
+    if _SCHEDULE_FIELDS & update_data.keys() or reactivated:
+        _validate_schedule_or_422(task)
+        # Idempotent when the shape did not change — it only nulls the fields
+        # the task's own schedule_type ignores, and normalises days_of_week.
+        clear_unused_schedule_fields(task)
+        task.next_run_at = compute_next_run(task)
 
     await task.save(db)
+    logger.info(
+        "scheduled_task_updated",
+        task_id=task.id,
+        client_id=client.id,
+        fields=sorted(update_data.keys()),
+        next_run_at=task.next_run_at,
+    )
     return task
 
 

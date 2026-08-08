@@ -136,17 +136,17 @@ class TestIncidentsExportCSV:
 
         headers, rows = _parse_csv(resp.text)
         assert "Incident Number" in headers
-        assert "Claim Count" in headers
+        assert "Case Matter Count" in headers
         assert "Total Settlement" in headers
         assert len(rows) == 1
         row = rows[0]
         assert row["Incident Number"] == "INC-CSV-1"
         assert row["Location"] == "I-80 MM 42"
-        assert row["Claim Count"] == "2"
+        assert row["Case Matter Count"] == "2"
         # Two claims summed: 5000 + 2500.
         assert row["Total Settlement"] == "7500.00"
         # claim_type values are sorted and joined with "; ".
-        assert row["Claim Types"] == "cargo; liability"
+        assert row["Case Matter Types"] == "cargo; liability"
 
     @pytest.mark.asyncio
     async def test_csv_export_incident_without_claims(
@@ -170,7 +170,7 @@ class TestIncidentsExportCSV:
         assert resp.status_code == 200, resp.text
         _, rows = _parse_csv(resp.text)
         assert len(rows) == 1
-        assert rows[0]["Claim Count"] == "0"
+        assert rows[0]["Case Matter Count"] == "0"
         assert rows[0]["Total Settlement"] == ""
 
 

@@ -30,7 +30,7 @@ class Settings(
     LOG_LEVEL: LogLevelType = "DEBUG"
 
     # Max PDF pages sent to Claude vision for overlay field detection (cost guard).
-    MAX_AI_DETECT_PAGES: int = Field(default=15, ge=1, le=500)
+    MAX_AI_DETECT_PAGES: int = Field(default=50, ge=1, le=500)
 
     model_config = SettingsConfigDict(
         env_file=".env",

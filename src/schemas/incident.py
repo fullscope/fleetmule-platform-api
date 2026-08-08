@@ -1,7 +1,8 @@
-"""Pydantic schemas for the Incidents & Claims endpoints.
+"""Pydantic schemas for the Incidents & Case Matters endpoints.
 
 Schema is intentionally aligned with the fields collected by the Incident
-drawer on the web app.
+drawer on the web app. "Case matter" is the UI name for what the API and
+database still call a claim — the wire contract is unchanged.
 """
 
 from datetime import datetime
@@ -21,6 +22,8 @@ from fleetmule_core.models.incident import (
     IncidentStatus,
     IncidentTimezone,
     IncidentVehicleRole,
+    MatterStepState,
+    MatterType,
     OtherParticipantCondition,
     StakeholderRole,
     VehicleCondition,
@@ -29,13 +32,41 @@ from pydantic import ConfigDict
 from sqlmodel import SQLModel
 
 # ─────────────────────────────────────────────────────────────
-# Claims & Coverage Limits
+# Case matters (claims) & Coverage Limits
 # ─────────────────────────────────────────────────────────────
+
+
+class MatterStageStep(SQLModel):
+    """One step of a case matter's working workflow."""
+
+    id: str
+    stage: ClaimStage
+    label: str
+    state: MatterStepState = MatterStepState.pending
+    custom: bool = False
+
+
+class MatterTemplateStepRead(SQLModel):
+    stage: ClaimStage
+    label: str
+
+
+class MatterTemplateRead(SQLModel):
+    """A predefined matter type and the workflow it suggests."""
+
+    value: MatterType
+    label: str
+    description: str
+    handling: ClaimHandling
+    steps: list[MatterTemplateStepRead] = []
 
 
 class IncidentClaimCreate(SQLModel):
     claim_type: str | None = None
     coverage_limit: Decimal | None = None
+    #: Seeds the matter's workflow and handling. Unset means the generic
+    #: `insurance_claim` template.
+    matter_type: MatterType | None = None
 
 
 class IncidentClaimRead(SQLModel):
@@ -43,8 +74,11 @@ class IncidentClaimRead(SQLModel):
     incident_id: int
     claim_type: str | None = None
     coverage_limit: Decimal | None = None
+    matter_type: MatterType | None = None
     stage: ClaimStage = ClaimStage.intake
     stage_changed_at: datetime | None = None
+    stage_plan: list[MatterStageStep] = []
+    current_step_id: str | None = None
     liability: ClaimLiability = ClaimLiability.unknown
     handling: ClaimHandling = ClaimHandling.insurance
     deductible_amount: Decimal | None = None
@@ -54,11 +88,20 @@ class IncidentClaimRead(SQLModel):
 
 
 class ClaimPipelineUpdate(SQLModel):
-    """Partial update for a claim's pipeline state."""
+    """Partial update for a case matter's pipeline state.
+
+    `stage_plan` is sent whole — the client owns step ordering, labels and
+    per-step state, and the server normalizes what it receives. `stage` is
+    derived from `current_step_id` when that is supplied, so callers should
+    move the pointer rather than set the stage directly.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
     stage: ClaimStage | None = None
+    matter_type: MatterType | None = None
+    stage_plan: list[MatterStageStep] | None = None
+    current_step_id: str | None = None
     liability: ClaimLiability | None = None
     handling: ClaimHandling | None = None
     deductible_amount: Decimal | None = None

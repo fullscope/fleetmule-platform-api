@@ -16,6 +16,7 @@ from fleetmule_core.models.incident import (
     ClaimEvent,
     ClaimEventAttachment,
     ClaimEventType,
+    ClaimStage,
     ClaimStakeholder,
     EstimateKind,
     EstimateStatus,
@@ -23,6 +24,7 @@ from fleetmule_core.models.incident import (
     IncidentClaim,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services import claim_matter_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -42,6 +44,7 @@ from src.schemas.incident import (
     ClaimStakeholderRead,
     ClaimStakeholderUpdate,
     IncidentClaimRead,
+    MatterTemplateRead,
 )
 from src.services.claim_analysis import analyze_claim_timeline
 
@@ -164,6 +167,39 @@ async def _recompute_claim_coverage(db: AsyncSessionDep, claim: IncidentClaim) -
 
 
 # ──────────────────────────────────────────────────────────────────
+# Case matter types
+# ──────────────────────────────────────────────────────────────────
+
+
+@router.get(
+    "/claims/matter-types",
+    response_model=list[MatterTemplateRead],
+    dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_claim_matter_types",
+)
+async def list_claim_matter_types(client: ClientDep) -> Any:
+    """The predefined case matter types and the workflow each one suggests.
+
+    The client renders these when opening a matter and previews the steps it
+    will get; the same templates seed `stage_plan` server-side on create, so
+    there is one source of truth for the suggested workflows.
+    """
+    return [
+        MatterTemplateRead(
+            value=matter_type,
+            label=template["label"],
+            description=template["description"],
+            handling=template["handling"],
+            steps=[
+                {"stage": step["stage"], "label": step["label"]}
+                for step in template["steps"]
+            ],
+        )
+        for matter_type, template in claim_matter_service.MATTER_TEMPLATES.items()
+    ]
+
+
+# ──────────────────────────────────────────────────────────────────
 # Pipeline (aggregated read + claim-level patch)
 # ──────────────────────────────────────────────────────────────────
 
@@ -209,7 +245,9 @@ async def get_claim_pipeline(
     ).all()
 
     return ClaimPipelineRead(
-        claim=IncidentClaimRead.model_validate(claim.model_dump()),
+        claim=IncidentClaimRead.model_validate(
+            claim_matter_service.read_payload(claim)
+        ),
         events=event_reads,
         stakeholders=[
             ClaimStakeholderRead.model_validate(s.model_dump()) for s in stakeholders
@@ -232,29 +270,75 @@ async def update_claim_pipeline(
     db: AsyncSessionDep,
     data: ClaimPipelineUpdate,
 ) -> Any:
-    """Update claim pipeline state. A stage change also logs a stage_advanced /
-    stage_reverted event automatically."""
+    """Update a case matter's pipeline state.
+
+    Accepts the whole `stage_plan` — renamed, skipped, not-applicable and
+    custom steps all arrive as one array — plus `current_step_id` for where the
+    user is working. Moving the pointer logs a stage_advanced / stage_reverted
+    event, so stepping backward when new information turns up is recorded.
+    """
     claim = await _get_claim(db, client.id, incident_id, claim_id)
 
     update_payload = data.model_dump(exclude_unset=True)
+    prior_plan = list(claim.stage_plan or [])
+    prior_step_id = claim.current_step_id
     prior_stage = claim.stage
-    new_stage = update_payload.get("stage")
+    prior_label = _step_label(prior_plan, prior_step_id) or _stage_label(prior_stage)
+
+    # `stage` is derived, never assigned: it mirrors whichever plan entry
+    # `current_step_id` points at. A caller that sends only `stage` (the
+    # pre-case-matters contract) is honoured by moving the pointer to the first
+    # step of that kind.
+    requested_stage = update_payload.pop("stage", None)
+    raw_plan = update_payload.pop("stage_plan", None)
 
     for k, v in update_payload.items():
         setattr(claim, k, v)
 
-    if new_stage is not None and new_stage != prior_stage:
+    if raw_plan is not None:
+        claim.stage_plan = claim_matter_service.normalize_stage_plan(
+            raw_plan, claim.matter_type
+        )
+    elif not claim.stage_plan:
+        # Legacy claim being edited for the first time — give it the workflow
+        # its matter type suggests before applying the requested move.
+        claim.stage_plan = claim_matter_service.build_stage_plan(claim.matter_type)
+        claim.current_step_id = claim_matter_service.first_step_id_for_stage(
+            claim.stage_plan, prior_stage
+        )
+
+    if "current_step_id" not in update_payload and requested_stage is not None:
+        claim.current_step_id = claim_matter_service.first_step_id_for_stage(
+            claim.stage_plan, requested_stage
+        )
+
+    claim_matter_service.sync_claim_to_plan(claim)
+
+    # Two steps can share a stage kind, so the pointer — not `stage` — is what
+    # says the user moved. A claim that had no plan is exempt: giving it one
+    # sets the pointer for the first time, which is bookkeeping, not a move.
+    moved = claim.stage != prior_stage or (
+        bool(prior_plan) and claim.current_step_id != prior_step_id
+    )
+    if moved:
         claim.stage_changed_at = datetime.now(UTC)
-        # Emit stage event
-        from_idx = _STAGE_ORDER.index(prior_stage)
-        to_idx = _STAGE_ORDER.index(new_stage)
-        direction = "advance" if to_idx > from_idx else "back"
+        direction = _move_direction(
+            prior_plan or claim.stage_plan,
+            claim.stage_plan,
+            prior_step_id,
+            claim.current_step_id,
+            prior_stage,
+            claim.stage,
+        )
         event_type = (
             ClaimEventType.stage_advanced
             if direction == "advance"
             else ClaimEventType.stage_reverted
         )
         verb = "advanced" if direction == "advance" else "reverted"
+        new_label = _step_label(
+            claim.stage_plan, claim.current_step_id
+        ) or _stage_label(claim.stage)
         db.add(
             ClaimEvent(
                 claim_id=claim_id,
@@ -262,10 +346,12 @@ async def update_claim_pipeline(
                 occurred_at=datetime.now(UTC),
                 actor_id=current_user.id,
                 actor_name=_actor_name(current_user),
-                body=f"Stage {verb} to {new_stage.value}",
+                body=f"Stage {verb} to {new_label}",
                 payload={
                     "from": prior_stage.value,
-                    "to": new_stage.value,
+                    "to": claim.stage.value,
+                    "from_label": prior_label,
+                    "to_label": new_label,
                     "direction": direction,
                 },
             )
@@ -274,18 +360,65 @@ async def update_claim_pipeline(
     db.add(claim)
     await db.commit()
     await db.refresh(claim)
-    return IncidentClaimRead.model_validate(claim.model_dump())
+    return IncidentClaimRead.model_validate(claim_matter_service.read_payload(claim))
 
 
-_STAGE_ORDER = [
-    "intake",
-    "investigation",
-    "adjuster_engagement",
-    "estimating",
-    "negotiation",
-    "resolution",
-    "closed",
-]
+def _stage_label(stage: ClaimStage) -> str:
+    return stage.value.replace("_", " ").title()
+
+
+def _step_label(plan: list[dict], step_id: str | None) -> str | None:
+    if not step_id:
+        return None
+    for step in plan:
+        if step.get("id") == step_id:
+            label = str(step.get("label") or "").strip()
+            return label or None
+    return None
+
+
+def _index_of(plan: list[dict], step_id: str | None) -> int | None:
+    if not step_id:
+        return None
+    for i, step in enumerate(plan):
+        if step.get("id") == step_id:
+            return i
+    return None
+
+
+def _move_direction(
+    prior_plan: list[dict],
+    plan: list[dict],
+    prior_step_id: str | None,
+    step_id: str | None,
+    prior_stage: ClaimStage,
+    stage: ClaimStage,
+) -> str:
+    """Whether the move went forward or back through the matter's workflow.
+
+    Positions come from the plan when both steps are still in it; a step
+    deleted in the same request falls back to its position in the prior plan,
+    then to the canonical stage order.
+    """
+    from_idx = _index_of(plan, prior_step_id)
+    if from_idx is None:
+        from_idx = _index_of(prior_plan, prior_step_id)
+    to_idx = _index_of(plan, step_id)
+    if from_idx is not None and to_idx is not None:
+        return "advance" if to_idx > from_idx else "back"
+    try:
+        return (
+            "advance"
+            if _STAGE_ORDER.index(stage.value) > _STAGE_ORDER.index(prior_stage.value)
+            else "back"
+        )
+    except ValueError:
+        return "advance"
+
+
+#: Canonical ordering of every stage kind, used only when plan positions can't
+#: settle the direction of a move.
+_STAGE_ORDER = [s.value for s in ClaimStage]
 
 
 # ──────────────────────────────────────────────────────────────────

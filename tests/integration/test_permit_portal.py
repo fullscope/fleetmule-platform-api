@@ -243,8 +243,6 @@ class TestGetPortalCapabilitiesEndpoint:
         assert "sync_inventory" in data["capabilities"]
         assert "add_vehicle" in data["capabilities"]
         assert "remove_vehicle" in data["capabilities"]
-        assert "export_csv" in data["capabilities"]
-        assert "export_pdf" in data["capabilities"]
 
     @pytest.mark.asyncio
     async def test_get_oregon_capabilities(
@@ -1496,116 +1494,6 @@ class TestPortalInventoryEndpoint:
 
 
 # ===========================================================================
-# GET /portal/export/csv — download CSV from portal
-# ===========================================================================
-
-
-class TestExportCsvEndpoint:
-    """GET /api/v1/carriers/{client_id}/permits/portal/export/csv"""
-
-    @pytest.mark.asyncio
-    async def test_export_csv_oregon_returns_404(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Oregon has no EXPORT_CSV capability → 404."""
-        carrier = await _create_carrier(db, admin_user, "9920001")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/csv?permit_type=oregon",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_export_csv_no_config_returns_422(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Kentucky with no config → 422."""
-        carrier = await _create_carrier(db, admin_user, "9920002")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/csv?permit_type=kentucky",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_export_csv_requires_auth(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-    ):
-        """Unauthenticated request → 401."""
-        carrier = await _create_carrier(db, admin_user, "9920003")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/csv",
-        )
-        assert response.status_code == 401
-
-
-# ===========================================================================
-# GET /portal/export/pdf — download PDF from portal
-# ===========================================================================
-
-
-class TestExportPdfEndpoint:
-    """GET /api/v1/carriers/{client_id}/permits/portal/export/pdf"""
-
-    @pytest.mark.asyncio
-    async def test_export_pdf_oregon_returns_404(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Oregon has no EXPORT_PDF capability → 404."""
-        carrier = await _create_carrier(db, admin_user, "9930001")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf?permit_type=oregon",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 404
-
-    @pytest.mark.asyncio
-    async def test_export_pdf_no_config_returns_422(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """Kentucky with no config → 422."""
-        carrier = await _create_carrier(db, admin_user, "9930002")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf?permit_type=kentucky",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        assert response.status_code == 422
-
-    @pytest.mark.asyncio
-    async def test_export_pdf_requires_auth(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-    ):
-        """Unauthenticated request → 401."""
-        carrier = await _create_carrier(db, admin_user, "9930003")
-        response = await client.get(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/export/pdf",
-        )
-        assert response.status_code == 401
-
-
-# ===========================================================================
 # POST /portal/get-document — browser portal document retrieval
 # ===========================================================================
 
@@ -2311,6 +2199,80 @@ class TestStartInventoryFetchEndpoint:
         assert "already in progress" in response.json()["detail"]
 
     @pytest.mark.asyncio
+    async def test_start_fetch_reclaims_run_no_worker_ever_started(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A run left ``pending`` by a worker that never claimed it is closed,
+        not allowed to 409 the portal forever."""
+        carrier = await _create_carrier(db, admin_user, "9930009")
+        await _create_active_kentucky_config(db, carrier)
+        stranded = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.pending,
+            created_at=datetime.now(UTC) - timedelta(hours=3),
+        )
+        await stranded.save(db)
+        _patch_send_task(monkeypatch, [])
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 202
+
+        await db.refresh(stranded)
+        assert stranded.status == PermitFetchStatus.failed
+        assert stranded.failure_summary["category"] == "worker_unavailable"
+        # Flagged so a late delivery of the original task bails instead of
+        # racing the run we just started.
+        assert stranded.cancel_requested is True
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_reclaims_run_stuck_cancelling(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A cancel no worker ever acknowledged closes as cancelled, and the
+        next fetch goes through."""
+        carrier = await _create_carrier(db, admin_user, "9930010")
+        await _create_active_kentucky_config(db, carrier)
+        stuck = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.pending,
+            cancel_requested=True,
+            created_at=datetime.now(UTC) - timedelta(hours=3),
+            updated_at=datetime.now(UTC) - timedelta(hours=3),
+        )
+        await stuck.save(db)
+        _patch_send_task(monkeypatch, [])
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert response.status_code == 202
+
+        await db.refresh(stuck)
+        assert stuck.status == PermitFetchStatus.cancelled
+        # Cancelled on request — never dressed up as a failure.
+        assert stuck.error_message is None
+
+    @pytest.mark.asyncio
     async def test_start_fetch_allows_new_run_after_terminal_state(
         self,
         client: AsyncClient,
@@ -2617,6 +2579,151 @@ class TestCancelInventoryFetchEndpoint:
         await db.refresh(fetch)
         assert fetch.cancel_requested is True
         assert revoked == ["task-to-revoke"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_queued_run_closes_it_immediately(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Cancelling a still-queued run closes it here, not via the worker.
+
+        The revoke below means the task never executes — and the task is the
+        only thing that would have written a terminal status — so leaving the
+        row ``pending`` stranded it at "Queued…" forever and 409'd every later
+        fetch for the portal.
+        """
+        carrier = await _create_carrier(db, admin_user, "9933006")
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.new_mexico,
+            status=PermitFetchStatus.pending,
+            celery_task_id="queued-task",
+        )
+        await fetch.save(db)
+
+        revoked: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app.control,
+            "revoke",
+            lambda task_id, **kw: revoked.append(task_id),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "cancelled"
+        # The flag still matters: a worker that already reserved the task (and
+        # so escaped the revoke) reads it and bails before hitting the portal.
+        assert body["cancel_requested"] is True
+        assert body["completed_at"] is not None
+        assert revoked == ["queued-task"]
+        await db.refresh(fetch)
+        assert fetch.status == PermitFetchStatus.cancelled
+
+    @pytest.mark.asyncio
+    async def test_cancel_running_run_closes_it_immediately(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A run a worker is executing is closed in the request, not left
+        "Cancelling…" until the worker winds its browser session down.
+
+        The flag still goes out so the worker stops and rewrites the same
+        cancelled state with whatever units it managed to persist.
+        """
+        carrier = await _create_carrier(db, admin_user, "9933007")
+        _credential, config = await _create_active_kentucky_config(db, carrier)
+        config.last_sync_status = "failed"
+        config.last_sync_error = "Portal login failed: TOTP code input not found"
+        await config.save(db)
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+            started_at=datetime.now(UTC),
+        )
+        await fetch.save(db)
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app.control, "revoke", lambda task_id, **kw: None
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["status"] == "cancelled"
+        assert body["cancel_requested"] is True
+        assert body["completed_at"] is not None
+
+        # The portal card's sync banner is part of "back to normal" — the error
+        # the operator was cancelling out of must not survive the cancel.
+        await db.refresh(config)
+        assert config.last_sync_status == "cancelled"
+        assert config.last_sync_error is None
+
+    @pytest.mark.asyncio
+    async def test_cancelled_portal_accepts_a_new_fetch_right_away(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Cancel → start is not throttled: cancelling is how the operator frees
+        the portal up, so the 10-minute window must not stand in the way."""
+        carrier = await _create_carrier(db, admin_user, "9933008")
+        await _create_active_kentucky_config(db, carrier)
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.in_progress,
+            started_at=datetime.now(UTC),
+        )
+        await fetch.save(db)
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app.control, "revoke", lambda task_id, **kw: None
+        )
+        _patch_send_task(monkeypatch, [])
+
+        cancel = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch/{fetch.id}"
+            "/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert cancel.status_code == 200
+
+        restart = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={},
+        )
+        assert restart.status_code == 202
+        assert restart.json()["status"] == "pending"
 
     @pytest.mark.asyncio
     async def test_cancel_new_york_clears_stale_error_message(

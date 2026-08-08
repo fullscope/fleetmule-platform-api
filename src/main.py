@@ -186,6 +186,27 @@ async def lifespan(app: FastAPI):
 
             await ensure_document_ai_backfill_for_existing_carriers(db)
 
+            # Close "fetch inventory" runs nothing is executing any more. A
+            # deploy both creates them (workers are killed mid-run) and is when
+            # an operator expects a stuck portal to come back: until the run is
+            # closed the card sits on "Queued…"/"Cancelling…" and every new
+            # fetch for that portal is refused as a duplicate. The beat sweeper
+            # does this on a timer; doing it here too means recovery doesn't
+            # wait on beat, or on beat being healthy at all.
+            from src.services.permit_fetch_service import sweep_stale_fetches
+
+            try:
+                closed = await sweep_stale_fetches(db)
+                if closed:
+                    logger.info(
+                        "permit_stale_fetches_closed_at_startup",
+                        count=len(closed),
+                        fetch_ids=[f.id for f, _ in closed],
+                    )
+            except Exception:
+                # Never let housekeeping keep the API from coming up.
+                logger.warning("permit_stale_fetch_cleanup_failed", exc_info=True)
+
             if settings.DEBUG_SEED_DEV_DUMMY_DATA:
                 from sqlalchemy.exc import IntegrityError
 
@@ -546,12 +567,33 @@ _mcp_http_app_with_bot_auth = BotApiKeyAuthMiddleware(
 # must sit *outside* bot_auth so it sees the original token, not the synthetic
 # JWT minted by BotApiKeyAuthMiddleware.  Mode is controlled by MCP_STRICT_AUD
 # (off | log_only | enforce).  Default is log_only.
-from src.mcp.aud_binding_middleware import AudBindingMiddleware  # noqa: E402
+from src.mcp.aud_binding_middleware import (  # noqa: E402
+    AudBindingMiddleware,
+    compute_default_expected_aud,
+)
+
+# MCP_EXPECTED_AUD defaults to None in settings (see SecuritySettings) and,
+# until now, was never set in any environment — every mcp_aud_observed log
+# line showed expected_aud=null. That is NOT a missing secret: the audience
+# FastMCP's OAuthProxy mints into tokens is fully derivable from the already
+# -public MCP_BASE_URL + MCP_PATH settings (see compute_default_expected_aud
+# docstring for the exact derivation, verified against production log
+# output). An explicit MCP_EXPECTED_AUD always overrides this default.
+_mcp_expected_aud = settings.MCP_EXPECTED_AUD
+if _mcp_expected_aud is None and settings.MCP_BASE_URL:
+    _mcp_expected_aud = compute_default_expected_aud(
+        settings.MCP_BASE_URL, settings.MCP_PATH
+    )
+    logger.info(
+        "mcp_expected_aud_defaulted",
+        expected_aud=_mcp_expected_aud,
+        reason="APP_MCP_EXPECTED_AUD unset; derived from MCP_BASE_URL + MCP_PATH",
+    )
 
 _mcp_http_app_with_aud = AudBindingMiddleware(
     _mcp_http_app_with_bot_auth,
     mode=settings.MCP_STRICT_AUD,
-    expected_aud=settings.MCP_EXPECTED_AUD,
+    expected_aud=_mcp_expected_aud,
 )
 
 # P5.2 — Origin header validation (DNS-rebinding / CSRF protection).
@@ -590,6 +632,37 @@ _mcp_http_app_with_usage_tracking = MCPUsageTrackingMiddleware(
     mode=settings.MCP_USAGE_TRACKING,
 )
 app.mount(settings.MCP_PATH, _mcp_http_app_with_usage_tracking)
+
+# Serve the bare mount path (e.g. "/mcp", no trailing slash) without a 307
+# redirect. Starlette's Mount only matches "{MCP_PATH}/..." — a request to
+# the bare path falls through to Router.redirect_slashes and gets a genuine
+# 307 to "{MCP_PATH}/". That round trip is where we traced a recurring prod
+# failure: initialize succeeds, the client's very next call hits the bare
+# path, 307s, and the retried request comes back "Session not found" (404)
+# even though the session is still live in StreamableHTTPSessionManager
+# (proven by a subsequent request on the same session succeeding moments
+# later) — some caller in the fleet isn't faithfully replaying the
+# Mcp-Session-Id header (or the full request) across that redirect. We can't
+# fix the client, and redirect_slashes cannot be disabled globally (breaks
+# the frontend — see the warning on the FastAPI() constructor above). So we
+# register an explicit Route for the exact bare path that rewrites the ASGI
+# scope in-process (the same transformation Mount applies) and dispatches
+# straight into the *same* wrapped app instance — same session manager, same
+# session dict, zero extra round trips, nothing for a client to drop.
+from starlette.routing import Route  # noqa: E402
+
+from src.mcp.bare_path_shim import MCPBarePathShim  # noqa: E402
+
+app.routes.insert(
+    0,
+    Route(
+        settings.MCP_PATH,
+        endpoint=MCPBarePathShim(_mcp_http_app_with_usage_tracking, settings.MCP_PATH),
+        # methods=None: let the wrapped app decide (mirrors Mount, which
+        # never restricts methods at the routing layer either).
+        methods=None,
+    ),
+)
 
 # RFC 9728 / RFC 8414: OAuth discovery routes (/.well-known/*) must be served at the
 # root of the domain, not inside the mounted sub-app.  FastMCP provides a helper that

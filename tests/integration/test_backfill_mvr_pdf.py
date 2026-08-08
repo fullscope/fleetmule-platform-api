@@ -389,14 +389,8 @@ class TestBackfillMvrPdf:
 
         with (
             patch(
-                "fleetmule_core.integrations.accusource.credentials.resolve_accusource_credentials",
-                new_callable=AsyncMock,
-                return_value=MagicMock(
-                    client_id="test-id",
-                    client_secret="test-secret",
-                    api_base_url=None,
-                    source="env",
-                ),
+                "fleetmule_core.integrations.accusource.build_accusource_client",
+                return_value=MagicMock(),
             ),
             patch(
                 "fleetmule_core.services.mvr_service.accusource_provider.AccuSourceMVRService",

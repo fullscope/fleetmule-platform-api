@@ -169,7 +169,9 @@ class TestRequestHutVehicleList:
         assert result["success"] is False
         await db.refresh(fetch)
         assert fetch.status == PermitFetchStatus.failed
-        assert "OSCAR rejected" in (fetch.error_message or "")
+        assert fetch.failure_summary
+        assert fetch.failure_summary["category"] == "portal_rejected"
+        assert fetch.error_message == fetch.failure_summary["title"]
 
     async def test_no_config_marks_failed(self, db):
         carrier = await _create_carrier(db, "HUT00003")
@@ -333,7 +335,9 @@ class TestSweepStaleHutRequests:
         await db.refresh(fresh)
         await db.refresh(other)
         assert stale.status == PermitFetchStatus.failed
-        assert "did not return" in (stale.error_message or "")
+        assert stale.failure_summary
+        assert stale.failure_summary["category"] == "portal_timeout"
+        assert stale.error_message == stale.failure_summary["title"]
         assert fresh.status == PermitFetchStatus.in_progress
         assert other.status == PermitFetchStatus.in_progress
 

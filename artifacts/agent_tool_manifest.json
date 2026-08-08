@@ -4833,6 +4833,26 @@
                         }
                       ],
                       "title": "Coverage Limit"
+                    },
+                    "matter_type": {
+                      "anyOf": [
+                        {
+                          "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                          "enum": [
+                            "auto_liability",
+                            "cargo_damage",
+                            "physical_damage",
+                            "criminal_charges",
+                            "driver_injury",
+                            "insurance_claim"
+                          ],
+                          "title": "MatterType",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "title": "IncidentClaimCreate",
@@ -5483,6 +5503,26 @@
             "title": "Incident Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "matter_type": {
+            "anyOf": [
+              {
+                "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                "enum": [
+                  "auto_liability",
+                  "cargo_damage",
+                  "physical_damage",
+                  "criminal_charges",
+                  "driver_injury",
+                  "insurance_claim"
+                ],
+                "title": "MatterType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -7003,6 +7043,21 @@
             "description": "Per-task-type configuration object. Only consumed by inactive_candidate_followup ({'inactive_hours': int, 'archive_after_hours': int}, defaults 24/72) and weekly_kpi_report ({'days': int}, default 7). Unused for cron_agent (use agent_prompt instead) and for compliance_scan, fmcsa_auto_sync, document_ai_backfill. Call list_task_types for the authoritative config_schema per type.",
             "title": "Config"
           },
+          "days_of_week": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Weekdays to run on when schedule_type=weekly, as integers where 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday. At least one is required for weekly; ignored otherwise. Example: [0, 2, 4] runs Monday/Wednesday/Friday at run_at_time. Weekdays are de-duplicated and sorted on save.",
+            "title": "Days Of Week"
+          },
           "delivery_channels": {
             "default": [
               "in_app"
@@ -7060,13 +7115,57 @@
             "x-param-in": "query"
           },
           "interval_minutes": {
-            "description": "Minutes between automated runs. Must be a positive integer. Minimum 720 (12 hours) when task_type=cron_agent — smaller values are rejected with a 422. No enforced minimum for other task types.",
-            "title": "Interval Minutes",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Minutes between automated runs. Required when schedule_type=interval (the default) and must be a positive integer; ignored and cleared for the daily, weekly and once schedule types. Minimum 720 (12 hours) when task_type=cron_agent — smaller values are rejected with a 422. No enforced minimum for other task types.",
+            "title": "Interval Minutes"
           },
           "name": {
             "description": "Display name for the scheduled task (max 255 chars).",
             "title": "Name",
+            "type": "string"
+          },
+          "run_at_time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Wall-clock time of day to run, as a 24-hour 'HH:MM' string (e.g. '06:30', '18:00'). Required when schedule_type is 'daily' or 'weekly'; ignored otherwise. Interpreted in the task's `timezone` (UTC when that is unset), and it stays fixed across daylight-saving changes.",
+            "title": "Run At Time"
+          },
+          "run_once_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The single instant to run at when schedule_type=once, as an ISO-8601 datetime. Must be in the future. Include an explicit UTC offset (e.g. '2026-08-14T13:30:00-05:00' or '2026-08-14T18:30:00Z'); a value with no offset is read as UTC. After the run is dispatched the task's status becomes 'completed' and it never fires again.",
+            "title": "Run Once At"
+          },
+          "schedule_type": {
+            "default": "interval",
+            "description": "How the schedule repeats. Valid values: 'interval' (default — every interval_minutes minutes; requires interval_minutes), 'daily' (once a day at run_at_time; requires run_at_time), 'weekly' (at run_at_time on the weekdays in days_of_week; requires both), 'once' (a single run at run_once_at, after which the task's status becomes 'completed'; requires run_once_at). Prefer 'daily'/'weekly' over an interval when the user asks for a specific time of day ('every morning at 7', 'Mondays at 9am') — an interval drifts relative to the clock, a wall-clock schedule does not. Fields belonging to the other schedule types are ignored and cleared.",
+            "enum": [
+              "interval",
+              "daily",
+              "weekly",
+              "once"
+            ],
+            "title": "ScheduleType",
             "type": "string"
           },
           "task_type": {
@@ -7096,11 +7195,22 @@
             ],
             "description": "Telegram chat IDs to send run output to. Only used when 'telegram' is included in delivery_channels; ignored (and delivery skipped with a warning) otherwise.",
             "title": "Telegram Chat Ids"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IANA timezone name (e.g. 'America/Chicago', 'America/New_York', 'UTC') that run_at_time is interpreted in. Defaults to UTC when unset. Ask the user for their timezone rather than guessing if they request a specific time of day and none is already set on the task.",
+            "title": "Timezone"
           }
         },
         "required": [
           "client_id",
-          "interval_minutes",
           "name",
           "task_type"
         ],
@@ -10092,116 +10202,6 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/export",
       "summary": "Export Incidents"
-    },
-    {
-      "agent_domains": [
-        "fleet"
-      ],
-      "method": "GET",
-      "operation_id": "export_portal_csv",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "permit_type": {
-            "default": "kentucky",
-            "enum": [
-              "oregon",
-              "new_mexico",
-              "new_york",
-              "kentucky",
-              "california_ctc",
-              "lease_agreement",
-              "irp"
-            ],
-            "title": "PermitType",
-            "type": "string",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/permits/portal/export/csv",
-      "summary": "Export Portal Csv"
-    },
-    {
-      "agent_domains": [
-        "fleet"
-      ],
-      "method": "GET",
-      "operation_id": "export_portal_pdf",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "permit_type": {
-            "default": "kentucky",
-            "enum": [
-              "oregon",
-              "new_mexico",
-              "new_york",
-              "kentucky",
-              "california_ctc",
-              "lease_agreement",
-              "irp"
-            ],
-            "title": "PermitType",
-            "type": "string",
-            "x-param-in": "query"
-          }
-        },
-        "required": [
-          "client_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/permits/portal/export/pdf",
-      "summary": "Export Portal Pdf"
     },
     {
       "agent_domains": [
@@ -15235,6 +15235,7 @@
     },
     {
       "agent_domains": [
+        "hiring",
         "settings"
       ],
       "method": "GET",
@@ -15425,6 +15426,48 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/events",
       "summary": "List Claim Events"
+    },
+    {
+      "agent_domains": [
+        "compliance",
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "list_claim_matter_types",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/claims/matter-types",
+      "summary": "List Claim Matter Types"
     },
     {
       "agent_domains": [
@@ -18477,6 +18520,18 @@
             "type": "integer",
             "x-param-in": "query"
           },
+          "postal_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Postal Code",
+            "x-param-in": "query"
+          },
           "q": {
             "anyOf": [
               {
@@ -20949,39 +21004,6 @@
               {
                 "description": "Optional overrides for Quest ESP CreateOrder.",
                 "properties": {
-                  "address1": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Address1"
-                  },
-                  "address2": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Address2"
-                  },
-                  "city": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "City"
-                  },
                   "collection_site_id": {
                     "anyOf": [
                       {
@@ -21062,17 +21084,6 @@
                     ],
                     "title": "First Name"
                   },
-                  "gender": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Gender"
-                  },
                   "is_dot": {
                     "anyOf": [
                       {
@@ -21128,17 +21139,6 @@
                     ],
                     "title": "Phone"
                   },
-                  "postal_code": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Postal Code"
-                  },
                   "primary_id": {
                     "anyOf": [
                       {
@@ -21150,23 +21150,12 @@
                     ],
                     "title": "Primary Id"
                   },
-                  "reason_for_test": {
-                    "anyOf": [
-                      {
-                        "type": "string"
-                      },
-                      {
-                        "type": "null"
-                      }
-                    ],
-                    "title": "Reason For Test"
-                  },
                   "save_to_fleetmule": {
                     "default": false,
                     "title": "Save To Fleetmule",
                     "type": "boolean"
                   },
-                  "state": {
+                  "testing_authority": {
                     "anyOf": [
                       {
                         "type": "string"
@@ -21175,7 +21164,7 @@
                         "type": "null"
                       }
                     ],
-                    "title": "State"
+                    "title": "Testing Authority"
                   },
                   "unit_codes": {
                     "anyOf": [
@@ -22029,6 +22018,11 @@
       "operation_id": "record_orientation_result",
       "parameters_json_schema": {
         "properties": {
+          "accident_history_reviewed": {
+            "default": false,
+            "title": "Accident History Reviewed",
+            "type": "boolean"
+          },
           "candidate_id": {
             "anyOf": [
               {
@@ -22040,6 +22034,28 @@
             ],
             "title": "Candidate Id",
             "x-param-in": "path"
+          },
+          "cdl_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cdl Number"
+          },
+          "cdl_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cdl State"
           },
           "client_id": {
             "title": "Client Id",
@@ -22057,6 +22073,50 @@
             ],
             "title": "Driver Id",
             "x-param-in": "query"
+          },
+          "driver_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature"
+          },
+          "driver_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature Date"
+          },
+          "driving_history_notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driving History Notes"
+          },
+          "duration_hours": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Hours"
           },
           "env": {
             "anyOf": [
@@ -22076,6 +22136,61 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "instructor_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Name"
+          },
+          "instructor_narrative": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Narrative"
+          },
+          "instructor_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Signature"
+          },
+          "instructor_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructor Signature Date"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location"
+          },
           "notes": {
             "anyOf": [
               {
@@ -22087,6 +22202,44 @@
             ],
             "title": "Notes"
           },
+          "prior_carrier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Prior Carrier"
+          },
+          "pti_notes": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pti Notes"
+          },
+          "pti_performance": {
+            "anyOf": [
+              {
+                "enum": [
+                  "satisfactory",
+                  "needs_improvement",
+                  "unsatisfactory"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pti Performance"
+          },
           "result": {
             "enum": [
               "completed",
@@ -22094,6 +22247,121 @@
             ],
             "title": "Result",
             "type": "string"
+          },
+          "risk_classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Risk Classification"
+          },
+          "session_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Date"
+          },
+          "skill_ratings": {
+            "items": {
+              "properties": {
+                "category": {
+                  "title": "Category",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "rating": {
+                  "anyOf": [
+                    {
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Rating"
+                }
+              },
+              "required": [
+                "category"
+              ],
+              "title": "OrientationSkillRating",
+              "type": "object"
+            },
+            "title": "Skill Ratings",
+            "type": "array"
+          },
+          "topics_covered": {
+            "items": {
+              "properties": {
+                "covered": {
+                  "default": false,
+                  "title": "Covered",
+                  "type": "boolean"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "topic": {
+                  "title": "Topic",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "topic"
+              ],
+              "title": "OrientationTopicItem",
+              "type": "object"
+            },
+            "title": "Topics Covered",
+            "type": "array"
+          },
+          "violation_history_reviewed": {
+            "default": false,
+            "title": "Violation History Reviewed",
+            "type": "boolean"
+          },
+          "years_of_experience": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Years Of Experience"
           }
         },
         "required": [
@@ -22143,6 +22411,71 @@
             "title": "Driver Id",
             "x-param-in": "query"
           },
+          "driver_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature"
+          },
+          "driver_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Signature Date"
+          },
+          "driving_habits": {
+            "items": {
+              "properties": {
+                "item": {
+                  "title": "Item",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "satisfactory",
+                        "unsatisfactory"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Result"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "title": "RoadTestChecklistItem",
+              "type": "object"
+            },
+            "title": "Driving Habits",
+            "type": "array"
+          },
           "env": {
             "anyOf": [
               {
@@ -22161,6 +22494,50 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "examiner_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Examiner Name"
+          },
+          "examiner_signature": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Examiner Signature"
+          },
+          "examiner_signature_date": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Examiner Signature Date"
+          },
+          "license_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Number"
+          },
           "notes": {
             "anyOf": [
               {
@@ -22172,6 +22549,103 @@
             ],
             "title": "Notes"
           },
+          "on_road_skills": {
+            "items": {
+              "properties": {
+                "item": {
+                  "title": "Item",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "satisfactory",
+                        "unsatisfactory"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Result"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "title": "RoadTestChecklistItem",
+              "type": "object"
+            },
+            "title": "On Road Skills",
+            "type": "array"
+          },
+          "pre_trip_inspection": {
+            "items": {
+              "properties": {
+                "item": {
+                  "title": "Item",
+                  "type": "string"
+                },
+                "notes": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Notes"
+                },
+                "result": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "satisfactory",
+                        "unsatisfactory"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Result"
+                }
+              },
+              "required": [
+                "item"
+              ],
+              "title": "RoadTestChecklistItem",
+              "type": "object"
+            },
+            "title": "Pre Trip Inspection",
+            "type": "array"
+          },
+          "remarks": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remarks"
+          },
           "result": {
             "enum": [
               "passed",
@@ -22179,6 +22653,39 @@
             ],
             "title": "Result",
             "type": "string"
+          },
+          "trailer_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trailer Type"
+          },
+          "unit_number": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit Number"
+          },
+          "vehicle_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Type"
           }
         },
         "required": [
@@ -25381,6 +25888,76 @@
     },
     {
       "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "transfer_candidate",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "target_carrier_id": {
+            "title": "Target Carrier Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id",
+          "target_carrier_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/transfer",
+      "summary": "Transfer Candidate"
+    },
+    {
+      "agent_domains": [
         "safety"
       ],
       "method": "POST",
@@ -28234,7 +28811,8 @@
                         "enum": [
                           "medstop",
                           "quest",
-                          "accusource"
+                          "accusource",
+                          "disabled"
                         ],
                         "type": "string"
                       },
@@ -28250,7 +28828,8 @@
                         "enum": [
                           "tazworks",
                           "quest",
-                          "accusource"
+                          "accusource",
+                          "disabled"
                         ],
                         "type": "string"
                       },
@@ -28937,6 +29516,17 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "current_step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Step Id"
+          },
           "deductible_amount": {
             "anyOf": [
               {
@@ -29008,6 +29598,26 @@
               }
             ]
           },
+          "matter_type": {
+            "anyOf": [
+              {
+                "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                "enum": [
+                  "auto_liability",
+                  "cargo_damage",
+                  "physical_damage",
+                  "criminal_charges",
+                  "driver_injury",
+                  "insurance_claim"
+                ],
+                "title": "MatterType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "settlement_amount": {
             "anyOf": [
               {
@@ -29026,11 +29636,17 @@
           "stage": {
             "anyOf": [
               {
+                "description": "Stage *kinds*. A case matter's workflow is an ordered list of steps, each\nreferencing one of these kinds — the kind decides which operations the UI\noffers, while the step's display label is per-matter and user-editable.",
                 "enum": [
                   "intake",
                   "investigation",
+                  "assessment",
                   "adjuster_engagement",
+                  "legal_counsel",
                   "estimating",
+                  "medical",
+                  "repair",
+                  "court_proceedings",
                   "negotiation",
                   "resolution",
                   "closed"
@@ -29042,6 +29658,73 @@
                 "type": "null"
               }
             ]
+          },
+          "stage_plan": {
+            "anyOf": [
+              {
+                "items": {
+                  "description": "One step of a case matter's working workflow.",
+                  "properties": {
+                    "custom": {
+                      "default": false,
+                      "title": "Custom",
+                      "type": "boolean"
+                    },
+                    "id": {
+                      "title": "Id",
+                      "type": "string"
+                    },
+                    "label": {
+                      "title": "Label",
+                      "type": "string"
+                    },
+                    "stage": {
+                      "description": "Stage *kinds*. A case matter's workflow is an ordered list of steps, each\nreferencing one of these kinds — the kind decides which operations the UI\noffers, while the step's display label is per-matter and user-editable.",
+                      "enum": [
+                        "intake",
+                        "investigation",
+                        "assessment",
+                        "adjuster_engagement",
+                        "legal_counsel",
+                        "estimating",
+                        "medical",
+                        "repair",
+                        "court_proceedings",
+                        "negotiation",
+                        "resolution",
+                        "closed"
+                      ],
+                      "title": "ClaimStage",
+                      "type": "string"
+                    },
+                    "state": {
+                      "default": "pending",
+                      "description": "Per-claim state of a single workflow step.",
+                      "enum": [
+                        "pending",
+                        "done",
+                        "skipped",
+                        "not_applicable"
+                      ],
+                      "title": "MatterStepState",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "stage",
+                    "label"
+                  ],
+                  "title": "MatterStageStep",
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stage Plan"
           }
         },
         "required": [
@@ -30783,6 +31466,26 @@
                         }
                       ],
                       "title": "Coverage Limit"
+                    },
+                    "matter_type": {
+                      "anyOf": [
+                        {
+                          "description": "Predefined case-matter types. Each seeds its own suggested workflow —\nsee ``fleetmule_core.services.claim_matter_service.MATTER_TEMPLATES``.",
+                          "enum": [
+                            "auto_liability",
+                            "cargo_damage",
+                            "physical_damage",
+                            "criminal_charges",
+                            "driver_injury",
+                            "insurance_claim"
+                          ],
+                          "title": "MatterType",
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "title": "IncidentClaimCreate",
@@ -32666,6 +33369,21 @@
             "description": "Per-task-type configuration object. Only consumed by inactive_candidate_followup ({'inactive_hours': int, 'archive_after_hours': int}, defaults 24/72) and weekly_kpi_report ({'days': int}, default 7). Unused for cron_agent (use agent_prompt instead) and for compliance_scan, fmcsa_auto_sync, document_ai_backfill. Call list_task_types for the authoritative config_schema per type.",
             "title": "Config"
           },
+          "days_of_week": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "integer"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Weekdays to run on when schedule_type=weekly, as integers where 0=Monday, 1=Tuesday, 2=Wednesday, 3=Thursday, 4=Friday, 5=Saturday, 6=Sunday. At least one is required for weekly; ignored otherwise. Example: [0, 2, 4] runs Monday/Wednesday/Friday at run_at_time. Weekdays are de-duplicated and sorted on save.",
+            "title": "Days Of Week"
+          },
           "delivery_channels": {
             "anyOf": [
               {
@@ -32735,7 +33453,7 @@
                 "type": "null"
               }
             ],
-            "description": "Minutes between automated runs. Must be a positive integer. Minimum 720 (12 hours) when task_type=cron_agent — smaller values are rejected with a 422. No enforced minimum for other task types.",
+            "description": "Minutes between automated runs. Required when schedule_type=interval (the default) and must be a positive integer; ignored and cleared for the daily, weekly and once schedule types. Minimum 720 (12 hours) when task_type=cron_agent — smaller values are rejected with a 422. No enforced minimum for other task types.",
             "title": "Interval Minutes"
           },
           "name": {
@@ -32749,6 +33467,50 @@
             ],
             "description": "Display name for the scheduled task (max 255 chars).",
             "title": "Name"
+          },
+          "run_at_time": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Wall-clock time of day to run, as a 24-hour 'HH:MM' string (e.g. '06:30', '18:00'). Required when schedule_type is 'daily' or 'weekly'; ignored otherwise. Interpreted in the task's `timezone` (UTC when that is unset), and it stays fixed across daylight-saving changes.",
+            "title": "Run At Time"
+          },
+          "run_once_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The single instant to run at when schedule_type=once, as an ISO-8601 datetime. Must be in the future. Include an explicit UTC offset (e.g. '2026-08-14T13:30:00-05:00' or '2026-08-14T18:30:00Z'); a value with no offset is read as UTC. After the run is dispatched the task's status becomes 'completed' and it never fires again.",
+            "title": "Run Once At"
+          },
+          "schedule_type": {
+            "anyOf": [
+              {
+                "description": "How a ``ScheduledTask``'s ``next_run_at`` is derived.\n\n``interval``  — every ``interval_minutes`` minutes (the original behaviour).\n``daily``     — every day at ``run_at_time`` in ``timezone``.\n``weekly``    — at ``run_at_time`` on each weekday in ``days_of_week``.\n``once``      — a single run at ``run_once_at``, then ``status=completed``.",
+                "enum": [
+                  "interval",
+                  "daily",
+                  "weekly",
+                  "once"
+                ],
+                "title": "ScheduleType",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How the schedule repeats. Valid values: 'interval' (default — every interval_minutes minutes; requires interval_minutes), 'daily' (once a day at run_at_time; requires run_at_time), 'weekly' (at run_at_time on the weekdays in days_of_week; requires both), 'once' (a single run at run_once_at, after which the task's status becomes 'completed'; requires run_once_at). Prefer 'daily'/'weekly' over an interval when the user asks for a specific time of day ('every morning at 7', 'Mondays at 9am') — an interval drifts relative to the clock, a wall-clock schedule does not. Fields belonging to the other schedule types are ignored and cleared. Sending this switches the task's schedule shape: the fields the new type requires must be sent alongside it (or already be set on the task), and the fields it does not use are cleared."
           },
           "scheduled_task_id": {
             "title": "Scheduled Task Id",
@@ -32764,7 +33526,7 @@
                 "type": "null"
               }
             ],
-            "description": "Lifecycle status. Valid values: active, paused, disabled. Use 'paused' to temporarily stop runs without deleting the task. System-managed tasks (is_system=true) can ONLY have this field updated — all other fields are rejected with a 403.",
+            "description": "Lifecycle status. Valid values: active, paused, disabled, completed. Use 'paused' to temporarily stop runs without deleting the task. 'completed' is set by the scheduler on a schedule_type=once task after its single run — setting it back to 'active' re-arms the task, which needs a future run_once_at. System-managed tasks (is_system=true) can ONLY have this field updated — all other fields are rejected with a 403.",
             "title": "Status"
           },
           "telegram_chat_ids": {
@@ -32781,6 +33543,18 @@
             ],
             "description": "Telegram chat IDs to send run output to. Only used when 'telegram' is included in delivery_channels; ignored (and delivery skipped with a warning) otherwise.",
             "title": "Telegram Chat Ids"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "IANA timezone name (e.g. 'America/Chicago', 'America/New_York', 'UTC') that run_at_time is interpreted in. Defaults to UTC when unset. Ask the user for their timezone rather than guessing if they request a specific time of day and none is already set on the task.",
+            "title": "Timezone"
           }
         },
         "required": [

@@ -576,6 +576,7 @@ _ACCUSOURCE_MVR_STATUS_MAP: dict[str, str] = {
 _SERVICE_COMPLETE_STATUSES = frozenset({"completed", "complete"})
 _MVR_TERMINAL_ADJUDICATED = frozenset({"clear", "consider", "error", "cancelled"})
 _DRUG_PRE_RESULT = frozenset({None, "scheduled", "pending"})
+# Must match DrugTestStatus / PG enum drugteststatus (no cancelled).
 _DRUG_LOOKUP_STATUSES = [
     "scheduled",
     "pending",
@@ -583,17 +584,31 @@ _DRUG_LOOKUP_STATUSES = [
     "passed",
     "failed",
 ]
+# Profile-status phrases that mean collection is underway (not yet results).
+_DRUG_SCHEDULED_STATUS_HINTS = (
+    "schedul",
+    "collection",
+    "at lab",
+    "specimen",
+    "waiting for donor",
+    "donor scheduled",
+)
 
 
 def _is_service_complete(status: str) -> bool:
     return status.strip().lower() in _SERVICE_COMPLETE_STATUSES
 
 
+def _drug_profile_status_implies_scheduled(raw: str) -> bool:
+    text = raw.strip().lower()
+    return any(hint in text for hint in _DRUG_SCHEDULED_STATUS_HINTS)
+
+
 async def _resolve_service_channel(payload: dict, client=None) -> str | None:
     """Map AccuSource service_id/service_name → 'mvr' | 'drug' | None.
 
-    When *client* is provided, use that carrier-scoped client's service catalog.
-    Never call the env singleton here — that would mix tenant OAuth.
+    When *client* is provided, use the platform AccuSource client's service
+    catalog to match numeric service ids.
     """
     from fleetmule_core.integrations.accusource.client import AccuSourceClient
 
@@ -632,9 +647,8 @@ async def _find_drivers_by_accusource_profile(
     """Return list of (driver, channel) for a profile_id — tenant-safe.
 
     AccuSource ``profile_id`` values are small sequential integers scoped
-    *per AccuSource account*, and OAuth credentials are per-carrier — so two
-    different carriers using AccuSource can legitimately collide on the same
-    profile_id. Never fan out and mutate more than one driver per channel:
+    *per AccuSource account* (platform-wide OAuth). Never fan out and mutate
+    more than one driver per channel:
 
       - MVR lookups are scoped to ``Driver.mvr_provider == "accusource"``.
       - Drug lookups are scoped to ``drug_test_notes.provider == "accusource"``.
@@ -644,9 +658,9 @@ async def _find_drivers_by_accusource_profile(
         ``drug_test_service/accusource_provider.py``), it is applied
         authoritatively at the query level.
       - If, after scoping, a channel still resolves to more than one driver
-        (e.g. two carriers both on AccuSource with a colliding profile_id and
-        no usable hint), that channel is treated as ambiguous: it is logged
-        and excluded from the returned matches — never mutated.
+        (e.g. colliding profile_id with no usable hint), that channel is
+        treated as ambiguous: it is logged and excluded from the returned
+        matches — never mutated.
     """
     pid = str(profile_id)
 
@@ -851,19 +865,22 @@ async def _process_accusource_webhook(
     """Background task: apply AccuSource webhook to driver MVR / drug fields.
 
     Status semantics (SourceDirect API V2):
-      - service_status_change + MVR service Completed → mvr_status=report_ready
-      - final_report_ready / profile_completed (MVR) → report_ready + PDF + AI
-      - drug_report_ready → drug_test_status=results_ready
+      - service_status_change + Completed → service finished (no report URL
+        in payload). MVR → mvr_status=report_ready; drug stores status only
+        until drug_report_ready.
+      - final_report_ready → report_ready + PDF URL + attach + AI
+      - drug_report_ready → drug_test_status=results_ready + PDF
         (NOT passed — API has no pass/fail boolean; verdict is in the PDF)
+      - profile_status_change (drug) stores AccuSource status; may advance to
+        ``scheduled`` when the status text implies collection is underway
       - Adjudication (AI / manual) sets clear|consider / passed|failed
 
-    AccuSource OAuth for PDF/API calls is resolved per matched driver's carrier
-    (fresh client each time) — never the process-wide env singleton.
+    AccuSource OAuth is platform-wide (env). PDF fetches use a fresh client.
     """
     from fleetmule_core.db.session import async_session_factory
     from fleetmule_core.integrations.accusource import (
         AccuSourceCredentialsError,
-        build_accusource_client_for_carrier,
+        build_accusource_client,
     )
 
     profile_id = payload.get("profile_id")
@@ -887,27 +904,22 @@ async def _process_accusource_webhook(
             )
             return
 
-        # Per-request cache keyed by carrier — never process-wide.
-        carrier_clients: dict[int, object] = {}
-
-        async def _client_for(driver):
-            carrier_id = driver.client_id
-            if carrier_id not in carrier_clients:
-                carrier_clients[carrier_id] = await build_accusource_client_for_carrier(
-                    db, carrier_id
-                )
-            return carrier_clients[carrier_id]
-
         channel_client = None
         try:
-            channel_client = await _client_for(matches[0][0])
+            channel_client = build_accusource_client()
         except AccuSourceCredentialsError as exc:
             logger.warning(
                 "accusource_webhook_credentials_missing",
                 profile_id=pid,
-                carrier_id=matches[0][0].client_id,
                 error=str(exc),
             )
+
+        def _client_for(_driver):
+            if channel_client is None:
+                raise AccuSourceCredentialsError(
+                    "AccuSource is not configured on this server."
+                )
+            return channel_client
 
         service_channel = await _resolve_service_channel(payload, client=channel_client)
 
@@ -925,33 +937,29 @@ async def _process_accusource_webhook(
                     notes["accusource_status"] = raw
                     notes["accusource_status_id"] = payload.get("status_id")
                     driver.drug_test_notes = notes
+                    if (
+                        driver.drug_test_status == "pending"
+                        and _drug_profile_status_implies_scheduled(raw)
+                    ):
+                        driver.drug_test_status = "scheduled"
                 await driver.save(db)
             return
 
         if event_type == "service_status_change":
+            # AccuSource docs: payload has status "Completed", service_id /
+            # service_name — no report URL. Final PDF arrives via
+            # final_report_ready / drug_report_ready.
             service_name = str(payload.get("service_name") or "")
             status = str(payload.get("status") or "")
-            report_url = payload.get("report_url") or payload.get("final_report_url")
 
             for driver, match_channel in matches:
                 channel = service_channel or match_channel
                 notes = dict(driver.drug_test_notes or {})
 
                 if channel == "mvr" and _is_service_complete(status):
-                    await _mark_mvr_report_ready(driver, report_url)
+                    # Service finished; PDF/report URL comes later.
+                    await _mark_mvr_report_ready(driver, report_url=None)
                     await driver.save(db)
-                    try:
-                        as_client = await _client_for(driver)
-                    except AccuSourceCredentialsError as exc:
-                        logger.warning(
-                            "accusource_webhook_pdf_skipped_no_creds",
-                            driver_id=driver.id,
-                            error=str(exc),
-                        )
-                    else:
-                        await _attach_mvr_pdf(db, driver, as_client, pid, report_url)
-                    if driver.mvr_report_document_id:
-                        _dispatch_mvr_ai_review(driver)
 
                 elif channel == "drug":
                     events = list(notes.get("service_events") or [])
@@ -965,23 +973,15 @@ async def _process_accusource_webhook(
                     )
                     notes["service_events"] = events
                     if _is_service_complete(status):
-                        notes = await _mark_drug_results_ready(
-                            driver, notes, pid, report_url
-                        )
+                        notes["accusource_status"] = status or "Completed"
+                        notes["accusource_status_id"] = payload.get("status_id")
+                        # Do not advance to results_ready — wait for
+                        # drug_report_ready (payload includes drug_report_url).
+                        driver.drug_test_notes = notes
                         await driver.save(db)
-                        try:
-                            as_client = await _client_for(driver)
-                        except AccuSourceCredentialsError as exc:
-                            logger.warning(
-                                "accusource_webhook_pdf_skipped_no_creds",
-                                driver_id=driver.id,
-                                error=str(exc),
-                            )
-                        else:
-                            await _attach_drug_pdf(
-                                db, driver, as_client, notes, pid, report_url
-                            )
                     else:
+                        if driver.drug_test_status == "pending":
+                            notes["accusource_status"] = status or service_name
                         driver.drug_test_notes = notes
                         await driver.save(db)
 
@@ -998,7 +998,7 @@ async def _process_accusource_webhook(
                 await _mark_mvr_report_ready(driver, report_url)
                 await driver.save(db)
                 try:
-                    as_client = await _client_for(driver)
+                    as_client = _client_for(driver)
                 except AccuSourceCredentialsError as exc:
                     logger.warning(
                         "accusource_webhook_pdf_skipped_no_creds",
@@ -1036,7 +1036,7 @@ async def _process_accusource_webhook(
                 notes = await _mark_drug_results_ready(driver, notes, pid, report_url)
                 await driver.save(db)
                 try:
-                    as_client = await _client_for(driver)
+                    as_client = _client_for(driver)
                 except AccuSourceCredentialsError as exc:
                     logger.warning(
                         "accusource_webhook_pdf_skipped_no_creds",
@@ -1071,16 +1071,11 @@ async def accusource_webhook(
 
         {"type": "final_report_ready"|"drug_report_ready"|..., "payload": {...}}
 
-    Auth: ``Authorization`` header or ``?secret=`` matching
-    ``APP_ACCUSOURCE__WEBHOOK_SECRET`` (same pattern as TazWorks).
+    Auth: ``?secret=`` query param matching ``APP_ACCUSOURCE__WEBHOOK_SECRET``.
     """
     webhook_secret = get_settings().accusource.webhook_secret.get_secret_value()
     if webhook_secret:
-        provided = request.headers.get("authorization", "").strip()
-        if provided.lower().startswith("bearer "):
-            provided = provided[7:].strip()
-        if not provided:
-            provided = request.query_params.get("secret", "")
+        provided = request.query_params.get("secret", "")
         if not hmac.compare_digest(provided.encode(), webhook_secret.encode()):
             logger.warning("accusource_webhook_invalid_secret")
             raise HTTPException(status_code=401, detail="Invalid webhook secret")
@@ -1332,94 +1327,91 @@ async def stripe_webhook(request: Request, db: AsyncSessionDep) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Quest ESP inbound OrderStatus / OrderResult (REST XML body)
+# Quest ESP inbound OrderStatus / OrderResult (unified endpoint, REST XML body)
+#
+# Per ESP spec §4.41, one ResponseURL receives both OrderStatus (§3.1) and
+# OrderResult (§3.2) messages. Dispatch is based on the XML root element only.
 # ---------------------------------------------------------------------------
 
 
-def _quest_webhook_authorized(request: Request) -> bool:
-    """Validate shared secret via header, query, or HTTP basic against config."""
-    from fleetmule_core.integrations.quest_esp import get_quest_esp_client
-
-    client = get_quest_esp_client()
-    secret = (client.webhook_secret or "").strip()
-    username = (client.username or "").strip()
-    password = (client.password or "").strip()
-
-    # Dev mode: no secret configured → accept (log warning)
-    if not secret and not (username and password):
-        logger.warning("quest_webhook_auth_skipped_no_secret")
-        return True
-
-    header_secret = (
-        request.headers.get("X-Quest-Webhook-Secret")
-        or request.headers.get("X-Webhook-Secret")
-        or ""
-    ).strip()
-    query_secret = (request.query_params.get("secret") or "").strip()
-    if secret and (
-        hmac.compare_digest(header_secret, secret)
-        or hmac.compare_digest(query_secret, secret)
-    ):
-        return True
-
-    auth = request.headers.get("Authorization") or ""
-    if username and password and auth.startswith("Basic "):
-        import base64
-
-        try:
-            decoded = base64.b64decode(auth[6:]).decode("utf-8")
-            user, _, pwd = decoded.partition(":")
-            if hmac.compare_digest(user, username) and hmac.compare_digest(
-                pwd, password
-            ):
-                return True
-        except Exception:
-            return False
-    return False
-
-
-@router.post("/quest/order-status")
+@router.post("/quest")
 @limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def quest_order_status_webhook(
+async def quest_webhook(
     request: Request,
     db: AsyncSessionDep,
 ) -> Any:
-    """Inbound Quest ProcessOrderStatus (REST XML)."""
+    """Unified Quest ESP webhook (ESP spec §3.1 / §3.2).
+
+    Receives both OrderStatus and OrderResult XML in the request body and
+    dispatches on the root element. No shared-secret query/header is required.
+    """
     raw = await request.body()
-    if not _quest_webhook_authorized(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
     xml_text = raw.decode("utf-8", errors="replace")
-    from fleetmule_core.services.quest_webhook_service import process_quest_order_status
 
-    event = await process_quest_order_status(db, xml_text)
-    return {
-        "status": "received",
-        "event_id": event.id,
-        "driver_id": event.driver_id,
-        "error": event.error,
-    }
+    from xml.etree import ElementTree as ET
 
+    from fleetmule_core.integrations.quest_esp.xml_parse import (
+        parse_inbound_order_result,
+        parse_inbound_order_status,
+    )
+    from fleetmule_core.services.quest_webhook_service import (
+        process_quest_order_result,
+        process_quest_order_status,
+    )
 
-@router.post("/quest/order-result")
-@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
-async def quest_order_result_webhook(
-    request: Request,
-    db: AsyncSessionDep,
-) -> Any:
-    """Inbound Quest ProcessOrderResult (REST XML)."""
-    raw = await request.body()
-    if not _quest_webhook_authorized(request):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-    xml_text = raw.decode("utf-8", errors="replace")
-    from fleetmule_core.services.quest_webhook_service import process_quest_order_result
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as exc:
+        logger.warning("quest_webhook_parse_error", error=str(exc))
+        raise HTTPException(status_code=400, detail="Invalid XML") from exc
 
-    event = await process_quest_order_result(db, xml_text)
-    return {
-        "status": "received",
-        "event_id": event.id,
-        "driver_id": event.driver_id,
-        "error": event.error,
-    }
+    root_tag = root.tag.rsplit("}", 1)[-1] if "}" in root.tag else root.tag
+
+    try:
+        if root_tag == "OrderStatus":
+            data = parse_inbound_order_status(xml_text)
+            logger.info(
+                "quest_webhook_received_status",
+                quest_order_id=data.get("QuestOrderID"),
+                reference_test_id=data.get("ReferenceTestID"),
+                status=data.get("OrderStatusID"),
+            )
+            event = await process_quest_order_status(db, xml_text)
+            return {
+                "message_type": "OrderStatus",
+                "received": True,
+                "event_id": event.id,
+                "driver_id": event.driver_id,
+                "error": event.error,
+            }
+
+        if root_tag == "OrderResult":
+            data = parse_inbound_order_result(xml_text)
+            logger.info(
+                "quest_webhook_received_result",
+                quest_order_id=data.get("QuestOrderID"),
+                reference_test_id=data.get("ReferenceTestID"),
+                result=data.get("OrderResultID"),
+            )
+            event = await process_quest_order_result(db, xml_text)
+            return {
+                "message_type": "OrderResult",
+                "received": True,
+                "event_id": event.id,
+                "driver_id": event.driver_id,
+                "error": event.error,
+            }
+
+        logger.warning("quest_webhook_unknown_root_element", root_tag=root_tag)
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown root element: {root_tag}. Expected OrderStatus or OrderResult.",
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("quest_webhook_unhandled_error", error=str(exc))
+        raise HTTPException(status_code=500, detail="Internal server error") from exc
 
 
 # ---------------------------------------------------------------------------

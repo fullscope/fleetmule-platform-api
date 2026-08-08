@@ -785,3 +785,72 @@ class TestNotificationsCarrierScoping:
         data = response.json()
         assert data["total"] == 1
         assert data["items"][0]["title"] == "Global notif"
+
+    @pytest.mark.asyncio
+    async def test_list_excludes_notification_for_soft_deleted_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Phantom carrier regression (ENG-451): a carrier soft-delete leaves the
+        user's ``user_carrier_roles`` row behind, so without filtering on
+        ``deleted_at`` in ``get_carrier_ids`` its notification would keep showing
+        up even though the carrier no longer appears anywhere else in the UI.
+        """
+        from datetime import UTC, datetime
+
+        carrier = await _make_carrier(db, usdot="1000011", name="Deleted Carrier")
+        await _give_carrier_access(db, test_user, carrier)
+
+        await _create_notification(
+            db, test_user.id, title="Phantom notif", client_id=carrier.id
+        )
+        await _create_notification(
+            db, test_user.id, title="Global notif", client_id=None
+        )
+
+        carrier.deleted_at = datetime.now(UTC)
+        await carrier.save(db)
+
+        response = await client.get(
+            "/api/v1/notifications/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+        assert data["items"][0]["title"] == "Global notif"
+
+    @pytest.mark.asyncio
+    async def test_list_includes_carrier_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Each notification is attributed to its carrier by name so a user on
+        multiple carriers can tell them apart (ENG-451).
+        """
+        carrier = await _make_carrier(db, usdot="1000012", name="Acme Trucking")
+        await _give_carrier_access(db, test_user, carrier)
+
+        await _create_notification(
+            db, test_user.id, title="Carrier notif", client_id=carrier.id
+        )
+        await _create_notification(
+            db, test_user.id, title="Global notif", client_id=None
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = {item["title"]: item for item in response.json()["items"]}
+        assert items["Carrier notif"]["carrier_name"] == "Acme Trucking"
+        assert items["Global notif"]["carrier_name"] is None
