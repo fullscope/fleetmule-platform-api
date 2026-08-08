@@ -12,7 +12,10 @@ from fleetmule_core.integrations.datatruck.datatruck_service import (
 from fleetmule_core.integrations.quickmanage.quickmanage_service import (
     get_quickmanage_service,
 )
-from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
+from fleetmule_core.integrations.samsara.samsara_service import (
+    SAFETY_EVENT_BEHAVIORS,
+    get_samsara_service,
+)
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
     IntegrationStatus,
@@ -847,7 +850,10 @@ async def trigger_sync(
 # .create_alert_configuration for why these two specifically (5033: "A
 # safety event occurred with a driver assigned", 5039: "A safety event
 # occurred"; both are the current non-deprecated safety-event triggers).
-_SAMSARA_SAFETY_EVENT_TRIGGER_IDS = [5033, 5039]
+# Trigger 5039 ("A safety event occurred") with an explicit safetyBehavior
+# list (SAFETY_EVENT_BEHAVIORS, imported at top) — payload shape verified
+# against the live Samsara API (2026-08-08). 5039 also covers
+# driver-assigned events, so 5033 is not needed separately.
 
 
 @router.post(
@@ -938,7 +944,7 @@ async def register_webhook(
             region,
             name=f"FleetMule safety events — carrier {client.id}",
             webhook_id=webhook["id"],
-            trigger_type_ids=_SAMSARA_SAFETY_EVENT_TRIGGER_IDS,
+            behaviors=SAFETY_EVENT_BEHAVIORS,
         )
     except Exception as exc:
         logger.error(
