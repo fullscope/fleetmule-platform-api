@@ -99,6 +99,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
+    # Motive is webhook-driven — there is deliberately NO event-polling entry
+    # here. This job only refreshes driver mappings, which Motive safety
+    # events depend on (webhooks carry driver_id with no name).
+    "poll-motive-driver-sync": {
+        "task": "src.workers.tasks.motive_driver_sync.poll_motive_driver_sync",
+        "schedule": crontab(hour=3, minute=30),  # Run daily at 3:30 AM UTC
+    },
+    "sweep-motive-webhook-events": {
+        "task": "src.workers.tasks.motive_retention.sweep_motive_webhook_events",
+        "schedule": crontab(hour=4, minute=30),  # Run daily at 4:30 AM UTC
+    },
     "nightly-driver-score-recompute": {
         "task": "src.workers.tasks.driver_scoring_sync.nightly_recompute_driver_scores",
         "schedule": crontab(hour=2, minute=0),  # Run daily at 2:00 AM UTC
@@ -169,6 +180,11 @@ app.conf.include = [
     "src.workers.tasks.safety_event_poll",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
+    # Motive telematics — webhook-driven safety events (no polling), plus
+    # driver-mapping sync and webhook-ledger retention.
+    "src.workers.tasks.motive_safety_event",
+    "src.workers.tasks.motive_driver_sync",
+    "src.workers.tasks.motive_retention",
     # Datatruck TMS fleet sync (trucks, trailers, drivers)
     "src.workers.tasks.datatruck_sync",
     "src.workers.tasks.datatruck_poll",

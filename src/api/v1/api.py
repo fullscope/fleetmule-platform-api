@@ -37,6 +37,7 @@ from src.api.v1.endpoints import (
     insurance_contacts,
     integrations,
     molly_memories,
+    motive_oauth,
     notification_automations,
     notification_preferences,
     notifications,
@@ -71,6 +72,7 @@ from src.api.v1.endpoints import (
     usage,
     users,
     vehicles,
+    webhook_motive,
     webhooks,
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
@@ -345,6 +347,12 @@ api_router.include_router(
     prefix="/carriers/{client_id}/integrations/{integration_id}/driver-mappings",
     tags=["driver-mappings", "agent:safety"],
 )
+# Motive OAuth connect + webhook registration (carrier-scoped)
+api_router.include_router(
+    motive_oauth.router,
+    prefix="/carriers/{client_id}/integrations/motive",
+    tags=["integrations"],
+)
 
 api_router.include_router(
     client_users.router,
@@ -479,6 +487,20 @@ api_router.include_router(
 # Public & Webhooks
 api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+# Motive safety-event webhooks. Unauthenticated by design — each request is
+# routed by an opaque per-carrier token and authenticated by HMAC-SHA1.
+# Deliberately carries no `agent:*` tag so it stays off the MCP tool surface.
+api_router.include_router(
+    webhook_motive.router,
+    prefix="/webhooks/motive",
+    tags=["webhooks"],
+)
+# Motive OAuth callback — unauthenticated; trust comes from the signed state.
+api_router.include_router(
+    motive_oauth.callback_router,
+    prefix="/integrations/motive",
+    tags=["integrations"],
+)
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 
 # UnifiedChat — API routes (feature-gated by APP_UNIFIEDCHAT_ENABLED)
