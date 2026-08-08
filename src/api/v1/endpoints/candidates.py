@@ -512,9 +512,30 @@ async def create_candidate(
 
 
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
-    """Build the ApplicationLinkRead response from a carrier."""
+    """Build the ApplicationLinkRead response from a carrier.
+
+    Which flow the link opens is controlled by
+    ``APP_DRIVER_PORTAL_APPLY_ENABLED``:
+
+    * on (default) — the driver portal, where a candidate keeps one portable
+      profile they can reuse for the next carrier instead of re-typing
+      everything into a per-carrier form;
+    * off — this app's own ``/apply/start/<token>`` intake form, which creates
+      a one-off lead whose data stays with this carrier.
+
+    Both routes stay live whichever way the flag is set, so a link already
+    printed on a flyer or sent by SMS keeps working after a flip: the carrier
+    app's ``/apply/start`` forwards to the portal while the flag is on, and the
+    portal's own apply page keeps resolving while it is off. Only *newly
+    copied* links change.
+    """
     settings = get_settings()
-    url = f"{settings.FRONTEND_BASE_URL}/apply/start/{carrier.public_application_token}"
+    if settings.DRIVER_PORTAL_APPLY_ENABLED:
+        base = settings.DRIVER_PORTAL_BASE_URL.rstrip("/")
+        url = f"{base}/apply/{carrier.public_application_token}"
+    else:
+        base = settings.FRONTEND_BASE_URL.rstrip("/")
+        url = f"{base}/apply/start/{carrier.public_application_token}"
     return ApplicationLinkRead(
         enabled=carrier.public_application_enabled,
         token=carrier.public_application_token,

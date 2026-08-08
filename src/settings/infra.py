@@ -73,6 +73,34 @@ class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     FRONTEND_BASE_URL: str = Field(
         "http://localhost:5173", validation_alias="APP_FRONTEND_BASE_URL"
     )
+    # Base URL of the driver portal (fleetmule-driver-web). Candidate-facing
+    # application links point here rather than at the carrier app, so a driver
+    # applies from — and keeps — one portable profile across carriers.
+    DRIVER_PORTAL_BASE_URL: str = Field(
+        "http://localhost:5174", validation_alias="APP_DRIVER_PORTAL_BASE_URL"
+    )
+    # Which application flow a carrier's universal link points at.
+    #
+    #   true  — the driver portal (DRIVER_PORTAL_BASE_URL/apply/<token>): the
+    #           driver builds one portable profile and reuses it for every
+    #           carrier they apply to.
+    #   false — the carrier app's own intake form
+    #           (FRONTEND_BASE_URL/apply/start/<token>): a one-off lead whose
+    #           data stays with this carrier.
+    #
+    # A kill switch for the newer flow, not a per-carrier preference — flip it
+    # back and newly-copied links revert without a deploy. Links already in the
+    # wild keep working either way: the carrier app's /apply/start route
+    # forwards to the portal when this is on, and the portal's own link keeps
+    # resolving when it is off.
+    #
+    # This is the ONLY place the feature is configured. `fleetmule-platform-web`
+    # deliberately has no flag of its own — its /apply/start route reads this
+    # one from GET /public/apply/config — so the link this API hands carriers
+    # and the route that receives it cannot disagree.
+    DRIVER_PORTAL_APPLY_ENABLED: bool = Field(
+        True, validation_alias="APP_DRIVER_PORTAL_APPLY_ENABLED"
+    )
     # Publicly reachable base URL of this API, used when registering third-party
     # webhooks (AgentMail, Telegram, Twilio SMS) at startup. In production this
     # should be the HTTPS domain that receives inbound webhook POSTs. In local
