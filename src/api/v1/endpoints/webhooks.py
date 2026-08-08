@@ -1412,3 +1412,244 @@ async def quest_webhook(
     except Exception as exc:
         logger.exception("quest_webhook_unhandled_error", error=str(exc))
         raise HTTPException(status_code=500, detail="Internal server error") from exc
+
+
+# ---------------------------------------------------------------------------
+# Samsara — safety event alert webhook (AlertIncident, triggers 5033 / 5039)
+# ---------------------------------------------------------------------------
+#
+# Unlike the other webhooks above, Samsara signs each webhook with a secret
+# that is unique *per webhook registration* (i.e. per CarrierIntegration),
+# not a single shared secret for the whole app. The inbound URL therefore
+# carries an opaque per-integration routing token
+# (``CarrierIntegration.samsara_webhook_token``) instead of relying on a
+# global ``APP_SAMSARA__WEBHOOK_SECRET``.
+#
+# Samsara has not published the payload schema for the safety-event triggers
+# this integration subscribes to (5033 "A safety event occurred with a
+# driver assigned" / 5039 "A safety event occurred") — every other
+# AlertIncident trigger Samsara documents follows the same
+# ``data.conditions[].details.<camelCaseKey>.{vehicle,driver,trailer}``
+# shape, so the parser below assumes that shape but never trusts it: the
+# raw payload is always stored first, and a parse failure is logged +
+# recorded, never raised — Samsara only retries 5 times before disabling an
+# unhealthy webhook, so this handler must always return 2xx once signature
+# verification (or the deliberate skip of it) has passed.
+
+
+def _verify_samsara_signature(
+    body: bytes, timestamp: str, signature: str, secret_b64: str
+) -> bool:
+    """Return True if the Samsara webhook signature is valid.
+
+    Samsara signs with HMAC-SHA256 over ``v1:{timestamp}:{raw body}``, keyed
+    by the *base64-decoded* per-webhook secret key. The header carries a
+    ``v1=`` prefix; any other prefix means the request did not come from
+    Samsara. See https://developers.samsara.com/docs/webhooks#webhook-signatures.
+    """
+    import base64
+    import binascii
+
+    if not signature.startswith("v1="):
+        return False
+    try:
+        secret = base64.b64decode(secret_b64)
+    except (binascii.Error, ValueError):
+        return False
+    message = f"v1:{timestamp}:".encode() + body
+    expected = "v1=" + hmac.new(secret, message, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature)
+
+
+def _extract_samsara_condition_identity(payload: dict) -> dict[str, str | int | None]:
+    """Best-effort extraction of vehicle/driver identity from an AlertIncident payload.
+
+    Assumes the same ``details.<key>.{vehicle,driver}`` shape Samsara uses
+    for every *documented* AlertIncident trigger (Harsh Event, Geofence
+    Entry, Severe Speeding, etc.) — the safety-event triggers (5033/5039)
+    are not documented, so this is a deliberate assumption, not a
+    confirmed contract. Returns an all-``None`` dict (never raises) if the
+    shape doesn't match, so the caller can fall back to a full reconciliation
+    sync instead of silently dropping the event.
+    """
+    result: dict[str, str | int | None] = {
+        "trigger_id": None,
+        "vehicle_id": None,
+        "driver_id": None,
+        "happened_at_time": None,
+    }
+
+    data = payload.get("data") or {}
+    result["happened_at_time"] = data.get("happenedAtTime")
+
+    conditions = data.get("conditions") or []
+    if not conditions or not isinstance(conditions, list):
+        return result
+
+    condition = conditions[0]
+    if not isinstance(condition, dict):
+        return result
+
+    result["trigger_id"] = condition.get("triggerId")
+
+    details = condition.get("details") or {}
+    if not isinstance(details, dict) or not details:
+        return result
+
+    # The details object nests one more level under a trigger-specific key
+    # (e.g. "harshEvent", "geofenceEntry") whose exact name is undocumented
+    # for 5033/5039 — read positionally instead of by name so an unexpected
+    # key doesn't break extraction.
+    inner = next(iter(details.values()), None)
+    if not isinstance(inner, dict):
+        return result
+
+    vehicle = inner.get("vehicle") or {}
+    driver = inner.get("driver") or {}
+    if isinstance(vehicle, dict):
+        result["vehicle_id"] = vehicle.get("id")
+    if isinstance(driver, dict):
+        result["driver_id"] = driver.get("id")
+
+    return result
+
+
+@router.post("/samsara/{token}")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def samsara_webhook(
+    token: str,
+    request: Request,
+    db: AsyncSessionDep,
+) -> Any:
+    """Handle Samsara AlertIncident webhooks (safety-event triggers).
+
+    Routes by an opaque per-integration ``token`` (``samsara_webhook_token``)
+    rather than a shared secret, since Samsara issues one signing secret per
+    webhook registration. Always returns 200 once the request is authenticated
+    so Samsara does not retry-storm a transient downstream failure; all
+    processing beyond raw storage happens in a background Celery task.
+
+    Configure in Samsara as the webhook URL, then attach an Alert
+    Configuration for trigger 5033 and/or 5039 to it:
+
+        <base_url>/api/v1/webhooks/samsara/<token>
+    """
+    from fleetmule_core.db.encryption import get_encryption_service
+    from fleetmule_core.models.carrier_integration import CarrierIntegration
+    from fleetmule_core.models.samsara_webhook_event import SamsaraWebhookEvent
+
+    result = await db.execute(
+        select(CarrierIntegration).where(
+            CarrierIntegration.samsara_webhook_token == token
+        )
+    )
+    integration = result.scalar_one_or_none()
+    if integration is None:
+        # Deliberately generic — do not reveal whether a token ever existed.
+        raise HTTPException(status_code=404, detail="Not found")
+
+    raw_body = await request.body()
+
+    # ------------------------------------------------------------------
+    # Signature validation
+    # ------------------------------------------------------------------
+    if integration.samsara_webhook_secret_encrypted:
+        timestamp = request.headers.get("X-Samsara-Timestamp", "")
+        signature = request.headers.get("X-Samsara-Signature", "")
+        if not (timestamp and signature):
+            logger.warning(
+                "samsara_webhook_missing_signature_headers",
+                integration_id=integration.id,
+            )
+            raise HTTPException(status_code=401, detail="Missing webhook signature")
+
+        encryption_svc = get_encryption_service()
+        secret_b64 = encryption_svc.decrypt(
+            integration.samsara_webhook_secret_encrypted
+        )
+        if not _verify_samsara_signature(raw_body, timestamp, signature, secret_b64):
+            logger.warning(
+                "samsara_webhook_invalid_signature", integration_id=integration.id
+            )
+            raise HTTPException(status_code=401, detail="Invalid webhook signature")
+
+        logger.info("samsara_webhook_signature_verified", integration_id=integration.id)
+    else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "samsara_webhook_secret_not_configured_in_strict_env",
+                env=env,
+                integration_id=integration.id,
+                hint="Webhook was registered without a stored secret — signature validation is mandatory in prod/staging",
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="Webhook signature verification not configured",
+            )
+        logger.warning(
+            "samsara_webhook_no_secret_configured",
+            integration_id=integration.id,
+            hint="Integration has no samsara_webhook_secret_encrypted — signature validation skipped (dev/local only)",
+        )
+
+    payload = json.loads(raw_body)
+
+    # `Ping` test events (Samsara dashboard "Test" button) — acknowledge, no-op.
+    if payload.get("eventType") == "Ping":
+        logger.info("samsara_webhook_ping", integration_id=integration.id)
+        return {"status": "received"}
+
+    external_event_id = payload.get("eventId")
+    if not external_event_id:
+        logger.warning(
+            "samsara_webhook_missing_event_id", integration_id=integration.id
+        )
+        return {"status": "received"}
+
+    identity = _extract_samsara_condition_identity(payload)
+
+    # Idempotent store: a Samsara retry (up to 5 attempts) or accidental
+    # re-delivery must not create a duplicate row or re-dispatch processing.
+    existing = await db.execute(
+        select(SamsaraWebhookEvent).where(
+            SamsaraWebhookEvent.integration_id == integration.id,
+            SamsaraWebhookEvent.external_event_id == external_event_id,
+        )
+    )
+    if existing.scalar_one_or_none() is not None:
+        logger.info(
+            "samsara_webhook_duplicate_event",
+            integration_id=integration.id,
+            external_event_id=external_event_id,
+        )
+        return {"status": "received"}
+
+    webhook_event = SamsaraWebhookEvent(
+        integration_id=integration.id,
+        external_event_id=external_event_id,
+        trigger_id=identity["trigger_id"],
+        raw_payload=payload,
+        parse_error=None
+        if identity["vehicle_id"] or identity["driver_id"]
+        else "no vehicle/driver identity found in payload — see raw_payload",
+    )
+    await webhook_event.save(db)
+
+    integration.last_webhook_at = datetime.now(UTC)
+    await integration.save(db)
+
+    from src.workers.tasks.safety_event_webhook import handle_samsara_webhook_event
+
+    handle_samsara_webhook_event.delay(webhook_event.id)
+
+    logger.info(
+        "samsara_webhook_received",
+        integration_id=integration.id,
+        external_event_id=external_event_id,
+        trigger_id=identity["trigger_id"],
+        has_vehicle_id=bool(identity["vehicle_id"]),
+        has_driver_id=bool(identity["driver_id"]),
+    )
+
+    return {"status": "received"}

@@ -69,11 +69,12 @@ class CarrierIntegrationRead(SQLModel):
     company_name: str | None = None
     # Sourced from settings.quickmanage_client_id; only meaningful for QuickManage.
     quickmanage_client_id: str | None = None
-    # Motive-only. Whether a webhook is actually registered — i.e. whether
-    # the integration will receive events at all. OAuth alone leaves it
-    # False (connected but inert), which the UI surfaces as a distinct
-    # "action required" state.
+    # Whether a webhook is currently registered with the telematics provider
+    # (Samsara or Motive). For Samsara, safety events arrive via
+    # POST /webhooks/samsara/{token} instead of the interval poll.
+    # For Motive, OAuth alone leaves it False (connected but inert).
     webhook_registered: bool | None = None
+    last_webhook_at: datetime | None = None
     # Motive-only: the connected Motive company, for display.
     motive_company_name: str | None = None
     # Motive-only. Whether the carrier has Motive OAuth app credentials in
@@ -106,14 +107,18 @@ class CarrierIntegrationRead(SQLModel):
                     "last_sync_summary",
                     "created_at",
                     "updated_at",
+                    "last_webhook_at",
                 )
             }
             base["company_name"] = settings_dict.get("company_name")
             base["quickmanage_client_id"] = settings_dict.get("quickmanage_client_id")
-            # Motive: expose only a derived boolean and the display name.
+            # Samsara: webhook_registered derived from ORM attribute.
+            # Motive: derived from settings JSON. Both are safe booleans.
             # NEVER project *_encrypted keys or motive_webhook_token — this
             # allow-list is what keeps credentials out of API responses.
-            base["webhook_registered"] = bool(settings_dict.get("motive_webhook_id"))
+            base["webhook_registered"] = bool(
+                getattr(data, "samsara_webhook_id", None)
+            ) or bool(settings_dict.get("motive_webhook_id"))
             base["motive_company_name"] = settings_dict.get("motive_company_name")
             base["oauth_connected"] = bool(
                 settings_dict.get("motive_refresh_token_encrypted")
