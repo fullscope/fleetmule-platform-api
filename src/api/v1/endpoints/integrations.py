@@ -5,7 +5,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.db.encryption import EncryptionError, get_encryption_service
 from fleetmule_core.integrations.datatruck.datatruck_service import (
     get_datatruck_service,
 )
@@ -903,7 +903,23 @@ async def register_webhook(
     import secrets
 
     encryption_svc = get_encryption_service()
-    token = encryption_svc.decrypt(integration.api_token_encrypted)
+    try:
+        token = encryption_svc.decrypt(integration.api_token_encrypted)
+    except EncryptionError as exc:
+        # Stored credential can't be decrypted (legacy format, key rotation,
+        # or corruption) — same failure mode validate_integration reports as
+        # valid=False. Surface a clean 400 instead of an unhandled 500.
+        logger.error(
+            "integration_webhook_token_decrypt_failed",
+            integration_id=integration.id,
+            client_id=client.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Stored Samsara API token could not be decrypted — "
+            "re-save the integration credentials, then try again",
+        ) from exc
     region = integration.region.value
     samsara_svc = get_samsara_service()
 
@@ -982,11 +998,22 @@ async def deregister_webhook(
         return integration
 
     encryption_svc = get_encryption_service()
-    token = encryption_svc.decrypt(integration.api_token_encrypted)
+    try:
+        token = encryption_svc.decrypt(integration.api_token_encrypted)
+    except EncryptionError:
+        # Undecryptable stored credential must not block a local disconnect —
+        # skip the best-effort remote cleanup and just clear local fields
+        # (matching this endpoint's "remote failures never block" contract).
+        logger.warning(
+            "integration_webhook_deregister_token_decrypt_failed",
+            integration_id=integration.id,
+            client_id=client.id,
+        )
+        token = None
     region = integration.region.value
     samsara_svc = get_samsara_service()
 
-    if integration.samsara_alert_config_id:
+    if token is not None and integration.samsara_alert_config_id:
         try:
             await samsara_svc.delete_alert_configuration(
                 token, region, integration.samsara_alert_config_id
@@ -998,14 +1025,17 @@ async def deregister_webhook(
                 exc_info=True,
             )
 
-    try:
-        await samsara_svc.delete_webhook(token, region, integration.samsara_webhook_id)
-    except Exception:
-        logger.warning(
-            "integration_webhook_delete_failed",
-            integration_id=integration.id,
-            exc_info=True,
-        )
+    if token is not None:
+        try:
+            await samsara_svc.delete_webhook(
+                token, region, integration.samsara_webhook_id
+            )
+        except Exception:
+            logger.warning(
+                "integration_webhook_delete_failed",
+                integration_id=integration.id,
+                exc_info=True,
+            )
 
     integration.samsara_webhook_id = None
     integration.samsara_webhook_secret_encrypted = None
