@@ -444,16 +444,24 @@ class TestMotiveApiKeyIndependentOfOAuth:
         from fleetmule_core.services import motive_credential_service
         from sqlmodel import select
 
+        from src.settings.settings import get_settings
         from tests.integration.test_integrations import _make_carrier
 
         carrier = await _make_carrier(db, test_user, usdot="7100040")
         await auto_assign_carrier_owner(db, user=test_user, carrier=carrier)
 
         # No integration row, no OAuth — the key must still persist, and the
-        # endpoint must report the failure rather than discarding it.
-        with patch(
-            "src.api.v1.endpoints.motive_oauth.get_motive_service"
-        ) as mock_factory:
+        # endpoint must report the failure rather than discarding it. The
+        # deployment must have a REDIRECT_URI configured for the endpoint to
+        # be reachable at all (otherwise it 503s before ever touching the key).
+        with (
+            patch.object(
+                get_settings().motive, "redirect_uri", "https://app.example/cb"
+            ),
+            patch(
+                "src.api.v1.endpoints.motive_oauth.get_motive_service"
+            ) as mock_factory,
+        ):
             svc = mock_factory.return_value
             svc.reconcile_webhook = AsyncMock(
                 side_effect=MotiveApiError("Motive unreachable")

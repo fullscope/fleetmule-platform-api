@@ -541,9 +541,9 @@ async def validate_integration(
     if integration.provider == TelematicsProvider.motive:
         return await _validate_motive(db, integration, encryption_svc)
 
-    token = encryption_svc.decrypt(integration.api_token_encrypted)
-
     try:
+        token = encryption_svc.decrypt(integration.api_token_encrypted)
+
         if integration.provider == TelematicsProvider.datatruck:
             company_name = (integration.settings or {}).get("company_name")
             if not company_name:
@@ -563,83 +563,74 @@ async def validate_integration(
             )
         else:
             samsara_svc = get_samsara_service()
-            # TODO: remove this hasattr fallback (and the paired
-            # test_core_without_check_scopes_falls_back_to_validate_token
-            # test) once the fleetmule-core pin in pyproject.toml is bumped
-            # past v0.26.1 to a tag that includes check_scopes().
-            if hasattr(samsara_svc, "check_scopes"):
-                # Scope-aware validation: probe all 3 required scopes
-                # concurrently so we can tell the user exactly which one is
-                # missing instead of a generic "invalid token" error. Each
-                # probe result is tri-state: True (2xx), False (401/403 —
-                # definitively bad token/missing scope), or None
-                # (indeterminate — other HTTP error or network failure;
-                # Samsara-side or connectivity issue, not a scope problem).
-                scope_results = await samsara_svc.check_scopes(
-                    token, integration.region.value
-                )
-                # `driver_roster_empty` rides along in the same dict but is NOT
-                # a scope probe — it reports whether the carrier's Samsara org
-                # has any driver profiles. Pop it out before the scope maths
-                # below, which treat every remaining key as a probe result.
-                # Leaving it in would be actively wrong: a healthy carrier with
-                # drivers yields False, which `missing_scopes`/`valid` would
-                # read as a failed scope and report as a broken token; while an
-                # empty roster yields True and would pass as fully valid.
-                # `.pop(..., None)` also covers a pinned fleetmule-core that
-                # predates the flag — the key is simply absent.
-                driver_roster_empty = scope_results.pop("driver_roster_empty", None)
-                missing_scopes = [
-                    _SAMSARA_SCOPE_NAMES.get(key, key)
-                    for key, ok in scope_results.items()
-                    if ok is False
-                ]
-                indeterminate = any(ok is None for ok in scope_results.values())
-                valid = all(ok is True for ok in scope_results.values())
+            # Scope-aware validation: probe all 3 required scopes
+            # concurrently so we can tell the user exactly which one is
+            # missing instead of a generic "invalid token" error. Each
+            # probe result is tri-state: True (2xx), False (401/403 —
+            # definitively bad token/missing scope), or None
+            # (indeterminate — other HTTP error or network failure;
+            # Samsara-side or connectivity issue, not a scope problem).
+            scope_results = await samsara_svc.check_scopes(
+                token, integration.region.value
+            )
+            # `driver_roster_empty` rides along in the same dict but is NOT
+            # a scope probe — it reports whether the carrier's Samsara org
+            # has any driver profiles. Pop it out before the scope maths
+            # below, which treat every remaining key as a probe result.
+            # Leaving it in would be actively wrong: a healthy carrier with
+            # drivers yields False, which `missing_scopes`/`valid` would
+            # read as a failed scope and report as a broken token; while an
+            # empty roster yields True and would pass as fully valid.
+            # `.pop(..., None)` also covers a pinned fleetmule-core that
+            # predates the flag — the key is simply absent.
+            driver_roster_empty = scope_results.pop("driver_roster_empty", None)
+            missing_scopes = [
+                _SAMSARA_SCOPE_NAMES.get(key, key)
+                for key, ok in scope_results.items()
+                if ok is False
+            ]
+            indeterminate = any(ok is None for ok in scope_results.values())
+            valid = all(ok is True for ok in scope_results.values())
 
-                if valid:
-                    error = None
-                elif missing_scopes and len(missing_scopes) == len(scope_results):
-                    error = (
-                        "Invalid API token or wrong region — Samsara "
-                        "rejected all requests."
-                    )
-                elif missing_scopes:
-                    error = (
-                        "API token is missing required scopes: "
-                        f"{', '.join(missing_scopes)}. Edit the token in "
-                        "Samsara (Settings → API Tokens) and enable them."
-                    )
-                elif indeterminate:
-                    error = (
-                        "Could not fully verify the connection — Samsara "
-                        "returned a temporary error. Please try again in a "
-                        "few minutes."
-                    )
-                else:
-                    error = None
-
-                logger.info(
-                    "integration_validated",
-                    integration_id=integration.id,
-                    client_id=client.id,
-                    provider=integration.provider,
-                    valid=valid,
-                    scopes=scope_results,
-                    missing_scopes=missing_scopes,
-                    driver_roster_empty=driver_roster_empty,
-                    user_id=current_user.id,
+            if valid:
+                error = None
+            elif missing_scopes and len(missing_scopes) == len(scope_results):
+                error = (
+                    "Invalid API token or wrong region — Samsara rejected all requests."
                 )
-                return ValidateResult(
-                    valid=valid,
-                    error=error,
-                    scopes=scope_results,
-                    missing_scopes=missing_scopes,
-                    driver_roster_empty=driver_roster_empty,
+            elif missing_scopes:
+                error = (
+                    "API token is missing required scopes: "
+                    f"{', '.join(missing_scopes)}. Edit the token in "
+                    "Samsara (Settings → API Tokens) and enable them."
                 )
+            elif indeterminate:
+                error = (
+                    "Could not fully verify the connection — Samsara "
+                    "returned a temporary error. Please try again in a "
+                    "few minutes."
+                )
+            else:
+                error = None
 
-            # Fallback: pinned fleetmule-core version predates check_scopes().
-            valid = await samsara_svc.validate_token(token, integration.region.value)
+            logger.info(
+                "integration_validated",
+                integration_id=integration.id,
+                client_id=client.id,
+                provider=integration.provider,
+                valid=valid,
+                scopes=scope_results,
+                missing_scopes=missing_scopes,
+                driver_roster_empty=driver_roster_empty,
+                user_id=current_user.id,
+            )
+            return ValidateResult(
+                valid=valid,
+                error=error,
+                scopes=scope_results,
+                missing_scopes=missing_scopes,
+                driver_roster_empty=driver_roster_empty,
+            )
     except Exception as e:
         logger.warning(
             "integration_validation_failed",
@@ -676,154 +667,179 @@ async def trigger_sync(
     integration_id: int,
 ) -> Any:
     """Manually trigger a sync for this integration. Dispatches per provider:
-    Samsara → safety events; Datatruck → trucks/trailers/drivers."""
+    Samsara → safety events; Datatruck → trucks/trailers/drivers.
+
+    The whole dispatch is wrapped in a try/except that converts any
+    unhandled exception into an HTTPException(502): an unhandled 500 bypasses
+    CORSMiddleware and the browser reports a bare CORS failure instead of the
+    real error, so provider failures must always come back as a structured,
+    CORS'd response.
+    """
     integration = await _get_integration(db, client, integration_id)
-    encryption_svc = get_encryption_service()
 
-    if integration.provider == TelematicsProvider.datatruck:
-        datatruck_svc = get_datatruck_service()
-        result = await datatruck_sync_service.sync_fleet(
-            db, integration, datatruck_svc, encryption_svc
-        )
-        logger.info(
-            "integration_sync_triggered",
-            integration_id=integration.id,
-            client_id=client.id,
-            user_id=current_user.id,
-            provider="datatruck",
-            fetched=result["fetched"],
-            created=result["created"],
-            updated=result["updated"],
-            error_count=len(result.get("errors", [])),
-        )
-        # SyncResult is fetched/created/updated — drop extras to fit schema.
-        return {
-            "fetched": result["fetched"],
-            "created": result["created"],
-            "updated": result["updated"],
-            "summary": integration.last_sync_summary,
-        }
+    try:
+        encryption_svc = get_encryption_service()
 
-    if integration.provider == TelematicsProvider.quickmanage:
-        quickmanage_svc = get_quickmanage_service()
-        result = await quickmanage_sync_service.sync_fleet(
-            db, integration, quickmanage_svc, encryption_svc
-        )
-        logger.info(
-            "integration_sync_triggered",
-            integration_id=integration.id,
-            client_id=client.id,
-            user_id=current_user.id,
-            provider="quickmanage",
-            fetched=result["fetched"],
-            created=result["created"],
-            updated=result["updated"],
-            error_count=len(result.get("errors", [])),
-        )
-        return {
-            "fetched": result["fetched"],
-            "created": result["created"],
-            "updated": result["updated"],
-            "summary": integration.last_sync_summary,
-        }
+        if integration.provider == TelematicsProvider.datatruck:
+            datatruck_svc = get_datatruck_service()
+            result = await datatruck_sync_service.sync_fleet(
+                db, integration, datatruck_svc, encryption_svc
+            )
+            logger.info(
+                "integration_sync_triggered",
+                integration_id=integration.id,
+                client_id=client.id,
+                user_id=current_user.id,
+                provider="datatruck",
+                fetched=result["fetched"],
+                created=result["created"],
+                updated=result["updated"],
+                error_count=len(result.get("errors", [])),
+            )
+            # SyncResult is fetched/created/updated — drop extras to fit schema.
+            return {
+                "fetched": result["fetched"],
+                "created": result["created"],
+                "updated": result["updated"],
+                "summary": integration.last_sync_summary,
+            }
 
-    if integration.provider == TelematicsProvider.motive:
-        # Motive is webhook-driven — there is nothing to poll. The only pull
-        # operation is driver mapping, which safety events depend on because
-        # Motive webhooks carry driver_id with no name.
-        result = await _sync_motive_drivers(db, integration, encryption_svc)
-        logger.info(
-            "integration_sync_triggered",
-            integration_id=integration.id,
-            client_id=client.id,
-            user_id=current_user.id,
-            provider="motive",
-            matched=result.get("matched", 0),
-            unmatched=result.get("unmatched", 0),
-        )
-        return {
-            "fetched": result.get("matched", 0) + result.get("unmatched", 0),
-            "created": result.get("matched", 0),
-            "updated": result.get("events_backfilled", 0),
-            "summary": integration.last_sync_summary,
-        }
+        if integration.provider == TelematicsProvider.quickmanage:
+            quickmanage_svc = get_quickmanage_service()
+            result = await quickmanage_sync_service.sync_fleet(
+                db, integration, quickmanage_svc, encryption_svc
+            )
+            logger.info(
+                "integration_sync_triggered",
+                integration_id=integration.id,
+                client_id=client.id,
+                user_id=current_user.id,
+                provider="quickmanage",
+                fetched=result["fetched"],
+                created=result["created"],
+                updated=result["updated"],
+                error_count=len(result.get("errors", [])),
+            )
+            return {
+                "fetched": result["fetched"],
+                "created": result["created"],
+                "updated": result["updated"],
+                "summary": integration.last_sync_summary,
+            }
 
-    # Samsara. Kept as an explicit branch (rather than a bare `else`) so a
-    # future provider cannot silently fall into the Samsara code path.
-    if integration.provider != TelematicsProvider.samsara:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Sync is not supported for provider '{integration.provider}'",
-        )
+        if integration.provider == TelematicsProvider.motive:
+            # Motive is webhook-driven — there is nothing to poll. The only
+            # pull operation is driver mapping, which safety events depend
+            # on because Motive webhooks carry driver_id with no name.
+            result = await _sync_motive_drivers(db, integration, encryption_svc)
+            logger.info(
+                "integration_sync_triggered",
+                integration_id=integration.id,
+                client_id=client.id,
+                user_id=current_user.id,
+                provider="motive",
+                matched=result.get("matched", 0),
+                unmatched=result.get("unmatched", 0),
+            )
+            return {
+                "fetched": result.get("matched", 0) + result.get("unmatched", 0),
+                "created": result.get("matched", 0),
+                "updated": result.get("events_backfilled", 0),
+                "summary": integration.last_sync_summary,
+            }
 
-    samsara_svc = get_samsara_service()
-    result = await safety_event_service.sync_safety_events(
-        db,
-        integration,
-        samsara_svc,
-        encryption_svc,
-    )
-    logger.info(
-        "integration_sync_triggered",
-        integration_id=integration.id,
-        client_id=client.id,
-        user_id=current_user.id,
-        provider="samsara",
-        **{k: v for k, v in result.items() if k != "new_events"},
-    )
-
-    new_events = result.get("new_events", [])
-    if new_events:
-        try:
-            from src.workers.tasks.safety_event_sync import (
-                _dispatch_safety_notifications,
+        # Samsara. Kept as an explicit branch (rather than a bare `else`) so
+        # a future provider cannot silently fall into the Samsara code path.
+        if integration.provider != TelematicsProvider.samsara:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Sync is not supported for provider '{integration.provider}'",
             )
 
-            await _dispatch_safety_notifications(
+        samsara_svc = get_samsara_service()
+        result = await safety_event_service.sync_safety_events(
+            db,
+            integration,
+            samsara_svc,
+            encryption_svc,
+        )
+        logger.info(
+            "integration_sync_triggered",
+            integration_id=integration.id,
+            client_id=client.id,
+            user_id=current_user.id,
+            provider="samsara",
+            **{k: v for k, v in result.items() if k != "new_events"},
+        )
+
+        new_events = result.get("new_events", [])
+        if new_events:
+            try:
+                from src.workers.tasks.safety_event_sync import (
+                    _dispatch_safety_notifications,
+                )
+
+                await _dispatch_safety_notifications(
+                    db,
+                    client.id,
+                    new_events,
+                    integration.id,
+                )
+            except Exception:
+                logger.exception(
+                    "safety_notification_dispatch_failed",
+                    integration_id=integration.id,
+                    new_event_count=len(new_events),
+                )
+
+        # Auto-match drivers + sync safety scores (same as Celery task)
+        try:
+            match_result = await safety_event_service.auto_match_drivers(
                 db,
-                client.id,
-                new_events,
-                integration.id,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+            await db.commit()
+            score_result = await safety_event_service.sync_driver_safety_scores(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+            await db.commit()
+            logger.info(
+                "integration_sync_scores",
+                integration_id=integration.id,
+                matched=match_result.get("matched", 0),
+                scores_updated=score_result.get("updated", 0),
             )
         except Exception:
             logger.exception(
-                "safety_notification_dispatch_failed",
+                "integration_sync_scores_failed",
                 integration_id=integration.id,
-                new_event_count=len(new_events),
             )
 
-    # Auto-match drivers + sync safety scores (same as Celery task)
-    try:
-        match_result = await safety_event_service.auto_match_drivers(
-            db,
-            integration,
-            samsara_svc,
-            encryption_svc,
+        return {
+            **{k: v for k, v in result.items() if k != "new_events"},
+            "summary": integration.last_sync_summary,
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error(
+            "integration_sync_failed",
+            integration_id=integration_id,
+            client_id=client.id,
+            user_id=current_user.id,
+            provider=str(integration.provider),
+            error=str(exc),
+            exc_info=True,
         )
-        await db.commit()
-        score_result = await safety_event_service.sync_driver_safety_scores(
-            db,
-            integration,
-            samsara_svc,
-            encryption_svc,
-        )
-        await db.commit()
-        logger.info(
-            "integration_sync_scores",
-            integration_id=integration.id,
-            matched=match_result.get("matched", 0),
-            scores_updated=score_result.get("updated", 0),
-        )
-    except Exception:
-        logger.exception(
-            "integration_sync_scores_failed",
-            integration_id=integration.id,
-        )
-
-    return {
-        **{k: v for k, v in result.items() if k != "new_events"},
-        "summary": integration.last_sync_summary,
-    }
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Sync failed: {exc}",
+        ) from exc
 
 
 # Samsara trigger IDs subscribed for the safety-event webhook — see

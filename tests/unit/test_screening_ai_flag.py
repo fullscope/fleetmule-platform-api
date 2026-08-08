@@ -13,14 +13,22 @@ class TestApplyAiFlag:
     """Tests for _apply_ai_flag — sets step status when AI flags issues."""
 
     def test_mvr_sets_result_to_review(self):
-        driver = SimpleNamespace(mvr_result="pass")
+        driver = SimpleNamespace(mvr_result="pass", mvr_status=None)
         _apply_ai_flag(driver, "mvr")
         assert driver.mvr_result == "review"
 
     def test_mvr_overwrites_any_existing_result(self):
-        driver = SimpleNamespace(mvr_result="clear")
+        driver = SimpleNamespace(mvr_result="clear", mvr_status=None)
         _apply_ai_flag(driver, "mvr")
         assert driver.mvr_result == "review"
+
+    def test_mvr_report_ready_becomes_consider_on_flag(self):
+        """A TazWorks report already marked report_ready is downgraded to
+        consider when the AI flags an issue."""
+        driver = SimpleNamespace(mvr_result="pass", mvr_status="report_ready")
+        _apply_ai_flag(driver, "mvr")
+        assert driver.mvr_result == "review"
+        assert driver.mvr_status == "consider"
 
     def test_psp_sets_result_to_review(self):
         driver = SimpleNamespace(psp_result="pass")
@@ -61,19 +69,27 @@ class TestApplyAiPass:
     """Tests for _apply_ai_pass — clears AI flags on re-run pass."""
 
     def test_mvr_clears_review_to_pass(self):
-        driver = SimpleNamespace(mvr_result="review")
+        driver = SimpleNamespace(mvr_result="review", mvr_status=None)
         _apply_ai_pass(driver, "mvr")
         assert driver.mvr_result == "pass"
 
     def test_mvr_does_not_overwrite_provider_pass(self):
-        driver = SimpleNamespace(mvr_result="pass")
+        driver = SimpleNamespace(mvr_result="pass", mvr_status=None)
         _apply_ai_pass(driver, "mvr")
         assert driver.mvr_result == "pass"
 
     def test_mvr_does_not_overwrite_provider_fail(self):
-        driver = SimpleNamespace(mvr_result="fail")
+        driver = SimpleNamespace(mvr_result="fail", mvr_status=None)
         _apply_ai_pass(driver, "mvr")
         assert driver.mvr_result == "fail"
+
+    def test_mvr_report_ready_becomes_clear_on_pass(self):
+        """A TazWorks report already marked report_ready is upgraded to
+        clear when the AI re-run passes."""
+        driver = SimpleNamespace(mvr_result="review", mvr_status="report_ready")
+        _apply_ai_pass(driver, "mvr")
+        assert driver.mvr_result == "pass"
+        assert driver.mvr_status == "clear"
 
     def test_psp_clears_review_to_pass(self):
         driver = SimpleNamespace(psp_result="review")

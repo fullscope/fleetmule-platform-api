@@ -155,25 +155,26 @@ class TestGetApplicationLink:
         carrier = await _make_carrier(db, usdot="AL100009")
         await _give_owner_access(db, admin_user, carrier)
 
-        monkeypatch.setenv("APP_DRIVER_PORTAL_APPLY_ENABLED", "false")
-        get_settings.cache_clear()
-        try:
-            resp = await client.get(
-                f"/api/v1/carriers/{carrier.id}/candidates/application-link",
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-            assert resp.status_code == 200
-            data = resp.json()
+        # Patch the attribute directly on the shared settings singleton
+        # rather than flipping the env var + clearing the process-wide
+        # get_settings() lru_cache: a cache_clear() here would force every
+        # other `from src.settings import get_settings` call site (which all
+        # share that one cache) to rebuild a brand-new Settings instance
+        # from the environment, silently diverging from the `test_settings`
+        # object other tests monkeypatch attributes onto directly.
+        settings = get_settings()
+        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", False)
 
-            settings = get_settings()
-            assert data["url"] == (
-                f"{settings.FRONTEND_BASE_URL.rstrip('/')}/apply/start/{data['token']}"
-            )
-        finally:
-            # The settings singleton is process-wide; leaving it flipped would
-            # silently change every test that runs after this one.
-            monkeypatch.delenv("APP_DRIVER_PORTAL_APPLY_ENABLED", raising=False)
-            get_settings.cache_clear()
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert data["url"] == (
+            f"{settings.FRONTEND_BASE_URL.rstrip('/')}/apply/start/{data['token']}"
+        )
 
     @pytest.mark.asyncio
     async def test_apply_config_matches_the_link_the_api_hands_out(
@@ -204,24 +205,20 @@ class TestGetApplicationLink:
             assert config.status_code == 200
             return link.json(), config.json()
 
-        try:
-            monkeypatch.setenv("APP_DRIVER_PORTAL_APPLY_ENABLED", "true")
-            get_settings.cache_clear()
-            link, config = await _both()
-            assert config["driver_portal_apply_enabled"] is True
-            # The route will forward to the portal, which is where the link
-            # already points — the driver never bounces.
-            assert link["url"].startswith(config["driver_portal_base_url"])
+        settings = get_settings()
 
-            monkeypatch.setenv("APP_DRIVER_PORTAL_APPLY_ENABLED", "false")
-            get_settings.cache_clear()
-            link, config = await _both()
-            assert config["driver_portal_apply_enabled"] is False
-            # The route will render the intake form, and the link points at it.
-            assert "/apply/start/" in link["url"]
-        finally:
-            monkeypatch.delenv("APP_DRIVER_PORTAL_APPLY_ENABLED", raising=False)
-            get_settings.cache_clear()
+        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", True)
+        link, config = await _both()
+        assert config["driver_portal_apply_enabled"] is True
+        # The route will forward to the portal, which is where the link
+        # already points — the driver never bounces.
+        assert link["url"].startswith(config["driver_portal_base_url"])
+
+        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", False)
+        link, config = await _both()
+        assert config["driver_portal_apply_enabled"] is False
+        # The route will render the intake form, and the link points at it.
+        assert "/apply/start/" in link["url"]
 
     @pytest.mark.asyncio
     async def test_apply_config_needs_no_auth_and_names_no_carrier(
