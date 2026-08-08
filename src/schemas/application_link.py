@@ -63,3 +63,26 @@ class UniversalLandingInfo(BaseModel):
     """Response for GET /public/apply/start/{carrier_token}."""
 
     client_name: str
+
+
+class PublicApplyConfig(BaseModel):
+    """Response for GET /public/apply/config — which flow a link should open.
+
+    Exists so `APP_DRIVER_PORTAL_APPLY_ENABLED` is configured in ONE place.
+    The carrier app's `/apply/start/:carrierToken` route has to make the same
+    decision this API makes when it builds the link carriers copy, and a
+    build-time `VITE_` flag would be a second copy that has to be kept in
+    step by hand — set one and not the other and carriers hand out links the
+    frontend then contradicts.
+
+    Deliberately carrier-agnostic and unauthenticated: the flag is a global
+    kill switch, not a per-carrier preference, so this endpoint takes no token
+    and reveals nothing about any carrier. That also keeps it outside the
+    `public_application_enabled` gate — a driver holding a link to a carrier
+    that has paused hiring still gets routed to the right flow, which then
+    tells them applications are closed.
+    """
+
+    driver_portal_apply_enabled: bool
+    #: Base URL of the driver portal, so the caller doesn't need its own copy.
+    driver_portal_base_url: str

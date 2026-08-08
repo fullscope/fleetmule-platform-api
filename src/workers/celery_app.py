@@ -74,8 +74,22 @@ app.conf.beat_schedule = {
         "schedule": 300.0,  # every 5 minutes
     },
     "poll-safety-event-sync": {
+        # Skips integrations with a registered Samsara webhook — those get
+        # safety events via POST /webhooks/samsara/{token} instead. This
+        # poll is the delivery path only for integrations that haven't (or
+        # can't) register a webhook.
         "task": "src.workers.tasks.safety_event_poll.poll_safety_event_sync",
         "schedule": 1800.0,  # every 30 minutes
+    },
+    "poll-samsara-maintenance": {
+        # Driver auto-match + Samsara safety-score sync. Runs for every
+        # active Samsara integration regardless of webhook status — Samsara
+        # has no webhook for driver-roster or score changes, so this is the
+        # only delivery path for that data. Much slower than the safety-event
+        # cadence above: roster/score data doesn't need near-real-time
+        # freshness the way a new safety event does.
+        "task": "src.workers.tasks.samsara_maintenance_sync.poll_samsara_maintenance",
+        "schedule": 6 * 60 * 60.0,  # every 6 hours
     },
     "poll-imap-inboxes": {
         # Read incoming email for custom inboxes straight from their IMAP
@@ -99,6 +113,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
+    # Motive is webhook-driven — there is deliberately NO event-polling entry
+    # here. This job only refreshes driver mappings, which Motive safety
+    # events depend on (webhooks carry driver_id with no name).
+    "poll-motive-driver-sync": {
+        "task": "src.workers.tasks.motive_driver_sync.poll_motive_driver_sync",
+        "schedule": crontab(hour=3, minute=30),  # Run daily at 3:30 AM UTC
+    },
+    "sweep-motive-webhook-events": {
+        "task": "src.workers.tasks.motive_retention.sweep_motive_webhook_events",
+        "schedule": crontab(hour=4, minute=30),  # Run daily at 4:30 AM UTC
+    },
     "nightly-driver-score-recompute": {
         "task": "src.workers.tasks.driver_scoring_sync.nightly_recompute_driver_scores",
         "schedule": crontab(hour=2, minute=0),  # Run daily at 2:00 AM UTC
@@ -111,6 +136,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.subscription_scan.scan_subscriptions",
         "schedule": crontab(hour=7, minute=30),  # Run daily at 7:30 AM UTC
     },
+    "scan-subscription-chase-daily": {
+        # Chase owners using the platform with no subscription and no free-use
+        # window.  Beat runs on UTC (see `timezone` above), so 10:00 UTC is
+        # 2:00 AM PST — and 3:00 AM PDT while the US is on daylight time.
+        "task": "src.workers.tasks.subscription_chase.scan_subscription_chase",
+        "schedule": crontab(hour=10, minute=0),
+    },
     "sync-quest-sites-incremental": {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
         "schedule": crontab(hour=5, minute=15),  # Daily ~off-hours UTC
@@ -118,6 +150,13 @@ app.conf.beat_schedule = {
     "sync-quest-sites-full-weekly": {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
         "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
+    },
+    "prompt-evolution-daily-pass": {
+        # Analyses Molly turn telemetry, files bug candidates, and drafts
+        # prompt-improvement PRs. No-ops unless the GitHub App credentials
+        # are configured (APP_PROMPT_EVOLUTION__*).
+        "task": "src.workers.tasks.prompt_evolution_pass.run_prompt_evolution_pass",
+        "schedule": crontab(hour=9, minute=15),  # after the nightly batch jobs
     },
 }
 
@@ -161,8 +200,18 @@ app.conf.include = [
     # Telematics safety event sync
     "src.workers.tasks.safety_event_sync",
     "src.workers.tasks.safety_event_poll",
+    # Telematics safety event sync — triggered by Samsara webhook notifications
+    "src.workers.tasks.safety_event_webhook",
+    # Samsara driver auto-match + safety-score sync (runs independently of
+    # whether safety events themselves arrive via poll or webhook)
+    "src.workers.tasks.samsara_maintenance_sync",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
+    # Motive telematics — webhook-driven safety events (no polling), plus
+    # driver-mapping sync and webhook-ledger retention.
+    "src.workers.tasks.motive_safety_event",
+    "src.workers.tasks.motive_driver_sync",
+    "src.workers.tasks.motive_retention",
     # Datatruck TMS fleet sync (trucks, trailers, drivers)
     "src.workers.tasks.datatruck_sync",
     "src.workers.tasks.datatruck_poll",
@@ -177,7 +226,11 @@ app.conf.include = [
     "src.workers.tasks.delinquency_scan",
     # Billing — daily subscription scan (scheduled auto-upgrades + advance notice)
     "src.workers.tasks.subscription_scan",
+    # Billing — daily chase of owners using the platform without a subscription
+    "src.workers.tasks.subscription_chase",
     "src.workers.tasks.quest_sites",
+    # Prompt evolution — daily telemetry analysis + proposal drafting
+    "src.workers.tasks.prompt_evolution_pass",
 ]
 
 app.conf.task_routes = {

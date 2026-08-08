@@ -146,91 +146,7 @@ async def _sync(integration_id: int) -> dict:
                 )
         # --- END notification dispatch ---
 
-        # --- Auto-match Samsara drivers to FleetMule drivers ---
-        # Must run BEFORE score sync: score sync needs TelematicsDriverMapping
-        # entries to know which Samsara driver ID maps to which FleetMule driver.
-        try:
-            match_result = await safety_event_service.auto_match_drivers(
-                db,
-                integration,
-                samsara_svc,
-                encryption_svc,
-            )
-            await db.commit()
-            if match_result.get("matched", 0) > 0:
-                logger.info(
-                    "safety_driver_auto_match_complete",
-                    integration_id=integration_id,
-                    matched=match_result.get("matched", 0),
-                    unmatched=match_result.get("unmatched", 0),
-                )
-        except Exception:
-            logger.exception(
-                "safety_driver_auto_match_failed",
-                integration_id=integration_id,
-            )
-        # --- END auto-match ---
-
-        # --- Sync driver safety scores from Samsara ---
-        score_result: dict = {}
-        try:
-            score_result = await safety_event_service.sync_driver_safety_scores(
-                db,
-                integration,
-                samsara_svc,
-                encryption_svc,
-            )
-            # sync_driver_safety_scores uses flush() so caller owns the commit
-            await db.commit()
-            logger.info(
-                "safety_score_sync_complete",
-                integration_id=integration_id,
-                scores_updated=score_result.get("updated", 0),
-                scores_failed=score_result.get("failed", 0),
-            )
-        except Exception:
-            logger.exception(
-                "safety_score_sync_failed",
-                integration_id=integration_id,
-            )
-        # --- END safety score sync ---
-
-        # --- Opportunistic composite score recompute after Samsara sync ---
-        # When any Samsara scores were updated, enqueue per-driver recompute so the
-        # composite overall_driver_score stays fresh.  Best-effort — failures must
-        # never surface or affect the Samsara sync result.
-        if score_result.get("updated", 0) > 0:
-            try:
-                from fleetmule_core.models.telematics_driver_mapping import (
-                    TelematicsDriverMapping,
-                )
-                from sqlmodel import select as _select
-
-                from src.workers.tasks.driver_scoring_sync import recompute_driver_score
-
-                async with get_async_db() as _db:
-                    _mappings = await _db.exec(
-                        _select(TelematicsDriverMapping.driver_id).where(
-                            TelematicsDriverMapping.integration_id == integration_id
-                        )
-                    )
-                    mapped_driver_ids = list(_mappings.all())
-
-                for _driver_id in mapped_driver_ids:
-                    recompute_driver_score.delay(_driver_id)
-
-                logger.info(
-                    "composite_score_recompute_dispatched_after_samsara",
-                    integration_id=integration_id,
-                    driver_count=len(mapped_driver_ids),
-                )
-            except Exception:
-                logger.warning(
-                    "composite_score_recompute_dispatch_failed",
-                    integration_id=integration_id,
-                    exc_info=True,
-                )
-        # --- END opportunistic recompute ---
+        await run_samsara_maintenance(db, integration, samsara_svc, encryption_svc)
 
         logger.info(
             "safety_event_sync_task_complete",
@@ -244,6 +160,116 @@ async def _sync(integration_id: int) -> dict:
             "created": result["created"],
             "updated": result["updated"],
         }
+
+
+async def run_samsara_maintenance(
+    db,
+    integration,
+    samsara_svc,
+    encryption_svc,
+) -> None:
+    """Driver auto-match + Samsara safety-score sync + composite recompute.
+
+    Extracted so both the polling path (``_sync``, above) and the
+    webhook-only maintenance schedule (``samsara_maintenance_sync.py``) run
+    the exact same logic. Samsara has no webhook for driver-roster changes
+    or safety-score updates, so these three steps always run on a periodic
+    schedule regardless of whether safety events themselves arrive via
+    webhook or polling — see ``samsara_maintenance_sync.py`` for the
+    schedule that covers webhook-registered integrations.
+
+    Best-effort throughout: a failure in any one step is logged and must
+    never abort the caller's safety-event sync/webhook-processing result.
+    """
+    from fleetmule_core.services import safety_event_service
+
+    integration_id = integration.id
+
+    # --- Auto-match Samsara drivers to FleetMule drivers ---
+    # Must run BEFORE score sync: score sync needs TelematicsDriverMapping
+    # entries to know which Samsara driver ID maps to which FleetMule driver.
+    try:
+        match_result = await safety_event_service.auto_match_drivers(
+            db,
+            integration,
+            samsara_svc,
+            encryption_svc,
+        )
+        await db.commit()
+        if match_result.get("matched", 0) > 0:
+            logger.info(
+                "safety_driver_auto_match_complete",
+                integration_id=integration_id,
+                matched=match_result.get("matched", 0),
+                unmatched=match_result.get("unmatched", 0),
+            )
+    except Exception:
+        logger.exception(
+            "safety_driver_auto_match_failed",
+            integration_id=integration_id,
+        )
+    # --- END auto-match ---
+
+    # --- Sync driver safety scores from Samsara ---
+    score_result: dict = {}
+    try:
+        score_result = await safety_event_service.sync_driver_safety_scores(
+            db,
+            integration,
+            samsara_svc,
+            encryption_svc,
+        )
+        # sync_driver_safety_scores uses flush() so caller owns the commit
+        await db.commit()
+        logger.info(
+            "safety_score_sync_complete",
+            integration_id=integration_id,
+            scores_updated=score_result.get("updated", 0),
+            scores_failed=score_result.get("failed", 0),
+        )
+    except Exception:
+        logger.exception(
+            "safety_score_sync_failed",
+            integration_id=integration_id,
+        )
+    # --- END safety score sync ---
+
+    # --- Opportunistic composite score recompute after Samsara sync ---
+    # When any Samsara scores were updated, enqueue per-driver recompute so the
+    # composite overall_driver_score stays fresh.  Best-effort — failures must
+    # never surface or affect the caller's result.
+    if score_result.get("updated", 0) > 0:
+        try:
+            from fleetmule_core.models.telematics_driver_mapping import (
+                TelematicsDriverMapping,
+            )
+            from sqlmodel import select as _select
+
+            from src.workers.tasks.driver_scoring_sync import recompute_driver_score
+
+            async with get_async_db() as _db:
+                _mappings = await _db.exec(
+                    _select(TelematicsDriverMapping.driver_id).where(
+                        TelematicsDriverMapping.integration_id == integration_id
+                    )
+                )
+                mapped_driver_ids = list(_mappings.all())
+
+            for _driver_id in mapped_driver_ids:
+                recompute_driver_score.delay(_driver_id)
+
+            logger.info(
+                "composite_score_recompute_dispatched_after_samsara",
+                integration_id=integration_id,
+                driver_count=len(mapped_driver_ids),
+            )
+        except Exception:
+            logger.warning(
+                "composite_score_recompute_dispatch_failed",
+                integration_id=integration_id,
+                exc_info=True,
+            )
+    # --- END opportunistic recompute ---
 
 
 async def _dispatch_safety_notifications(

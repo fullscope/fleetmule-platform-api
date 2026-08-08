@@ -512,9 +512,30 @@ async def create_candidate(
 
 
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
-    """Build the ApplicationLinkRead response from a carrier."""
+    """Build the ApplicationLinkRead response from a carrier.
+
+    Which flow the link opens is controlled by
+    ``APP_DRIVER_PORTAL_APPLY_ENABLED``:
+
+    * on (default) — the driver portal, where a candidate keeps one portable
+      profile they can reuse for the next carrier instead of re-typing
+      everything into a per-carrier form;
+    * off — this app's own ``/apply/start/<token>`` intake form, which creates
+      a one-off lead whose data stays with this carrier.
+
+    Both routes stay live whichever way the flag is set, so a link already
+    printed on a flyer or sent by SMS keeps working after a flip: the carrier
+    app's ``/apply/start`` forwards to the portal while the flag is on, and the
+    portal's own apply page keeps resolving while it is off. Only *newly
+    copied* links change.
+    """
     settings = get_settings()
-    url = f"{settings.FRONTEND_BASE_URL}/apply/start/{carrier.public_application_token}"
+    if settings.DRIVER_PORTAL_APPLY_ENABLED:
+        base = settings.DRIVER_PORTAL_BASE_URL.rstrip("/")
+        url = f"{base}/apply/{carrier.public_application_token}"
+    else:
+        base = settings.FRONTEND_BASE_URL.rstrip("/")
+        url = f"{base}/apply/start/{carrier.public_application_token}"
     return ApplicationLinkRead(
         enabled=carrier.public_application_enabled,
         token=carrier.public_application_token,
@@ -3849,7 +3870,11 @@ async def get_quest_drug_ui_url(
     client: ClientDep,
     candidate: DriverDep,
 ) -> Any:
-    """Return a short-lived Quest DisplayURL (open immediately in the browser)."""
+    """Return a short-lived Quest DisplayURL (open immediately in the browser).
+
+    Allowed when Settings ``drug_test`` is ``quest``, or when this candidate
+    already has an in-flight Quest order (``drug_test_notes.provider``).
+    """
     from fleetmule_core.integrations.quest_esp import QuestEspError
     from fleetmule_core.integrations.quest_esp.credentials import (
         QuestEspCredentialsError,
@@ -3857,15 +3882,16 @@ async def get_quest_drug_ui_url(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = candidate.drug_test_notes or {}
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    notes = candidate.drug_test_notes or {}
     if notes.get("provider") and notes.get("provider") != "quest":
         raise HTTPException(status_code=400, detail="Candidate drug order is not Quest")
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
@@ -3940,10 +3966,12 @@ async def get_quest_drug_document(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = candidate.drug_test_notes or {}
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
@@ -3954,7 +3982,6 @@ async def get_quest_drug_document(
             detail=f"Unsupported document type. Allowed: {sorted(QUEST_DOC_TYPES)}",
         )
 
-    notes = candidate.drug_test_notes or {}
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
     reference_test_id = (notes.get("reference_test_id") or "").strip() or None
     if not quest_order_id and not reference_test_id:
@@ -4005,15 +4032,16 @@ async def cancel_quest_drug_test(
     )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
+    notes = dict(candidate.drug_test_notes or {})
     try:
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)
 
-    notes = dict(candidate.drug_test_notes or {})
     quest_order_id = (notes.get("quest_order_id") or "").strip() or None
     reference_test_id = (notes.get("reference_test_id") or "").strip() or None
     if not quest_order_id and not reference_test_id:
@@ -4088,9 +4116,11 @@ async def list_quest_collection_sites(
     from sqlmodel import select
 
     try:
+        notes = candidate.drug_test_notes or {}
         require_drug_test_provider(
             getattr(client, "settings", None),
             expected="quest",
+            ordered_provider=notes.get("provider"),
         )
     except DomainValidationError as exc:
         _raise_domain_error(exc)

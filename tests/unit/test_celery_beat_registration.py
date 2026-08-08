@@ -1,0 +1,55 @@
+"""Every scheduled task name must resolve in the worker's registry.
+
+Beat and the worker agree on nothing but a dotted string. Beat reads it
+from ``beat_schedule``; the worker resolves it against the tasks its
+``include`` modules registered. Nothing links the two, so a task that is
+renamed, moved, or left out of ``include`` still schedules perfectly —
+beat keeps publishing, and the worker rejects each message with
+``Received unregistered task``. No test touches that seam, because tasks
+are normally called as functions, and beat never runs in the suite.
+"""
+
+from __future__ import annotations
+
+import importlib
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def app():
+    """The Celery app with its task modules imported, as a worker boots it."""
+    from src.workers.celery_app import app
+
+    # Registration happens on import, and Celery defers that to worker
+    # start-up — without this the registry holds only built-ins and every
+    # assertion below would fail for the wrong reason.
+    app.loader.import_default_modules()
+    return app
+
+
+def test_every_included_module_imports(app):
+    """A module that raises on import registers nothing and is never noticed."""
+    failures = {}
+    for module in app.conf.include:
+        try:
+            importlib.import_module(module)
+        except Exception as exc:  # noqa: BLE001 - reported, not handled
+            failures[module] = f"{type(exc).__name__}: {exc}"
+    assert failures == {}
+
+
+def test_every_scheduled_task_is_registered(app):
+    scheduled = {name: entry["task"] for name, entry in app.conf.beat_schedule.items()}
+    assert scheduled, "beat schedule is empty — this test would prove nothing"
+
+    unregistered = {
+        name: task for name, task in scheduled.items() if task not in app.tasks
+    }
+    assert unregistered == {}
+
+
+def test_the_prompt_evolution_pass_is_schedulable(app):
+    """The pass has no other trigger: if beat cannot reach it, it never runs."""
+    entry = app.conf.beat_schedule["prompt-evolution-daily-pass"]
+    assert entry["task"] in app.tasks

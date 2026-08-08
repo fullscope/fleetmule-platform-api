@@ -83,10 +83,13 @@ async def _poll_clearinghouse_consents() -> None:
         # ------------------------------------------------------------------
         # 1. Find drivers awaiting consent resolution
         # ------------------------------------------------------------------
+        # Drivers with a NULL query_id are deliberately included: a submit whose
+        # tracking UUID could not be captured still has a live query at FMCSA,
+        # and filtering those rows out (the old behaviour) made them invisible
+        # to this poll forever. They are reconciled by driver identity below.
         stmt = select(Driver).where(
             Driver.clearinghouse_submission_status
             == ClearinghouseSubmissionStatus.consent_requested,
-            Driver.clearinghouse_query_id.is_not(None),
         )
         result = await db.exec(stmt)
         pending_drivers = list(result.all())
@@ -110,13 +113,44 @@ async def _poll_clearinghouse_consents() -> None:
                 )
             else:
                 # ------------------------------------------------------------------
-                # 3. Run browser-based consent check for all pending query IDs
+                # 3a. Reconcile drivers submitted without a tracking UUID
+                # ------------------------------------------------------------------
+                untracked = [d for d in pending_drivers if not d.clearinghouse_query_id]
+                if untracked:
+                    try:
+                        await _backfill_missing_query_ids(db, service, untracked)
+                    except ClearinghouseSecurityCheckError as exc:
+                        # Shared-login problem — see the handler below; skip the
+                        # cycle rather than looping into the same block.
+                        logger.error(
+                            "clearinghouse_security_check_failed",
+                            driver_count=len(untracked),
+                            error=str(exc),
+                            non_retryable=True,
+                        )
+                        return
+                    except Exception as exc:
+                        # Reconciliation is best-effort — a failure here must not
+                        # stop the normal consent poll for tracked drivers.
+                        logger.error(
+                            "clearinghouse_query_id_backfill_failed",
+                            driver_count=len(untracked),
+                            error=str(exc),
+                            exc_info=True,
+                        )
+
+                # ------------------------------------------------------------------
+                # 3b. Run browser-based consent check for all pending query IDs
+                # (including any just backfilled, so an already-completed query
+                # resolves in this same cycle)
                 # ------------------------------------------------------------------
                 query_ids = [
                     d.clearinghouse_query_id
                     for d in pending_drivers
                     if d.clearinghouse_query_id
                 ]
+                # ``check_pending_queries`` short-circuits on an empty list, so
+                # no browser session is launched when nothing is trackable.
                 try:
                     pending_results = await service.check_pending_queries(query_ids)
                 except ClearinghouseSecurityCheckError as exc:
@@ -147,6 +181,14 @@ async def _poll_clearinghouse_consents() -> None:
                 for driver in pending_drivers:
                     query_id = driver.clearinghouse_query_id
                     if not query_id:
+                        # Reconciliation could not find this driver's query on
+                        # the portal this cycle — keep it in consent_requested
+                        # (the query still exists at FMCSA) and retry next time.
+                        still_pending_count += 1
+                        logger.warning(
+                            "clearinghouse_consent_poll_query_id_still_missing",
+                            driver_id=driver.id,
+                        )
                         continue
 
                     pending_result = results_by_id.get(query_id)
@@ -457,3 +499,72 @@ async def _poll_clearinghouse_consents() -> None:
                     error=str(exc),
                     exc_info=True,
                 )
+
+
+async def _backfill_missing_query_ids(db, service, drivers: list) -> int:
+    """Find and persist the FMCSA query UUID for drivers submitted without one.
+
+    A full query whose tracking UUID was never captured still exists at FMCSA.
+    Locate it on the portal by driver identity (name + CDL) using the shared
+    core lookup, then write the UUID back so the very next steps — and every
+    later cycle — track the query normally. Returns the number backfilled.
+    """
+    from fleetmule_core.integrations.clearinghouse import DriverQueryLookup
+    from fleetmule_core.models.candidate import CandidateActivity
+
+    lookups = [
+        DriverQueryLookup(
+            key=str(driver.id),
+            first_name=(driver.first_name or "").strip(),
+            last_name=(driver.last_name or "").strip(),
+            cdl_number=(driver.license_number or "").strip(),
+        )
+        for driver in drivers
+    ]
+
+    logger.info(
+        "clearinghouse_query_id_backfill_started",
+        driver_count=len(lookups),
+    )
+
+    found = await service.find_query_ids(lookups)
+
+    backfilled = 0
+    for driver in drivers:
+        query_id = found.get(str(driver.id))
+        if not query_id:
+            continue
+
+        driver.clearinghouse_query_id = query_id
+        # The reconciled query is trackable again — clear the "we lost the
+        # tracking ID" notice so the UI stops warning about it.
+        driver.clearinghouse_error_message = None
+        await driver.save(db)
+
+        activity = CandidateActivity(
+            driver_id=driver.id,
+            type="clearinghouse_query_id_reconciled",
+            description=(
+                "Recovered the FMCSA Clearinghouse tracking ID for a query that "
+                "was submitted without one"
+            ),
+            metadata_={
+                "query_id": query_id,
+                "method": "consent_poll_reconcile",
+            },
+        )
+        await activity.save(db)
+
+        backfilled += 1
+        logger.info(
+            "clearinghouse_query_id_backfilled",
+            driver_id=driver.id,
+            query_id=query_id,
+        )
+
+    logger.info(
+        "clearinghouse_query_id_backfill_complete",
+        driver_count=len(lookups),
+        backfilled=backfilled,
+    )
+    return backfilled

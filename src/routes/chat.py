@@ -1160,6 +1160,36 @@ def _build_streaming_response(
 
         run.platform_deps.background_submit_callback = _submit_background_task
 
+    # Calendar connector: let delegate_to_calendar mint a short-lived Google
+    # access token for this user mid-run. The callback opens its OWN session —
+    # the run's session is owned by concurrently executing agent tools, and
+    # AsyncSession is not safe for two coroutines to share.
+    if (
+        user_id is not None
+        and getattr(run.platform_deps, "connector_token_provider", None) is None
+    ):
+
+        async def _mint_connector_token(provider: str) -> str | None:
+            from fleetmule_core.db.session import AsyncSessionPool  # noqa: PLC0415
+            from fleetmule_core.models.user_connection import (  # noqa: PLC0415
+                ConnectorProvider,
+            )
+
+            from src.services import connector_token_service  # noqa: PLC0415
+
+            try:
+                provider_enum = ConnectorProvider(provider)
+            except ValueError:
+                return None
+            async with AsyncSessionPool() as token_db:
+                token = await connector_token_service.get_access_token(
+                    token_db, user_id, provider_enum
+                )
+                await token_db.commit()
+                return token
+
+        run.platform_deps.connector_token_provider = _mint_connector_token
+
     # Imported here, not at module scope: every fleetmule_agents import in
     # this repo is deferred so the app stays importable when the pinned
     # agents version predates a new module.

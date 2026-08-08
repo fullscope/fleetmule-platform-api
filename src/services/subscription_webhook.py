@@ -35,6 +35,8 @@ from fleetmule_core.services.billing import balance_service, subscription_servic
 from sqlmodel import or_, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services import subscription_billing
+
 logger = structlog.get_logger()
 
 # Stripe subscription.status → our CIEnum status.
@@ -248,7 +250,11 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
     if interval in ("month", "year"):
         sub.billing_interval = SubscriptionInterval(interval)
     sub.status = SubscriptionStatus.active
-    if sub.started_at is None:
+    # A first activation may need its billing date pulled back onto the end of a
+    # lapsed free-use period (see ``apply_free_use_billing_anchor``); a later
+    # re-subscribe keeps whatever cycle it already had.
+    first_activation = sub.started_at is None
+    if first_activation:
         sub.started_at = datetime.now(UTC)
     sub.cancel_at_period_end = False
     # The Checkout session applied the client's active discount as a coupon, so
@@ -275,6 +281,13 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
             logger.warning("stripe_checkout_period_fetch_failed", user_id=user_id)
 
     await sub.save(db)
+
+    # Checkout has collected the full period price.  If the owner subscribed
+    # *after* a free-use period lapsed, keep their billing date on the
+    # free-period anniversary instead of the day they happened to pay, so the
+    # unpaid gap isn't given away.
+    if first_activation:
+        await subscription_billing.apply_free_use_billing_anchor(db, sub)
 
     # Mark the onboarding plan step complete when the flow came from onboarding.
     if carrier_id is not None:
