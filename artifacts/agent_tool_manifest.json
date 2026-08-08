@@ -1,5 +1,5 @@
 {
-  "entry_count": 406,
+  "entry_count": 408,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -9530,6 +9530,52 @@
       },
       "path": "/api/v1/carriers/{client_id}/work-orders/{work_order_id}",
       "summary": "Delete Work Order"
+    },
+    {
+      "agent_domains": [
+        "safety"
+      ],
+      "method": "DELETE",
+      "operation_id": "deregister_integration_webhook",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "integration_id": {
+            "title": "Integration Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "integration_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/webhook",
+      "summary": "Deregister Webhook"
     },
     {
       "agent_domains": [
@@ -22958,6 +23004,52 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/regenerate-psp-pdf",
       "summary": "Regenerate Psp Pdf"
+    },
+    {
+      "agent_domains": [
+        "safety"
+      ],
+      "method": "POST",
+      "operation_id": "register_integration_webhook",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "integration_id": {
+            "title": "Integration Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "integration_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/webhook",
+      "summary": "Register Webhook"
     },
     {
       "agent_domains": [
