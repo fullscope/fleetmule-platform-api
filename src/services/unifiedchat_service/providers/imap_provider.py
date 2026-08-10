@@ -37,6 +37,7 @@ from src.services.unifiedchat_service.email_oauth import (
 )
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
+    describe_email_transport,
     get_channel_config,
     get_email_imap_uid,
     get_email_password,
@@ -219,12 +220,25 @@ def fetch_new_emails(inbox: UcInbox) -> list[dict]:
 
     conn = imaplib.IMAP4_SSL(host, port, timeout=_IMAP_TIMEOUT_SECONDS)
     try:
-        if use_oauth:
-            # imaplib base64-encodes whatever the authobject returns.
-            auth_string = build_xoauth2_string(username, access_token)
-            conn.authenticate("XOAUTH2", lambda _challenge: auth_string.encode())
-        else:
-            conn.login(username, password)
+        try:
+            if use_oauth:
+                # imaplib base64-encodes whatever the authobject returns.
+                auth_string = build_xoauth2_string(username, access_token)
+                conn.authenticate("XOAUTH2", lambda _challenge: auth_string.encode())
+            else:
+                conn.login(username, password)
+        except imaplib.IMAP4.error as exc:
+            # The server's rejection text ("Invalid credentials", "AUTHENTICATE
+            # failed") doesn't name the mailbox provider, so record which one
+            # refused us — Gmail, Outlook and custom servers each fail for
+            # different reasons (revoked grant vs. app password vs. bad host).
+            logger.warning(
+                "imap_auth_failed",
+                inbox_id=inbox.id,
+                error=str(exc),
+                **describe_email_transport(inbox),
+            )
+            raise
         conn.select("INBOX")
 
         if last_uid <= 0:

@@ -95,14 +95,37 @@ Google scope that does.
    - **Redirect URI** — platform **Web**, then the URI above.
 2. **Certificates & secrets → New client secret**. Copy the **Value** (not the
    Secret ID) immediately — it is displayed only once.
-3. **API permissions → Add a permission → APIs my organization uses** → search
-   **Office 365 Exchange Online**. It is *not* listed under the "Microsoft APIs"
-   tab. Choose **Delegated permissions** and add:
-   - `IMAP.AccessAsUser.All`
-   - `SMTP.Send`
-4. **Add a permission → Microsoft Graph → Delegated permissions**: `openid`,
-   `email`, `offline_access`.
+3. **API permissions → Add a permission → Microsoft Graph → Delegated
+   permissions**: `openid`, `email`, `offline_access`.
+4. *Optional* — declare the Exchange scopes too (see below): **Add a permission
+   → APIs my organization uses** → **Office 365 Exchange Online** → **Delegated
+   permissions** → `IMAP.AccessAsUser.All` and `SMTP.Send`. It is *not* under
+   the "Microsoft APIs" tab.
 5. Copy the **Application (client) ID**.
+
+### Office 365 Exchange Online isn't in the list
+
+Expected in many tenants, and not a blocker. "APIs my organization uses" only
+shows resources that have a service principal in the directory; Exchange Online
+(`00000002-0000-0ff1-ce00-000000000000`) gets one when the tenant is licensed
+for Exchange. Azure-only or unlicensed tenants have none, so the search comes up
+empty. (Searching the app id instead of the name sometimes finds it when the
+name doesn't.)
+
+The connect flow works regardless. Consent runs against the v2.0 endpoint with
+dynamic consent, so the granted scopes are the ones in the authorize URL —
+`https://outlook.office.com/IMAP.AccessAsUser.All` and `.../SMTP.Send`, listed
+in `src/services/unifiedchat_service/email_oauth.py` — not the portal's
+declaration. The declaration matters only for granting tenant-wide admin consent
+up front, in a directory whose policy requires an administrator to approve.
+
+To make the API appear, provision the service principal first:
+
+```bash
+az ad sp create --id 00000002-0000-0ff1-ce00-000000000000
+# or: Connect-MgGraph -Scopes Application.ReadWrite.All
+#     New-MgServicePrincipal -AppId 00000002-0000-0ff1-ce00-000000000000
+```
 
 ### ⚠️ OAuth does not bypass the tenant's SMTP AUTH switch
 
@@ -163,6 +186,7 @@ APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_TENANT=common
 | "This connection link has expired" | The signed `state` is older than 10 minutes, or `SECRET_KEY` changed between starting and finishing the flow |
 | Popup closes with a generic failure | Check the API log for `email_oauth_exchange_failed` |
 | Mail arrives but sending fails (SMTP 535) | Microsoft: SMTP AUTH disabled for that mailbox (see above) |
+| "Office 365 Exchange Online" absent from the Azure API picker | No Exchange service principal in that tenant — optional, see above |
 | Connected mailbox stops polling after ~7 days | Google app still in Testing publishing status |
 | All Outlook inboxes stop working at once | Azure client secret expired |
 

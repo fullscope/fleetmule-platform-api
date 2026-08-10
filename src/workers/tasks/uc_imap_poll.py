@@ -61,14 +61,26 @@ async def _poll_imap_inboxes_async():
 
 async def _poll_one_inbox(db, dispatcher, inbox) -> None:
     from src.services.unifiedchat_service.email.incoming import IncomingEmailService
-    from src.services.unifiedchat_service.inbox_channels import set_email_imap_uid
+    from src.services.unifiedchat_service.inbox_channels import (
+        describe_email_transport,
+        set_email_imap_uid,
+    )
     from src.services.unifiedchat_service.providers import fetch_new_emails
 
     try:
         # IMAP + S3 work is blocking — keep it off the event loop.
         payloads = await asyncio.to_thread(fetch_new_emails, inbox)
     except Exception:
-        logger.warning("imap_poll_fetch_failed", inbox_id=inbox.id, exc_info=True)
+        # Name the mailbox provider (gmail/outlook/custom) and how it
+        # authenticates — a bare inbox id can't be triaged from the log alone,
+        # and this path also covers OAuth refreshes that fail before any
+        # connection is opened.
+        logger.warning(
+            "imap_poll_fetch_failed",
+            inbox_id=inbox.id,
+            **describe_email_transport(inbox),
+            exc_info=True,
+        )
         return
 
     # Persist any watermark set during a first-time poll (returns []).

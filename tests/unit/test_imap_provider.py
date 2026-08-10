@@ -8,6 +8,7 @@ run without a network connection or AWS.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
 
@@ -557,3 +558,88 @@ class TestFetchNewEmailsOAuth:
                 imap_provider.fetch_new_emails(inbox)
 
         ssl_cls.assert_not_called()
+
+
+class TestAuthFailureLogging:
+    """A rejected login names the mailbox provider it was rejected by.
+
+    ``[AUTHENTICATIONFAILED] Invalid credentials`` on its own gives no way to
+    tell a revoked Gmail grant from a stale Outlook app password or a
+    misconfigured private server, so the log carries the transport.
+    """
+
+    def _rejecting_conn(self) -> MagicMock:
+        conn = MagicMock()
+        conn.login.side_effect = imap_provider.imaplib.IMAP4.error(
+            "[AUTHENTICATIONFAILED] Invalid credentials (Failure)"
+        )
+        conn.authenticate.side_effect = conn.login.side_effect
+        return conn
+
+    def _fields(self, cfg: dict, *extra) -> dict:
+        """Return the kwargs the rejected login logged for ``cfg``."""
+        inbox = _make_inbox(cfg)
+        conn = self._rejecting_conn()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(f"{_MODULE}.imaplib.IMAP4_SSL", return_value=conn)
+            )
+            stack.enter_context(
+                patch(f"{_MODULE}.get_email_password", return_value="pw")
+            )
+            logger = stack.enter_context(patch(f"{_MODULE}.logger"))
+            for cm in extra:
+                stack.enter_context(cm)
+            with pytest.raises(imap_provider.imaplib.IMAP4.error):
+                imap_provider.fetch_new_emails(inbox)
+        call = logger.warning.call_args
+        assert call.args[0] == "imap_auth_failed"
+        return call.kwargs
+
+    def test_oauth_gmail_rejection_is_logged_as_gmail(self):
+        fields = self._fields(
+            {
+                "server_type": "gmail",
+                "username": "ops@carrier.com",
+                "auth_method": "oauth",
+                "oauth_provider": "google",
+                "oauth_refresh_token_encrypted": "ciphertext",
+                "imap_last_uid": 5,
+            },
+            patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
+        )
+        assert fields["inbox_id"] == 42
+        assert fields["email_server_type"] == "gmail"
+        assert fields["email_auth_method"] == "oauth"
+        assert fields["email_oauth_provider"] == "google"
+        assert fields["email_imap_host"] == "imap.gmail.com"
+        assert "Invalid credentials" in fields["error"]
+
+    def test_password_outlook_rejection_is_logged_as_outlook(self):
+        fields = self._fields(
+            {
+                "server_type": "outlook",
+                "username": "ops@carrier.com",
+                "smtp_password_encrypted": "ciphertext",
+                "imap_last_uid": 5,
+            }
+        )
+        assert fields["email_server_type"] == "outlook"
+        assert fields["email_auth_method"] == "password"
+        # No grant to name when the inbox authenticates with a password.
+        assert fields["email_oauth_provider"] == ""
+        assert fields["email_imap_host"] == "outlook.office365.com"
+
+    def test_private_server_rejection_is_logged_as_custom_with_its_host(self):
+        fields = self._fields(
+            {
+                "imap_host": "mail.carrier-private.com",
+                "imap_port": 993,
+                "username": "ops@carrier.com",
+                "smtp_password_encrypted": "ciphertext",
+                "imap_last_uid": 5,
+            }
+        )
+        assert fields["email_server_type"] == "custom"
+        assert fields["email_auth_method"] == "password"
+        assert fields["email_imap_host"] == "mail.carrier-private.com"

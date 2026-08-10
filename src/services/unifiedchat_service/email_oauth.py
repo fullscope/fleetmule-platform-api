@@ -296,10 +296,18 @@ def _token_request_data(
 
 def _parse_token_response(response: httpx.Response) -> dict[str, Any]:
     if response.status_code >= 400:
-        # Provider error bodies name the failure (invalid_grant, consent
-        # revoked, ...) but can also echo request details — log the code only.
+        # Provider error bodies can echo request details, but the OAuth
+        # ``error`` field itself is a bounded code — carry that through and
+        # drop the free-text description.  It is the whole diagnosis:
+        # ``invalid_grant`` means the mailbox must be reconnected, while
+        # ``invalid_client`` points at this environment's OAuth app.
+        try:
+            code = str(response.json().get("error") or "")
+        except ValueError:
+            code = ""
+        detail = f" — {code}" if code else ""
         raise EmailOAuthError(
-            f"Mail provider rejected the token request ({response.status_code})"
+            f"Mail provider rejected the token request ({response.status_code}){detail}"
         )
     payload = response.json()
     if not payload.get("access_token"):

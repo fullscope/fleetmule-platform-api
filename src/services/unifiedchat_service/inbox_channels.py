@@ -479,6 +479,40 @@ def has_email_oauth(inbox: UcInbox) -> bool:
     return get_email_auth_method(inbox) == EMAIL_AUTH_OAUTH
 
 
+def describe_email_transport(inbox: UcInbox) -> dict[str, Any]:
+    """Return log-safe fields naming how this inbox reaches its mailbox.
+
+    A mail server's rejection text (``Invalid credentials``, ``AUTHENTICATE
+    failed``) says nothing about *which* provider refused us, so an IMAP/SMTP
+    failure logged with an inbox id alone can't be triaged without opening the
+    database.  Splat this into a log call to record whether the inbox is
+    Gmail, Outlook or a custom server, and whether it authenticates with
+    XOAUTH2 or a password::
+
+        logger.warning("imap_auth_failed", inbox_id=inbox.id,
+                       **describe_email_transport(inbox))
+
+    Every value is non-sensitive: hostnames, the ``server_type`` preset key
+    and the auth discriminators — never the username or any credential.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    server_type = (cfg.get("server_type") or "custom").lower()
+    if server_type not in EMAIL_SERVER_PRESETS:
+        # Anything we have no preset for is, by definition, a custom server.
+        server_type = "custom"
+    endpoints = resolve_email_endpoints(cfg)
+    auth_method = get_email_auth_method(inbox)
+    return {
+        "email_server_type": server_type,
+        "email_auth_method": auth_method,
+        "email_oauth_provider": (
+            (cfg.get("oauth_provider") or "") if auth_method == EMAIL_AUTH_OAUTH else ""
+        ),
+        "email_imap_host": endpoints.get("imap_host") or "",
+        "email_smtp_host": endpoints.get("smtp_host") or "",
+    }
+
+
 def get_email_oauth_refresh_token(inbox: UcInbox) -> str:
     """Decrypt the stored OAuth refresh token (empty when not connected)."""
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
@@ -554,6 +588,7 @@ __all__ = [
     "build_forwarding_address",
     "clear_email_oauth",
     "decrypt_secret",
+    "describe_email_transport",
     "encrypt_secret",
     "ensure_email_carrier_uid",
     "generate_carrier_uid",
