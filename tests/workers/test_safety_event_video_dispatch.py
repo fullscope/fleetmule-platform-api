@@ -1022,6 +1022,7 @@ class TestSafetyVideoRateLimitStaging:
         from fleetmule_core.services.telegram_share_service import (
             TelegramRateLimitError,
         )
+
         from src.workers.tasks.safety_event_video_dispatch import (
             _send_videos_to_chat,
             _stage_and_enqueue_retry,
