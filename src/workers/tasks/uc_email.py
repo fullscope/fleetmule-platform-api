@@ -275,36 +275,18 @@ async def _process_inbound_email_async(raw_payload: dict, provider: str = "agent
 
     from src.events.dispatcher import UcEventDispatcher
     from src.events.listeners import register_listeners
+    from src.services.unifiedchat_service.compliance_inbound import (
+        capture_compliance_reply,
+    )
     from src.services.unifiedchat_service.email.incoming import IncomingEmailService
     from src.settings import settings
 
     async with get_async_db_with_factory() as (db, session_factory):
-        # PEV employer replies arrive at the shared molly@ inbox (which is also
-        # the UnifiedChat inbox). Correlate by AgentMail thread id and, on a
-        # match, capture the reply + open a follow-up task for the requesting
-        # recruiter, then stop — these are compliance replies, not carrier
-        # conversations, so they must not leak into UnifiedChat.
-        from fleetmule_core.services.pev_service import pev_service
-
-        pev_response = await pev_service.handle_inbound_reply(
-            db,
-            thread_id=payload.get("thread_id") or None,
-            in_reply_to=payload.get("in_reply_to"),
-            recipients=(payload.get("to_addresses") or [])
-            + (payload.get("cc_addresses") or []),
-            from_email=payload.get("from_address") or None,
-            subject=payload.get("subject") or None,
-            body_text=payload.get("body_text") or None,
-            body_html=payload.get("body_html") or None,
-            message_id=payload.get("message_id") or None,
-        )
-        if pev_response is not None:
-            logger.info(
-                "email_task_routed_to_pev_reply",
-                to_address=to_address,
-                pev_request_id=pev_response.pev_request_id,
-                pev_response_id=pev_response.id,
-            )
+        # Capture PEV / insurance replies onto their compliance record. Shared
+        # with the IMAP poller, which reaches carrier inboxes this webhook
+        # never sees — see ``services.unifiedchat_service.compliance_inbound``.
+        outcome = await capture_compliance_reply(db, payload)
+        if outcome.stop:
             return
 
         # Look up inbox by matching email address

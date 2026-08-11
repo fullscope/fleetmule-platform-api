@@ -56,7 +56,12 @@ from fleetmule_core.models.driver_application import (
     UnemploymentPeriod,
     Violation,
 )
+from fleetmule_core.models.insurance_notification import (
+    InsuranceNotification,
+    InsuranceResponse,
+)
 from fleetmule_core.models.pev import PevRequest
+from fleetmule_core.models.task import Task
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services import (
     client_service,
@@ -100,7 +105,9 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    InsuranceNotificationRead,
     InsuranceNotificationResponseRequest,
+    InsuranceResponseRead,
     MarkStepCompleteRequest,
     MedStopBillingAddressItem,
     MedStopBillingAddressListResponse,
@@ -511,6 +518,59 @@ async def create_candidate(
 # ──────────────────────────────────────────────
 
 
+async def _load_insurance_notifications(
+    db: AsyncSession, driver_id: int
+) -> list[InsuranceNotificationRead]:
+    """Load the candidate's insurance notice history with captured replies.
+
+    Newest send first, each carrying its insurance-agent replies (newest first)
+    enriched with the follow-up task's status so the UI can offer an inline
+    "Complete task" the same way the PEV tab does.
+    """
+    notif_result = await db.exec(
+        select(InsuranceNotification)
+        .where(InsuranceNotification.driver_id == driver_id)
+        .order_by(InsuranceNotification.sent_at.desc())
+    )
+    notifications = list(notif_result.all())
+    if not notifications:
+        return []
+
+    notif_ids = [n.id for n in notifications]
+    resp_result = await db.exec(
+        select(InsuranceResponse)
+        .where(InsuranceResponse.insurance_notification_id.in_(notif_ids))
+        .order_by(InsuranceResponse.received_at.desc())
+    )
+    responses = list(resp_result.all())
+
+    # Bulk-fetch the linked follow-up tasks so reply blocks can show/complete
+    # them without an N+1.
+    task_ids = {r.task_id for r in responses if r.task_id}
+    tasks_by_id: dict[int, Task] = {}
+    if task_ids:
+        task_result = await db.exec(select(Task).where(Task.id.in_(task_ids)))
+        tasks_by_id = {t.id: t for t in task_result.all()}
+
+    responses_by_notif: dict[int, list[InsuranceResponseRead]] = {}
+    for response in responses:
+        data = InsuranceResponseRead.model_validate(response, from_attributes=True)
+        task = tasks_by_id.get(response.task_id) if response.task_id else None
+        data.task_status = getattr(task.status, "value", None) if task else None
+        responses_by_notif.setdefault(response.insurance_notification_id, []).append(
+            data
+        )
+
+    result: list[InsuranceNotificationRead] = []
+    for notification in notifications:
+        data = InsuranceNotificationRead.model_validate(
+            notification, from_attributes=True
+        )
+        data.responses = responses_by_notif.get(notification.id, [])
+        result.append(data)
+    return result
+
+
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     """Build the ApplicationLinkRead response from a carrier.
 
@@ -608,6 +668,9 @@ async def get_candidate(
     activities = await hiring_service.get_candidate_activities(db, candidate.id)
     detail = CandidateDetailRead.model_validate(candidate)
     detail.activities = activities
+    detail.insurance_notifications = await _load_insurance_notifications(
+        db, candidate.id
+    )
     return detail
 
 

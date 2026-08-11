@@ -294,3 +294,21 @@ def init_worker_logging(**_kwargs):
     # is off): never let httpx/httpcore log request URLs that carry bot tokens.
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.WARNING)
+
+
+@worker_process_init.connect
+def init_worker_compliance_channel(**_kwargs):
+    """Let workers send compliance mail through a carrier's own inbox.
+
+    PEV retries and scheduled sends run here, not in the API process, and core
+    resolves the sender through a registry that each process must populate for
+    itself. Without this a retry would silently fall back to the shared global
+    mailbox even for a carrier that has its own inbox — a different From address
+    than the original attempt, and a reply that never reaches their channel.
+    """
+    if not settings.UNIFIEDCHAT_ENABLED:
+        return
+
+    from src.services.unifiedchat_service import compliance_channel
+
+    compliance_channel.register()

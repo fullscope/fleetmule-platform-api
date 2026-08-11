@@ -62,6 +62,10 @@ class InboxRead(BaseModel):
     name: str
     type: UcInboxType
     carrier_id: int | None = None
+    # The carrier's default inbox — where platform-owned compliance mail (PEV /
+    # new-hire insurance) is sent from, so those threads stay in the carrier's
+    # own channel. Exactly one per carrier; always False on the primary inbox.
+    is_default: bool = False
     greeting_enabled: bool
     enable_auto_assignment: bool
     lock_to_single_conversation: bool
