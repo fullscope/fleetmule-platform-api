@@ -169,13 +169,20 @@ def _request(
 def fetch_account_email(access_token: str) -> str:
     """Return the mailbox address behind ``access_token``.
 
-    The fallback path only: Microsoft grants include ``openid``/``email``, so
-    the address normally comes off the ``id_token`` at consent time without
-    spending a request. This covers a grant that arrives without a usable one,
-    where the alternative is an inbox that can neither send nor match contacts.
+    Called once, at consent time, to learn what a connected mailbox is called.
+    ``mail`` is the primary SMTP address — the one Graph stamps on outgoing
+    mail — and ``userPrincipalName`` covers a mailbox whose ``mail`` attribute
+    the tenant never populated. Both have to be named in ``$select``: Graph
+    returns the default property set otherwise, and a ``$select`` naming only
+    ``mail`` leaves the second read below nothing to find.
+
+    Needs ``User.Read``; without it Graph refuses ``/me`` outright and the
+    caller falls back to the grant's ``id_token`` claims.
     """
     try:
-        profile = _request("GET", "", access_token, params={"$select": "mail"})
+        profile = _request(
+            "GET", "", access_token, params={"$select": "mail,userPrincipalName"}
+        )
     except GraphApiError:
         logger.warning("graph_profile_lookup_failed", exc_info=True)
         return ""

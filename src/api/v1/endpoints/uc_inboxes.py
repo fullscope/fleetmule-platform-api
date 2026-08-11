@@ -310,8 +310,8 @@ async def email_oauth_callback(
             "the account's connected apps and try again.",
         )
 
-    # Google resolves this with a Gmail API call rather than from an id_token,
-    # so it can hit the network — keep it off the event loop.
+    # Both providers resolve this with an API call, so it can hit the network —
+    # keep it off the event loop.
     account_email = await asyncio.to_thread(
         resolve_oauth_account_email, provider_key, tokens
     )
@@ -327,11 +327,25 @@ async def email_oauth_callback(
         inbox_id=inbox.id,
         carrier_id=inbox.carrier_id,
         provider=provider_key,
+        account_email_resolved=bool(account_email),
         user_id=user_id,
     )
-    return _oauth_result_page(
-        True, f"Connected {account_email or 'your mailbox'}.", inbox_id=inbox.id
-    )
+    if not account_email:
+        # The grant is kept — mail still flows — but an inbox with no address
+        # can't be a carrier's default and won't match its own replies, and
+        # saying "connected" flatly would hide that until something misfires.
+        logger.warning(
+            "email_oauth_account_email_unresolved",
+            inbox_id=inbox.id,
+            provider=provider_key,
+        )
+        return _oauth_result_page(
+            True,
+            "Connected, but the mailbox address couldn't be read. Reconnect and "
+            "approve every permission the sign-in asks for.",
+            inbox_id=inbox.id,
+        )
+    return _oauth_result_page(True, f"Connected {account_email}.", inbox_id=inbox.id)
 
 
 def _oauth_result_page(

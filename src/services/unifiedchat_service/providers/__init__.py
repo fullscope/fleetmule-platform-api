@@ -138,21 +138,24 @@ def get_mailbox_email_service(
 def resolve_oauth_account_email(provider_key: str, tokens: dict[str, Any]) -> str:
     """Return the mailbox address a fresh OAuth grant belongs to.
 
-    Microsoft grants carry an OIDC ``id_token`` to read it from, and reading a
-    claim beats spending a request.  Google grants request no identity scope —
-    asking for ``openid``/``email`` purely to learn an address the Gmail API
-    already exposes would widen the consent screen for nothing — so those
-    resolve through ``users.getProfile``.
+    Google grants request no identity scope — asking for ``openid``/``email``
+    purely to learn an address the Gmail API already exposes would widen the
+    consent screen for nothing — so those resolve through ``users.getProfile``.
 
-    Without an address the connect flow has nothing to write to ``inbox.email``
-    and the mailbox can neither send nor match contacts, so Microsoft falls back
-    to Graph rather than returning empty on a grant that arrives without a
-    usable ``id_token``.
+    Microsoft resolves through Graph for a different reason: ``/me.mail`` is the
+    mailbox's primary SMTP address, which is what Graph puts in ``From`` when it
+    sends.  The ``id_token`` claims are a fallback rather than the first choice
+    because they carry the sign-in identity, and a tenant is free to give a
+    mailbox a UPN that is not the address its mail leaves from.
+
+    Without an address the connect flow has nothing to write to ``inbox.email``,
+    so the mailbox can't be a carrier's default and its own replies won't match
+    back to it — hence two sources rather than one.
     """
     access_token = tokens.get("access_token") or ""
     if provider_key == PROVIDER_GOOGLE:
         return fetch_account_email(access_token)
-    return account_email_from_tokens(tokens) or fetch_graph_account_email(access_token)
+    return fetch_graph_account_email(access_token) or account_email_from_tokens(tokens)
 
 
 def get_twilio_service() -> TwilioService:
