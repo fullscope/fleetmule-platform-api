@@ -9,6 +9,7 @@ from fastapi.responses import HTMLResponse
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
+from fleetmule_core.services.uc_inbox_defaults import ensure_carrier_default
 from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -174,10 +175,19 @@ async def create_inbox(
     channels_touched = _apply_channel_updates(inbox, incoming_channels)
 
     await inbox.save(db)
+
+    # A carrier that owns any inbox always has exactly one default, so the
+    # first one created claims it. The default is where the carrier's PEV /
+    # insurance mail is sent from.
+    await ensure_carrier_default(db, inbox.carrier_id)
+    await db.commit()
+    await db.refresh(inbox)
+
     logger.info(
         "inbox_created",
         inbox_id=inbox.id,
         carrier_id=inbox.carrier_id,
+        is_default=inbox.is_default,
         channels_touched=sorted(channels_touched),
     )
 
@@ -511,13 +521,54 @@ async def delete_inbox(
             detail="The platform primary inbox cannot be deleted",
         )
 
+    carrier_id = inbox.carrier_id
     await inbox.delete(db)
+
+    # Deleting the default must not leave the carrier without one — re-home it
+    # onto the oldest remaining inbox (a no-op when none are left).
+    promoted = await ensure_carrier_default(db, carrier_id)
+    await db.commit()
+
     logger.info(
         "inbox_deleted",
         inbox_id=inbox_id,
+        carrier_id=carrier_id,
+        user_id=current_user.id,
+        promoted_default_inbox_id=promoted.id if promoted else None,
+    )
+
+
+@router.post("/{inbox_id}/set-default", response_model=InboxReadWithChannels)
+async def set_default_inbox(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Make this inbox the carrier's default, clearing the previous one.
+
+    The default is the address the carrier's compliance mail (PEV requests,
+    new-hire insurance notices) is sent from, which also decides where the
+    replies thread. Gated like the other management endpoints.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+
+    if inbox.carrier_id is None or inbox.type == UcInboxType.primary:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The platform primary inbox cannot be a carrier default",
+        )
+
+    await ensure_carrier_default(db, inbox.carrier_id, prefer_inbox_id=inbox.id)
+    await db.commit()
+    await db.refresh(inbox)
+
+    logger.info(
+        "inbox_default_set",
+        inbox_id=inbox.id,
         carrier_id=inbox.carrier_id,
         user_id=current_user.id,
     )
+    return _to_inbox_with_channels(inbox)
 
 
 _VALID_CHANNELS = {CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE}

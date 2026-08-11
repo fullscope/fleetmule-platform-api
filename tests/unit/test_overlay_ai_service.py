@@ -26,6 +26,7 @@ from src.services.overlay_ai_service import (
     build_field_metadata_from_detected,
     detect_overlay_fields,
     enrich_overlay_from_field_defs,
+    expand_bbox_height_upward,
     extract_pdf_page_dimensions,
     extract_pdf_page_geometries,
     normalize_detected_overlay,
@@ -78,16 +79,75 @@ class TestGetAgentCaching:
         svc_module._cached_agent = None
         svc_module._cached_agent_api_key = None
         svc_module._cached_prompt_version = None
+        svc_module._cached_max_output_tokens = None
 
     def test_same_key_returns_cached_instance(self) -> None:
         agent1 = _get_agent("test-api-key-abc")
         agent2 = _get_agent("test-api-key-abc")
         assert agent1 is agent2
 
+    def test_different_max_tokens_rebuilds_agent(self) -> None:
+        agent1 = _get_agent("test-api-key-abc", max_output_tokens=4096)
+        agent2 = _get_agent("test-api-key-abc", max_output_tokens=16384)
+        assert agent1 is not agent2
+
     def teardown_method(self) -> None:
         svc_module._cached_agent = None
         svc_module._cached_agent_api_key = None
         svc_module._cached_prompt_version = None
+        svc_module._cached_max_output_tokens = None
+
+
+class TestChunkAndMergeDetectedConfigs:
+    def test_chunk_page_renders_splits_evenly(self) -> None:
+        from src.services.overlay_ai_service import _chunk_page_renders
+
+        renders = _letter_page_renders(25)
+        batches = _chunk_page_renders(renders, 10)
+        assert [len(b) for b in batches] == [10, 10, 5]
+        assert [r.page_index for r in batches[0]] == list(range(10))
+        assert [r.page_index for r in batches[2]] == list(range(20, 25))
+
+    def test_merge_detected_overlay_configs_keeps_absolute_pages(self) -> None:
+        from src.services.overlay_ai_service import merge_detected_overlay_configs
+
+        batch0 = DetectedOverlayConfig(
+            page_count=10,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0, x=10, y=20, width=100, height=20
+                ),
+            },
+        )
+        batch1 = DetectedOverlayConfig(
+            page_count=20,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=12, x=15, y=25, width=110, height=22
+                ),
+            },
+            checkboxes={
+                "air_compressor": DetectedCheckboxFieldPixel(
+                    page=15, x=30, y=40, width=12, height=12
+                ),
+            },
+            signatures={
+                "contractor_signature": DetectedSignatureFieldPixel(
+                    page=18, x=50, y=60, width=200, height=40
+                ),
+            },
+        )
+        merged = merge_detected_overlay_configs(
+            [batch0, batch1],
+            pdf_page_count=38,
+        )
+        assert merged.page_count == 38
+        assert "name" in merged.fields
+        assert "name_p12" in merged.fields
+        assert merged.fields["name"].page == 0
+        assert merged.fields["name_p12"].page == 12
+        assert merged.checkboxes["air_compressor"].page == 15
+        assert merged.signatures["contractor_signature"].page == 18
 
 
 class TestDetectOverlayFieldsNoApiKey:
@@ -111,6 +171,8 @@ class TestDetectOverlayFieldsNoApiKey:
         mock_settings.ANTHROPIC_API_KEY = secret_mock
         mock_settings.AGENTS_CONFIG = None
         mock_settings.MAX_AI_DETECT_PAGES = 2
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 
         pdf = _make_blank_pdf(3)
         with patch("src.settings.get_settings", return_value=mock_settings):
@@ -219,6 +281,58 @@ class TestAnthropicVisionImageSize:
         )
         dom_y_wrong = 792.0 - pdf_y_wrong - height_pt_wrong
         assert dom_y_wrong < dom_y - 100
+
+
+class TestExpandBBoxHeightUpward:
+    def test_keeps_bottom_edge_fixed_when_expanding(self) -> None:
+        x, y, w, h = expand_bbox_height_upward(
+            100,
+            200,
+            180,
+            4,
+            min_height=22,
+            image_height_px=1200,
+        )
+        assert x == 100
+        assert w == 180
+        assert h == 22
+        assert y == 182  # bottom 204 stays fixed: 204 - 22
+        assert y + h == 204
+
+    def test_leaves_tall_enough_boxes_unchanged(self) -> None:
+        box = expand_bbox_height_upward(
+            10,
+            20,
+            100,
+            30,
+            min_height=22,
+            image_height_px=800,
+        )
+        assert box == (10, 20, 100, 30)
+
+    def test_normalize_expands_thin_text_without_shifting_bottom(self) -> None:
+        renders = _letter_page_renders(1)
+        height_px = renders[0].height_px
+        y_px = 400.0
+        h_px = 3.0
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "initials": {
+                    "page": 0,
+                    "x": 80,
+                    "y": y_px,
+                    "width": 120,
+                    "height": h_px,
+                },
+            },
+        )
+        overlay, _meta = normalize_detected_overlay(detected, renders)
+        field = overlay["fields"]["initials"]
+        scale_y = 792.0 / height_px
+        expected_bottom_pt = 792.0 - ((y_px + h_px) * scale_y)
+        assert field["y"] == pytest.approx(expected_bottom_pt, abs=0.05)
+        assert field["bbox_height"] > h_px * scale_y
 
 
 class TestPixelBBoxConversion:
@@ -602,12 +716,17 @@ class TestDetectOverlayFieldsIntegration:
         mock_settings.ANTHROPIC_API_KEY = secret_mock
         mock_settings.AGENTS_CONFIG = None
         mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 
         renders = _letter_page_renders(1)
         captured_parts: list = []
 
         mock_agent_result = MagicMock()
         mock_agent_result.output = DetectedOverlayConfig(page_count=1)
+        mock_agent_result.usage = MagicMock(
+            return_value=MagicMock(input_tokens=10, output_tokens=5)
+        )
         mock_agent = AsyncMock()
         mock_agent.run = AsyncMock(
             side_effect=lambda parts: (captured_parts.extend(parts), mock_agent_result)[
@@ -637,6 +756,76 @@ class TestDetectOverlayFieldsIntegration:
             isinstance(p, BinaryContent) and p.media_type == "application/pdf"
             for p in captured_parts
         )
+        assert mock_agent.run.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_batches_large_pdfs_into_multiple_agent_runs(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 50
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(25)
+        call_page_indexes: list[list[int]] = []
+
+        async def _run(parts: list) -> MagicMock:
+            pages = []
+            for part in parts:
+                if isinstance(part, str) and part.startswith("--- Page "):
+                    # "--- Page N (0-indexed) — ..."
+                    pages.append(int(part.split()[2]))
+            call_page_indexes.append(pages)
+            batch_page = pages[0] if pages else 0
+            result = MagicMock()
+            result.output = DetectedOverlayConfig(
+                page_count=25,
+                fields={
+                    f"field_{batch_page}": DetectedTextFieldPixel(
+                        page=batch_page,
+                        x=10,
+                        y=20,
+                        width=100,
+                        height=20,
+                    ),
+                },
+            )
+            result.usage = MagicMock(
+                return_value=MagicMock(input_tokens=100, output_tokens=50)
+            )
+            return result
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(side_effect=_run)
+
+        pdf = _make_blank_pdf(25)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            overlay, in_tok, out_tok, meta = await detect_overlay_fields(pdf_bytes=pdf)
+
+        assert mock_agent.run.await_count == 3
+        assert call_page_indexes == [
+            list(range(0, 10)),
+            list(range(10, 20)),
+            list(range(20, 25)),
+        ]
+        assert in_tok == 300
+        assert out_tok == 150
+        assert meta["batch_count"] == 3
+        assert meta["pages_per_batch"] == 10
+        assert overlay["page_count"] == 25
+        assert len(overlay["fields"]) == 3
 
     @pytest.mark.asyncio
     async def test_detect_overlay_fields_returns_metadata(self) -> None:
@@ -646,6 +835,8 @@ class TestDetectOverlayFieldsIntegration:
         mock_settings.ANTHROPIC_API_KEY = secret_mock
         mock_settings.AGENTS_CONFIG = None
         mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 
         renders = _letter_page_renders(2)
         mock_agent_result = MagicMock()
@@ -662,6 +853,9 @@ class TestDetectOverlayFieldsIntegration:
             },
             checkboxes={},
             signatures={},
+        )
+        mock_agent_result.usage = MagicMock(
+            return_value=MagicMock(input_tokens=11, output_tokens=6)
         )
         mock_agent = AsyncMock()
         mock_agent.run = AsyncMock(return_value=mock_agent_result)
@@ -686,6 +880,7 @@ class TestDetectOverlayFieldsIntegration:
         assert meta["field_summary"] == {"0": 1}
         assert len(meta["page_dimensions"]) == 2
         assert meta["page_image_dimensions"][0]["width_px"] == renders[0].width_px
+        assert meta["batch_count"] == 1
 
 
 class TestOverlayAiModelSpec:

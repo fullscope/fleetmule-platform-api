@@ -1,5 +1,6 @@
 """Candidate schemas — domain schemas re-exported from core."""
 
+from datetime import datetime
 from typing import Literal
 
 from fleetmule_core.schemas.candidate import (  # noqa: F401
@@ -624,8 +625,49 @@ class AdvanceResult(SQLModel):
     datatruck: DatatruckHireResult | None = None
 
 
+class InsuranceResponseRead(SQLModel):
+    """An insurance agent's captured email reply to a new-hire notice."""
+
+    id: int
+    insurance_notification_id: int
+    from_email: str | None = None
+    from_name: str | None = None
+    subject: str | None = None
+    body_text: str | None = None
+    received_at: datetime
+    task_id: int | None = None
+    task_status: str | None = None  # "todo" | "in_progress" | "done" | "removed"
+    # "Molly AI" analysis of the reply.
+    ai_verdict: str | None = None  # "confirmed" | "declined" | "unclear"
+    ai_recommend_record: bool | None = None
+    ai_summary: str | None = None
+    created_at: datetime
+
+
+class InsuranceNotificationRead(SQLModel):
+    """One new-hire insurance notice sent to one insurance contact."""
+
+    id: int
+    driver_id: int
+    insurance_contact_id: int | None = None
+    contact_email: str | None = None
+    contact_name: str | None = None
+    method: str  # "manual" | "auto"
+    trigger_step: str | None = None
+    triggered_by_user_id: int | None = None
+    send_count: int
+    sent_at: datetime
+    success: bool
+    error_message: str | None = None
+    created_at: datetime
+    responses: list[InsuranceResponseRead] = []
+
+
 class CandidateDetailRead(DriverRead):
     activities: list[CandidateActivityRead] = []
+    # Per-email insurance notification history (manual + auto sends) with the
+    # insurance agents' captured replies. Newest first.
+    insurance_notifications: list[InsuranceNotificationRead] = []
 
 
 class CdlDocumentItem(SQLModel):

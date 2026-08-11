@@ -7,6 +7,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
+from fleetmule_core.models.carrier_integration import TelematicsProvider
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.telematics_driver_mapping import TelematicsDriverMapping
 from fleetmule_core.services import safety_event_service
@@ -158,17 +159,47 @@ async def auto_match_drivers(
     client: ClientDep,
     integration_id: int,
 ) -> Any:
-    """Auto-match Samsara drivers to FleetMule drivers by license number."""
+    """Auto-match telematics drivers to FleetMule drivers by license/name."""
     integration = await _get_integration(db, client, integration_id)
-    samsara_svc = get_samsara_service()
     encryption_svc = get_encryption_service()
 
-    result = await safety_event_service.auto_match_drivers(
-        db,
-        integration,
-        samsara_svc,
-        encryption_svc,
-    )
+    if integration.provider == TelematicsProvider.motive:
+        # Motive authenticates with a short-lived OAuth token, not the stored
+        # static token, so it needs its own adapter. Sharing the Samsara
+        # service here would call the Samsara API with a Motive credential.
+        from fleetmule_core.integrations.motive.motive_service import (
+            MotiveAuthError,
+            get_motive_service,
+        )
+        from fleetmule_core.services import motive_driver_sync_service
+
+        from src.api.v1.endpoints.integrations import _motive_access_token
+
+        try:
+            access_token = await _motive_access_token(db, integration, encryption_svc)
+        except MotiveAuthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=(
+                    "Motive authorization has expired or was revoked — "
+                    "reconnect the integration."
+                ),
+            ) from exc
+
+        result = await motive_driver_sync_service.sync_motive_drivers(
+            db,
+            integration,
+            get_motive_service(),
+            encryption_svc,
+            access_token=access_token,
+        )
+    else:
+        result = await safety_event_service.auto_match_drivers(
+            db,
+            integration,
+            get_samsara_service(),
+            encryption_svc,
+        )
     logger.info(
         "driver_auto_match_triggered",
         integration_id=integration_id,

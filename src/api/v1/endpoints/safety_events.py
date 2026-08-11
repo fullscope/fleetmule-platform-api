@@ -8,7 +8,10 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
-from fleetmule_core.models.carrier_integration import CarrierIntegration
+from fleetmule_core.models.carrier_integration import (
+    CarrierIntegration,
+    TelematicsProvider,
+)
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
 from fleetmule_core.services import safety_event_service
@@ -300,6 +303,18 @@ async def get_event_media_urls(
     event = await SafetyEvent.find(db, event_id)
     if event is None or event.client_id != client.id:
         raise HTTPException(status_code=404, detail="Safety event not found")
+
+    # Motive is not supported here. Its webhooks carry `camera_media.id`
+    # values rather than download URLs, and the media-retrieval endpoint is
+    # not documented, so `media_urls` holds ids that are NOT playable. Serving
+    # them would look like success while returning unusable links, and a
+    # cache miss would query Samsara with a Motive credential.
+    _integration = await CarrierIntegration.find(db, event.integration_id)
+    if _integration is not None and _integration.provider == TelematicsProvider.motive:
+        raise HTTPException(
+            status_code=404,
+            detail="Video footage is not available for Motive safety events.",
+        )
 
     # Cache check: return stored URLs if updated recently and media exists.
     # Normalise updated_at to UTC — SQLite returns naive datetimes.

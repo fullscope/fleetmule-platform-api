@@ -22,6 +22,8 @@ logger = structlog.get_logger(__name__)
 
 MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 DEFAULT_MAX_AI_DETECT_PAGES = 50
+DEFAULT_AI_DETECT_PAGES_PER_BATCH = 10
+DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
 OVERLAY_AI_RENDER_DPI = 150
@@ -42,8 +44,12 @@ MAX_CHECKBOX_SIZE = 20.0
 PDF_COORD_DECIMALS = 2
 
 
-_PROMPT_VERSION = 15  # checkboxes must not have auto_fill
+_PROMPT_VERSION = (
+    17  # restore pixel-tight bbox accuracy; expand thin lines in normalize
+)
 
+MIN_TEXT_BBOX_HEIGHT_PX = 22.0
+MIN_SIGNATURE_BBOX_HEIGHT_PX = 36.0
 FIELD_META_KEYS = ("label", "placeholder", "description", "auto_fill", "signer_role")
 
 
@@ -71,9 +77,49 @@ def get_max_ai_detect_pages() -> int:
     return get_settings().MAX_AI_DETECT_PAGES
 
 
+def get_ai_detect_pages_per_batch() -> int:
+    """Return pages per Claude vision batch for overlay AI detection."""
+    from src.settings import get_settings
+
+    return _coerce_positive_int(
+        getattr(get_settings(), "AI_DETECT_PAGES_PER_BATCH", None),
+        DEFAULT_AI_DETECT_PAGES_PER_BATCH,
+    )
+
+
+def get_ai_detect_max_output_tokens() -> int:
+    """Return max output tokens per Detect Fields vision batch."""
+    from src.settings import get_settings
+
+    return _coerce_positive_int(
+        getattr(get_settings(), "AI_DETECT_MAX_OUTPUT_TOKENS", None),
+        DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS,
+        minimum=4096,
+    )
+
+
+def _coerce_positive_int(
+    value: Any,
+    default: int,
+    *,
+    minimum: int = 1,
+) -> int:
+    """Coerce settings values to a positive int with a safe default."""
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    if parsed < minimum:
+        return default
+    return parsed
+
+
 def get_overlay_ai_config() -> dict[str, int]:
     """Return overlay AI runtime limits for API clients."""
-    return {"max_ai_detect_pages": get_max_ai_detect_pages()}
+    return {
+        "max_ai_detect_pages": get_max_ai_detect_pages(),
+        "ai_detect_pages_per_batch": get_ai_detect_pages_per_batch(),
+    }
 
 
 def count_pdf_pages(pdf_bytes: bytes) -> int:
@@ -202,7 +248,7 @@ def _cfg_to_dict(cfg: BaseModel | dict) -> dict:
 
 _OVERLAY_DETECTION_SYSTEM_PROMPT_TEMPLATE = """You are an expert at visually analyzing form page images and detecting fillable areas with pixel-accurate bounding boxes.
 
-You will receive one PNG image per PDF page. Each image is labeled with its 0-indexed page number and pixel dimensions.
+You will receive one PNG image per PDF page (a batch of pages from a larger PDF is possible). Each image is labeled with its 0-indexed page number and exact pixel dimensions.
 
 ## Hard rules (mandatory)
 
@@ -210,30 +256,44 @@ You will receive one PNG image per PDF page. Each image is labeled with its 0-in
 - Output bounding boxes in **image pixel space** with a **top-left origin** (x increases right, y increases down).
 - Every field MUST include: `page`, `x`, `y`, `width`, `height` (all in pixels).
 - **DO NOT** output PDF points, normalized 0–1 coordinates, or guessed layout positions.
-- **DO NOT** infer positions from text structure, field names, or typical form templates.
+- **x and width MUST tightly match** the visible underline / underscore / box / blank span (left edge and right edge of the ink or clear blank).
+- **y and height MUST be ink-accurate**: for underlines/underscores, place the box so the underline sits on (or just inside) the **bottom edge** of the box; do not float the box above/below the line.
+- Measure carefully — small x/y/width errors are unacceptable. Prefer a tight box over a loose padded box.
 - If a fillable area cannot be visually located in the image, **omit it** — do not guess.
+- Use the absolute 0-indexed `page` number from each image label (do not renumber within a batch).
 
 ## Field categories
 
-1. **Text fields** (`fields`): underlines, boxes, blanks for typed entry
-   - Draw the box around the fillable ink area (underline span or empty box), not the printed label
-   - For multi-line areas set `max_lines` to 2–4 and use a taller bounding box
+1. **Text fields** (`fields`): underlines, boxes, and blanks for typed entry
+   - Draw the box around the fillable ink area (underline span, underscore run, or empty box), not the printed label
+   - Also detect these when present:
+     - sequences of underscore characters (`____`, `_______`)
+     - thin or short horizontal underline strokes (including day/month/year date blanks)
+     - long underscore lines after labels like `DATE:`, `Contractor Initials:`
+     - a clear blank gap immediately after a label ending in `:` when the layout shows a fill-in (e.g. `CDL No.:` with empty space)
+   - Keep height tight to the line/box (typically ~14–24 px for single-line underlines). Downstream code may expand height for typing — do **not** invent a taller loose box that shifts y.
+   - For multi-line areas set `max_lines` to 2–4 and use a taller bounding box that still matches the visible area
+   - Do **not** invent fields from ordinary paragraph spacing with no label or fill cue
 
-2. **Checkboxes** (`checkboxes`): small printed squares
-   - Box must tightly cover the printed square
+2. **Checkboxes** (`checkboxes`): small printed hollow squares
+   - Box must tightly cover the printed square (same size and position as the square)
+   - Detect every empty checkbox square in inspection/checklist grids (e.g. DVIR item lists)
+   - Distinguish hollow checkbox squares from filled black bullet squares (bullets are not checkboxes)
    - Radio groups: one entry per option square, ID format `group_id::OptionLabel`
    - **Never set `auto_fill`** on checkboxes or radio options (always omit)
 
 3. **Signatures** (`signatures`): signature lines and sign-here areas
-   - Box covers the full signature capture region
-   - Printed-name lines go in `fields`, not `signatures`
+   - Box covers the signature capture region with the signature line near the bottom of the box
+   - Lines labeled `By:` / `Signature` / `Contractor Signature` with long underscores → `signatures`
+   - Printed-name / date / initials lines go in `fields`, not `signatures`
+   - Keep x/width aligned to the visible signature line; do not over-widen
 
 ## Output requirements (every detected field)
 
 - **field_id**: descriptive snake_case; prefer IDs from field-definition hints when they visually match
 - **page**: 0-indexed page number matching the image label
-- **x, y**: top-left corner of the bounding box in **pixels**
-- **width, height**: box size in **pixels** (integers or one decimal)
+- **x, y**: top-left corner of the bounding box in **pixels** of that page image
+- **width, height**: box size in **pixels** (integers or one decimal), measured from visible ink/blank edges
 - **label**: concise label from the printed text next to the field (e.g. "Driver License Number", not the field_id)
 - **placeholder**: short format example the signer sees inside an empty box — e.g. "(555) 123-4567", "MM/DD/YYYY", "CA"
 - **description**: one sentence of help text explaining what to enter and any format rules
@@ -258,11 +318,13 @@ You will receive one PNG image per PDF page. Each image is labeled with its 0-in
 - **description**: fuller instruction (what the field is for, required format, where to find the info)
 - Never use generic text like "Enter text" or "Type here"
 
-## Multi-page
+## Multi-page / batches
 
-- Analyze every provided page image
-- Assign the correct `page` index for each field
+- Analyze every provided page image in this request
+- Assign the correct absolute `page` index for each field
 - Never place all fields on page 0 when multiple pages have fields
+- On checklist pages, emit one checkbox entry per hollow square — do not stop early
+- Each page image has its own width×height; never reuse coordinates from another page
 
 ## Field-definition hints (when provided)
 
@@ -278,6 +340,7 @@ OVERLAY_DETECTION_SYSTEM_PROMPT = _OVERLAY_DETECTION_SYSTEM_PROMPT_TEMPLATE.form
 _cached_agent: Agent[None, DetectedOverlayConfig] | None = None
 _cached_agent_api_key: str | None = None
 _cached_prompt_version: int | None = None
+_cached_max_output_tokens: int | None = None
 
 
 def _resolve_anthropic_api_key(settings: Any) -> str | None:
@@ -293,13 +356,21 @@ def _resolve_anthropic_api_key(settings: Any) -> str | None:
     return None
 
 
-def _get_agent(api_key: str) -> Agent[None, DetectedOverlayConfig]:
+def _get_agent(
+    api_key: str,
+    *,
+    max_output_tokens: int = DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS,
+) -> Agent[None, DetectedOverlayConfig]:
     """Return a cached Agent instance (avoids re-construction per call)."""
     global _cached_agent, _cached_agent_api_key, _cached_prompt_version  # noqa: PLW0603
+    global _cached_max_output_tokens  # noqa: PLW0603
+    from pydantic_ai.settings import ModelSettings
+
     if (
         _cached_agent is None
         or _cached_agent_api_key != api_key
         or _cached_prompt_version != _PROMPT_VERSION
+        or _cached_max_output_tokens != max_output_tokens
     ):
         provider = AnthropicProvider(api_key=api_key)
         model = AnthropicModel(OVERLAY_AI_MODEL, provider=provider)
@@ -308,10 +379,80 @@ def _get_agent(api_key: str) -> Agent[None, DetectedOverlayConfig]:
             output_type=DetectedOverlayConfig,
             system_prompt=OVERLAY_DETECTION_SYSTEM_PROMPT,
             retries=2,
+            model_settings=ModelSettings(max_tokens=max_output_tokens),
         )
         _cached_agent_api_key = api_key
         _cached_prompt_version = _PROMPT_VERSION
+        _cached_max_output_tokens = max_output_tokens
     return _cached_agent
+
+
+def _chunk_page_renders(
+    page_renders: list[PageRender],
+    pages_per_batch: int,
+) -> list[list[PageRender]]:
+    """Split rendered pages into sequential vision batches."""
+    if pages_per_batch < 1:
+        raise ValueError("pages_per_batch must be >= 1")
+    if not page_renders:
+        return []
+    return [
+        page_renders[i : i + pages_per_batch]
+        for i in range(0, len(page_renders), pages_per_batch)
+    ]
+
+
+def _unique_field_id(existing: set[str], field_id: str, page: int) -> str:
+    """Return a non-colliding field id when merging batches."""
+    if field_id not in existing:
+        return field_id
+    candidate = f"{field_id}_p{page}"
+    if candidate not in existing:
+        return candidate
+    n = 2
+    while True:
+        candidate = f"{field_id}_p{page}_{n}"
+        if candidate not in existing:
+            return candidate
+        n += 1
+
+
+def merge_detected_overlay_configs(
+    configs: list[DetectedOverlayConfig],
+    *,
+    pdf_page_count: int,
+) -> DetectedOverlayConfig:
+    """Merge per-batch DetectedOverlayConfig results into one document result."""
+    if not configs:
+        return DetectedOverlayConfig(page_count=max(pdf_page_count, 1))
+
+    merged = DetectedOverlayConfig(page_count=max(pdf_page_count, 1))
+    for cfg in configs:
+        merged.page_count = max(merged.page_count, cfg.page_count, pdf_page_count)
+        for section_name in ("fields", "checkboxes", "signatures"):
+            dest: dict = getattr(merged, section_name)
+            src: dict = getattr(cfg, section_name)
+            existing = set(dest.keys())
+            for field_id, field_cfg in src.items():
+                cfg_dict = _cfg_to_dict(field_cfg)
+                page = int(cfg_dict.get("page") or 0)
+                unique_id = _unique_field_id(existing, field_id, page)
+                dest[unique_id] = field_cfg
+                existing.add(unique_id)
+    return merged
+
+
+def _usage_tokens(result: Any) -> tuple[int, int]:
+    """Extract input/output token counts from an agent run result."""
+    try:
+        usage = result.usage()
+        return (
+            getattr(usage, "input_tokens", 0) or 0,
+            getattr(usage, "output_tokens", 0) or 0,
+        )
+    except Exception:
+        logger.warning("overlay_ai_usage_extract_failed", exc_info=True)
+        return 0, 0
 
 
 def extract_pdf_page_dimensions(pdf_bytes: bytes) -> list[tuple[float, float]]:
@@ -492,6 +633,36 @@ def pixel_bbox_to_pdf_bottom_left(
     return pdf_x, pdf_y, width_pt, height_pt
 
 
+def expand_bbox_height_upward(
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    *,
+    min_height: float,
+    image_height_px: int,
+) -> tuple[float, float, float, float]:
+    """Grow a thin top-left bbox upward so the bottom edge stays fixed.
+
+    Used after the model returns ink-tight underline boxes so typing height is
+    usable without shifting the field horizontally or away from the line.
+    """
+    if height >= min_height or width <= 0 or height <= 0:
+        return x, y, width, height
+
+    bottom = y + height
+    new_height = float(min_height)
+    new_y = bottom - new_height
+    if new_y < 0:
+        new_y = 0.0
+        new_height = max(height, min(float(min_height), float(image_height_px)))
+    if new_y + new_height > image_height_px:
+        new_y = max(0.0, float(image_height_px) - new_height)
+        if new_y + new_height > image_height_px:
+            new_height = float(image_height_px) - new_y
+    return x, new_y, width, max(height, new_height)
+
+
 def _clamp_pdf_rect(
     x: float,
     y: float,
@@ -565,11 +736,20 @@ def normalize_detected_overlay(
         page_idx = normalize_page_index(cfg.get("page"), page_count)
         render = _page_render_for(page_renders, page_idx)
 
-        pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
+        x_px, y_px, width_px, height_px = expand_bbox_height_upward(
             float(cfg["x"]),
             float(cfg["y"]),
             float(cfg["width"]),
             float(cfg["height"]),
+            min_height=MIN_TEXT_BBOX_HEIGHT_PX,
+            image_height_px=render.height_px,
+        )
+
+        pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
+            x_px,
+            y_px,
+            width_px,
+            height_px,
             page_width_pt=render.width_pt,
             page_height_pt=render.height_pt,
             image_width_px=render.width_px,
@@ -635,11 +815,20 @@ def normalize_detected_overlay(
         page_idx = normalize_page_index(cfg.get("page"), page_count)
         render = _page_render_for(page_renders, page_idx)
 
-        pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
+        x_px, y_px, width_px, height_px = expand_bbox_height_upward(
             float(cfg["x"]),
             float(cfg["y"]),
             float(cfg["width"]),
             float(cfg["height"]),
+            min_height=MIN_SIGNATURE_BBOX_HEIGHT_PX,
+            image_height_px=render.height_px,
+        )
+
+        pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
+            x_px,
+            y_px,
+            width_px,
+            height_px,
             page_width_pt=render.width_pt,
             page_height_pt=render.height_pt,
             image_width_px=render.width_px,
@@ -734,11 +923,66 @@ def _format_page_image_hints(page_renders: list[PageRender]) -> str:
         for r in page_renders
     ]
     return (
-        f"\n\nThis document has {len(page_renders)} page image(s).\n"
+        f"\n\nThis request includes {len(page_renders)} page image(s).\n"
         + "\n".join(lines)
         + "\n\nReport all bounding boxes in the pixel coordinate system of the "
-        "matching page image (top-left origin)."
+        "matching page image (top-left origin). x/width must match the visible "
+        "span; keep underlines on the bottom edge of text/signature boxes."
     )
+
+
+def _build_detect_user_parts(
+    page_renders: list[PageRender],
+    *,
+    fields_definition: dict | None,
+    batch_index: int,
+    batch_count: int,
+    pdf_page_count: int,
+) -> list:
+    """Build the multimodal user message for one vision batch."""
+    user_parts: list = []
+    for render in page_renders:
+        user_parts.append(
+            f"--- Page {render.page_index} (0-indexed) — "
+            f"image is exactly {render.width_px}×{render.height_px} pixels; "
+            f"measure all boxes in this pixel grid ---"
+        )
+        user_parts.append(
+            BinaryContent(data=render.image_png, media_type="image/png"),
+        )
+
+    batch_note = ""
+    if batch_count > 1:
+        batch_note = (
+            f"\n\nThis is batch {batch_index + 1} of {batch_count} for a "
+            f"{pdf_page_count}-page PDF. Detect fields only on the page images "
+            "in this batch. Keep absolute 0-indexed page numbers from the labels. "
+            "Do not reuse coordinates across pages."
+        )
+
+    prompt_text = (
+        "Detect every visually identifiable fillable field, checkbox square, and "
+        "signature area on the page images above. Include underscore runs, thin "
+        "underline strokes, label+blank gaps after colons, and hollow checkbox "
+        "squares. Measure x/y/width/height tightly from visible ink — keep "
+        "underline baselines on the bottom edge of text/signature boxes."
+        + _format_page_image_hints(page_renders)
+        + batch_note
+        + "\n\nFor each field output pixel bounding boxes AND metadata: label, "
+        "placeholder, description, signer_role, and auto_fill (text fields only). "
+        "Omit any field you cannot visually locate."
+    )
+
+    if fields_definition:
+        field_hints = _extract_field_hints(fields_definition)
+        if field_hints:
+            prompt_text += (
+                f"\n\nExpected field IDs and labels for reference:\n{field_hints}"
+                "\n\nUse these field IDs only when a visible fill area clearly matches."
+            )
+
+    user_parts.append(prompt_text)
+    return user_parts
 
 
 async def detect_overlay_fields(
@@ -746,6 +990,9 @@ async def detect_overlay_fields(
     fields_definition: dict | None = None,
 ) -> tuple[dict, int, int, dict]:
     """Analyze a PDF and detect form fields using vision-grounded AI.
+
+    Large PDFs are processed in page batches inside this function; callers still
+    receive one merged overlay_config (same API workflow as before).
 
     Args:
         pdf_bytes: Raw PDF file bytes
@@ -768,6 +1015,15 @@ async def detect_overlay_fields(
         )
 
     max_pages = settings.MAX_AI_DETECT_PAGES
+    pages_per_batch = _coerce_positive_int(
+        getattr(settings, "AI_DETECT_PAGES_PER_BATCH", None),
+        DEFAULT_AI_DETECT_PAGES_PER_BATCH,
+    )
+    max_output_tokens = _coerce_positive_int(
+        getattr(settings, "AI_DETECT_MAX_OUTPUT_TOKENS", None),
+        DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS,
+        minimum=4096,
+    )
     pdf_page_count = count_pdf_pages(pdf_bytes)
     if pdf_page_count > max_pages:
         logger.warning(
@@ -793,48 +1049,58 @@ async def detect_overlay_fields(
         for r in page_renders
     ]
 
-    agent = _get_agent(anthropic_api_key)
-
-    user_parts: list = []
-    for render in page_renders:
-        user_parts.append(
-            f"--- Page {render.page_index} (0-indexed) — "
-            f"{render.width_px}×{render.height_px} pixels ---"
-        )
-        user_parts.append(
-            BinaryContent(data=render.image_png, media_type="image/png"),
-        )
-
-    prompt_text = (
-        "Detect every visually identifiable fillable field, checkbox square, and "
-        "signature area on the page images above."
-        + _format_page_image_hints(page_renders)
-        + "\n\nFor each field output pixel bounding boxes AND metadata: label, "
-        "placeholder, description, signer_role, and auto_fill (text fields only). "
-        "Omit any field you cannot see."
-    )
-
-    if fields_definition:
-        field_hints = _extract_field_hints(fields_definition)
-        if field_hints:
-            prompt_text += (
-                f"\n\nExpected field IDs and labels for reference:\n{field_hints}"
-                "\n\nUse these field IDs only when a visible fill area clearly matches."
-            )
-
-    user_parts.append(prompt_text)
+    agent = _get_agent(anthropic_api_key, max_output_tokens=max_output_tokens)
+    batches = _chunk_page_renders(page_renders, pages_per_batch)
+    batch_results: list[DetectedOverlayConfig] = []
+    input_tokens = 0
+    output_tokens = 0
 
     logger.info(
         "overlay_ai_detect_start",
         pdf_size_bytes=len(pdf_bytes),
         pdf_page_count=pdf_page_count,
         render_dpi=OVERLAY_AI_RENDER_DPI,
+        pages_per_batch=pages_per_batch,
+        batch_count=len(batches),
+        max_output_tokens=max_output_tokens,
         has_fields_definition=fields_definition is not None,
         model=OVERLAY_AI_MODEL_SPEC,
     )
 
-    result = await agent.run(user_parts)
-    detected: DetectedOverlayConfig = result.output
+    for batch_index, batch_renders in enumerate(batches):
+        user_parts = _build_detect_user_parts(
+            batch_renders,
+            fields_definition=fields_definition,
+            batch_index=batch_index,
+            batch_count=len(batches),
+            pdf_page_count=pdf_page_count,
+        )
+        logger.info(
+            "overlay_ai_detect_batch_start",
+            batch_index=batch_index,
+            batch_count=len(batches),
+            page_indexes=[r.page_index for r in batch_renders],
+        )
+        result = await agent.run(user_parts)
+        batch_detected: DetectedOverlayConfig = result.output
+        batch_results.append(batch_detected)
+        batch_in, batch_out = _usage_tokens(result)
+        input_tokens += batch_in
+        output_tokens += batch_out
+        logger.info(
+            "overlay_ai_detect_batch_complete",
+            batch_index=batch_index,
+            fields_count=len(batch_detected.fields),
+            checkboxes_count=len(batch_detected.checkboxes),
+            signatures_count=len(batch_detected.signatures),
+            input_tokens=batch_in,
+            output_tokens=batch_out,
+        )
+
+    detected = merge_detected_overlay_configs(
+        batch_results,
+        pdf_page_count=pdf_page_count,
+    )
 
     raw_sample = _raw_ai_sample(detected)
     logger.info("overlay_ai_raw_sample", raw_sample=raw_sample)
@@ -850,21 +1116,14 @@ async def detect_overlay_fields(
         detected,
         fields_definition,
     )
+    meta["pages_per_batch"] = pages_per_batch
+    meta["batch_count"] = len(batches)
 
     overlay_config["page_count"] = max(
         pdf_page_count,
         overlay_config.get("page_count", 1),
         detected.page_count,
     )
-
-    input_tokens: int = 0
-    output_tokens: int = 0
-    try:
-        usage = result.usage()
-        input_tokens = getattr(usage, "input_tokens", 0) or 0
-        output_tokens = getattr(usage, "output_tokens", 0) or 0
-    except Exception:
-        logger.warning("overlay_ai_usage_extract_failed", exc_info=True)
 
     logger.info(
         "overlay_ai_detect_complete",
@@ -873,6 +1132,8 @@ async def detect_overlay_fields(
         checkboxes_count=len(overlay_config.get("checkboxes", {})),
         signatures_count=len(overlay_config.get("signatures", {})),
         field_summary=meta.get("field_summary"),
+        batch_count=len(batches),
+        pages_per_batch=pages_per_batch,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
     )

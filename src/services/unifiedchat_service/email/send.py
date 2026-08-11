@@ -134,7 +134,9 @@ class SendEmailService:
     async def send_text(
         self,
         content: str,
-        sender_id: int,
+        # ``None`` for system-originated mail (e.g. an auto-sent PEV request),
+        # which has no acting user.
+        sender_id: int | None,
         content_type: str = ContentType.text,
         message_type: str = MessageType.outgoing,
         content_attributes: dict | None = None,

@@ -36,7 +36,9 @@ from src.api.v1.endpoints import (
     incidents,
     insurance_contacts,
     integrations,
+    mcp_connectors,
     molly_memories,
+    motive_oauth,
     notification_automations,
     notification_preferences,
     notifications,
@@ -69,8 +71,10 @@ from src.api.v1.endpoints import (
     uc_webhook_telegram,
     uc_ws,
     usage,
+    user_connections,
     users,
     vehicles,
+    webhook_motive,
     webhooks,
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
@@ -112,6 +116,29 @@ api_router.include_router(
     billing.router,
     prefix="/users/me/billing",
     tags=["billing"],
+)
+# Per-user external tool connections (Google Workspace) — user-scoped like
+# billing. No agent:* tags on ANY of these routes: agents must not be able to
+# list, mint tokens for, or sever a user's connections via the MCP surface.
+api_router.include_router(
+    user_connections.router,
+    prefix="/users/me/connections",
+    tags=["user_connections"],
+)
+# Unauthenticated OAuth landing for Google's browser redirect — identity
+# comes from the signed state token, not a bearer JWT.
+api_router.include_router(
+    user_connections.callback_router,
+    prefix="/connections",
+    tags=["user_connections"],
+)
+# Per-user custom MCP servers — same policy as connections: no agent:* tags
+# on ANY of these routes, so Molly can never manage the servers it is later
+# handed tools from.
+api_router.include_router(
+    mcp_connectors.router,
+    prefix="/users/me/mcp-connectors",
+    tags=["mcp_connectors"],
 )
 # Carrier-owner monthly platform subscription + owner usage analytics. Same
 # owner-keyed surface as the balance; hidden from the MCP surface (payment).
@@ -345,6 +372,12 @@ api_router.include_router(
     prefix="/carriers/{client_id}/integrations/{integration_id}/driver-mappings",
     tags=["driver-mappings", "agent:safety"],
 )
+# Motive OAuth connect + webhook registration (carrier-scoped)
+api_router.include_router(
+    motive_oauth.router,
+    prefix="/carriers/{client_id}/integrations/motive",
+    tags=["integrations"],
+)
 
 api_router.include_router(
     client_users.router,
@@ -479,6 +512,20 @@ api_router.include_router(
 # Public & Webhooks
 api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
+# Motive safety-event webhooks. Unauthenticated by design — each request is
+# routed by an opaque per-carrier token and authenticated by HMAC-SHA1.
+# Deliberately carries no `agent:*` tag so it stays off the MCP tool surface.
+api_router.include_router(
+    webhook_motive.router,
+    prefix="/webhooks/motive",
+    tags=["webhooks"],
+)
+# Motive OAuth callback — unauthenticated; trust comes from the signed state.
+api_router.include_router(
+    motive_oauth.callback_router,
+    prefix="/integrations/motive",
+    tags=["integrations"],
+)
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 
 # UnifiedChat — API routes (feature-gated by APP_UNIFIEDCHAT_ENABLED)

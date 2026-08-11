@@ -330,6 +330,83 @@ class TestNarrationCallbackWiring:
             "expected a pre-supplied bot key to survive, not be overwritten"
         )
 
+    async def test_background_submit_callback_wired_and_reads_live_client_id(
+        self,
+    ) -> None:
+        """With a known user and Redis configured, the route wires a
+        background-task submitter onto PlatformDeps. The closure must read
+        ``client_id`` from the live deps at submit time so a carrier selected
+        mid-turn (``select_active_carrier`` mutates deps) is honoured."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            bot_api_key = "k"
+            background_submit_callback = None
+            client_id = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        settings = chat_route._settings_module.get_settings()
+        assert settings.REDIS_URL, "test settings must carry a REDIS_URL"
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(
+                db, service, run, file_parts=None, user_id=42
+            )
+            await _drain(response)
+
+        callback = run.platform_deps.background_submit_callback
+        assert callable(callback), "expected background submitter wired on deps"
+
+        run.platform_deps.client_id = 77  # simulate mid-turn carrier selection
+        submit = AsyncMock(return_value="queued-ack")
+        with patch("src.services.chat.background_tasks.submit_background_task", submit):
+            ack = await callback("Fleet audit", "Audit everything.")
+
+        assert ack == "queued-ack"
+        submit.assert_awaited_once_with(
+            user_id=42,
+            client_id=77,
+            conversation_id=str(run.conversation_id),
+            title="Fleet audit",
+            task="Audit everything.",
+        )
+
+    async def test_background_submit_callback_not_wired_without_user(self) -> None:
+        """No authenticated user id → no submitter; the tool then returns its
+        NO_BACKGROUND_RUNNER sentinel and the model works inline."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            bot_api_key = "k"
+            background_submit_callback = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert run.platform_deps.background_submit_callback is None
+
     async def test_callback_emits_data_narration_chunk(self) -> None:
         """The callback pushes a v5 ``data-narration`` UIMessageStream chunk."""
         db = MagicMock()

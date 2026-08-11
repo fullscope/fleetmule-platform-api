@@ -65,6 +65,9 @@ async def _poll_imap_inboxes_async():
 
 
 async def _poll_one_inbox(db, dispatcher, inbox) -> None:
+    from src.services.unifiedchat_service.compliance_inbound import (
+        capture_compliance_reply,
+    )
     from src.services.unifiedchat_service.email.incoming import IncomingEmailService
     from src.services.unifiedchat_service.inbox_channels import (
         advance_email_watermark,
@@ -93,6 +96,27 @@ async def _poll_one_inbox(db, dispatcher, inbox) -> None:
 
     processed = 0
     for payload in payloads:
+        # A PEV request or insurance notice sent from this carrier inbox gets
+        # its answer back here, over IMAP — the webhook that carries
+        # platform-mailbox replies never sees it. Capture onto the compliance
+        # record first, then record the message in UnifiedChat as usual: a
+        # carrier inbox is already carrier-scoped, so the recruiter is meant to
+        # see the reply in the thread too.
+        #
+        # Deliberately non-fatal, and outside the block below that breaks the
+        # loop: a correlation failure must cost this one reply its PEV/insurance
+        # capture, not stall the inbox's whole mail flow behind an unmoving
+        # watermark.
+        try:
+            await capture_compliance_reply(db, payload, carrier_inbox_email=inbox.email)
+        except Exception:
+            logger.warning(
+                "imap_poll_compliance_capture_failed",
+                inbox_id=inbox.id,
+                message_id=payload.get("message_id"),
+                exc_info=True,
+            )
+
         try:
             service = IncomingEmailService(db=db, inbox=inbox, dispatcher=dispatcher)
             await service.process(payload)
