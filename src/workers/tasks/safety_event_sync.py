@@ -138,12 +138,17 @@ async def _sync(integration_id: int) -> dict:
                     new_events,
                     integration.id,
                 )
+                # notify_client_users_rbac only flushes in-app rows; commit so
+                # they survive even if maintenance below fails before its own
+                # commits (email/telegram already enqueued separately).
+                await db.commit()
             except Exception:
                 logger.exception(
                     "safety_notification_dispatch_failed",
                     integration_id=integration_id,
                     new_event_count=len(new_events),
                 )
+                await db.rollback()
         # --- END notification dispatch ---
 
         await run_samsara_maintenance(db, integration, samsara_svc, encryption_svc)
