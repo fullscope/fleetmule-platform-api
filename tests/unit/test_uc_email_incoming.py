@@ -42,9 +42,17 @@ def make_message() -> MagicMock:
     return msg
 
 
-def mock_db() -> AsyncMock:
+def mock_db(already_ingested: bool = False) -> AsyncMock:
+    """A session whose queries answer "no such row" unless told otherwise.
+
+    ``process`` asks whether this inbox already holds the ``Message-ID`` before
+    recording anything, and a bare ``AsyncMock`` answers every query with a
+    truthy mock — which reads as "already ingested" and skips the message.
+    """
     db = AsyncMock()
-    db.exec = AsyncMock()
+    result = MagicMock()
+    result.first.return_value = 99 if already_ingested else None
+    db.exec = AsyncMock(return_value=result)
     return db
 
 
@@ -278,3 +286,41 @@ class TestIncomingEmailService:
         assert "agentmail_inbox_id" not in attrs
         assert "agentmail_message_id" not in attrs
         assert "attachments" not in attrs
+
+    async def test_a_message_id_this_inbox_already_holds_is_not_recorded_twice(self):
+        """Every inbound transport can hand the same message over twice — a
+        webhook redelivery, a poll resuming mid-batch, a sync watermark too
+        coarse to express a position past its own last message. The conversation
+        is found rather than created, so nothing else in the pipeline would
+        notice a second identical entry being appended to it."""
+        db = mock_db(already_ingested=True)
+        dispatcher = mock_dispatcher()
+        svc = self._make_svc(db=db, dispatcher=dispatcher)
+
+        create_mock = AsyncMock(return_value=make_message())
+
+        with (
+            patch.object(
+                ContactInboxBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(MagicMock(id=101), MagicMock()),
+            ),
+            patch.object(
+                ConversationBuilder,
+                "find_or_create",
+                new_callable=AsyncMock,
+                return_value=(make_conversation(carrier_id=5), False),
+            ),
+            patch.object(MessageBuilder, "create", create_mock),
+        ):
+            await svc.process(
+                {
+                    "from_address": "sender@test.com",
+                    "message_id": "msg_001",
+                    "body_text": "the same reply, polled again",
+                }
+            )
+
+        create_mock.assert_not_awaited()
+        dispatcher.dispatch.assert_not_called()

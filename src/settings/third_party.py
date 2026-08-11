@@ -136,6 +136,30 @@ class UnifiedChatTwilioConfig(BaseModel):
     voice_intelligence_service_sid: str = ""
 
 
+class UnifiedChatEmailOAuthConfig(BaseModel):
+    """Platform OAuth apps used to connect carrier mailboxes in one click.
+
+    These are *platform-owned* app credentials (one Google Cloud OAuth client
+    and one Azure app registration), not per-carrier secrets — the carrier
+    only grants consent. When a provider's client id/secret is blank that
+    provider's "Connect" button is hidden and operators fall back to the
+    manual IMAP/SMTP form.
+
+    ``microsoft_tenant`` is ``common`` so both Microsoft 365 work accounts and
+    personal Outlook.com accounts can consent; set it to a directory id to
+    restrict the integration to a single tenant.
+
+    Both apps must register this exact redirect URI:
+        <APP_API_BASE_URL>/api/v1/unifiedchat/inboxes/email-oauth/callback
+    """
+
+    google_client_id: str = ""
+    google_client_secret: SecretStr = SecretStr("")
+    microsoft_client_id: str = ""
+    microsoft_client_secret: SecretStr = SecretStr("")
+    microsoft_tenant: str = "common"
+
+
 class UnifiedChatConfig(BaseModel):
     """UnifiedChat third-party channel credentials.
 
@@ -154,6 +178,11 @@ class UnifiedChatConfig(BaseModel):
         APP_UNIFIEDCHAT__TWILIO__PHONE_NUMBER
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SID
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SECRET
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__GOOGLE_CLIENT_ID
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__GOOGLE_CLIENT_SECRET
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_CLIENT_ID
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_CLIENT_SECRET
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_TENANT
 
     ``email_provider`` selects which provider carries UnifiedChat email
     (send + receive). Custom carrier inboxes with their own SMTP config
@@ -161,6 +190,9 @@ class UnifiedChatConfig(BaseModel):
     """
 
     email_provider: Literal["agentmail", "resend"] = "agentmail"
+    email_oauth: UnifiedChatEmailOAuthConfig = Field(
+        default_factory=UnifiedChatEmailOAuthConfig
+    )
     agentmail: UnifiedChatAgentMailConfig = Field(
         default_factory=UnifiedChatAgentMailConfig
     )

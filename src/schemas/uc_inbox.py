@@ -145,6 +145,15 @@ class EmailServerConfig(BaseModel):
 
 
 class EmailChannelRead(BaseModel):
+    """Masked read view of the email channel.
+
+    ``auth_method`` is the discriminator the settings modal renders on: an
+    ``oauth`` inbox shows the connected account and a Disconnect button, a
+    ``password`` inbox shows the manual IMAP/SMTP form. The OAuth token fields
+    are deliberately absent — ``extra="ignore"`` drops even their masked
+    placeholders, so nothing token-shaped reaches the browser.
+    """
+
     model_config = ConfigDict(extra="ignore")
 
     server_type: str | None = None
@@ -156,10 +165,63 @@ class EmailChannelRead(BaseModel):
     username: str | None = None
     smtp_password: str | None = None  # always masked on read
     use_tls: bool = True
+    # "password" (manual) | "oauth" (one-click Gmail/Outlook connection).
+    auth_method: str = "password"
+    # Populated only on an OAuth-connected inbox.
+    oauth_provider: str | None = None
+    oauth_account_email: str | None = None
+    oauth_connected_at: str | None = None
 
 
 class EmailChannelUpdate(EmailServerConfig):
-    """Inbound payload for ``PUT /inboxes/{id}/channels/email``."""
+    """Inbound payload for ``PUT /inboxes/{id}/channels/email``.
+
+    OAuth fields are intentionally not writable here — a mailbox connection is
+    only ever established by the consent callback and removed by the disconnect
+    endpoint, so a client can't forge or clobber a grant through the generic
+    channel-config route.
+    """
+
+
+class EmailOAuthProviderRead(BaseModel):
+    """One provider the environment can offer a one-click Connect button for."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    provider: str
+    label: str
+
+
+class EmailOAuthProvidersRead(BaseModel):
+    """Which mailbox providers this environment has an OAuth app for.
+
+    An empty ``providers`` list means no OAuth app is configured, and the
+    settings modal falls back to the manual form alone.
+
+    ``callback_origin`` is the origin the consent popup posts its result from
+    (derived from ``APP_API_BASE_URL``). The modal pins its message listener
+    to it rather than assuming the API is reachable at the base URL the SPA
+    was built with.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    providers: list[EmailOAuthProviderRead] = Field(default_factory=list)
+    callback_origin: str = ""
+
+
+class EmailOAuthAuthorizeRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    provider: str
+
+
+class EmailOAuthAuthorizeRead(BaseModel):
+    """The consent URL to send the operator's browser to."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    authorization_url: str
 
 
 class TelegramChannelRead(BaseModel):

@@ -1,9 +1,13 @@
+import asyncio
+import html
+import json
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import HTMLResponse
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
-from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.uc_inbox_defaults import ensure_carrier_default
 from sqlmodel import SQLModel, select
@@ -14,21 +18,27 @@ from src.schemas.uc_inbox import (
     ChannelDefaultsMap,
     ChannelRolePermissions,
     ChannelUpdateBody,
+    EmailOAuthAuthorizeRead,
+    EmailOAuthAuthorizeRequest,
+    EmailOAuthProvidersRead,
     InboxChannelsRead,
     InboxChannelsUpdate,
     InboxRead,
     InboxReadWithChannels,
 )
+from src.services.unifiedchat_service import email_oauth
 from src.services.unifiedchat_service.calls.initialize import provision_voice_for_inbox
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     CHANNEL_PHONE,
     CHANNEL_TELEGRAM,
     PHONE_PROVIDER_RINGCENTRAL,
+    clear_email_mailbox,
     get_channels_view,
     get_phone_provider,
     set_channel_config,
 )
+from src.services.unifiedchat_service.providers import resolve_oauth_account_email
 from src.services.unifiedchat_service.ringcentral_calls.subscription import (
     provision_ringcentral_subscription,
 )
@@ -207,6 +217,163 @@ async def get_telegram_config(current_user: CurrentUser) -> Any:
     return TelegramConfigRead(
         bot_username=settings.unifiedchat.telegram.bot_username,
     )
+
+
+@router.get("/email-oauth/providers", response_model=EmailOAuthProvidersRead)
+async def list_email_oauth_providers(current_user: CurrentUser) -> Any:
+    """Return the mailbox providers this environment can connect in one click.
+
+    Non-sensitive (provider keys and display labels only), so any
+    authenticated user may read it — the settings modal calls this to decide
+    which Connect buttons to render, and falls back to the manual IMAP/SMTP
+    form when the list is empty.
+
+    Registered *before* ``/{inbox_id}`` so the static path wins over the int
+    path param.
+    """
+    return EmailOAuthProvidersRead(
+        providers=email_oauth.available_providers(),
+        callback_origin=email_oauth.callback_origin(),
+    )
+
+
+@router.get("/email-oauth/callback", include_in_schema=False)
+async def email_oauth_callback(
+    state: str = "",
+    code: str = "",
+    error: str = "",
+    db: AsyncSession = Depends(get_uc_db),
+) -> HTMLResponse:
+    """Complete a mailbox consent and store the grant on the inbox.
+
+    Unauthenticated by necessity — the provider redirects the browser here
+    with no bearer token — so every authorization decision hangs off the
+    signed ``state``: it names the inbox and the user who started the flow,
+    and we re-check that that user still holds ``inboxes.manage`` before
+    writing anything. An expired or forged state stores nothing.
+
+    Always answers with a small page rather than a redirect: the flow runs in
+    a popup opened by the settings modal, so the page reports the result back
+    to the opener and closes itself, leaving the operator's half-filled form
+    intact behind it.
+    """
+    if error:
+        # User declined at the provider, or the provider rejected the request.
+        return _oauth_result_page(False, "Mailbox connection was cancelled.")
+
+    try:
+        payload = email_oauth.decode_state(state)
+    except email_oauth.EmailOAuthError:
+        return _oauth_result_page(False, "This connection link has expired.")
+
+    if not code:
+        return _oauth_result_page(False, "The provider returned no authorization code.")
+
+    inbox_id = int(payload.get("inbox_id") or 0)
+    user_id = int(payload.get("user_id") or 0)
+    provider_key = str(payload.get("provider") or "")
+
+    inbox = await UcInbox.find(db, inbox_id)
+    user = await User.find(db, user_id)
+    if not inbox or not user or not user.is_active:
+        return _oauth_result_page(False, "This inbox is no longer available.")
+    if inbox.carrier_id is None or not await has_carrier_permission(
+        db, user, inbox.carrier_id, _MANAGE_PERMISSION
+    ):
+        return _oauth_result_page(
+            False, "You no longer have permission to manage this inbox."
+        )
+
+    try:
+        tokens = await email_oauth.exchange_code(provider_key=provider_key, code=code)
+    except Exception:
+        # Catch-all rather than just EmailOAuthError: a network blip or a
+        # malformed provider response must still close the popup with a
+        # readable message instead of rendering a 500 page inside it.
+        logger.warning(
+            "email_oauth_exchange_failed",
+            inbox_id=inbox_id,
+            provider=provider_key,
+            exc_info=True,
+        )
+        return _oauth_result_page(
+            False, "The mail provider rejected the connection. Please try again."
+        )
+
+    if not tokens.get("refresh_token"):
+        # Without a refresh token the connection dies at the first expiry —
+        # better to fail loudly now than to look connected and stop polling
+        # an hour later.
+        return _oauth_result_page(
+            False,
+            "The provider didn't grant offline access. Remove Fleetmule from "
+            "the account's connected apps and try again.",
+        )
+
+    # Google resolves this with a Gmail API call rather than from an id_token,
+    # so it can hit the network — keep it off the event loop.
+    account_email = await asyncio.to_thread(
+        resolve_oauth_account_email, provider_key, tokens
+    )
+    email_oauth.store_tokens(
+        inbox,
+        provider_key=provider_key,
+        tokens=tokens,
+        account_email=account_email,
+    )
+    await inbox.save(db)
+    logger.info(
+        "email_oauth_connected",
+        inbox_id=inbox.id,
+        carrier_id=inbox.carrier_id,
+        provider=provider_key,
+        user_id=user_id,
+    )
+    return _oauth_result_page(
+        True, f"Connected {account_email or 'your mailbox'}.", inbox_id=inbox.id
+    )
+
+
+def _oauth_result_page(
+    ok: bool, message: str, *, inbox_id: int | None = None
+) -> HTMLResponse:
+    """Render the popup's closing page.
+
+    The result is handed to the opener via ``postMessage`` targeted at the
+    configured frontend origin, and the window closes itself. If the popup was
+    opened in a way that leaves no opener, the message stays on screen so the
+    operator can close the tab and refresh the modal manually.
+    """
+    settings = get_settings()
+    origin = (settings.FRONTEND_BASE_URL or "").rstrip("/")
+    safe_message = html.escape(message)
+    payload = json.dumps(
+        {
+            "source": "fleetmule-email-oauth",
+            "status": "connected" if ok else "error",
+            "message": message,
+            "inbox_id": inbox_id,
+        }
+    )
+    body = f"""<!doctype html>
+<meta charset="utf-8">
+<title>{"Mailbox connected" if ok else "Connection failed"}</title>
+<body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center">
+  <p>{safe_message}</p>
+  <p style="color:#666;font-size:.875rem">You can close this window.</p>
+  <script>
+    (function () {{
+      var payload = {payload};
+      try {{
+        if (window.opener) {{
+          window.opener.postMessage(payload, {json.dumps(origin or "*")});
+        }}
+      }} catch (e) {{}}
+      setTimeout(function () {{ window.close(); }}, 400);
+    }})();
+  </script>
+</body>"""
+    return HTMLResponse(content=body)
 
 
 @router.get("/{inbox_id}", response_model=InboxRead)
@@ -406,6 +573,21 @@ async def set_default_inbox(
 
 _VALID_CHANNELS = {CHANNEL_EMAIL, CHANNEL_TELEGRAM, CHANNEL_PHONE}
 
+# Email-channel keys owned by the OAuth flow. Clients never write these — see
+# the strip in :func:`update_inbox_channel`.
+_EMAIL_OAUTH_KEYS = frozenset(
+    {
+        "auth_method",
+        "oauth_provider",
+        "oauth_access_token",
+        "oauth_refresh_token",
+        "oauth_expires_at",
+        "oauth_account_email",
+        "oauth_connected_at",
+        "oauth_scopes",
+    }
+)
+
 
 async def _load_inbox_for_manage(
     inbox_id: int,
@@ -493,6 +675,12 @@ async def update_inbox_channel(
     else:
         incoming = {k: v for k, v in payload.items() if k != "config"}
 
+    if channel == CHANNEL_EMAIL:
+        # This body is deliberately schema-free (``extra="allow"``), so drop
+        # the OAuth-managed keys explicitly — a mailbox grant is only ever
+        # written by the consent callback and cleared by the disconnect route.
+        incoming = {k: v for k, v in incoming.items() if k not in _EMAIL_OAUTH_KEYS}
+
     set_channel_config(inbox, channel, incoming)
 
     # Email channel mutation can change ``inbox.email`` (forwarding address)
@@ -523,6 +711,91 @@ async def update_inbox_channel(
     if channel == CHANNEL_PHONE:
         await _provision_if_applicable(db, inbox)
 
+    view = get_channels_view(inbox)
+    return InboxChannelsRead(
+        email=view.get(CHANNEL_EMAIL),
+        telegram=view.get(CHANNEL_TELEGRAM),
+        phone=view.get(CHANNEL_PHONE),
+    )
+
+
+@router.post(
+    "/{inbox_id}/channels/email/oauth/authorize",
+    response_model=EmailOAuthAuthorizeRead,
+)
+async def start_email_oauth(
+    inbox_id: int,
+    body: EmailOAuthAuthorizeRequest,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Begin a one-click mailbox connection and return the consent URL.
+
+    The caller opens the returned URL in a popup; the provider redirects back
+    to the unauthenticated callback, which carries the caller's identity in the
+    signed ``state`` this mints. Consent is bound to a carrier-scoped inbox, so
+    the platform primary inbox is out of scope.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+    if inbox.carrier_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="The platform primary inbox cannot connect a carrier mailbox",
+        )
+    if not email_oauth.provider_configured(body.provider):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="This mail provider is not available on this environment",
+        )
+
+    state = email_oauth.build_state(
+        inbox_id=inbox.id, user_id=current_user.id, provider=body.provider
+    )
+    try:
+        url = email_oauth.build_authorization_url(
+            provider_key=body.provider, state=state
+        )
+    except email_oauth.EmailOAuthError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
+
+    logger.info(
+        "email_oauth_authorize_started",
+        inbox_id=inbox.id,
+        carrier_id=inbox.carrier_id,
+        provider=body.provider,
+        user_id=current_user.id,
+    )
+    return EmailOAuthAuthorizeRead(authorization_url=url)
+
+
+@router.delete("/{inbox_id}/channels/email/oauth", response_model=InboxChannelsRead)
+async def disconnect_email_oauth(
+    inbox_id: int,
+    current_user: CurrentUser,
+    db: AsyncSession = Depends(get_uc_db),
+) -> Any:
+    """Drop the inbox's mailbox grant *and* the configuration it came with.
+
+    Disconnecting leaves the email channel unconfigured rather than pre-filling
+    the manual form from the connection being removed — see
+    :func:`clear_email_mailbox`.  Revocation at the provider is attempted first
+    but never blocks: the local grant is cleared either way, so a provider
+    outage can't strand an operator on a connection they're trying to remove.
+    """
+    inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
+
+    await asyncio.to_thread(email_oauth.revoke_tokens, inbox)
+    clear_email_mailbox(inbox)
+    await inbox.save(db)
+
+    logger.info(
+        "email_oauth_disconnected",
+        inbox_id=inbox.id,
+        carrier_id=inbox.carrier_id,
+        user_id=current_user.id,
+    )
     view = get_channels_view(inbox)
     return InboxChannelsRead(
         email=view.get(CHANNEL_EMAIL),

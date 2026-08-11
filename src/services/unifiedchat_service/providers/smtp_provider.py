@@ -9,15 +9,22 @@ swap providers without changing its call sites.
 SMTP credentials are persisted encrypted on
 ``UcInbox.additional_attributes.channels.email`` and decrypted here only at
 send time.
+
+**Password inboxes only.** Mailboxes connected through the one-click consent
+flow send through their provider's API instead (``gmail_provider`` /
+``graph_provider``) — Gmail because SMTP would need the broad
+``https://mail.google.com/`` scope, Outlook because a tenant can disable SMTP
+AUTH mailbox-wide and silently break every send.  Gmail and Outlook accounts
+set up by hand with an app password still send from here.  Message composition
+is shared either way (``email_mime.build_outbound_message``); only the
+transport differs.
 """
 
 from __future__ import annotations
 
 import asyncio
-import base64
 import smtplib
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
 from typing import Any
 
 import structlog
@@ -29,6 +36,7 @@ from src.services.unifiedchat_service.inbox_channels import (
     get_channel_config,
     resolve_email_endpoints,
 )
+from src.services.unifiedchat_service.providers.email_mime import build_outbound_message
 
 logger = structlog.get_logger(__name__)
 
@@ -38,15 +46,27 @@ class SmtpConfigError(Exception):
 
 
 class SmtpSendResult:
-    """Mirrors the ``message_id``/``id`` shape of AgentMail's send result."""
+    """Mirrors the ``message_id``/``id`` shape of AgentMail's send result.
 
-    def __init__(self, message_id: str) -> None:
+    ``oauth_token_refreshed`` is always ``False`` here — this transport holds
+    no grant to renew. It exists so every mailbox sender answers the same
+    question and ``SendEmailService`` needs no branch.
+    """
+
+    def __init__(self, message_id: str, *, oauth_token_refreshed: bool = False) -> None:
         self.message_id = message_id
         self.id = message_id
+        self.oauth_token_refreshed = oauth_token_refreshed
 
 
 def has_smtp_config(inbox: UcInbox) -> bool:
-    """Return True when the inbox has the minimum SMTP fields to send."""
+    """Return True when the inbox has the minimum SMTP fields to send.
+
+    Narrowly about SMTP: a mailbox on a provider API has no SMTP configuration
+    and answers ``False`` here even though it can certainly send. Ask
+    ``providers.sends_from_own_mailbox`` for the transport-agnostic question —
+    that is the one billing and inbox resolution actually mean.
+    """
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
     endpoints = resolve_email_endpoints(cfg)
     return bool(
@@ -58,15 +78,17 @@ def has_smtp_config(inbox: UcInbox) -> bool:
 
 
 def _resolve_smtp_config(inbox: UcInbox) -> dict[str, Any]:
+    """Resolve endpoint + credentials for a send."""
     cfg = get_channel_config(inbox, CHANNEL_EMAIL)
     endpoints = resolve_email_endpoints(cfg)
     host = endpoints.get("smtp_host")
     port = endpoints.get("smtp_port")
     username = cfg.get("username")
     password = decrypt_secret(cfg.get("smtp_password_encrypted"))
+
     if not (host and port and username and password):
         raise SmtpConfigError(
-            "Inbox is missing required SMTP host/port/username/password"
+            "Inbox is missing required SMTP host/port/username/credentials"
         )
     return {
         "host": host,
@@ -91,50 +113,17 @@ class SmtpEmailService:
         attachments: list[dict] | None = None,
         in_reply_to: str | None = None,
     ) -> tuple[SmtpSendResult, list[dict] | None]:
-        cfg = _resolve_smtp_config(inbox)
-        domain = cfg["from_address"].split("@")[-1] or "localhost"
-        message_id = make_msgid(domain=domain)
-
-        msg = EmailMessage()
-        if cfg["from_name"]:
-            msg["From"] = f"{cfg['from_name']} <{cfg['from_address']}>"
-        else:
-            msg["From"] = cfg["from_address"]
-        msg["To"] = to
-        msg["Subject"] = subject
-        msg["Date"] = formatdate(localtime=True)
-        msg["Message-ID"] = message_id
-        if in_reply_to:
-            msg["In-Reply-To"] = in_reply_to
-            msg["References"] = in_reply_to
-
-        msg.set_content("This message is best viewed in HTML.")
-        msg.add_alternative(body_html or "", subtype="html")
-
-        sent_attachments: list[dict] | None = None
-        if attachments:
-            sent_attachments = []
-            for a in attachments:
-                content = a.get("content", b"")
-                if isinstance(content, str):
-                    # Caller already base64-encoded for AgentMail parity.
-                    content = base64.b64decode(content)
-                filename = a.get("filename", "attachment")
-                content_type = a.get("content_type", "application/octet-stream")
-                maintype, _, subtype = content_type.partition("/")
-                msg.add_attachment(
-                    content,
-                    maintype=maintype or "application",
-                    subtype=subtype or "octet-stream",
-                    filename=filename,
-                )
-                sent_attachments.append(
-                    {
-                        "filename": filename,
-                        "content_type": content_type,
-                        "size": len(content),
-                    }
-                )
+        # Resolution can hit the OAuth token endpoint — keep it off the loop.
+        cfg = await asyncio.to_thread(_resolve_smtp_config, inbox)
+        msg, message_id, sent_attachments = build_outbound_message(
+            from_address=cfg["from_address"],
+            from_name=cfg["from_name"],
+            to=to,
+            subject=subject,
+            body_html=body_html,
+            attachments=attachments,
+            in_reply_to=in_reply_to,
+        )
 
         await asyncio.to_thread(self._send_sync, cfg, msg)
 
@@ -147,8 +136,8 @@ class SmtpEmailService:
         )
         return SmtpSendResult(message_id), sent_attachments
 
-    @staticmethod
-    def _send_sync(cfg: dict[str, Any], msg: EmailMessage) -> None:
+    @classmethod
+    def _send_sync(cls, cfg: dict[str, Any], msg: EmailMessage) -> None:
         host = cfg["host"]
         port = cfg["port"]
         # Port 465 is implicit TLS; everything else uses STARTTLS when use_tls.
