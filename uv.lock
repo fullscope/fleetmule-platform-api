@@ -1257,8 +1257,8 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.20.0"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.20.0#3ef18998b46ffbc1b76ef6f2e1798179e8af83ad" }
+version = "0.20.1"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.20.1#9deb06ecb370078ff8280dea798b8a5dfe6f9965" }
 dependencies = [
     { name = "fleetmule-core" },
     { name = "genai-prices" },
@@ -1357,7 +1357,7 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.20.0" },
+    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.20.1" },
     { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.43.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
