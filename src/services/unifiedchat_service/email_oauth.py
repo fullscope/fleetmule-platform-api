@@ -20,16 +20,30 @@ carrier:
    callback re-checks that the state's user still holds ``inboxes.manage`` on
    the inbox before storing anything.
 3. Tokens land encrypted on ``UcInbox.additional_attributes.channels.email``
-   next to the manual fields, with ``auth_method="oauth"`` as the
-   discriminator the IMAP/SMTP providers read.
+   next to the manual fields, with ``auth_method="oauth"`` plus
+   ``oauth_provider`` as the pair ``inbox_channels.get_mailbox_transport``
+   reads to decide how the mailbox is reached.
 
 Only the *refresh* token matters long-term; access tokens are minted on
 demand by :func:`ensure_access_token` and cached until shortly before expiry.
-Because both consumers (the IMAP poll worker and the SMTP send path) run
-their network I/O in threads, the refresh path is deliberately synchronous.
+Because every consumer (the poll worker and both send paths) runs its network
+I/O in threads, the refresh path is deliberately synchronous.
+
+Neither provider's grant drives IMAP/SMTP, and for different reasons.  Google's
+only mail-protocol scope is ``https://mail.google.com/``, which also authorises
+deleting mail and rewriting account settings — far beyond reading an inbox and
+sending replies, and rejected under least-privilege review for that reason.
+Microsoft does offer IMAP/SMTP scopes, but they run into Exchange policy: a
+tenant can disable SMTP AUTH mailbox-wide, and Microsoft keeps narrowing basic
+mail-protocol access.  Both therefore request that provider's mail-API scopes
+and are driven through ``providers/gmail_provider`` and
+``providers/graph_provider`` respectively.
 
 Manual username/password configuration keeps working unchanged — an inbox
-with no OAuth grant simply stays on ``auth_method="password"``.
+with no OAuth grant simply stays on ``auth_method="password"`` and speaks
+IMAP/SMTP.  That is the path for self-hosted servers, and it remains available
+for Gmail or Outlook accounts an operator prefers to set up with an app
+password.
 """
 
 from __future__ import annotations
@@ -49,6 +63,8 @@ from fleetmule_core.models.uc_inbox import UcInbox
 from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     EMAIL_AUTH_OAUTH,
+    EMAIL_OAUTH_PROVIDER_GOOGLE,
+    EMAIL_OAUTH_PROVIDER_MICROSOFT,
     decrypt_secret,
     get_channel_config,
     set_channel_config,
@@ -57,8 +73,8 @@ from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 
-PROVIDER_GOOGLE = "google"
-PROVIDER_MICROSOFT = "microsoft"
+PROVIDER_GOOGLE = EMAIL_OAUTH_PROVIDER_GOOGLE
+PROVIDER_MICROSOFT = EMAIL_OAUTH_PROVIDER_MICROSOFT
 
 # Path (under the API root) the providers redirect back to. Registered once
 # per OAuth app; every carrier and inbox shares it, with ``state`` carrying
@@ -87,10 +103,13 @@ class EmailOAuthError(Exception):
 class EmailOAuthProvider:
     """Static description of a supported mail provider's OAuth endpoints.
 
-    ``server_type`` ties the grant back to the existing IMAP/SMTP preset
-    table in ``inbox_channels.EMAIL_SERVER_PRESETS`` — connecting via OAuth
-    resolves the same hosts and ports the manual "Gmail"/"Outlook" presets
-    already use, so nothing downstream needs to know how the inbox was set up.
+    ``server_type`` ties the grant back to the IMAP/SMTP preset table in
+    ``inbox_channels.EMAIL_SERVER_PRESETS``. Neither OAuth transport dials
+    those endpoints, so it is not load-bearing for a connected mailbox — it
+    survives only to name the provider in ``describe_email_transport`` logs.
+    Disconnecting drops it along with the rest of the mailbox configuration
+    (:func:`inbox_channels.clear_email_mailbox`) rather than carrying it into a
+    manual form.
     """
 
     key: str
@@ -98,6 +117,11 @@ class EmailOAuthProvider:
     server_type: str
     authorize_url: str
     token_url: str
+    # Requested verbatim, and every entry must match a scope registered on the
+    # provider's console character for character — Google's OAuth verification
+    # compares the authorization URI against the configured list as strings, so
+    # a convenience alias like ``email`` for
+    # ``https://www.googleapis.com/auth/userinfo.email`` reads as a mismatch.
     scopes: tuple[str, ...]
     # Extra query params the provider needs to return a refresh token.
     extra_authorize_params: dict[str, str] = field(default_factory=dict)
@@ -107,12 +131,19 @@ class EmailOAuthProvider:
 _GOOGLE = EmailOAuthProvider(
     key=PROVIDER_GOOGLE,
     label="Gmail",
+    # Resolves IMAP/SMTP endpoints the REST transport never opens; see the
+    # class docstring for why the mapping is still worth carrying.
     server_type="gmail",
     authorize_url="https://accounts.google.com/o/oauth2/v2/auth",
     token_url="https://oauth2.googleapis.com/token",
-    # ``https://mail.google.com/`` is the only Google scope that grants IMAP
-    # and SMTP access; the narrower gmail.* scopes are REST-API-only.
-    scopes=("openid", "email", "https://mail.google.com/"),
+    # Exactly the two operations UnifiedChat performs on a connected mailbox:
+    # poll for new mail, and send replies.  ``gmail.readonly`` also covers the
+    # ``users.getProfile`` call that resolves the account address, so no
+    # identity scope is needed and the grant carries no ``id_token``.
+    scopes=(
+        "https://www.googleapis.com/auth/gmail.readonly",
+        "https://www.googleapis.com/auth/gmail.send",
+    ),
     extra_authorize_params={
         # Google returns a refresh token only for an offline grant, and only
         # on the *first* consent unless we force the prompt — without this a
@@ -126,16 +157,25 @@ _GOOGLE = EmailOAuthProvider(
 _MICROSOFT = EmailOAuthProvider(
     key=PROVIDER_MICROSOFT,
     label="Outlook",
+    # As with Gmail: never dialled by the Graph transport, kept for the same
+    # reasons.
     server_type="outlook",
     # ``{tenant}`` is substituted from settings at build time.
     authorize_url="https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
     token_url="https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
+    # Graph, not the Exchange IMAP/SMTP permissions this used to request. A
+    # tenant can switch SMTP AUTH off mailbox-wide, which broke sending while
+    # leaving consent and inbound mail working; Graph has no such switch.
+    #
+    # A token is issued for one resource, so these cannot be mixed with
+    # ``outlook.office.com`` scopes — the OIDC three below are resource-neutral
+    # and supply the ``id_token`` the connected address is read from.
     scopes=(
         "openid",
         "email",
         "offline_access",
-        "https://outlook.office.com/IMAP.AccessAsUser.All",
-        "https://outlook.office.com/SMTP.Send",
+        "https://graph.microsoft.com/Mail.Read",
+        "https://graph.microsoft.com/Mail.Send",
     ),
     extra_authorize_params={"prompt": "consent"},
 )
@@ -346,7 +386,13 @@ def _refresh_tokens_sync(
     )
     if provider.key == PROVIDER_MICROSOFT:
         # Azure re-issues the grant against the scopes asked for here; omit
-        # them and the new token comes back without IMAP/SMTP access.
+        # them and the new token comes back without Graph access.
+        #
+        # This is also where a mailbox connected under the old Exchange
+        # IMAP/SMTP scopes fails: an access token is bound to one resource, and
+        # Azure will not hand out a Graph token against a consent that never
+        # covered Graph. It refuses with ``invalid_grant``/``consent_required``
+        # and the operator has to reconnect that mailbox.
         data["scope"] = " ".join(provider.scopes)
     with httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS) as client:
         response = client.post(_resolve_url(provider, provider.token_url), data=data)
@@ -356,12 +402,16 @@ def _refresh_tokens_sync(
 def account_email_from_tokens(tokens: dict[str, Any]) -> str:
     """Pull the connected mailbox address out of the grant's ``id_token``.
 
-    Both providers return an OIDC ``id_token`` alongside the access token.
+    Microsoft returns an OIDC ``id_token`` alongside the access token.
     Signature verification is skipped deliberately: the token came straight
     from the provider's token endpoint over TLS in a request we initiated, so
     it is already authenticated by the channel (the OIDC spec allows skipping
     validation for exactly this case). It is only used to pre-fill the
     mailbox address, never to authenticate anyone.
+
+    Google grants carry no identity scope and so no ``id_token``; this returns
+    ``""`` for them and the caller falls back to the Gmail profile lookup —
+    see ``providers.resolve_oauth_account_email``.
     """
     id_token = tokens.get("id_token")
     if not id_token:
@@ -457,16 +507,6 @@ def ensure_access_token(inbox: UcInbox) -> tuple[str, bool]:
     return tokens["access_token"], True
 
 
-def build_xoauth2_string(username: str, access_token: str) -> str:
-    """Build the SASL XOAUTH2 initial response, unencoded.
-
-    Both ``imaplib.IMAP4.authenticate`` and ``smtplib.SMTP.auth`` base64-encode
-    whatever their authobject returns, so callers hand this string over as-is
-    rather than pre-encoding it.
-    """
-    return f"user={username}\x01auth=Bearer {access_token}\x01\x01"
-
-
 def revoke_tokens(inbox: UcInbox) -> None:
     """Best-effort revocation at the provider when a mailbox is disconnected.
 
@@ -506,7 +546,6 @@ __all__ = [
     "available_providers",
     "build_authorization_url",
     "build_state",
-    "build_xoauth2_string",
     "callback_origin",
     "decode_state",
     "ensure_access_token",

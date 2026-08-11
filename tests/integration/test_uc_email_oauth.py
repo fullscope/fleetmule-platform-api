@@ -268,7 +268,7 @@ class TestCallback:
                 return_value=_TOKENS,
             ),
             patch(
-                f"{_ENDPOINT_MODULE}.email_oauth.account_email_from_tokens",
+                f"{_ENDPOINT_MODULE}.resolve_oauth_account_email",
                 return_value="dispatch@carrier.com",
             ),
         ):
@@ -375,9 +375,12 @@ class TestCallback:
 
 
 class TestDisconnect:
-    async def test_clears_the_grant_and_restores_password_auth(
+    async def test_clears_the_grant_and_the_configuration_it_came_with(
         self, uc_client: tuple, db: AsyncSession, managed_inbox: tuple
     ):
+        """The modal must land on an unconfigured email channel — an address and
+        a ``gmail`` server type left behind rendered as a set-up custom mail
+        server the inbox held no credentials for."""
         ac, token = uc_client
         inbox, _ = managed_inbox
         email_oauth.store_tokens(
@@ -395,9 +398,14 @@ class TestDisconnect:
             )
 
         assert response.status_code == 200
-        assert response.json()["email"]["auth_method"] == "password"
+        email = response.json()["email"]
+        assert email["auth_method"] == "password"
+        assert email["oauth_provider"] is None
+        assert email["username"] is None
+        assert email["server_type"] is None
         await db.refresh(inbox)
         assert get_email_auth_method(inbox) == "password"
+        assert inbox.email is None
 
     async def test_without_manage_permission_returns_403(self, db: AsyncSession):
         carrier = await _make_carrier(db, usdot="9991003")

@@ -32,11 +32,12 @@ from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_PHONE,
     CHANNEL_TELEGRAM,
     PHONE_PROVIDER_RINGCENTRAL,
-    clear_email_oauth,
+    clear_email_mailbox,
     get_channels_view,
     get_phone_provider,
     set_channel_config,
 )
+from src.services.unifiedchat_service.providers import resolve_oauth_account_email
 from src.services.unifiedchat_service.ringcentral_calls.subscription import (
     provision_ringcentral_subscription,
 )
@@ -299,7 +300,11 @@ async def email_oauth_callback(
             "the account's connected apps and try again.",
         )
 
-    account_email = email_oauth.account_email_from_tokens(tokens)
+    # Google resolves this with a Gmail API call rather than from an id_token,
+    # so it can hit the network — keep it off the event loop.
+    account_email = await asyncio.to_thread(
+        resolve_oauth_account_email, provider_key, tokens
+    )
     email_oauth.store_tokens(
         inbox,
         provider_key=provider_key,
@@ -720,16 +725,18 @@ async def disconnect_email_oauth(
     current_user: CurrentUser,
     db: AsyncSession = Depends(get_uc_db),
 ) -> Any:
-    """Drop the inbox's mailbox grant and fall back to manual credentials.
+    """Drop the inbox's mailbox grant *and* the configuration it came with.
 
-    Revocation at the provider is attempted first but never blocks: the local
-    grant is cleared either way, so a provider outage can't strand an operator
-    on a connection they're trying to remove.
+    Disconnecting leaves the email channel unconfigured rather than pre-filling
+    the manual form from the connection being removed — see
+    :func:`clear_email_mailbox`.  Revocation at the provider is attempted first
+    but never blocks: the local grant is cleared either way, so a provider
+    outage can't strand an operator on a connection they're trying to remove.
     """
     inbox = await _load_inbox_for_manage(inbox_id, current_user, db)
 
     await asyncio.to_thread(email_oauth.revoke_tokens, inbox)
-    clear_email_oauth(inbox)
+    clear_email_mailbox(inbox)
     await inbox.save(db)
 
     logger.info(

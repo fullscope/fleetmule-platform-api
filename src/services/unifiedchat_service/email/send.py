@@ -19,17 +19,32 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.builders.message_builder import MessageBuilder
+from src.services.unifiedchat_service.inbox_channels import (
+    MAILBOX_TRANSPORT_GMAIL_API,
+    MAILBOX_TRANSPORT_GRAPH_API,
+    MAILBOX_TRANSPORT_IMAP_SMTP,
+    get_mailbox_transport,
+)
 from src.services.unifiedchat_service.providers import (
     get_agentmail_email_service,
+    get_mailbox_email_service,
     get_resend_email_service,
-    get_smtp_email_service,
-    has_smtp_config,
+    sends_from_own_mailbox,
 )
 from src.services.unifiedchat_service.usage_tracking import track_email_outgoing
 from src.settings import get_settings
 from src.utils.filename import sanitize_filename
 
 logger = structlog.get_logger(__name__)
+
+# Recorded on the sent message's ``content_attributes`` so a message can be
+# traced back to the transport that carried it. IMAP/SMTP keeps the historical
+# "smtp" label rather than being renamed under already-persisted messages.
+_TRANSPORT_LABELS = {
+    MAILBOX_TRANSPORT_IMAP_SMTP: "smtp",
+    MAILBOX_TRANSPORT_GMAIL_API: "gmail",
+    MAILBOX_TRANSPORT_GRAPH_API: "graph",
+}
 
 
 def _resolve_content_type(mime_type: str) -> str:
@@ -366,11 +381,16 @@ class SendEmailService:
         )
         return message
 
-    def _use_smtp(self) -> bool:
-        """Return True when this inbox should send via its own SMTP server."""
-        return self.transport_inbox.type == UcInboxType.custom and has_smtp_config(
-            self.transport_inbox
-        )
+    def _use_own_mailbox(self) -> bool:
+        """Return True when this inbox sends from the carrier's own mailbox.
+
+        Covers every mailbox transport — a configured SMTP server, and Gmail or
+        Outlook accounts connected by consent. Anything else falls through to
+        the platform sender.
+        """
+        if self.transport_inbox.type != UcInboxType.custom:
+            return False
+        return sends_from_own_mailbox(self.transport_inbox)
 
     async def _dispatch_send(
         self,
@@ -380,15 +400,16 @@ class SendEmailService:
         attachments: list[dict] | None,
         in_reply_to: str | None,
     ) -> tuple[Any, list[dict] | None, dict[str, str]]:
-        """Send via the inbox's SMTP server when configured, else AgentMail.
+        """Send from the carrier's own mailbox when configured, else AgentMail.
 
         Returns ``(provider_result, sent_attachments, transport_attrs)``.
         ``transport_attrs`` are merged into the persisted message's
         ``content_attributes`` so the attachment proxy and downstream
         consumers can identify which transport carried the message.
         """
-        if self._use_smtp():
-            result, sent = await get_smtp_email_service().send_unifiedchat_email(
+        if self._use_own_mailbox():
+            service = get_mailbox_email_service(self.transport_inbox)
+            result, sent = await service.send_unifiedchat_email(
                 inbox=self.transport_inbox,
                 to=to,
                 subject=subject,
@@ -405,7 +426,14 @@ class SendEmailService:
                 result,
                 sent,
                 {
-                    "transport": "smtp",
+                    # "smtp" keeps its historical meaning; the API transports
+                    # name themselves so a message can be traced to how it left.
+                    "transport": _TRANSPORT_LABELS.get(
+                        get_mailbox_transport(self.transport_inbox), "smtp"
+                    ),
+                    # Keeps the historical key name across all three mailbox
+                    # transports — it records the RFC 822 Message-ID as
+                    # delivered, which is the id a recipient's reply will name.
                     "smtp_message_id": result.message_id or "",
                     "agentmail_inbox_id": "",
                     "agentmail_message_id": "",

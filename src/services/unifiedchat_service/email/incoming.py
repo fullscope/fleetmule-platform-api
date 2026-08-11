@@ -1,7 +1,13 @@
 import structlog
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import ChannelType, ContentType
+from fleetmule_core.models.uc_message import (
+    ChannelType,
+    ContentType,
+    MessageType,
+    UcMessage,
+)
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
@@ -17,6 +23,14 @@ from src.services.unifiedchat_service.inbox_resolver import resolve_record_inbox
 from src.services.unifiedchat_service.usage_tracking import track_email_incoming
 
 logger = structlog.get_logger(__name__)
+
+# Transports that read a carrier's own mailbox and upload each attachment to S3
+# at fetch time, because none of them offers a durable remote store the
+# attachment proxy could re-fetch from later (unlike AgentMail and Resend).
+# Their attachments carry an ``s3_key`` and need no provider reference — and
+# must not be given a fabricated AgentMail one, which the fallback below would
+# otherwise stamp on.
+_S3_BACKED_PROVIDERS = frozenset({"imap", "gmail", "graph"})
 
 
 class IncomingEmailService:
@@ -49,6 +63,14 @@ class IncomingEmailService:
 
         record_inbox = await resolve_record_inbox(self.db, self.inbox, contact)
 
+        if message_id and await self._already_ingested(record_inbox.id, message_id):
+            logger.info(
+                "email_duplicate_skipped",
+                inbox_id=record_inbox.id,
+                contact_id=contact.id,
+            )
+            return
+
         # Step 2: find or create conversation
         builder = ConversationBuilder(
             db=self.db,
@@ -78,16 +100,14 @@ class IncomingEmailService:
         if payload.get("attachments"):
             content_attributes["attachments"] = payload["attachments"]
             # Store provider identifiers so the attachment proxy can fetch the
-            # binary from the right provider later. IMAP attachments are
-            # already persisted to S3 at fetch time (each carries an
-            # ``s3_key``), so no remote provider reference is needed.
+            # binary from the right provider later.
             provider = payload.get("provider")
             if provider == "resend":
                 content_attributes["resend_email_id"] = (
                     payload.get("resend_email_id") or ""
                 )
                 content_attributes["resend_message_id"] = message_id
-            elif provider == "imap":
+            elif provider in _S3_BACKED_PROVIDERS:
                 pass
             else:
                 content_attributes["agentmail_inbox_id"] = payload.get("inbox_id") or ""
@@ -148,6 +168,32 @@ class IncomingEmailService:
                 "event": UcEventType.INBOX_UPDATED.value,
             },
         )
+
+    async def _already_ingested(self, inbox_id: int, source_id: str) -> bool:
+        """True when this inbox already holds the arrival with this ``Message-ID``.
+
+        Every inbound transport can hand the same message over twice — a webhook
+        redelivery, a poll resuming after a mid-batch failure, a sync watermark
+        that cannot express a position finer than the message it names — and
+        nothing further down the pipeline would notice: the contact matches, the
+        conversation is found rather than created, and a second identical entry
+        is appended to it.  An RFC 822 ``Message-ID`` identifies one arrival, so
+        seeing it again on the same inbox means exactly that.
+
+        Scoped to the inbox because a message legitimately reaches more than one
+        (a carrier mailbox and the platform's), and to incoming messages because
+        an outbound record carries the ``Message-ID`` we composed for it.
+        """
+        result = await self.db.exec(
+            select(UcMessage.id)
+            .where(
+                UcMessage.inbox_id == inbox_id,
+                UcMessage.source_id == source_id,
+                UcMessage.message_type == MessageType.incoming,
+            )
+            .limit(1)
+        )
+        return result.first() is not None
 
     async def _set_contact(self, email: str):
         builder = ContactInboxBuilder(

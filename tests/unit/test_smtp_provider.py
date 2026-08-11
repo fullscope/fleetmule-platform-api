@@ -1,9 +1,10 @@
 """Unit tests for src/services/unifiedchat_service/providers/smtp_provider.py.
 
-Focused on credential resolution and the SASL handshake: a manually
-configured inbox logs in with its password, a mailbox connected through the
-one-click flow authenticates with XOAUTH2, and a token renewed mid-send is
-reported back so the caller persists it.  smtplib is mocked throughout.
+Focused on credential resolution and login for password-configured inboxes —
+the only kind that reaches this transport. Mailboxes connected through the
+one-click flow are driven by their provider's API instead; the tests that guard
+that boundary live in ``test_gmail_provider.py`` and ``test_graph_provider.py``.
+smtplib is mocked throughout.
 """
 
 from __future__ import annotations
@@ -40,18 +41,6 @@ def _password_inbox() -> UcInbox:
     )
 
 
-def _oauth_inbox() -> UcInbox:
-    return _make_inbox(
-        {
-            "server_type": "gmail",
-            "username": "ops@carrier.com",
-            "auth_method": "oauth",
-            "oauth_provider": "google",
-            "oauth_refresh_token_encrypted": "ciphertext",
-        }
-    )
-
-
 class TestResolveSmtpConfig:
     def test_password_inbox_resolves_preset_endpoints_and_password(self):
         with patch(f"{_MODULE}.decrypt_secret", return_value="app-password"):
@@ -60,20 +49,7 @@ class TestResolveSmtpConfig:
         assert cfg["host"] == "smtp.gmail.com"
         assert cfg["port"] == 465
         assert cfg["password"] == "app-password"
-        assert cfg["access_token"] == ""
-        assert cfg["oauth_refreshed"] is False
-
-    def test_oauth_inbox_resolves_a_token_instead_of_a_password(self):
-        with patch(
-            f"{_MODULE}.ensure_access_token", return_value=("tok-1", True)
-        ) as ensure:
-            cfg = smtp_provider._resolve_smtp_config(_oauth_inbox())
-
-        ensure.assert_called_once()
-        assert cfg["access_token"] == "tok-1"
-        assert cfg["password"] == ""
-        # Signals the caller to persist the renewed token.
-        assert cfg["oauth_refreshed"] is True
+        assert cfg["from_address"] == "ops@carrier.com"
 
     def test_missing_credentials_raise(self):
         inbox = _make_inbox({"server_type": "gmail", "username": "ops@carrier.com"})
@@ -81,79 +57,75 @@ class TestResolveSmtpConfig:
         with pytest.raises(smtp_provider.SmtpConfigError):
             smtp_provider._resolve_smtp_config(inbox)
 
-
-class TestAuthenticate:
-    def _cfg(self, **overrides) -> dict:
-        cfg = {
-            "username": "ops@carrier.com",
-            "password": "app-password",
-            "access_token": "",
-        }
-        cfg.update(overrides)
-        return cfg
-
-    def test_password_path_uses_login(self):
-        smtp = MagicMock()
-
-        smtp_provider.SmtpEmailService._authenticate(smtp, self._cfg())
-
-        smtp.login.assert_called_once_with("ops@carrier.com", "app-password")
-        smtp.auth.assert_not_called()
-
-    def test_oauth_path_greets_then_authenticates_with_xoauth2(self):
-        smtp = MagicMock()
-
-        smtp_provider.SmtpEmailService._authenticate(
-            smtp, self._cfg(access_token="tok-1", password="")
+    def test_oauth_grant_is_not_a_substitute_for_a_password(self):
+        """An OAuth mailbox has no business here — it sends through its
+        provider's API — so this transport must not treat a grant as
+        credentials and try to open a socket it can't authenticate."""
+        inbox = _make_inbox(
+            {
+                "server_type": "outlook",
+                "username": "ops@carrier.com",
+                "auth_method": "oauth",
+                "oauth_provider": "microsoft",
+                "oauth_refresh_token_encrypted": "ciphertext",
+            }
         )
 
-        smtp.login.assert_not_called()
-        # SMTP.auth reads the mechanism list EHLO populates, and unlike
-        # SMTP.login it doesn't send one itself.
-        smtp.ehlo.assert_called_once()
-        mechanism, authobject = smtp.auth.call_args.args
-        assert mechanism == "XOAUTH2"
-        # smtplib base64-encodes the returned string itself.
-        assert authobject() == "user=ops@carrier.com\x01auth=Bearer tok-1\x01\x01"
+        assert smtp_provider.has_smtp_config(inbox) is False
+        with pytest.raises(smtp_provider.SmtpConfigError):
+            smtp_provider._resolve_smtp_config(inbox)
 
 
-class TestSendResult:
-    async def test_send_reports_a_token_renewed_mid_send(self):
-        inbox = _oauth_inbox()
-
-        with (
-            patch(
-                f"{_MODULE}._resolve_smtp_config",
-                return_value={
-                    "host": "smtp.gmail.com",
-                    "port": 465,
-                    "username": "ops@carrier.com",
-                    "password": "",
-                    "access_token": "tok-1",
-                    "oauth_refreshed": True,
-                    "use_tls": True,
-                    "from_address": "ops@carrier.com",
-                    "from_name": "",
-                },
-            ),
-            patch.object(smtp_provider.SmtpEmailService, "_send_sync"),
-        ):
-            result, _ = await smtp_provider.SmtpEmailService().send_unifiedchat_email(
-                inbox=inbox, to="driver@x.com", subject="Hi", body_html="<p>hi</p>"
-            )
-
-        assert result.oauth_token_refreshed is True
-        assert result.message_id
-
-    async def test_password_send_reports_no_refresh(self):
+class TestSend:
+    async def test_password_send_logs_in_and_reports_no_refresh(self):
         inbox = _password_inbox()
 
         with (
             patch(f"{_MODULE}.decrypt_secret", return_value="app-password"),
-            patch.object(smtp_provider.SmtpEmailService, "_send_sync"),
+            patch.object(smtp_provider.SmtpEmailService, "_send_sync") as send_sync,
         ):
             result, _ = await smtp_provider.SmtpEmailService().send_unifiedchat_email(
                 inbox=inbox, to="driver@x.com", subject="Hi", body_html="<p>hi</p>"
             )
 
+        assert result.message_id
+        # No grant to renew on this transport, but the flag is still answered so
+        # SendEmailService needs no branch.
         assert result.oauth_token_refreshed is False
+        cfg, msg = send_sync.call_args.args
+        assert cfg["password"] == "app-password"
+        assert msg["To"] == "driver@x.com"
+
+    def test_implicit_tls_port_logs_in_over_smtp_ssl(self):
+        cfg = {
+            "host": "smtp.gmail.com",
+            "port": 465,
+            "username": "ops@carrier.com",
+            "password": "app-password",
+            "use_tls": True,
+        }
+        smtp = MagicMock()
+
+        with patch(f"{_MODULE}.smtplib.SMTP_SSL") as ssl_cls:
+            ssl_cls.return_value.__enter__.return_value = smtp
+            smtp_provider.SmtpEmailService._send_sync(cfg, MagicMock())
+
+        smtp.login.assert_called_once_with("ops@carrier.com", "app-password")
+        smtp.starttls.assert_not_called()
+
+    def test_submission_port_starts_tls_before_logging_in(self):
+        cfg = {
+            "host": "smtp.office365.com",
+            "port": 587,
+            "username": "ops@carrier.com",
+            "password": "app-password",
+            "use_tls": True,
+        }
+        smtp = MagicMock()
+
+        with patch(f"{_MODULE}.smtplib.SMTP") as smtp_cls:
+            smtp_cls.return_value.__enter__.return_value = smtp
+            smtp_provider.SmtpEmailService._send_sync(cfg, MagicMock())
+
+        smtp.starttls.assert_called_once()
+        smtp.login.assert_called_once_with("ops@carrier.com", "app-password")

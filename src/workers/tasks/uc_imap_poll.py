@@ -1,10 +1,15 @@
-"""Celery beat task: poll custom-inbox IMAP servers for new incoming email.
+"""Celery beat task: poll custom carrier inboxes for new incoming email.
 
-Custom carrier inboxes read mail directly over IMAP instead of relying on
-forwarding/webhooks (the platform primary inbox still uses AgentMail/Resend
-webhooks). This task runs on a fixed cadence, fetches messages newer than
-each inbox's stored watermark, and processes them through the same
-``IncomingEmailService`` the webhook path uses.
+Custom carrier inboxes read mail directly from the carrier's own mailbox
+instead of relying on forwarding/webhooks (the platform primary inbox still
+uses AgentMail/Resend webhooks). This task runs on a fixed cadence, fetches
+messages newer than each inbox's stored watermark, and processes them through
+the same ``IncomingEmailService`` the webhook path uses.
+
+Whether a given inbox is read over IMAP or through the Gmail REST API is
+decided by ``providers.fetch_incoming_email``; the watermark it advances
+differs to match (an IMAP UID or a Gmail ``historyId``), which
+``advance_email_watermark`` hides. Nothing in this task depends on either.
 """
 
 import asyncio
@@ -23,7 +28,7 @@ logger = structlog.get_logger(__name__)
     time_limit=300,
 )
 def poll_imap_inboxes():
-    """Poll every custom inbox that has IMAP configured for new email."""
+    """Poll every custom inbox with a reachable mailbox for new email."""
     run_async(_poll_imap_inboxes_async())
 
 
@@ -34,14 +39,14 @@ async def _poll_imap_inboxes_async():
 
     from src.events.dispatcher import UcEventDispatcher
     from src.events.listeners import register_listeners
-    from src.services.unifiedchat_service.providers import has_imap_config
+    from src.services.unifiedchat_service.providers import has_incoming_email_config
     from src.settings import settings
 
     async with get_async_db_with_factory() as (db, session_factory):
         result = await db.exec(
             select(UcInbox).where(UcInbox.type == UcInboxType.custom)
         )
-        inboxes = [inbox for inbox in result.all() if has_imap_config(inbox)]
+        inboxes = [inbox for inbox in result.all() if has_incoming_email_config(inbox)]
         if not inboxes:
             logger.warning("imap_poll no inboxes")
             return
@@ -62,14 +67,14 @@ async def _poll_imap_inboxes_async():
 async def _poll_one_inbox(db, dispatcher, inbox) -> None:
     from src.services.unifiedchat_service.email.incoming import IncomingEmailService
     from src.services.unifiedchat_service.inbox_channels import (
+        advance_email_watermark,
         describe_email_transport,
-        set_email_imap_uid,
     )
-    from src.services.unifiedchat_service.providers import fetch_new_emails
+    from src.services.unifiedchat_service.providers import fetch_incoming_email
 
     try:
-        # IMAP + S3 work is blocking — keep it off the event loop.
-        payloads = await asyncio.to_thread(fetch_new_emails, inbox)
+        # Mailbox + S3 work is blocking — keep it off the event loop.
+        payloads = await asyncio.to_thread(fetch_incoming_email, inbox)
     except Exception:
         # Name the mailbox provider (gmail/outlook/custom) and how it
         # authenticates — a bare inbox id can't be triaged from the log alone,
@@ -96,7 +101,7 @@ async def _poll_one_inbox(db, dispatcher, inbox) -> None:
             # the next poll rather than silently dropped.
             logger.warning("imap_poll_process_failed", inbox_id=inbox.id, exc_info=True)
             break
-        set_email_imap_uid(inbox, payload.get("imap_uid") or 0)
+        advance_email_watermark(inbox, payload)
         await inbox.save(db)
         processed += 1
 

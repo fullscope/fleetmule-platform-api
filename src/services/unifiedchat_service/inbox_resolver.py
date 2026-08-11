@@ -24,7 +24,7 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.services.unifiedchat_service.providers.smtp_provider import has_smtp_config
+from src.services.unifiedchat_service.providers import sends_from_own_mailbox
 
 logger = structlog.get_logger(__name__)
 
@@ -153,15 +153,16 @@ async def resolve_transport_inbox(
     if record_inbox.type == UcInboxType.primary:
         return record_inbox
 
-    # A carrier inbox that has configured its own SMTP server always sends
-    # email through it. Configuring an outgoing server is an unambiguous
-    # operator signal that overrides ``use_system_default`` — otherwise a
-    # stale or explicitly-set ``use_system_default=True`` would silently
-    # reroute the carrier's mail through the platform's Resend/AgentMail
-    # sender (a different, often unverified, From domain). Scoped to email:
-    # phone/voice deliberately share the platform Twilio account under
+    # A carrier inbox with its own mailbox always sends email through it —
+    # whether that is a configured SMTP server or a Gmail/Outlook account
+    # connected by consent. Setting one up is an unambiguous operator signal
+    # that overrides ``use_system_default`` — otherwise a stale or
+    # explicitly-set ``use_system_default=True`` would silently reroute the
+    # carrier's mail through the platform's Resend/AgentMail sender (a
+    # different, often unverified, From domain). Scoped to email: phone/voice
+    # deliberately share the platform Twilio account under
     # ``use_system_default`` even for inboxes that hold their own creds.
-    if channel == "email" and has_smtp_config(record_inbox):
+    if channel == "email" and sends_from_own_mailbox(record_inbox):
         return record_inbox
 
     attrs = record_inbox.additional_attributes or {}

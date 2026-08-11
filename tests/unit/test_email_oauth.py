@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import jwt
 import pytest
@@ -21,13 +22,20 @@ from src.services.unifiedchat_service.inbox_channels import (
     CHANNEL_EMAIL,
     EMAIL_AUTH_OAUTH,
     EMAIL_AUTH_PASSWORD,
-    clear_email_oauth,
+    MAILBOX_TRANSPORT_IMAP_SMTP,
+    clear_email_mailbox,
     decrypt_secret,
+    ensure_email_carrier_uid,
     get_channel_config,
     get_channels_view,
     get_email_auth_method,
+    get_mailbox_transport,
     has_email_oauth,
     set_channel_config,
+)
+from src.services.unifiedchat_service.providers import (
+    has_incoming_email_config,
+    sends_from_own_mailbox,
 )
 from src.services.unifiedchat_service.providers.imap_provider import has_imap_config
 from src.services.unifiedchat_service.providers.smtp_provider import has_smtp_config
@@ -133,7 +141,7 @@ class TestAuthorizationUrl:
         with pytest.raises(email_oauth.EmailOAuthError):
             email_oauth.build_authorization_url(provider_key="google", state="s")
 
-    def test_google_url_requests_offline_access_and_mail_scope(
+    def test_google_url_requests_offline_access_and_gmail_scopes(
         self, google_email_oauth_app
     ):
         url = email_oauth.build_authorization_url(
@@ -144,12 +152,30 @@ class TestAuthorizationUrl:
         assert "access_type=offline" in url
         assert "prompt=consent" in url
         assert "state=the-state" in url
-        # Without this scope the grant can't drive IMAP/SMTP at all.
-        assert "mail.google.com" in url
         assert (
             "redirect_uri=https%3A%2F%2Fapi.example.com%2Fapi%2Fv1%2F"
             "unifiedchat%2Finboxes%2Femail-oauth%2Fcallback" in url
         )
+
+    def test_google_asks_only_for_the_two_gmail_scopes(self, google_email_oauth_app):
+        """Google's OAuth verification compares the authorization URI against
+        the Cloud Console scope list as exact strings, and grants a restricted
+        scope only against demonstrated need. Requesting anything beyond
+        reading the inbox and sending replies — an identity scope, or the
+        ``https://mail.google.com/`` scope that IMAP/SMTP would need and that
+        also authorises deleting mail — reopens that review."""
+        provider = email_oauth.get_provider("google")
+
+        assert provider.scopes == (
+            "https://www.googleapis.com/auth/gmail.readonly",
+            "https://www.googleapis.com/auth/gmail.send",
+        )
+
+        url = email_oauth.build_authorization_url(
+            provider_key="google", state="the-state"
+        )
+        scope_param = parse_qs(urlsplit(url).query)["scope"][0]
+        assert scope_param.split(" ") == list(provider.scopes)
 
     def test_microsoft_url_uses_configured_tenant(self, monkeypatch, test_settings):
         cfg = test_settings.unifiedchat.email_oauth
@@ -163,8 +189,32 @@ class TestAuthorizationUrl:
         assert url.startswith(
             "https://login.microsoftonline.com/contoso-tenant/oauth2/v2.0/authorize?"
         )
-        assert "IMAP.AccessAsUser.All" in url
-        assert "SMTP.Send" in url
+
+    def test_microsoft_asks_for_graph_not_exchange_scopes(
+        self, monkeypatch, test_settings
+    ):
+        """Graph, not IMAP/SMTP. A token is issued for a single resource, so
+        these cannot be mixed with ``outlook.office.com`` scopes — and the
+        Exchange ones left sending at the mercy of a tenant's SMTP AUTH switch,
+        which is the failure this transport exists to avoid."""
+        cfg = test_settings.unifiedchat.email_oauth
+        monkeypatch.setattr(cfg, "microsoft_client_id", "cid")
+        monkeypatch.setattr(cfg, "microsoft_client_secret", SecretStr("secret"))
+        monkeypatch.setattr(test_settings, "API_BASE_URL", "https://api.example.com")
+
+        provider = email_oauth.get_provider("microsoft")
+        assert provider.scopes == (
+            "openid",
+            "email",
+            "offline_access",
+            "https://graph.microsoft.com/Mail.Read",
+            "https://graph.microsoft.com/Mail.Send",
+        )
+
+        url = email_oauth.build_authorization_url(provider_key="microsoft", state="s")
+        scope_param = parse_qs(urlsplit(url).query)["scope"][0]
+        assert scope_param.split(" ") == list(provider.scopes)
+        assert "outlook.office.com" not in url
 
 
 # ---------------------------------------------------------------------------
@@ -300,14 +350,6 @@ class TestEnsureAccessToken:
             email_oauth.ensure_access_token(inbox)
 
 
-class TestXoauth2:
-    def test_initial_response_is_the_unencoded_sasl_string(self):
-        """Both imaplib and smtplib base64-encode this themselves."""
-        assert email_oauth.build_xoauth2_string("me@x.com", "tok") == (
-            "user=me@x.com\x01auth=Bearer tok\x01\x01"
-        )
-
-
 class TestRevoke:
     def test_google_grant_is_revoked_best_effort(self):
         inbox = _connected_inbox()
@@ -363,8 +405,8 @@ class TestPasswordFallback:
         assert has_smtp_config(inbox) is True
 
     def test_oauth_flag_without_a_refresh_token_falls_back_to_password(self):
-        """A consent that died between the flag and the token must not send the
-        providers down the XOAUTH2 path with nothing to refresh."""
+        """A consent that died between the flag and the token must not route the
+        inbox to a provider API it has nothing to authenticate with."""
         inbox = _make_inbox(
             {
                 "auth_method": EMAIL_AUTH_OAUTH,
@@ -375,29 +417,57 @@ class TestPasswordFallback:
         )
 
         assert get_email_auth_method(inbox) == EMAIL_AUTH_PASSWORD
+        assert get_mailbox_transport(inbox) == MAILBOX_TRANSPORT_IMAP_SMTP
         # No password either, so the inbox is simply not pollable/sendable.
-        assert has_imap_config(inbox) is False
-        assert has_smtp_config(inbox) is False
+        assert has_incoming_email_config(inbox) is False
+        assert sends_from_own_mailbox(inbox) is False
 
     def test_connected_inbox_is_pollable_and_sendable_without_a_password(self):
+        """A grant replaces the password outright: the inbox has no IMAP/SMTP
+        credentials and must never be judged by the IMAP/SMTP predicates, which
+        would report it as unusable."""
         inbox = _connected_inbox()
 
         assert has_email_oauth(inbox) is True
-        assert has_imap_config(inbox) is True
-        assert has_smtp_config(inbox) is True
+        assert has_imap_config(inbox) is False
+        assert has_smtp_config(inbox) is False
+        assert has_incoming_email_config(inbox) is True
+        assert sends_from_own_mailbox(inbox) is True
 
-    def test_disconnect_drops_the_grant_and_restores_password_auth(self):
+    def test_disconnect_removes_the_whole_mailbox_configuration(self):
+        """Disconnecting leaves nothing behind that would read as a configured
+        mailbox — the leftover address plus a ``gmail`` server type used to
+        resolve preset endpoints and render as a custom mail server the inbox
+        had no credentials for."""
         inbox = _connected_inbox()
 
-        clear_email_oauth(inbox)
+        clear_email_mailbox(inbox)
 
         cfg = get_channel_config(inbox, CHANNEL_EMAIL)
         assert get_email_auth_method(inbox) == EMAIL_AUTH_PASSWORD
         assert "oauth_refresh_token_encrypted" not in cfg
         assert "oauth_access_token_encrypted" not in cfg
-        # The address stays as the starting point for the manual form.
-        assert cfg["username"] == "dispatch@carrier.com"
+        assert "username" not in cfg
+        assert "server_type" not in cfg
+        assert "gmail_history_id" not in cfg
+        # The mirrored column follows the configuration it came from.
+        assert inbox.email is None
         assert has_imap_config(inbox) is False
+        assert has_smtp_config(inbox) is False
+        assert has_incoming_email_config(inbox) is False
+        assert sends_from_own_mailbox(inbox) is False
+
+    def test_disconnect_keeps_the_carrier_forwarding_address(self):
+        """It is derived from the carrier and routes mail forwarded *to* the
+        platform, so it outlives any mailbox the carrier connects."""
+        inbox = _connected_inbox()
+        uid = ensure_email_carrier_uid(inbox)
+
+        clear_email_mailbox(inbox)
+
+        cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+        assert cfg["carrier_uid"] == uid
+        assert cfg["forwarding_address"]
 
 
 class TestCallbackOrigin:
