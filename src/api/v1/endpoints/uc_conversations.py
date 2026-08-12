@@ -503,7 +503,12 @@ def _filtered_conversation_stmt(
     return stmt
 
 
-@router.get("/", response_model=list[ConversationRead])
+@router.get(
+    "/",
+    response_model=list[ConversationRead],
+    operation_id="list_chats",
+    tags=["agent:inbox"],
+)
 async def list_conversations(
     current_user: CurrentUser,
     carrier_scope: UcCarrierScope,

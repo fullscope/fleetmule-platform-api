@@ -83,7 +83,12 @@ def _resolve_sender_info(user: Any) -> tuple[str | None, str | None]:
     return name, email
 
 
-@router.get("/", response_model=list[MessageRead])
+@router.get(
+    "/",
+    response_model=list[MessageRead],
+    operation_id="get_messages",
+    tags=["agent:inbox"],
+)
 async def list_messages(
     conversation_id: int,
     current_user: CurrentUser,
@@ -135,7 +140,13 @@ async def list_messages(
     return messages
 
 
-@router.post("/", response_model=MessageRead, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/",
+    response_model=MessageRead,
+    status_code=status.HTTP_201_CREATED,
+    operation_id="send_message",
+    tags=["agent:inbox"],
+)
 async def create_message(
     conversation_id: int,
     body: MessageCreate,
