@@ -206,7 +206,9 @@ class TestAuthorizationUrl:
         assert provider.scopes == (
             "openid",
             "email",
+            "profile",
             "offline_access",
+            "https://graph.microsoft.com/User.Read",
             "https://graph.microsoft.com/Mail.Read",
             "https://graph.microsoft.com/Mail.Send",
         )
@@ -215,6 +217,24 @@ class TestAuthorizationUrl:
         scope_param = parse_qs(urlsplit(url).query)["scope"][0]
         assert scope_param.split(" ") == list(provider.scopes)
         assert "outlook.office.com" not in url
+
+    def test_microsoft_asks_for_the_address_claims_as_well_as_mail(
+        self, monkeypatch, test_settings
+    ):
+        """A managed work account gets no ``email`` claim from the ``email``
+        scope alone — Entra emits that one by default only for guests. Without
+        ``profile`` (for ``preferred_username``) or ``User.Read`` (for Graph's
+        ``/me``) a Microsoft 365 mailbox connects with no address at all."""
+        cfg = test_settings.unifiedchat.email_oauth
+        monkeypatch.setattr(cfg, "microsoft_client_id", "cid")
+        monkeypatch.setattr(cfg, "microsoft_client_secret", SecretStr("secret"))
+        monkeypatch.setattr(test_settings, "API_BASE_URL", "https://api.example.com")
+
+        url = email_oauth.build_authorization_url(provider_key="microsoft", state="s")
+        scopes = parse_qs(urlsplit(url).query)["scope"][0].split(" ")
+
+        assert "profile" in scopes
+        assert "https://graph.microsoft.com/User.Read" in scopes
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +368,43 @@ class TestEnsureAccessToken:
 
         with pytest.raises(email_oauth.EmailOAuthError):
             email_oauth.ensure_access_token(inbox)
+
+
+class TestRefreshScopes:
+    def _refresh_microsoft(self) -> dict[str, str]:
+        """Renew a Microsoft grant and return the form data Azure was sent."""
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"access_token": "access-2", "expires_in": 3600}
+
+        with patch(f"{_MODULE}.httpx.Client") as client_cls:
+            client_cls.return_value.__enter__.return_value.post.return_value = response
+            email_oauth._refresh_tokens_sync(
+                email_oauth.get_provider("microsoft"), "refresh-1"
+            )
+
+        post = client_cls.return_value.__enter__.return_value.post
+        return post.call_args.kwargs["data"]
+
+    def test_renewal_asks_only_for_what_the_transport_uses(self):
+        """Azure re-issues against the scopes named here, and refuses any the
+        mailbox was never connected under. Restating the consent in full would
+        mean every scope added to the connect flow breaks renewal for every
+        mailbox connected before it."""
+        scopes = self._refresh_microsoft()["scope"].split(" ")
+
+        assert scopes == [
+            "offline_access",
+            "https://graph.microsoft.com/Mail.Read",
+            "https://graph.microsoft.com/Mail.Send",
+        ]
+
+    def test_renewal_still_names_graph(self):
+        """Omitting the resource entirely returns a token without Graph access —
+        the reason the scope is restated at all."""
+        assert (
+            "https://graph.microsoft.com/Mail.Read"
+            in self._refresh_microsoft()["scope"]
+        )
 
 
 class TestRevoke:

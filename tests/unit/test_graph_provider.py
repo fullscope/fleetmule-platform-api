@@ -17,6 +17,7 @@ from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import jwt
 import pytest
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 
@@ -33,6 +34,7 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.services.unifiedchat_service.providers import (
     graph_provider,
     has_smtp_config,
+    resolve_oauth_account_email,
     sends_from_own_mailbox,
 )
 from src.services.unifiedchat_service.providers import (
@@ -40,6 +42,7 @@ from src.services.unifiedchat_service.providers import (
 )
 
 _MODULE = "src.services.unifiedchat_service.providers.graph_provider"
+_PROVIDERS = "src.services.unifiedchat_service.providers"
 _ROOT = graph_provider._API_ROOT
 
 pytestmark = pytest.mark.usefixtures("mock_get_settings")
@@ -112,6 +115,78 @@ class TestTransportSelection:
         assert has_smtp_config(inbox) is False
         assert sends_from_own_mailbox(inbox) is True
         assert incoming_dispatch(inbox) is True
+
+
+class TestAccountEmail:
+    """What a connected Outlook mailbox ends up being called."""
+
+    def _lookup(self, profile: dict) -> tuple[str, list[str]]:
+        """Return the resolved address and the properties Graph was asked for."""
+        selected: list[str] = []
+
+        def fake(method, url, token, **kw):
+            query = parse_qs(urlsplit(url).query)
+            selected.extend(query.get("$select", [""])[0].split(","))
+            return _json_response(profile)
+
+        with patch(f"{_MODULE}._send_request", side_effect=fake):
+            return graph_provider.fetch_account_email("tok"), selected
+
+    def test_primary_smtp_address_is_preferred(self):
+        address, selected = self._lookup(
+            {"mail": "dispatch@carrier.com", "userPrincipalName": "d@carrier.local"}
+        )
+
+        assert address == "dispatch@carrier.com"
+        assert "mail" in selected
+
+    def test_upn_covers_a_mailbox_with_no_mail_attribute(self):
+        """``userPrincipalName`` has to be named in ``$select`` for this to be
+        reachable at all — Graph returns nothing a ``$select`` didn't ask for."""
+        address, selected = self._lookup(
+            {"mail": None, "userPrincipalName": "dispatch@contoso.com"}
+        )
+
+        assert address == "dispatch@contoso.com"
+        assert "userPrincipalName" in selected
+
+    def test_refusal_resolves_to_empty_rather_than_raising(self):
+        """A tenant that withholds ``User.Read`` leaves the connect flow to fall
+        back to the grant's claims; it must not fail the connection."""
+        with patch(
+            f"{_MODULE}._send_request",
+            side_effect=graph_provider.GraphApiError("403 — ErrorAccessDenied"),
+        ):
+            assert graph_provider.fetch_account_email("tok") == ""
+
+    def test_graph_outranks_the_sign_in_claims(self):
+        """Mail leaves from the mailbox's primary SMTP address, which a tenant
+        is free to make something other than the account's sign-in name."""
+        tokens = {
+            "access_token": "tok",
+            "id_token": jwt.encode({"preferred_username": "d@carrier.local"}, "x"),
+        }
+
+        with patch(
+            f"{_PROVIDERS}.fetch_graph_account_email",
+            return_value="dispatch@carrier.com",
+        ):
+            assert (
+                resolve_oauth_account_email("microsoft", tokens)
+                == "dispatch@carrier.com"
+            )
+
+    def test_claims_cover_a_grant_graph_cannot_answer_for(self):
+        tokens = {
+            "access_token": "tok",
+            "id_token": jwt.encode({"preferred_username": "dispatch@contoso.com"}, "x"),
+        }
+
+        with patch(f"{_PROVIDERS}.fetch_graph_account_email", return_value=""):
+            assert (
+                resolve_oauth_account_email("microsoft", tokens)
+                == "dispatch@contoso.com"
+            )
 
 
 class TestIncoming:

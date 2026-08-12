@@ -123,6 +123,13 @@ class EmailOAuthProvider:
     # a convenience alias like ``email`` for
     # ``https://www.googleapis.com/auth/userinfo.email`` reads as a mismatch.
     scopes: tuple[str, ...]
+    # What a *renewal* asks for, when that is narrower than the consent. Only
+    # Microsoft re-states its scopes on refresh (see ``_refresh_tokens_sync``),
+    # and a renewal only ever needs the mail permissions the transport uses —
+    # asking for the identity scopes again would tie every future refresh to
+    # the exact consent the mailbox was connected under, so adding a scope here
+    # would break already-connected mailboxes at their next token renewal.
+    refresh_scopes: tuple[str, ...] = ()
     # Extra query params the provider needs to return a refresh token.
     extra_authorize_params: dict[str, str] = field(default_factory=dict)
     revoke_url: str = ""
@@ -168,11 +175,28 @@ _MICROSOFT = EmailOAuthProvider(
     # leaving consent and inbound mail working; Graph has no such switch.
     #
     # A token is issued for one resource, so these cannot be mixed with
-    # ``outlook.office.com`` scopes — the OIDC three below are resource-neutral
+    # ``outlook.office.com`` scopes — the OIDC ones below are resource-neutral
     # and supply the ``id_token`` the connected address is read from.
+    #
+    # ``profile`` and ``User.Read`` are both there for that address. The
+    # ``email`` scope alone does not produce an ``email`` claim for a managed
+    # work account — Entra emits that one by default only for guests, which is
+    # why a Microsoft 365 mailbox used to connect with no address at all.
+    # ``profile`` adds ``preferred_username``, and ``User.Read`` lets the
+    # connect flow read the mailbox's primary SMTP address from Graph, which is
+    # what mail actually leaves from when the UPN and the address differ.
     scopes=(
         "openid",
         "email",
+        "profile",
+        "offline_access",
+        "https://graph.microsoft.com/User.Read",
+        "https://graph.microsoft.com/Mail.Read",
+        "https://graph.microsoft.com/Mail.Send",
+    ),
+    # The transport itself only reads and sends mail; the address is resolved
+    # once at consent time and stored.
+    refresh_scopes=(
         "offline_access",
         "https://graph.microsoft.com/Mail.Read",
         "https://graph.microsoft.com/Mail.Send",
@@ -393,7 +417,9 @@ def _refresh_tokens_sync(
         # Azure will not hand out a Graph token against a consent that never
         # covered Graph. It refuses with ``invalid_grant``/``consent_required``
         # and the operator has to reconnect that mailbox.
-        data["scope"] = " ".join(provider.scopes)
+        #
+        # Only the scopes a renewal needs — see ``refresh_scopes``.
+        data["scope"] = " ".join(provider.refresh_scopes or provider.scopes)
     with httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS) as client:
         response = client.post(_resolve_url(provider, provider.token_url), data=data)
     return _parse_token_response(response)
