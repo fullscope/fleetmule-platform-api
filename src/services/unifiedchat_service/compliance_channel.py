@@ -3,8 +3,9 @@
 Core decides *where* PEV requests and new-hire insurance notices come from
 (``fleetmule_core.services.compliance_sender``) but cannot perform a
 carrier-scoped send itself — contacts, conversations and per-inbox transport
-(SMTP vs AgentMail vs Resend) live here. This module is the implementation core
-calls back into; :func:`register` installs it at startup.
+(the carrier's own mailbox over SMTP, the Gmail API or Microsoft Graph;
+otherwise AgentMail or Resend) live here. This module is the implementation
+core calls back into; :func:`register` installs it at startup.
 
 Sending through the carrier's inbox is what makes the thread carrier-scoped:
 the outbound message is recorded as a UnifiedChat message, the agent replies to
@@ -94,23 +95,34 @@ async def send_via_carrier_inbox(
         content_attributes={"subject": subject, "body_html": body_html},
     )
 
+    attrs = message.content_attributes or {}
     logger.info(
         "compliance_email_sent_via_carrier_inbox",
         inbox_id=inbox.id,
         carrier_id=inbox.carrier_id,
         conversation_id=conversation.id,
         uc_message_id=message.id,
-        transport=(message.content_attributes or {}).get("transport"),
+        transport=attrs.get("transport"),
         to=to_email,
     )
-    # No ``thread_id``: none of the three transports report one (only AgentMail
-    # has the concept, and its UnifiedChat send path doesn't surface it). And
-    # ``source_id`` is only the RFC Message-ID on SMTP — AgentMail and Resend
-    # return their own ids, which a replying client never quotes. Correlating
-    # the reply therefore leans on the carrier-inbox fallback in
-    # ``handle_inbound_reply`` rather than on these ids.
+    # Both ids are best-effort and transport-dependent, which is why the
+    # carrier-inbox fallback in ``handle_inbound_reply`` still has to exist:
+    #
+    # * ``id`` is the RFC Message-ID on SMTP and Gmail (which reads back the
+    #   one it actually delivered) and on Graph when Exchange kept the header
+    #   we composed; AgentMail and Resend return their own ids instead, which a
+    #   replying client never quotes.
+    # * ``thread_id`` is reported by the mailbox APIs — Gmail's ``threadId``,
+    #   Exchange's ``conversationId`` — and by AgentMail; SMTP and Resend have
+    #   no such concept and leave it empty.
+    #
+    # Passing whichever exist gives the reply an exact route home instead of
+    # the (inbox, counterparty) guess, which is all a reply from a colleague's
+    # address or a shared agency mailbox would otherwise have — and it has
+    # none.
     return {
         "id": message.source_id,
+        "thread_id": attrs.get("mail_thread_id") or None,
         "conversation_id": conversation.id,
         "uc_message_id": message.id,
     }

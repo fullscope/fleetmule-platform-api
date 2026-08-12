@@ -1,12 +1,12 @@
 """Capture an inbound email onto the compliance record it replies to.
 
-Two independent transports deliver inbound mail and both must run this: the
-webhook worker (:mod:`src.workers.tasks.uc_email`) for platform-owned mailboxes
-that AgentMail/Resend push to us, and the IMAP poller
+Two independent paths deliver inbound mail and both must run this: the webhook
+worker (:mod:`src.workers.tasks.uc_email`) for platform-owned mailboxes that
+AgentMail/Resend push to us, and the mailbox poller
 (:mod:`src.workers.tasks.uc_imap_poll`) for carrier inboxes that read their own
-mail over IMAP. Neither task owns the logic — an employer's PEV answer or an
-agent's insurance reply has to land on its ``PevRequest`` /
-``InsuranceNotification`` regardless of which pipe carried it.
+mail — over IMAP, the Gmail API or Microsoft Graph. Neither task owns the logic
+— an employer's PEV answer or an agent's insurance reply has to land on its
+``PevRequest`` / ``InsuranceNotification`` regardless of which pipe carried it.
 
 It also answers the follow-up question only the webhook path has: whether the
 message may become a UnifiedChat conversation at all. Mail delivered to the
@@ -63,15 +63,23 @@ async def capture_compliance_reply(
     payload: dict,
     *,
     carrier_inbox_email: str | None = None,
+    carrier_id: int | None = None,
 ) -> ComplianceReplyOutcome:
     """Correlate ``payload`` to a PEV request or insurance notice and record it.
 
     ``payload`` is the canonical inbound-email dict every provider normalizes
     to. ``carrier_inbox_email`` is the carrier inbox the message was actually
-    fetched for — pass it on the IMAP path, where the polled mailbox is known
+    fetched for — pass it on the poll path, where the polled mailbox is known
     for certain and is more trustworthy than a ``To`` header that forwarding
     may have rewritten. Webhook callers leave it unset and the delivery
     addresses stand in.
+
+    ``carrier_id`` is that mailbox's owner, and confines the match to its own
+    compliance records: mail in a carrier's mailbox cannot be answering another
+    carrier's request, so nothing legitimate is excluded and a thread id minted
+    per-mailbox by Gmail or Exchange can never carry a reply across tenants.
+    The webhook path has no equivalent — the shared mailbox serves everyone —
+    and passes nothing, keeping its existing behaviour.
 
     One inbound message answers at most one outbound request, but both features
     are asked before anything is written: on a carrier inbox the only available
@@ -112,6 +120,7 @@ async def capture_compliance_reply(
         "recipients": recipients,
         "from_email": payload.get("from_address") or None,
         "carrier_inbox_addresses": carrier_inbox_addresses,
+        "client_id": carrier_id,
     }
     reply = {
         "thread_id": correlation["thread_id"],

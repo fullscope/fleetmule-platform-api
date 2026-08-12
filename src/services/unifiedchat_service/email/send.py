@@ -408,6 +408,13 @@ class SendEmailService:
         ``transport_attrs`` are merged into the persisted message's
         ``content_attributes`` so the attachment proxy and downstream
         consumers can identify which transport carried the message.
+
+        ``mail_thread_id`` is the transport's own conversation identifier where
+        it has one — a Gmail ``threadId``, a Graph ``conversationId``, an
+        AgentMail thread — and empty otherwise. It is the same value inbound
+        payloads carry as ``thread_id``, which is what lets a compliance reply
+        be tied back to the notice it answers; see
+        :mod:`src.services.unifiedchat_service.compliance_channel`.
         """
         if self._use_own_mailbox():
             service = get_mailbox_email_service(self.transport_inbox)
@@ -437,6 +444,7 @@ class SendEmailService:
                     # transports — it records the RFC 822 Message-ID as
                     # delivered, which is the id a recipient's reply will name.
                     "smtp_message_id": result.message_id or "",
+                    "mail_thread_id": getattr(result, "thread_id", "") or "",
                     "agentmail_inbox_id": "",
                     "agentmail_message_id": "",
                 },
@@ -461,6 +469,7 @@ class SendEmailService:
                 {
                     "transport": "resend",
                     "resend_message_id": str(source_id) if source_id else "",
+                    "mail_thread_id": "",
                     "agentmail_inbox_id": "",
                     "agentmail_message_id": "",
                 },
@@ -481,6 +490,7 @@ class SendEmailService:
             sent,
             {
                 "transport": "agentmail",
+                "mail_thread_id": str(getattr(result, "thread_id", "") or ""),
                 "agentmail_inbox_id": mailbox_id,
                 "agentmail_message_id": str(source_id) if source_id else "",
             },
