@@ -30,6 +30,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import pytest_asyncio
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_integration import (
@@ -1009,3 +1010,83 @@ class TestOversizedVideoCaptionFallback:
 
         call_kwargs = mock_tg_instance.send_video.call_args.kwargs
         assert call_kwargs["caption"] == "Original caption"
+
+
+# ---------------------------------------------------------------------------
+# Telegram rate-limit → S3 stage + Celery retry (client requirement)
+# ---------------------------------------------------------------------------
+
+
+class TestSafetyVideoRateLimitStaging:
+    async def test_rate_limit_during_send_stages_s3_and_enqueues_retry(self):
+        from fleetmule_core.services.telegram_share_service import (
+            TelegramRateLimitError,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_videos_to_chat,
+            _stage_and_enqueue_retry,
+        )
+
+        video_files = [("safety_event_1_camera_1.mp4", b"clip-bytes")]
+        file_id_cache: dict[str, str] = {}
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(
+            side_effect=TelegramRateLimitError(chat_id="123", retry_after=9)
+        )
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            with pytest.raises(TelegramRateLimitError):
+                await _send_videos_to_chat(
+                    "123", video_files, "caption", "token", file_id_cache
+                )
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+        mock_celery = MagicMock()
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch("celery.current_app", mock_celery),
+            capture_logs() as logs,
+        ):
+            staged = await _stage_and_enqueue_retry(
+                client_id=6,
+                event_id=99,
+                integration_id=1,
+                video_files=video_files,
+                caption="caption",
+                pending_user_ids=[10, 11],
+                pending_group_chat_ids=["-1001"],
+                retry_after=9,
+            )
+
+        mock_s3.upload_file.assert_called_once()
+        upload_args = mock_s3.upload_file.call_args.args
+        assert upload_args[0] == b"clip-bytes"
+        assert "temp/safety-event-videos/6/99/" in upload_args[1]
+        assert upload_args[1].endswith("safety_event_1_camera_1.mp4")
+
+        mock_celery.send_task.assert_called_once()
+        call = mock_celery.send_task.call_args
+        assert call.args[0] == "notifications.retry_safety_event_videos"
+        assert call.kwargs["countdown"] == 60
+        payload = call.kwargs["args"][0]
+        assert payload["event_id"] == 99
+        assert payload["pending_user_ids"] == [10, 11]
+        assert len(payload["staged_videos"]) == 1
+
+        staged_log = next(
+            log for log in logs if log["event"] == "safety_video_staged_for_retry"
+        )
+        assert staged_log["event_id"] == 99
+        assert staged_log["countdown"] == 60
+        assert staged is True

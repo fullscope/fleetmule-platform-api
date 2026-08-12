@@ -146,6 +146,12 @@ async def _handle(webhook_event_id: int) -> dict:
                     new_events,
                     integration.id,
                 )
+                # notify_client_users_rbac only flushes UserNotification rows;
+                # email/telegram are already enqueued on their own Celery
+                # sessions. Commit here so in-app rows are not rolled back when
+                # this worker session closes (sync_safety_events_scoped and
+                # webhook_event.save already committed earlier).
+                await db.commit()
             except Exception:
                 logger.exception(
                     "safety_event_webhook_notification_dispatch_failed",
@@ -153,6 +159,7 @@ async def _handle(webhook_event_id: int) -> dict:
                     integration_id=integration.id,
                     new_event_count=len(new_events),
                 )
+                await db.rollback()
 
         logger.info(
             "safety_event_webhook_processed",
