@@ -154,6 +154,29 @@ class ComplianceBasicsResponse(BaseModel):
     source: Literal["fmcsa", "socrata_sms", "computed", "mixed"] | None = None
 
 
+class BasicPercentileScore(BaseModel):
+    """One BASIC percentile row from SearchMule (null percentile → 0)."""
+
+    category: str
+    category_key: str
+    percentile: float
+    threshold: int
+    exceeds_threshold: bool
+
+
+class ComplianceBasicsPercentilesResponse(BaseModel):
+    """Async companion to ``/basics`` — SearchMule percentile overlay.
+
+    Fetched separately so the slow upstream (often 3–4s) does not block
+    measure cards. Frontend merges these onto ``BasicScoreItem`` rows.
+    """
+
+    basics: list[BasicPercentileScore] = []
+    source: str | None = None
+    snapshot_month: str | None = None
+    available: bool = False
+
+
 class InspectionRead(SQLModel):
     id: int
     report_number: str

@@ -286,6 +286,18 @@ class FmcsaPspConfig(BaseModel):
     api_base_url: str = "https://www.psp.fmcsa.dot.gov/PspRestService"
 
 
+class SearchMuleConfig(BaseModel):
+    """SearchMule API credentials (SMS BASIC percentiles).
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_SEARCHMULE__API_BASE_URL — e.g. https://searchmule.io
+        APP_SEARCHMULE__API_KEY      — sent as X-API-Key
+    """
+
+    api_base_url: str = "https://searchmule.io"
+    api_key: SecretStr = SecretStr("")
+
+
 # ------------------------------------------------------------------
 # Prompt evolution config (nested model)
 # ------------------------------------------------------------------
@@ -479,6 +491,9 @@ class ThirdPartySettings(BaseSettings):
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"
     fmcsa_psp: FmcsaPspConfig = Field(default_factory=FmcsaPspConfig)
+
+    # SearchMule — SMS BASIC percentiles (slow upstream; dedicated endpoint)
+    searchmule: SearchMuleConfig = Field(default_factory=SearchMuleConfig)
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = ""
