@@ -305,8 +305,11 @@ def _delivered_message_id(access_token: str, gmail_message_id: str) -> str:
     ``In-Reply-To``/``References`` carries Gmail's. Recording the delivered
     value keeps the stored id the one an inbound reply will actually name.
 
-    Best-effort: on failure the caller falls back to the composed id, which
-    costs the fidelity of that one record rather than failing the send.
+    Best-effort, and deliberately catching everything: the message is already
+    delivered by the time this runs, and the caller above turns any exception
+    into "failed to send", which would invite a retry that sends it twice. A
+    dropped connection here costs the fidelity of one record instead — the
+    caller falls back to the composed id.
     """
     try:
         body = _request(
@@ -315,7 +318,7 @@ def _delivered_message_id(access_token: str, gmail_message_id: str) -> str:
             access_token,
             params={"format": "metadata", "metadataHeaders": "Message-ID"},
         )
-    except GmailApiError:
+    except Exception:
         logger.warning(
             "gmail_sent_message_id_lookup_failed", gmail_message_id=gmail_message_id
         )

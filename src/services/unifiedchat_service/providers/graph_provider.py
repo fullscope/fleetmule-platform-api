@@ -385,9 +385,13 @@ def _sent_message_facts(
     by subject and recipient among the newest sent messages — Exchange may
     stamp its own id on the way out, and then the composed one names nothing.
 
-    Best-effort: the copy is filed asynchronously, so the read is retried
-    briefly and then given up on.  Returning ``("", "")`` costs the fidelity of
-    one record rather than failing a send that already succeeded.
+    Best-effort, and deliberately catching everything: the copy is filed
+    asynchronously so the read is retried briefly and then given up on, and a
+    read that fails outright — a refused scope, a dropped connection — must not
+    escape.  The message is already delivered by the time this runs, and the
+    caller above turns any exception into "failed to send", which would invite
+    a retry that sends it twice.  Returning ``("", "")`` costs the fidelity of
+    one record instead.
     """
     wanted_to = to.strip().lower()
     for attempt in range(_SENT_LOOKUP_ATTEMPTS):
@@ -406,7 +410,7 @@ def _sent_message_facts(
                     ),
                 },
             )
-        except GraphApiError:
+        except Exception:
             logger.warning("graph_sent_message_lookup_failed", exc_info=True)
             return "", ""
         messages = body.get("value") or []

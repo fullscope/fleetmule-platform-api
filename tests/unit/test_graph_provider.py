@@ -17,6 +17,7 @@ from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import jwt
 import pytest
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -573,14 +574,27 @@ class TestOutgoing:
         reads = [c for c in calls if c[0] == "GET"]
         assert len(reads) == graph_provider._SENT_LOOKUP_ATTEMPTS
 
-    async def test_send_survives_a_refused_sent_items_read(self):
-        """``Mail.Read`` can be missing on an older grant; the send still stands."""
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            graph_provider.GraphApiError("ErrorAccessDenied"),
+            httpx.ReadTimeout("read-back timed out"),
+        ],
+        ids=["refused", "network"],
+    )
+    async def test_send_survives_a_failed_sent_items_read(self, failure):
+        """The message is already delivered; the read-back must not undo that.
+
+        ``SendEmailService`` turns anything raised here into a 502 the operator
+        reads as "not sent", so a timeout on the follow-up read would have them
+        send it a second time.
+        """
         inbox = _connected_inbox()
 
         def fake(method, url, token, **kw):
             if method == "POST":
                 return _json_response({})
-            raise graph_provider.GraphApiError("ErrorAccessDenied")
+            raise failure
 
         with (
             patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
