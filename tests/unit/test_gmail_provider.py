@@ -16,6 +16,7 @@ import base64
 from email.message import EmailMessage
 from unittest.mock import patch
 
+import httpx
 import pytest
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 
@@ -257,15 +258,28 @@ class TestOutgoing:
         assert "To: shipper@example.com" in raw
         assert "on our way" in raw
 
-    async def test_send_falls_back_to_the_composed_message_id(self):
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            gmail_provider.GmailApiError("metadata lookup exploded"),
+            httpx.ReadTimeout("read-back timed out"),
+        ],
+        ids=["api-error", "network"],
+    )
+    async def test_send_falls_back_to_the_composed_message_id(self, failure):
         """A failed read-back costs correlation on one thread; it must not
-        fail the send."""
+        fail the send.
+
+        Including when the read never reached Gmail: the message is already
+        delivered, and ``SendEmailService`` reports anything raised here as a
+        502 the operator reads as "not sent" and answers by sending again.
+        """
         inbox = _connected_inbox()
 
         def fake_request(method, path, token, *, params=None, json=None):
             if path == "/messages/send":
                 return {"id": "gm-2", "threadId": "gt-2"}
-            raise gmail_provider.GmailApiError("metadata lookup exploded")
+            raise failure
 
         with (
             patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),

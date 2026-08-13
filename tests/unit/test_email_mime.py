@@ -335,3 +335,58 @@ class TestBuildOutboundMessage:
         assert attachments[0]["size"] == len(b"PDFDATA")
         payload = msg.get_payload()[-1].get_payload(decode=True)
         assert payload == b"PDFDATA"
+
+
+class TestSerializeMessage:
+    """CRLF is what makes a composed message survive a strict parser.
+
+    Regression for insurance/PEV notices arriving at Outlook with stray ``=``
+    sprayed through the body and a broken subject line: the bytes went out
+    LF-terminated, so quoted-printable soft breaks and header folds — both
+    defined in terms of CRLF — were never undone on the far side.
+    """
+
+    # Long enough to force quoted-printable (lines past 78 columns) and a
+    # folded Subject, which is exactly the shape the insurance notice has.
+    _SUBJECT = (
+        "Carrier for test pev, insurance - New Driver Hire - Insurance Review Request"
+    )
+    _HTML = (
+        '<h1 style="color:#ffffff;margin:0;font-size:20px;">New Driver Hire - '
+        "Insurance Review Request</h1>\n"
+        '<tr><td style="padding:6px 0;width:200px;"><strong>Company Name:</strong>'
+        '</td><td style="padding:6px 0;">Carrier for test pev, insurance</td></tr>\n'
+        '<h3 style="margin:24px 0 8px;font-size:15px;color:#2d3748;">MVR Results'
+        "</h3>\n"
+    )
+
+    def _serialized(self) -> bytes:
+        msg, _, _ = email_mime.build_outbound_message(
+            from_address="dispatch@carrier.com",
+            from_name="Dispatch",
+            to="agent@insurer.com",
+            subject=self._SUBJECT,
+            body_html=self._HTML,
+        )
+        return email_mime.serialize_message(msg)
+
+    def test_every_line_ends_crlf(self):
+        raw = self._serialized()
+        assert raw.count(b"\n") - raw.count(b"\r\n") == 0
+
+    def test_html_body_survives_a_round_trip(self):
+        """The QP soft breaks must decode away, not land in the rendered body."""
+        parsed = message_from_bytes(self._serialized())
+        html = next(
+            part.get_payload(decode=True).decode()
+            for part in parsed.walk()
+            if part.get_content_type() == "text/html"
+        )
+        assert html.replace("\r\n", "\n") == self._HTML
+        # The exact artifacts the LF-terminated version produced.
+        for artifact in ("<=tr>", "=/h3>", "=td ", "In=surance"):
+            assert artifact not in html
+
+    def test_folded_subject_unfolds_to_what_was_sent(self):
+        parsed = message_from_bytes(self._serialized())
+        assert parsed["Subject"].strip() == self._SUBJECT
