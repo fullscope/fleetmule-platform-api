@@ -2,11 +2,10 @@ from typing import Any
 
 import httpx
 import structlog
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, HTTPException
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 
 from src.api.deps import CurrentUser
-from src.deps.rbac import require_system_permission
 from src.schemas.research import CarrierDossier
 
 logger = structlog.get_logger()
@@ -28,7 +27,6 @@ def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
 @router.get(
     "/carrier",
     response_model=CarrierDossier,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_carrier(
     current_user: CurrentUser, dot: str | None = None, mc: str | None = None
@@ -57,7 +55,6 @@ async def get_carrier(
 @router.get(
     "/carriers/name/{name}",
     response_model=list[CarrierDossier],
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
@@ -77,7 +74,6 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
 @router.get(
     "/carrier/{dot}/inspections",
     response_model=list[Any],
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
     """
@@ -89,7 +85,6 @@ async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
 @router.get(
     "/carrier/{dot}/crashes",
     response_model=list[Any],
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     """
@@ -101,7 +96,6 @@ async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
 @router.get(
     "/carrier/{dot}/basics",
     response_model=Any,
-    dependencies=[Depends(require_system_permission("system.audit.view"))],
 )
 async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """
