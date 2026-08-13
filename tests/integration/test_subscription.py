@@ -2130,105 +2130,122 @@ class TestConfigClearsCustomPrice:
         assert len(fake.modify_calls) == 0
 
 
-class _FakeAnchorStripe:
-    """Stripe stub recording billing-anchor moves on a fresh subscription."""
+class TestLapsedFreeUseCatchup:
+    """Days used after a free period lapsed are collected once at Checkout.
 
-    configured = True
-
-    def __init__(self, *, fail: bool = False):
-        self.fail = fail
-        self.anchor_calls: list[dict] = []
-
-    def get_subscription(self, subscription_id):
-        return {}
-
-    def set_billing_cycle_anchor(self, *, subscription_id, anchor_at):
-        self.anchor_calls.append(
-            {"subscription_id": subscription_id, "anchor_at": anchor_at}
-        )
-        if self.fail:
-            raise RuntimeError("stripe down")
-        return {"id": subscription_id}
-
-
-async def _activate_via_checkout(
-    db: AsyncSession, user_id: int, *, stripe_subscription_id: str = "sub_anchor"
-) -> None:
-    event = {
-        "type": "checkout.session.completed",
-        "data": {
-            "object": {
-                "mode": "subscription",
-                "subscription": stripe_subscription_id,
-                "metadata": {
-                    "user_id": str(user_id),
-                    "custom": "1",
-                    "billing_interval": "month",
-                },
-            }
-        },
-    }
-    await subscription_webhook.process_stripe_event(db, event)
-
-
-class TestFreeUseBillingAnchor:
-    """A late subscriber keeps the billing date their free period ended on.
-
-    Platform access isn't blocked when free use lapses, so paying from the day
-    they finally subscribe would hand them the gap for free.  Checkout still
-    collects the full period price; only the renewal date moves back.
+    Free use ends Aug 5, they subscribe Aug 10 → the subscription runs Aug 10 →
+    Sep 10 (Stripe's natural cycle, untouched) and the session carries an extra
+    one-time line for those 5 days, so the gap isn't given away and no billing
+    anchor is moved on an already-invoiced subscription.
     """
 
-    async def test_first_activation_anchors_to_the_free_period_end(
-        self, db: AsyncSession, test_user, monkeypatch
+    async def test_checkout_adds_a_one_time_line_for_the_unpaid_days(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
     ):
-        carrier = await _make_carrier(db, usdot="8881200")
+        carrier = await _make_carrier(db, usdot="8881220")
         await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
         now = datetime.now(UTC)
-        ended = now - timedelta(days=10)
         await subscription_service.set_free_use(
-            db, test_user.id, start_at=now - timedelta(days=40), end_at=ended
+            db,
+            test_user.id,
+            start_at=now - timedelta(days=40),
+            end_at=now - timedelta(days=10),
         )
-        fake = _FakeAnchorStripe()
-        monkeypatch.setattr(
-            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tier1.id,
+                "billing_interval": "month",
+                "terms_accepted": True,
+            },
         )
-        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        assert res.status_code == 200
 
-        await _activate_via_checkout(db, test_user.id)
+        call = fake.checkout_calls[0]
+        expected = subscription_service.lapsed_use_charge_cents(
+            now - timedelta(days=10), unit_amount_cents=tier1.price_cents
+        )
+        # ~10 days of a ~31-day period, and the label names the window billed.
+        assert expected > 0
+        assert call["one_time_amount_cents"] == expected
+        assert call["one_time_label"].startswith("Platform use ")
+        assert call["metadata"]["catchup_cents"] == str(expected)
 
-        assert len(fake.anchor_calls) == 1
-        anchor = fake.anchor_calls[0]["anchor_at"]
-        assert fake.anchor_calls[0]["subscription_id"] == "sub_anchor"
-        # Next monthly anniversary of the free-period end, in the future.
-        assert anchor.day == ended.day
-        assert anchor > now
-        assert anchor - now < timedelta(days=32)
-        sub = await subscription_service.get_subscription(db, test_user.id)
-        # SQLite drops tzinfo on the round-trip; the instant is what matters.
-        assert sub.current_period_end.replace(tzinfo=UTC) == anchor
-        assert str(sub.status) == "active"
-
-    async def test_no_anchor_without_a_lapsed_free_period(
-        self, db: AsyncSession, test_user, monkeypatch
+    async def test_catchup_is_priced_net_of_the_discount(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
     ):
-        carrier = await _make_carrier(db, usdot="8881201")
+        # The session coupon comes off the combined total, so pricing the
+        # catch-up at the discounted rate is what makes the arithmetic land.
+        carrier = await _make_carrier(db, usdot="8881221")
         await give_carrier_access(db, test_user, carrier)
-        fake = _FakeAnchorStripe()
-        monkeypatch.setattr(
-            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        await _seed_account(db, test_user.id)
+        now = datetime.now(UTC)
+        await subscription_service.set_free_use(
+            db,
+            test_user.id,
+            start_at=now - timedelta(days=40),
+            end_at=now - timedelta(days=10),
         )
-        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        await subscription_service.set_discount(db, test_user.id, discount_cents=10_000)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
 
-        await _activate_via_checkout(db, test_user.id, stripe_subscription_id="sub_nfp")
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tier1.id,
+                "billing_interval": "month",
+                "terms_accepted": True,
+            },
+        )
+        assert res.status_code == 200
 
-        assert fake.anchor_calls == []
+        gross = subscription_service.lapsed_use_charge_cents(
+            now - timedelta(days=10), unit_amount_cents=tier1.price_cents
+        )
+        net = subscription_service.lapsed_use_charge_cents(
+            now - timedelta(days=10),
+            unit_amount_cents=tier1.price_cents - 10_000,
+        )
+        assert fake.checkout_calls[0]["one_time_amount_cents"] == net
+        assert net < gross
 
-    async def test_open_free_period_is_not_anchored(
-        self, db: AsyncSession, test_user, monkeypatch
+    async def test_no_catchup_without_a_lapsed_free_period(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
     ):
-        carrier = await _make_carrier(db, usdot="8881202")
+        # No free-use window at all, and one still running: plan price only.
+        carrier = await _make_carrier(db, usdot="8881222")
         await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        tier1 = tiers[0]
+        body = {
+            "tier_id": tier1.id,
+            "billing_interval": "month",
+            "terms_accepted": True,
+        }
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json=body,
+        )
+        assert res.status_code == 200
+        assert fake.checkout_calls[0]["one_time_amount_cents"] == 0
+        assert "catchup_cents" not in fake.checkout_calls[0]["metadata"]
+
         now = datetime.now(UTC)
         await subscription_service.set_free_use(
             db,
@@ -2236,46 +2253,56 @@ class TestFreeUseBillingAnchor:
             start_at=now - timedelta(days=1),
             end_at=now + timedelta(days=20),
         )
-        fake = _FakeAnchorStripe()
-        monkeypatch.setattr(
-            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json=body,
         )
-        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        assert res.status_code == 200
+        assert fake.checkout_calls[1]["one_time_amount_cents"] == 0
 
-        await _activate_via_checkout(db, test_user.id, stripe_subscription_id="sub_ofp")
-
-        assert fake.anchor_calls == []
-
-    async def test_re_subscribe_keeps_the_existing_cycle(
-        self, db: AsyncSession, test_user, monkeypatch
+    async def test_re_subscribe_is_not_charged_the_catchup_again(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token, monkeypatch
     ):
-        carrier = await _make_carrier(db, usdot="8881203")
+        # Subscribed once, canceled, coming back: the old free-use window was
+        # already settled, so a fresh Checkout collects the plan price only.
+        carrier = await _make_carrier(db, usdot="8881224")
         await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
         now = datetime.now(UTC)
         await subscription_service.set_free_use(
             db,
             test_user.id,
-            start_at=now - timedelta(days=40),
-            end_at=now - timedelta(days=10),
+            start_at=now - timedelta(days=200),
+            end_at=now - timedelta(days=170),
         )
-        # Previously subscribed → started_at already stamped.
         sub = await subscription_service.get_or_create_subscription(db, test_user.id)
-        sub.started_at = now - timedelta(days=200)
+        sub.started_at = now - timedelta(days=160)
+        sub.status = SubscriptionStatus.canceled
         await sub.save(db)
-        fake = _FakeAnchorStripe()
-        monkeypatch.setattr(
-            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+        fake = _FakeStripe()
+        monkeypatch.setattr(sub_ep, "get_stripe_service", lambda: fake)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+
+        res = await client.post(
+            "/api/v1/users/me/billing/subscription/checkout",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={
+                "tier_id": tiers[0].id,
+                "billing_interval": "month",
+                "terms_accepted": True,
+            },
         )
-        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        assert res.status_code == 200
+        assert fake.checkout_calls[0]["one_time_amount_cents"] == 0
 
-        await _activate_via_checkout(db, test_user.id, stripe_subscription_id="sub_re")
-
-        assert fake.anchor_calls == []
-
-    async def test_stripe_failure_still_activates(
+    async def test_activation_leaves_the_stripe_cycle_alone(
         self, db: AsyncSession, test_user, monkeypatch
     ):
-        carrier = await _make_carrier(db, usdot="8881204")
+        # The webhook must not move the billing anchor of the subscription
+        # Checkout just created — that is what raised the $0 invoice and the
+        # "unused time" credit.  Only the live period is mirrored locally.
+        carrier = await _make_carrier(db, usdot="8881223")
         await give_carrier_access(db, test_user, carrier)
         now = datetime.now(UTC)
         await subscription_service.set_free_use(
@@ -2284,20 +2311,45 @@ class TestFreeUseBillingAnchor:
             start_at=now - timedelta(days=40),
             end_at=now - timedelta(days=10),
         )
-        fake = _FakeAnchorStripe(fail=True)
+        period_start = int(now.timestamp())
+        period_end = int((now + timedelta(days=31)).timestamp())
+
+        class _PeriodStripe:
+            configured = True
+
+            def get_subscription(self, subscription_id):
+                return {
+                    "current_period_start": period_start,
+                    "current_period_end": period_end,
+                }
+
         monkeypatch.setattr(
-            subscription_webhook, "get_stripe_service", lambda: _FakeCheckoutStripe()
+            subscription_webhook, "get_stripe_service", lambda: _PeriodStripe()
         )
-        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+        # A Stripe stub with no anchor/modify methods at all: any attempt to
+        # reshape the cycle would blow up here.
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: _PeriodStripe())
 
-        await _activate_via_checkout(
-            db, test_user.id, stripe_subscription_id="sub_fail"
-        )
+        event = {
+            "type": "checkout.session.completed",
+            "data": {
+                "object": {
+                    "mode": "subscription",
+                    "subscription": "sub_natural",
+                    "metadata": {
+                        "user_id": str(test_user.id),
+                        "custom": "1",
+                        "billing_interval": "month",
+                    },
+                }
+            },
+        }
+        await subscription_webhook.process_stripe_event(db, event)
 
-        assert len(fake.anchor_calls) == 1
         sub = await subscription_service.get_subscription(db, test_user.id)
         assert str(sub.status) == "active"
-        assert sub.current_period_end is None
+        # Stripe's own period, kept as-is (SQLite drops tzinfo on the round-trip).
+        assert int(sub.current_period_end.replace(tzinfo=UTC).timestamp()) == period_end
 
 
 class TestSubscriptionChaseSweep:

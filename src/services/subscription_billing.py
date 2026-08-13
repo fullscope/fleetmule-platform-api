@@ -163,62 +163,6 @@ async def _sync_stripe_discount(db: AsyncSession, sub: CarrierSubscription) -> N
         logger.warning("subscription_stripe_discount_sync_failed", user_id=sub.user_id)
 
 
-async def apply_free_use_billing_anchor(
-    db: AsyncSession, sub: CarrierSubscription
-) -> datetime | None:
-    """Anchor a late subscriber's billing date to the end of their free period.
-
-    We don't block platform access when a free-use period lapses, so an owner can
-    keep working for weeks before they subscribe.  Charging them from the day they
-    finally pay would hand them that gap for free, so the first Checkout charge is
-    left at the full period price and the *billing date* is moved back onto the
-    free-period anniversary: free use ends Aug 1, they subscribe Aug 10 → full
-    charge Aug 10, next charge Sep 1.
-
-    Returns the applied anchor, or None when there is nothing to anchor to (no
-    free-use window, or it hasn't lapsed) — then Stripe's natural "same day next
-    period" cycle stands.  Best-effort: a Stripe failure leaves the subscription
-    on its natural cycle rather than failing the activation.
-    """
-    if not sub.stripe_subscription_id:
-        return None
-
-    pricing = await subscription_service.get_discount(db, sub.user_id)
-    anchor = subscription_service.next_billing_anchor(
-        subscription_service.free_use_until(pricing),
-        interval=sub.billing_interval,
-    )
-    if anchor is None:
-        return None
-
-    svc = get_stripe_service()
-    try:
-        await asyncio.to_thread(
-            lambda: svc.set_billing_cycle_anchor(
-                subscription_id=sub.stripe_subscription_id, anchor_at=anchor
-            )
-        )
-    except Exception:  # noqa: BLE001
-        logger.warning(
-            "subscription_billing_anchor_failed",
-            user_id=sub.user_id,
-            anchor_at=anchor.isoformat(),
-        )
-        return None
-
-    # Stripe now bills at the anchor; mirror it so the billing tab shows the
-    # right next-charge date before ``customer.subscription.updated`` lands.
-    sub.current_period_end = anchor
-    await sub.save(db)
-    logger.info(
-        "subscription_billing_anchor_applied",
-        user_id=sub.user_id,
-        anchor_at=anchor.isoformat(),
-        interval=str(sub.billing_interval),
-    )
-    return anchor
-
-
 async def reprice_custom_subscription(
     db: AsyncSession,
     sub: CarrierSubscription,
