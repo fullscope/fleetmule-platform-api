@@ -247,9 +247,7 @@ class TestMaterializeNewClaim:
         self, db: AsyncSession
     ):
         carrier = await _carrier(db, "8880003")
-        driver = Driver(
-            client_id=carrier.id, first_name="Marcus", last_name="Webb"
-        )
+        driver = Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb")
         await driver.save(db)
         conversation = await _conversation(db, carrier)
         message = await _message(db, carrier, conversation)
@@ -329,6 +327,149 @@ class TestMaterializeNewClaim:
         claim = await IncidentClaim.find(db, result.claim_id)
         assert claim.response_deadline is not None
         assert result.task_created is True
+
+
+class TestOpeningAClaimIsAnnounced:
+    """A claim Molly opens must not land silently.
+
+    The response task is created unassigned and carries no notification of its
+    own, and the deadline escalation only speaks once the deadline is close — so
+    without this a claim opened three weeks out is invisible until the sweep
+    drags it into the escalation window.
+    """
+
+    async def test_opening_a_claim_notifies(self, db: AsyncSession):
+        carrier = await _carrier(db, "8880031")
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db,
+            carrier,
+            conversation,
+            message,
+            fields={
+                "claim_number": "CLM-2026-991",
+                "claimant": "R. Okonkwo",
+                "response_deadline": _in_days(21),
+            },
+        )
+
+        with patch(
+            "src.services.autopilot.claim_autopilot.notify_claim_created",
+            new=AsyncMock(return_value=2),
+        ) as notify:
+            result, _e = await _run(db, carrier, conversation, message, classification)
+
+        notify.assert_awaited_once()
+        kwargs = notify.await_args.kwargs
+        assert kwargs["carrier_id"] == carrier.id
+        assert kwargs["claim"].id == result.claim_id
+        assert kwargs["claimant"] == "R. Okonkwo"
+        # The notice stated a deadline, so nothing is being guessed at.
+        assert kwargs["deadline_assumed"] is False
+        assert result.notified == 2
+
+    async def test_an_assumed_deadline_is_flagged_to_the_reader(self, db: AsyncSession):
+        # The assumed date is the one field on a Molly-opened claim that is a
+        # guess, and the whole SLA machinery then runs on it — so the person
+        # reading the notification has to be told.
+        carrier = await _carrier(db, "8880032")
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db, carrier, conversation, message, fields={"claim_number": "CLM-NO-DATE"}
+        )
+
+        with patch(
+            "src.services.autopilot.claim_autopilot.notify_claim_created",
+            new=AsyncMock(return_value=1),
+        ) as notify:
+            await _run(db, carrier, conversation, message, classification)
+
+        assert notify.await_args.kwargs["deadline_assumed"] is True
+
+    async def test_a_follow_up_on_an_open_claim_does_not_notify_again(
+        self, db: AsyncSession
+    ):
+        # Intake only. A reply appends to a timeline somebody is already
+        # watching, and re-announcing every follow-up is how a useful
+        # notification becomes one people mute.
+        carrier = await _carrier(db, "8880033")
+        conversation = await _conversation(db, carrier)
+        first = await _message(db, carrier, conversation)
+        c1 = await _classification(
+            db,
+            carrier,
+            conversation,
+            first,
+            fields={"claim_number": "CLM-88", "response_deadline": _in_days(20)},
+        )
+        second = await _message(db, carrier, conversation, "Adjuster assigned.")
+        c2 = await _classification(
+            db,
+            carrier,
+            conversation,
+            second,
+            subtype="claim-status-update",
+            fields={"claim_number": "CLM-88"},
+        )
+
+        with patch(
+            "src.services.autopilot.claim_autopilot.notify_claim_created",
+            new=AsyncMock(return_value=1),
+        ) as notify:
+            await _run(db, carrier, conversation, first, c1)
+            second_result, _e = await _run(db, carrier, conversation, second, c2)
+
+        assert notify.await_count == 1
+        assert second_result.notified == 0
+
+    async def test_claims_chatter_that_opens_nothing_notifies_nobody(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db, "8880034")
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation, "Who handles claims?")
+        classification = await _classification(
+            db, carrier, conversation, message, subtype="claim-status-update"
+        )
+
+        with patch(
+            "src.services.autopilot.claim_autopilot.notify_claim_created",
+            new=AsyncMock(return_value=1),
+        ) as notify:
+            result, _e = await _run(db, carrier, conversation, message, classification)
+
+        notify.assert_not_awaited()
+        assert result.claim_id is None
+        assert result.notified == 0
+
+    async def test_a_delivery_failure_does_not_cost_the_claim(self, db: AsyncSession):
+        # The claim, its timeline entry and its task are worth more than the
+        # announcement — a notification service that is down must not roll back
+        # the work that produced it.
+        carrier = await _carrier(db, "8880035")
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db,
+            carrier,
+            conversation,
+            message,
+            fields={"claim_number": "CLM-BOOM", "response_deadline": _in_days(20)},
+        )
+
+        with patch(
+            "src.services.autopilot.escalation.notification_service."
+            "notify_client_users_rbac",
+            new=AsyncMock(side_effect=RuntimeError("notification service down")),
+        ):
+            result, _e = await _run(db, carrier, conversation, message, classification)
+
+        assert result.created_claim is True
+        assert result.notified == 0
+        claim = await IncidentClaim.find(db, result.claim_id)
+        assert claim is not None
 
 
 # ──────────────────────────────────────────────
@@ -459,9 +600,7 @@ class TestThreadContinuity:
         claim = await IncidentClaim.find(db, result.claim_id)
         assert claim.response_deadline.date() == date.today() + timedelta(days=5)
 
-    async def test_backfills_a_claim_number_that_arrives_later(
-        self, db: AsyncSession
-    ):
+    async def test_backfills_a_claim_number_that_arrives_later(self, db: AsyncSession):
         carrier = await _carrier(db, "8880013")
         conversation = await _conversation(db, carrier)
         first = await _message(db, carrier, conversation)
@@ -656,9 +795,7 @@ class TestResponseTaskAndEscalation:
 
 
 class TestResolutionIsPreparedNotPerformed:
-    async def test_resolution_language_never_closes_the_claim(
-        self, db: AsyncSession
-    ):
+    async def test_resolution_language_never_closes_the_claim(self, db: AsyncSession):
         carrier = await _carrier(db, "8880030")
         conversation = await _conversation(db, carrier)
         first = await _message(db, carrier, conversation)
@@ -747,9 +884,7 @@ class TestResolutionIsPreparedNotPerformed:
 
 
 class TestActionLogging:
-    async def test_every_step_is_recorded_as_an_action_event(
-        self, db: AsyncSession
-    ):
+    async def test_every_step_is_recorded_as_an_action_event(self, db: AsyncSession):
         carrier = await _carrier(db, "8880040")
         conversation = await _conversation(db, carrier)
         message = await _message(db, carrier, conversation)
@@ -876,9 +1011,7 @@ class TestIncidentReuse:
 
 
 class TestSlaSweep:
-    async def test_a_quiet_claim_near_its_deadline_escalates(
-        self, db: AsyncSession
-    ):
+    async def test_a_quiet_claim_near_its_deadline_escalates(self, db: AsyncSession):
         from src.services.autopilot.claim_sla import sweep_claim_deadlines
 
         carrier = await _carrier(db, "8880060")

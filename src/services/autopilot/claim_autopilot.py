@@ -18,8 +18,10 @@ The full path, mirroring PRD §9:
    check runs first and a match short-circuits creation entirely.
 3. **Materialize** — for a genuinely new matter: find or open an ``Incident``,
    open an ``IncidentClaim`` under it with the matter type's workflow seeded,
-   log the opening ``ClaimEvent``, bind the thread, and pull the source
-   attachments onto the incident.
+   log the opening ``ClaimEvent``, bind the thread, pull the source attachments
+   onto the incident, and tell the carrier's claims people it exists. The claim
+   is real, not a draft: opening one is reversible (see ``undo``) and a file
+   somebody has to dismiss beats a deadline nobody was told about.
 4. **Continue** — for a match: append a ``ClaimEvent`` to the existing timeline
    and backfill anything the new message knows that the claim did not (a claim
    number that was missing, an earlier deadline than the one on file).
@@ -75,7 +77,10 @@ from sqlmodel import col, desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.autopilot.attachments import attach_message_files_to_incident
-from src.services.autopilot.escalation import escalate_claim_deadline
+from src.services.autopilot.escalation import (
+    escalate_claim_deadline,
+    notify_claim_created,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -124,6 +129,9 @@ class ClaimAutopilotResult:
     task_id: int | None = None
     task_created: bool = False
     escalated: bool = False
+    #: Recipients told the claim was opened. 0 when nothing was created, or when
+    #: the fan-out found nobody holding a claims role.
+    notified: int = 0
     resolution_detected: bool = False
     response_deadline: datetime | None = None
     notes: list[str] = field(default_factory=list)
@@ -255,6 +263,7 @@ async def process_claim_message(
         created_incident=result.created_incident,
         task_created=result.task_created,
         escalated=result.escalated,
+        notified=result.notified,
         resolution_detected=result.resolution_detected,
     )
     return result
@@ -378,6 +387,19 @@ async def _materialize_claim(
             "claim_event_ids": result.event_ids,
         },
     )
+
+    # Announce it. Intake only — a follow-up lands on a timeline somebody is
+    # already watching, and the deadline has its own, louder escalation.
+    notified = await notify_claim_created(
+        db,
+        carrier_id=carrier_id,
+        claim=claim,
+        deadline=_aware(claim.response_deadline),
+        deadline_assumed=_parse_deadline(fields.get("response_deadline")) is None,
+        claimant=fields.get("claimant"),
+        summary=_summary_of(classification),
+    )
+    result.notified = notified
     return claim
 
 
