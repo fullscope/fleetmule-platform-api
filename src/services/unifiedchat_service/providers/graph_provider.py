@@ -56,6 +56,7 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.services.unifiedchat_service.providers.email_mime import (
     build_outbound_message,
     parse_inbound_message,
+    serialize_message,
 )
 
 logger = structlog.get_logger(__name__)
@@ -502,7 +503,7 @@ class GraphEmailService:
             "POST",
             _url("/sendMail"),
             access_token,
-            content=base64.b64encode(msg.as_bytes()),
+            content=base64.b64encode(serialize_message(msg)),
             content_type="text/plain",
         )
         delivered_id, conversation_id = _sent_message_facts(

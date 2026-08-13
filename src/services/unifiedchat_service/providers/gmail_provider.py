@@ -49,6 +49,7 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.services.unifiedchat_service.providers.email_mime import (
     build_outbound_message,
     parse_inbound_message,
+    serialize_message,
 )
 
 logger = structlog.get_logger(__name__)
@@ -376,7 +377,7 @@ class GmailEmailService:
         ``oauth_token_refreshed`` flag tells the caller to persist.
         """
         access_token, refreshed = ensure_access_token(inbox)
-        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+        raw = base64.urlsafe_b64encode(serialize_message(msg)).decode("ascii")
         body = _request("POST", "/messages/send", access_token, json={"raw": raw})
 
         gmail_message_id = str(body.get("id") or "")
