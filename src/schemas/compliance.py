@@ -268,6 +268,23 @@ class InspectionRead(SQLModel):
     document_count: int = 0
 
 
+class InspectionKpiStats(SQLModel):
+    """Trailing-window inspection KPIs (clean rate uses exact Appendix A BASIC).
+
+    Isolated from CSA / BASIC measure scoring. See
+    ``fleetmule_core.services.sms_clean_rate`` and
+    ``docs/inspection-clean-rate-2yr-window.md``.
+    """
+
+    window_days: int = 730
+    as_of: date
+    cutoff_date: date
+    inspections_total: int = 0
+    clean_count: int = 0
+    clean_rate: int | None = None
+    oos_count: int = 0
+
+
 class InspectionUpdate(SQLModel):
     """Update inspection notes."""
 
