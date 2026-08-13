@@ -750,3 +750,4 @@ class OverlayAIConfigResponse(SQLModel):
     """Runtime overlay AI limits (from APP_MAX_AI_DETECT_PAGES)."""
 
     max_ai_detect_pages: int
+    ai_detect_pages_per_batch: int | None = None

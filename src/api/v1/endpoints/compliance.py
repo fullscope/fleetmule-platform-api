@@ -53,6 +53,7 @@ from src.schemas.compliance import (
     AlertRead,
     AlertSummary,
     BasicCsaTrend,
+    BasicPercentileScore,
     BasicPredictionAssumptions,
     BasicPredictionMonth,
     BasicPredictionResponse,
@@ -60,6 +61,7 @@ from src.schemas.compliance import (
     BasicTrendWindow,
     CarrierProfileRead,
     CarrierSafetyOverview,
+    ComplianceBasicsPercentilesResponse,
     ComplianceBasicsResponse,
     CrashRead,
     CsaTrendResponse,
@@ -672,6 +674,55 @@ async def get_basic_scores(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Failed to fetch data from FMCSA",
             ) from e
+
+
+@router.get(
+    "/basics/percentiles",
+    response_model=ComplianceBasicsPercentilesResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_basic_percentiles",
+)
+async def get_basic_percentiles(
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> ComplianceBasicsPercentilesResponse:
+    """SearchMule SMS BASIC percentiles + intervention thresholds.
+
+    Kept separate from ``GET /basics`` because SearchMule often takes 3–4s.
+    The UI loads measure cards from ``/basics`` immediately, then overlays
+    these percentiles asynchronously. Results are cached in-process (30m).
+    """
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    from fleetmule_core.integrations.searchmule import fetch_basics_percentiles
+
+    result = await fetch_basics_percentiles(client.usdot_number)
+    if result is None or not result.basics:
+        return ComplianceBasicsPercentilesResponse(
+            available=False,
+            source=None if result is None else result.source,
+            snapshot_month=None if result is None else result.snapshot_month,
+        )
+
+    return ComplianceBasicsPercentilesResponse(
+        basics=[
+            BasicPercentileScore(
+                category=item.label,
+                category_key=item.category_key,
+                percentile=item.percentile,
+                threshold=item.threshold,
+                exceeds_threshold=item.exceeds_threshold,
+            )
+            for item in result.basics
+        ],
+        source=result.source,
+        snapshot_month=result.snapshot_month,
+        available=True,
+    )
 
 
 @router.post(
@@ -1951,13 +2002,17 @@ async def sync_compliance_data(
     # Also refresh FMCSA BASIC scores cache
     basics_result: dict | None = None
     try:
-        # Drop in-process basics + SMS Output caches so next GET recomputes.
+        # Drop in-process basics + SMS Output + SearchMule caches so next GET recomputes.
         _basics_cache.pop(client.usdot_number, None)
         from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
             clear_sms_output_cache,
         )
+        from fleetmule_core.integrations.searchmule import (
+            clear_basics_percentiles_cache,
+        )
 
         clear_sms_output_cache(client.usdot_number)
+        clear_basics_percentiles_cache(client.usdot_number)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )

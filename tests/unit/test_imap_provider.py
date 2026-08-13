@@ -1,21 +1,26 @@
 """Unit tests for src/services/unifiedchat_service/providers/imap_provider.py.
 
-Covers the pure parsing helpers (_decode_header, _part_text, _body_parts,
-_extract_attachments, _parse_message), the has_imap_config predicate, and the
-fetch_new_emails watermark/fetch loop.  imaplib and S3 are mocked so the tests
-run without a network connection or AWS.
+Covers the has_imap_config predicate and the fetch_new_emails watermark/fetch
+loop.  imaplib and S3 are mocked so the tests run without a network connection
+or AWS.  The RFC 822 parsing these payloads go through is shared with the Gmail
+transport and tested in ``test_email_mime.py``.
 """
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 
 from src.services.unifiedchat_service.providers import imap_provider
 
 _MODULE = "src.services.unifiedchat_service.providers.imap_provider"
+# Attachment upload happens inside the shared MIME parser, so the fetch loop's
+# S3 patch has to target that module rather than this one.
+_MIME_MODULE = "src.services.unifiedchat_service.providers.email_mime"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -128,214 +133,6 @@ class TestHasImapConfig:
 
 
 # ---------------------------------------------------------------------------
-# _decode_header
-# ---------------------------------------------------------------------------
-
-
-class TestDecodeHeader:
-    def test_none_returns_empty(self):
-        assert imap_provider._decode_header(None) == ""
-
-    def test_empty_returns_empty(self):
-        assert imap_provider._decode_header("") == ""
-
-    def test_plain_ascii_passthrough(self):
-        assert imap_provider._decode_header("Simple Subject") == "Simple Subject"
-
-    def test_rfc2047_encoded_word_decoded(self):
-        # "café" UTF-8 base64 encoded word.
-        encoded = "=?utf-8?b?Y2Fmw6k=?="
-        assert imap_provider._decode_header(encoded) == "café"
-
-    def test_malformed_falls_back_to_raw(self):
-        with patch(f"{_MODULE}.make_header", side_effect=Exception("boom")):
-            assert imap_provider._decode_header("weird") == "weird"
-
-
-# ---------------------------------------------------------------------------
-# _part_text
-# ---------------------------------------------------------------------------
-
-
-class TestPartText:
-    def test_decodes_payload_with_declared_charset(self):
-        msg = EmailMessage()
-        msg.set_content("héllo", charset="utf-8")
-        assert "héllo" in imap_provider._part_text(msg)
-
-    def test_none_payload_returns_empty(self):
-        part = MagicMock()
-        part.get_payload.return_value = None
-        assert imap_provider._part_text(part) == ""
-
-    def test_exception_returns_empty(self):
-        part = MagicMock()
-        part.get_payload.side_effect = Exception("decode error")
-        assert imap_provider._part_text(part) == ""
-
-    def test_missing_charset_defaults_to_utf8(self):
-        part = MagicMock()
-        part.get_payload.return_value = b"plain"
-        part.get_content_charset.return_value = None
-        assert imap_provider._part_text(part) == "plain"
-
-
-# ---------------------------------------------------------------------------
-# _body_parts
-# ---------------------------------------------------------------------------
-
-
-class TestBodyParts:
-    def test_multipart_extracts_text_and_html(self):
-        raw = _raw_email(body="the text", html="<p>the html</p>")
-        from email import message_from_bytes
-
-        text, html = imap_provider._body_parts(message_from_bytes(raw))
-        assert text == "the text\n"
-        assert html == "<p>the html</p>\n"
-
-    def test_html_only_singlepart(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(body=None, html="<p>only html</p>")
-        text, html = imap_provider._body_parts(message_from_bytes(raw))
-        assert text == ""
-        assert "only html" in html
-
-    def test_plain_only_singlepart(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(body="only text")
-        text, html = imap_provider._body_parts(message_from_bytes(raw))
-        assert "only text" in text
-        assert html == ""
-
-    def test_attachment_part_is_not_treated_as_body(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(
-            body="real body",
-            attachments=[("note.txt", b"attachment text", "text/plain")],
-        )
-        text, _ = imap_provider._body_parts(message_from_bytes(raw))
-        # The first text/plain (the body) wins; the attachment is skipped.
-        assert "real body" in text
-        assert "attachment text" not in text
-
-
-# ---------------------------------------------------------------------------
-# _extract_attachments
-# ---------------------------------------------------------------------------
-
-
-class TestExtractAttachments:
-    def test_uploads_and_returns_metadata(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(attachments=[("cdl.pdf", b"PDFDATA", "application/pdf")])
-        msg = message_from_bytes(raw)
-        svc = _ok_s3()
-        with patch(f"{_MODULE}.get_s3_service", return_value=svc):
-            out = imap_provider._extract_attachments(msg, carrier_id=7, inbox_id=42)
-
-        assert len(out) == 1
-        att = out[0]
-        assert att["filename"] == "cdl.pdf"
-        assert att["content_type"] == "application/pdf"
-        assert att["size"] == len(b"PDFDATA")
-        assert att["s3_key"].startswith("clients/7/unifiedchat/inbox/42/attachments/")
-        assert att["s3_key"].endswith("/cdl.pdf")
-        svc.upload_file.assert_called_once()
-
-    def test_skips_attachment_when_upload_fails(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(attachments=[("cdl.pdf", b"PDFDATA", "application/pdf")])
-        msg = message_from_bytes(raw)
-        svc = MagicMock()
-        svc.upload_file.return_value = False
-        with patch(f"{_MODULE}.get_s3_service", return_value=svc):
-            out = imap_provider._extract_attachments(msg, carrier_id=7, inbox_id=42)
-        assert out == []
-
-    def test_no_attachments_returns_empty(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(body="just text")
-        msg = message_from_bytes(raw)
-        svc = _ok_s3()
-        with patch(f"{_MODULE}.get_s3_service", return_value=svc):
-            out = imap_provider._extract_attachments(msg, carrier_id=7, inbox_id=42)
-        assert out == []
-        svc.upload_file.assert_not_called()
-
-    def test_filename_is_sanitized(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(
-            attachments=[("../../etc/passwd", b"x", "application/octet-stream")]
-        )
-        msg = message_from_bytes(raw)
-        svc = _ok_s3()
-        with patch(f"{_MODULE}.get_s3_service", return_value=svc):
-            out = imap_provider._extract_attachments(msg, carrier_id=7, inbox_id=42)
-        assert "/" not in out[0]["filename"]
-
-
-# ---------------------------------------------------------------------------
-# _parse_message
-# ---------------------------------------------------------------------------
-
-
-class TestParseMessage:
-    def test_maps_canonical_payload(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(
-            subject="CDL Renewal",
-            from_="Jane Driver <jane@carrier.com>",
-            to="ops@fleetmule.com",
-            cc="Admin <admin@fleetmule.com>",
-            body="please review",
-            html="<p>please review</p>",
-            message_id="<msg-1@carrier.com>",
-            in_reply_to="<orig@carrier.com>",
-        )
-        inbox = _make_inbox()
-        with patch(f"{_MODULE}.get_s3_service", return_value=_ok_s3()):
-            payload = imap_provider._parse_message(message_from_bytes(raw), inbox=inbox)
-
-        assert payload["provider"] == "imap"
-        assert payload["from_address"] == "jane@carrier.com"
-        assert payload["to_addresses"] == ["ops@fleetmule.com"]
-        assert payload["cc_addresses"] == ["admin@fleetmule.com"]
-        assert payload["subject"] == "CDL Renewal"
-        assert payload["message_id"] == "<msg-1@carrier.com>"
-        assert payload["in_reply_to"] == "<orig@carrier.com>"
-        assert "please review" in payload["body_text"]
-        assert "please review" in payload["body_html"]
-        assert payload["attachments"] == []
-
-    def test_in_reply_to_none_when_header_absent(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(in_reply_to=None)
-        inbox = _make_inbox()
-        with patch(f"{_MODULE}.get_s3_service", return_value=_ok_s3()):
-            payload = imap_provider._parse_message(message_from_bytes(raw), inbox=inbox)
-        assert payload["in_reply_to"] is None
-
-    def test_missing_message_id_yields_empty_string(self):
-        from email import message_from_bytes
-
-        raw = _raw_email(message_id=None)
-        inbox = _make_inbox()
-        with patch(f"{_MODULE}.get_s3_service", return_value=_ok_s3()):
-            payload = imap_provider._parse_message(message_from_bytes(raw), inbox=inbox)
-        assert payload["message_id"] == ""
-
-
-# ---------------------------------------------------------------------------
 # fetch_new_emails
 # ---------------------------------------------------------------------------
 
@@ -415,7 +212,7 @@ class TestFetchNewEmails:
         with (
             patch(f"{_MODULE}.get_email_password", return_value="pw"),
             patch(f"{_MODULE}.imaplib.IMAP4_SSL", return_value=conn),
-            patch(f"{_MODULE}.get_s3_service", return_value=_ok_s3()),
+            patch(f"{_MIME_MODULE}.get_s3_service", return_value=_ok_s3()),
         ):
             result = imap_provider.fetch_new_emails(inbox)
 
@@ -455,7 +252,7 @@ class TestFetchNewEmails:
         with (
             patch(f"{_MODULE}.get_email_password", return_value="pw"),
             patch(f"{_MODULE}.imaplib.IMAP4_SSL", return_value=conn),
-            patch(f"{_MODULE}.get_s3_service", return_value=_ok_s3()),
+            patch(f"{_MIME_MODULE}.get_s3_service", return_value=_ok_s3()),
         ):
             result = imap_provider.fetch_new_emails(inbox)
 
@@ -480,7 +277,7 @@ class TestFetchNewEmails:
         with (
             patch(f"{_MODULE}.get_email_password", return_value="pw"),
             patch(f"{_MODULE}.imaplib.IMAP4_SSL", return_value=conn),
-            patch(f"{_MODULE}.get_s3_service", return_value=_ok_s3()),
+            patch(f"{_MIME_MODULE}.get_s3_service", return_value=_ok_s3()),
         ):
             result = imap_provider.fetch_new_emails(inbox)
 
@@ -499,3 +296,85 @@ class TestFetchNewEmails:
         ):
             # Must not raise despite logout() failing in the finally block.
             assert imap_provider.fetch_new_emails(inbox) == []
+
+
+class TestAuthFailureLogging:
+    """A rejected login names the mailbox provider it was rejected by.
+
+    ``[AUTHENTICATIONFAILED] Invalid credentials`` on its own gives no way to
+    tell a stale Gmail app password from a stale Outlook one or a misconfigured
+    private server, so the log carries the transport.
+    """
+
+    def _rejecting_conn(self) -> MagicMock:
+        conn = MagicMock()
+        conn.login.side_effect = imap_provider.imaplib.IMAP4.error(
+            "[AUTHENTICATIONFAILED] Invalid credentials (Failure)"
+        )
+        return conn
+
+    def _fields(self, cfg: dict, *extra) -> dict:
+        """Return the kwargs the rejected login logged for ``cfg``."""
+        inbox = _make_inbox(cfg)
+        conn = self._rejecting_conn()
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(f"{_MODULE}.imaplib.IMAP4_SSL", return_value=conn)
+            )
+            stack.enter_context(
+                patch(f"{_MODULE}.get_email_password", return_value="pw")
+            )
+            logger = stack.enter_context(patch(f"{_MODULE}.logger"))
+            for cm in extra:
+                stack.enter_context(cm)
+            with pytest.raises(imap_provider.imaplib.IMAP4.error):
+                imap_provider.fetch_new_emails(inbox)
+        call = logger.warning.call_args
+        assert call.args[0] == "imap_auth_failed"
+        return call.kwargs
+
+    def test_password_outlook_rejection_is_logged_as_outlook(self):
+        fields = self._fields(
+            {
+                "server_type": "outlook",
+                "username": "ops@carrier.com",
+                "smtp_password_encrypted": "ciphertext",
+                "imap_last_uid": 5,
+            }
+        )
+        assert fields["inbox_id"] == 42
+        assert fields["email_server_type"] == "outlook"
+        assert fields["email_auth_method"] == "password"
+        assert fields["email_imap_host"] == "outlook.office365.com"
+        assert "Invalid credentials" in fields["error"]
+
+    def test_password_gmail_rejection_is_logged_as_gmail(self):
+        """Gmail still reaches IMAP when the operator configures an app
+        password by hand — that path involves no OAuth grant at all."""
+        fields = self._fields(
+            {
+                "server_type": "gmail",
+                "username": "ops@carrier.com",
+                "smtp_password_encrypted": "ciphertext",
+                "imap_last_uid": 5,
+            }
+        )
+        assert fields["email_server_type"] == "gmail"
+        assert fields["email_auth_method"] == "password"
+        # No grant to name when the inbox authenticates with a password.
+        assert fields["email_oauth_provider"] == ""
+        assert fields["email_imap_host"] == "imap.gmail.com"
+
+    def test_private_server_rejection_is_logged_as_custom_with_its_host(self):
+        fields = self._fields(
+            {
+                "imap_host": "mail.carrier-private.com",
+                "imap_port": 993,
+                "username": "ops@carrier.com",
+                "smtp_password_encrypted": "ciphertext",
+                "imap_last_uid": 5,
+            }
+        )
+        assert fields["email_server_type"] == "custom"
+        assert fields["email_auth_method"] == "password"
+        assert fields["email_imap_host"] == "mail.carrier-private.com"

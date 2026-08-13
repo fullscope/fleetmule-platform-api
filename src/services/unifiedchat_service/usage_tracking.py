@@ -26,7 +26,10 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.services.usage import compute_credits, record_usage
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.services.unifiedchat_service.providers import has_phone_config, has_smtp_config
+from src.services.unifiedchat_service.providers import (
+    has_phone_config,
+    sends_from_own_mailbox,
+)
 from src.services.unifiedchat_service.usage_categories import (
     CATEGORY_UC_AUTOPILOT_TRIAGE,
     CATEGORY_UC_CALL_INCOMING,
@@ -45,10 +48,15 @@ logger = structlog.get_logger(__name__)
 
 
 def _platform_handles_email_outgoing(transport_inbox: UcInbox) -> bool:
-    """True when an outbound email goes through AgentMail (platform), not SMTP."""
+    """True when an outbound email goes through AgentMail (platform).
+
+    The complement of the carrier sending from their own mailbox — which covers
+    a configured SMTP server *and* a Gmail/Outlook account connected by consent,
+    neither of which the platform pays to deliver.
+    """
     if transport_inbox.type == UcInboxType.primary:
         return True
-    return not has_smtp_config(transport_inbox)
+    return not sends_from_own_mailbox(transport_inbox)
 
 
 def _platform_handles_phone(transport_inbox: UcInbox) -> bool:

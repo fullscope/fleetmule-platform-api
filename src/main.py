@@ -61,6 +61,13 @@ async def _configure_unifiedchat(app: FastAPI) -> None:
 
     await uc_initialize()
 
+    # Let core send a carrier's PEV / insurance mail through that carrier's own
+    # inbox. Registered only when UnifiedChat is on — without it there are no
+    # carrier inboxes and core correctly falls back to the global mailbox.
+    from src.services.unifiedchat_service import compliance_channel  # noqa: PLC0415
+
+    compliance_channel.register()
+
     from redis.asyncio import Redis as AsyncRedis  # noqa: PLC0415
 
     from src.events.dispatcher import UcEventDispatcher  # noqa: PLC0415

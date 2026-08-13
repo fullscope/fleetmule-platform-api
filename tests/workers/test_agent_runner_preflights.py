@@ -182,7 +182,7 @@ class TestPreflightIdentity:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
         ):
             from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
@@ -205,7 +205,7 @@ class TestPreflightIdentity:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
         ):
             from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
@@ -232,7 +232,7 @@ class TestPreflightIdentity:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
         ):
             from src.workers.tasks.agent_runner import _execute_cron_agent_async
 
@@ -262,7 +262,7 @@ class TestPreflightCreditLimit:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
             patch(
                 "fleetmule_core.services.usage.usage_service.check_credit_limit",
                 new_callable=AsyncMock,
@@ -306,7 +306,7 @@ class TestSuccessPath:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
             patch(
                 "fleetmule_core.services.usage.usage_service.check_credit_limit",
                 new_callable=AsyncMock,
@@ -317,7 +317,7 @@ class TestSuccessPath:
                 return_value=(mock_orchestrator, {}),
             ) as mock_build_orchestrator,
             patch(
-                "src.workers.tasks.agent_runner._build_cron_run_model",
+                "src.workers.tasks.agent_runner.build_unattended_run_model",
                 return_value=MagicMock(name="run_model"),
             ) as mock_build_run_model,
             patch(
@@ -427,7 +427,7 @@ class TestOutputGuard:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
             patch(
                 "fleetmule_core.services.usage.usage_service.check_credit_limit",
                 new_callable=AsyncMock,
@@ -438,7 +438,7 @@ class TestOutputGuard:
                 return_value=(mock_orchestrator, {}),
             ),
             patch(
-                "src.workers.tasks.agent_runner._build_cron_run_model",
+                "src.workers.tasks.agent_runner.build_unattended_run_model",
                 return_value=MagicMock(name="run_model"),
             ),
             patch(
@@ -502,7 +502,7 @@ class TestOutputGuard:
                 "src.workers.tasks.agent_runner.get_async_db",
                 return_value=_async_db_ctx(mock_db),
             ),
-            patch("src.workers.tasks.agent_runner._ensure_worker_agents_configured"),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
             patch(
                 "fleetmule_core.services.usage.usage_service.check_credit_limit",
                 new_callable=AsyncMock,
@@ -513,7 +513,7 @@ class TestOutputGuard:
                 return_value=(mock_orchestrator, {}),
             ),
             patch(
-                "src.workers.tasks.agent_runner._build_cron_run_model",
+                "src.workers.tasks.agent_runner.build_unattended_run_model",
                 return_value=MagicMock(name="run_model"),
             ),
             patch(

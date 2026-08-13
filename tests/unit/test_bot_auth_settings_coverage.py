@@ -541,6 +541,8 @@ class TestDetectOverlayFieldsWithFieldHints:
         # Reset agent cache
         svc_module._cached_agent = None
         svc_module._cached_agent_api_key = None
+        svc_module._cached_prompt_version = None
+        svc_module._cached_max_output_tokens = None
 
         fields_definition = {
             "sections": [
@@ -558,6 +560,9 @@ class TestDetectOverlayFieldsWithFieldHints:
         secret_mock.get_secret_value.return_value = "fake-api-key"
         mock_settings.ANTHROPIC_API_KEY = secret_mock
         mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 10
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 
         captured_call_args: list = []
 
@@ -575,6 +580,9 @@ class TestDetectOverlayFieldsWithFieldHints:
             },
             checkboxes={},
             signatures={},
+        )
+        mock_result.usage = MagicMock(
+            return_value=MagicMock(input_tokens=1, output_tokens=1)
         )
         mock_agent = AsyncMock()
         mock_agent.run = AsyncMock(

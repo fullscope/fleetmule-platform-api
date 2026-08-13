@@ -1131,6 +1131,65 @@ def _build_streaming_response(
         if bot_key:
             run.platform_deps.bot_api_key = bot_key
 
+    # Lets the orchestrator hand a long job to the background worker instead
+    # of making the user wait for it. Wired only with a known user and a
+    # configured Redis (which backs both the job store and the task broker);
+    # without the callback the tool returns a sentinel and the model does the
+    # work inline, so an unconfigured deployment degrades rather than breaks.
+    if (
+        getattr(run.platform_deps, "background_submit_callback", None) is None
+        and user_id is not None
+        and _settings_module.get_settings().REDIS_URL
+    ):
+
+        async def _submit_background_task(title: str, task: str) -> str:
+            from src.services.chat.background_tasks import (  # noqa: PLC0415
+                submit_background_task,
+            )
+
+            # client_id is read from the live deps rather than captured: a
+            # carrier chosen mid-turn (select_active_carrier mutates deps in
+            # place) has to be the one the job runs against.
+            return await submit_background_task(
+                user_id=user_id,
+                client_id=run.platform_deps.client_id,
+                conversation_id=str(conversation_id),
+                title=title,
+                task=task,
+            )
+
+        run.platform_deps.background_submit_callback = _submit_background_task
+
+    # Calendar connector: let delegate_to_calendar mint a short-lived Google
+    # access token for this user mid-run. The callback opens its OWN session —
+    # the run's session is owned by concurrently executing agent tools, and
+    # AsyncSession is not safe for two coroutines to share.
+    if (
+        user_id is not None
+        and getattr(run.platform_deps, "connector_token_provider", None) is None
+    ):
+
+        async def _mint_connector_token(provider: str) -> str | None:
+            from fleetmule_core.db.session import AsyncSessionPool  # noqa: PLC0415
+            from fleetmule_core.models.user_connection import (  # noqa: PLC0415
+                ConnectorProvider,
+            )
+
+            from src.services import connector_token_service  # noqa: PLC0415
+
+            try:
+                provider_enum = ConnectorProvider(provider)
+            except ValueError:
+                return None
+            async with AsyncSessionPool() as token_db:
+                token = await connector_token_service.get_access_token(
+                    token_db, user_id, provider_enum
+                )
+                await token_db.commit()
+                return token
+
+        run.platform_deps.connector_token_provider = _mint_connector_token
+
     # Imported here, not at module scope: every fleetmule_agents import in
     # this repo is deferred so the app stays importable when the pinned
     # agents version predates a new module.

@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from fleetmule_core.settings import QuestEspConfig
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -53,6 +53,52 @@ class AgentMailConfig(BaseModel):
     inboxes: EmailInboxes = Field(default_factory=EmailInboxes)
 
 
+class MotiveConfig(BaseModel):
+    """Motive telematics integration — deployment-level URLs only.
+
+    Motive OAuth **app credentials are per-carrier**, not platform-level: each
+    carrier registers their own OAuth application in the Motive developer
+    portal and enters its client_id/client_secret under
+    Settings → Integrations → Credentials. They are stored encrypted on that
+    carrier's integration row, so rotating one carrier's secret cannot affect
+    any other carrier.
+
+    Only the two URLs live here, because they describe *this deployment*
+    rather than any one carrier:
+
+    Env vars:
+        APP_MOTIVE__ENABLED         Master switch (default False). Leave off to
+                                    deploy the code dark.
+        APP_MOTIVE__REDIRECT_URI    OAuth callback for this deployment. Each
+                                    carrier must register this exact URL
+                                    against their own Motive app, or Motive
+                                    rejects the authorize request.
+        APP_MOTIVE__WEBHOOK_BASE_URL
+                                    Public base URL Motive posts to. The
+                                    per-carrier routing token is appended:
+                                    ``{base}/api/v1/webhooks/motive/{token}``.
+                                    Falls back to ``APP_API_BASE_URL``.
+    """
+
+    #: Dark-launch switch. When False the connect/registration endpoints
+    #: return 503 and the inbound webhook acks-and-drops, so the code can ship
+    #: (including migrations) before Motive is offered to anyone. Ingestion is
+    #: disabled too, so a webhook registered during testing cannot quietly
+    #: write events after the flag is turned off.
+    enabled: bool = False
+    redirect_uri: str = ""
+    webhook_base_url: str = ""
+
+    @property
+    def configured(self) -> bool:
+        """Whether this deployment can host the Motive OAuth flow at all.
+
+        Per-carrier client credentials are checked separately, at connect
+        time — this only reports the deployment-level prerequisites.
+        """
+        return bool(self.enabled and self.redirect_uri)
+
+
 # ------------------------------------------------------------------
 # UnifiedChat provider config (nested models)
 # ------------------------------------------------------------------
@@ -90,6 +136,30 @@ class UnifiedChatTwilioConfig(BaseModel):
     voice_intelligence_service_sid: str = ""
 
 
+class UnifiedChatEmailOAuthConfig(BaseModel):
+    """Platform OAuth apps used to connect carrier mailboxes in one click.
+
+    These are *platform-owned* app credentials (one Google Cloud OAuth client
+    and one Azure app registration), not per-carrier secrets — the carrier
+    only grants consent. When a provider's client id/secret is blank that
+    provider's "Connect" button is hidden and operators fall back to the
+    manual IMAP/SMTP form.
+
+    ``microsoft_tenant`` is ``common`` so both Microsoft 365 work accounts and
+    personal Outlook.com accounts can consent; set it to a directory id to
+    restrict the integration to a single tenant.
+
+    Both apps must register this exact redirect URI:
+        <APP_API_BASE_URL>/api/v1/unifiedchat/inboxes/email-oauth/callback
+    """
+
+    google_client_id: str = ""
+    google_client_secret: SecretStr = SecretStr("")
+    microsoft_client_id: str = ""
+    microsoft_client_secret: SecretStr = SecretStr("")
+    microsoft_tenant: str = "common"
+
+
 class UnifiedChatConfig(BaseModel):
     """UnifiedChat third-party channel credentials.
 
@@ -108,6 +178,11 @@ class UnifiedChatConfig(BaseModel):
         APP_UNIFIEDCHAT__TWILIO__PHONE_NUMBER
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SID
         APP_UNIFIEDCHAT__TWILIO__API_KEY_SECRET
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__GOOGLE_CLIENT_ID
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__GOOGLE_CLIENT_SECRET
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_CLIENT_ID
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_CLIENT_SECRET
+        APP_UNIFIEDCHAT__EMAIL_OAUTH__MICROSOFT_TENANT
 
     ``email_provider`` selects which provider carries UnifiedChat email
     (send + receive). Custom carrier inboxes with their own SMTP config
@@ -115,6 +190,9 @@ class UnifiedChatConfig(BaseModel):
     """
 
     email_provider: Literal["agentmail", "resend"] = "agentmail"
+    email_oauth: UnifiedChatEmailOAuthConfig = Field(
+        default_factory=UnifiedChatEmailOAuthConfig
+    )
     agentmail: UnifiedChatAgentMailConfig = Field(
         default_factory=UnifiedChatAgentMailConfig
     )
@@ -208,6 +286,77 @@ class FmcsaPspConfig(BaseModel):
     api_base_url: str = "https://www.psp.fmcsa.dot.gov/PspRestService"
 
 
+class SearchMuleConfig(BaseModel):
+    """SearchMule API credentials (SMS BASIC percentiles).
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_SEARCHMULE__API_BASE_URL — e.g. https://searchmule.io
+        APP_SEARCHMULE__API_KEY      — sent as X-API-Key
+    """
+
+    api_base_url: str = "https://searchmule.io"
+    api_key: SecretStr = SecretStr("")
+
+
+# ------------------------------------------------------------------
+# Prompt evolution config (nested model)
+# ------------------------------------------------------------------
+class PromptEvolutionConfig(BaseModel):
+    """Daily prompt-evolution pass: GitHub App + Logfire read access.
+
+    The pass runs only when both GitHub App fields are set — there is no
+    separate enable flag, credential presence is the switch.
+
+    Only credentials live here. The target repository and the analysis
+    window are module constants in ``services.prompt_evolution.pipeline``
+    and ``signals`` respectively — neither is safe to turn without also
+    moving the detection thresholds, so exposing them as env vars would
+    offer a knob that quietly breaks the loop (see their comments).
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_PROMPT_EVOLUTION__GITHUB_CLIENT_ID  — GitHub App client id able to
+                                                  push branches + open PRs on
+                                                  the agents repo
+        APP_PROMPT_EVOLUTION__GITHUB_PRIVATE_KEY — the App's PEM private key.
+                                                  Real newlines or escaped
+                                                  ``\\n`` both work; see the
+                                                  validator below for why.
+        APP_PROMPT_EVOLUTION__LOGFIRE_READ_TOKEN — optional read token for
+                                                  enriching bug candidates
+                                                  with recent trace details
+    """
+
+    github_client_id: str = ""
+    github_private_key: SecretStr = SecretStr("")
+    logfire_read_token: SecretStr = SecretStr("")
+
+    @field_validator("github_private_key", mode="before")
+    @classmethod
+    def _unescape_pem_newlines(cls, value: Any) -> Any:
+        r"""Turn escaped ``\n`` sequences back into real newlines.
+
+        A PEM key is multi-line, and the usual way to carry one in a single
+        env var is to escape its newlines. ``.env`` files get unescaped by
+        the dotenv loader, but a value injected straight into the container
+        environment (ECS task definition, Secrets Manager) arrives with the
+        backslashes intact — and a PEM whose newlines are two literal
+        characters does not parse, failing at JWT-signing time with an
+        opaque "could not parse the provided public key".
+
+        Normalising here means both forms work and neither the deployment
+        method nor the person pasting the key has to know the difference.
+        """
+        if isinstance(value, str) and "\\n" in value:
+            return value.replace("\\n", "\n")
+        return value
+
+    @property
+    def github_configured(self) -> bool:
+        return bool(
+            self.github_client_id and self.github_private_key.get_secret_value()
+        )
+
+
 # ------------------------------------------------------------------
 # Permit portal config (nested model)
 # ------------------------------------------------------------------
@@ -294,8 +443,16 @@ class ThirdPartySettings(BaseSettings):
     resend: ResendConfig = Field(default_factory=ResendConfig)
     agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
 
+    # Telematics — Motive (OAuth app credentials; see MotiveConfig docstring)
+    motive: MotiveConfig = Field(default_factory=MotiveConfig)
+
     # Permit portals (NY OSCAR HUT vehicle-list email routing + timeout)
     permits: PermitsConfig = Field(default_factory=PermitsConfig)
+
+    # Prompt evolution — daily pass proposing global-prompt edits via PR
+    prompt_evolution: PromptEvolutionConfig = Field(
+        default_factory=PromptEvolutionConfig
+    )
 
     # Compliance — FMCSA
     FMCSA_WEBKEY: SecretStr = SecretStr("")
@@ -334,6 +491,9 @@ class ThirdPartySettings(BaseSettings):
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"
     fmcsa_psp: FmcsaPspConfig = Field(default_factory=FmcsaPspConfig)
+
+    # SearchMule — SMS BASIC percentiles (slow upstream; dedicated endpoint)
+    searchmule: SearchMuleConfig = Field(default_factory=SearchMuleConfig)
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = ""

@@ -92,6 +92,23 @@ def _frontend_base() -> str:
     return (get_settings().FRONTEND_BASE_URL or "").rstrip("/")
 
 
+def _catchup_label(lapsed_at: datetime | None) -> str:
+    """Checkout line label for the days used after a free period lapsed.
+
+    Names the exact window being billed ("Platform use Aug 5 – Aug 10, 2026") so
+    the extra line on the invoice explains itself.
+    """
+    now = datetime.now(UTC)
+    if lapsed_at is None:  # pragma: no cover — never priced without a window
+        return "Platform use before subscribing"
+    if lapsed_at.tzinfo is None:
+        lapsed_at = lapsed_at.replace(tzinfo=UTC)
+    return (
+        f"Platform use {lapsed_at.strftime('%b %-d')} – "
+        f"{now.strftime('%b %-d, %Y')} (before subscribing)"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Subscription state
 # ---------------------------------------------------------------------------
@@ -391,6 +408,42 @@ async def create_checkout(
         return CheckoutUrlRead(url=None, updated=True)
 
     # --- First-time subscribe: hosted Checkout ----------------------------
+    # Platform access isn't cut off when a free-use period lapses, so an owner
+    # can keep working for days before they subscribe.  The subscription itself
+    # starts (and renews) today — Stripe's natural cycle — and the days already
+    # used are collected once, as a separate one-time line on this same session.
+    # Priced off the NET amount so a coupon discounts the catch-up at the same
+    # rate as the plan (the session-level coupon comes off the combined total).
+    #
+    # Only ever on the FIRST subscribe (``started_at`` unstamped): someone who
+    # subscribed, canceled, and comes back has already paid for that window, and
+    # their old free-use dates would otherwise re-bill a whole period.
+    first_subscribe = existing is None or existing.started_at is None
+    discount_total_cents = (
+        applied_discount_cents * (12 if is_annual else 1) if coupon_id else 0
+    )
+    net_amount_cents = max(0, unit_amount_cents - discount_total_cents)
+    lapsed_at = (
+        subscription_service.free_use_until(
+            await subscription_service.get_discount(db, owner.id)
+        )
+        if first_subscribe
+        else None
+    )
+    catchup_cents = subscription_service.lapsed_use_charge_cents(
+        lapsed_at,
+        unit_amount_cents=net_amount_cents,
+        interval=SubscriptionInterval(interval),
+    )
+    if catchup_cents:
+        metadata["catchup_cents"] = str(catchup_cents)
+        logger.info(
+            "subscription_lapsed_use_catchup",
+            user_id=owner.id,
+            catchup_cents=catchup_cents,
+            free_use_ended_at=lapsed_at.isoformat(),
+        )
+
     base = _frontend_base()
     if payload.carrier_id:
         # Initiated from the onboarding wizard — return there to finish the step.
@@ -409,6 +462,8 @@ async def create_checkout(
                 cancel_url=cancel_url,
                 coupon_id=coupon_id,
                 metadata=metadata,
+                one_time_amount_cents=catchup_cents,
+                one_time_label=_catchup_label(lapsed_at),
             )
         )
     except Exception as exc:  # noqa: BLE001

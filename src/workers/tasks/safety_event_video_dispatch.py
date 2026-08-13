@@ -1,7 +1,11 @@
 """Celery task: deliver safety event video footage via Telegram.
 
 Downloads video from Samsara's temporary signed URLs, sends to eligible
-users via Telegram, and discards the bytes.  No permanent video storage.
+users via Telegram. On Telegram rate limiting (HTTP 429), videos are
+staged to S3 and a delayed Celery retry task re-sends them — delivery is
+not fire-and-forget. Successful sends discard local bytes; staged S3
+objects are deleted after a successful retry.
+
 Also delivers the same videos to Telegram group chats configured on active
 ``UcAutomationRule`` "notify_channels" rows for the ``safety_event_created``
 event (the same rules that already receive the text summary via
@@ -15,8 +19,11 @@ Separate from notification_dispatch.py because video downloads are slow
 from __future__ import annotations
 
 import asyncio
+import uuid
+from typing import Any
 
 import structlog
+from fleetmule_core.services.telegram_share_service import TelegramRateLimitError
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -28,12 +35,16 @@ from src.workers.tasks.safety_event_sync import (
 logger = structlog.get_logger(__name__)
 
 MAX_TELEGRAM_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
+_S3_STAGING_PREFIX = "temp/safety-event-videos"
+_DEFAULT_RATE_LIMIT_COUNTDOWN = 60
+_MAX_VIDEO_RETRY_ATTEMPTS = 5
 
 
 @app.task(
+    bind=True,
     name="notifications.send_safety_event_videos",
     autoretry_for=(Exception,),
-    dont_autoretry_for=(SystemExit, KeyboardInterrupt),
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt, TelegramRateLimitError),
     retry_backoff=True,
     retry_backoff_max=600,
     retry_jitter=True,
@@ -50,12 +61,47 @@ MAX_TELEGRAM_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
     soft_time_limit=300,
 )
 def send_safety_event_videos(
+    self,
     client_id: int,
     safety_event_ids: list[int],
     integration_id: int,
 ) -> None:
     """Download safety event videos and deliver via Telegram."""
     run_async(_send_safety_event_videos(client_id, safety_event_ids, integration_id))
+
+
+@app.task(
+    bind=True,
+    name="notifications.retry_safety_event_videos",
+    autoretry_for=(Exception,),
+    dont_autoretry_for=(SystemExit, KeyboardInterrupt, TelegramRateLimitError),
+    retry_backoff=True,
+    retry_backoff_max=600,
+    retry_jitter=True,
+    max_retries=_MAX_VIDEO_RETRY_ATTEMPTS,
+    time_limit=360,
+    soft_time_limit=300,
+)
+def retry_safety_event_videos(self, payload: dict[str, Any]) -> None:
+    """Re-send staged safety-event videos after a Telegram rate limit.
+
+    ``payload`` must include S3 keys for the saved video bytes plus the
+    remaining DM user ids / group chat ids. On another 429 the same payload
+    is re-queued with Telegram's ``retry_after`` delay — videos stay in S3
+    until delivery succeeds or retries are exhausted.
+    """
+    try:
+        run_async(_retry_safety_event_videos(payload))
+    except TelegramRateLimitError as exc:
+        countdown = max(int(exc.retry_after or 0), _DEFAULT_RATE_LIMIT_COUNTDOWN)
+        logger.warning(
+            "safety_video_retry_rate_limited_again",
+            event_id=payload.get("event_id"),
+            retry_after=exc.retry_after,
+            countdown=countdown,
+            attempt=self.request.retries,
+        )
+        raise self.retry(countdown=countdown, exc=exc, args=[payload]) from exc
 
 
 async def _send_safety_event_videos(
@@ -189,61 +235,98 @@ async def _send_safety_event_videos(
                 del video_files
                 continue
 
-            # Deliver to each eligible user
-            for user in users:
-                # Re-check RBAC role at delivery time (role may have been
-                # revoked between enqueue and delivery).
-                if not await user_has_role_for_event(
-                    db, user.id, client_id, event_type
-                ):
-                    logger.debug(
-                        "safety_video_skip_role_revoked",
-                        user_id=user.id,
-                        event_type=event_type.value,
-                        client_id=client_id,
-                    )
-                    continue
+            pending_user_ids = [u.id for u in users]
+            pending_group_ids = list(group_chat_ids)
 
-                # Telegram with video file
-                if user.telegram_chat_id:
-                    wants_telegram = await should_notify_user(
-                        db, user.id, event_type, NotificationChannel.telegram
-                    )
-                    if wants_telegram:
-                        await _send_telegram_with_video(
-                            user,
+            try:
+                # Deliver to each eligible user
+                for user in users:
+                    # Re-check RBAC role at delivery time (role may have been
+                    # revoked between enqueue and delivery).
+                    if not await user_has_role_for_event(
+                        db, user.id, client_id, event_type
+                    ):
+                        logger.debug(
+                            "safety_video_skip_role_revoked",
+                            user_id=user.id,
+                            event_type=event_type.value,
+                            client_id=client_id,
+                        )
+                        if user.id in pending_user_ids:
+                            pending_user_ids.remove(user.id)
+                        continue
+
+                    # Telegram with video file
+                    if user.telegram_chat_id:
+                        wants_telegram = await should_notify_user(
+                            db, user.id, event_type, NotificationChannel.telegram
+                        )
+                        if wants_telegram:
+                            await _send_telegram_with_video(
+                                user,
+                                video_files,
+                                caption,
+                                bot_token,
+                                file_id_cache,
+                            )
+                    if user.id in pending_user_ids:
+                        pending_user_ids.remove(user.id)
+
+                # Also deliver to Telegram groups configured via active
+                # "notify_channels" automation rules for this event. Runs after
+                # DM delivery so any DM upload has already populated
+                # file_id_cache — the first group send reuses the cached
+                # file_id (or uploads bytes if there were no DM recipients). A
+                # non-rate-limit failure sending to one group chat must not
+                # affect DM delivery (already complete above) or delivery to
+                # other group chats.
+                for chat_id in group_chat_ids:
+                    try:
+                        await _send_videos_to_chat(
+                            chat_id,
                             video_files,
                             caption,
                             bot_token,
                             file_id_cache,
+                            automation_delivery=True,
                         )
+                        if chat_id in pending_group_ids:
+                            pending_group_ids.remove(chat_id)
+                    except TelegramRateLimitError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "safety_video_telegram_group_failed",
+                            chat_id=chat_id,
+                            event_id=evt.id,
+                            automation_delivery=True,
+                        )
+                        if chat_id in pending_group_ids:
+                            pending_group_ids.remove(chat_id)
+            except TelegramRateLimitError as exc:
+                # Persist downloaded bytes and queue a delayed retry — do not
+                # fire-and-forget discard on Telegram rate limiting.
+                staged = await _stage_and_enqueue_retry(
+                    client_id=client_id,
+                    event_id=evt.id,
+                    integration_id=integration_id,
+                    video_files=video_files,
+                    caption=caption,
+                    pending_user_ids=pending_user_ids,
+                    pending_group_chat_ids=pending_group_ids,
+                    retry_after=exc.retry_after,
+                )
+                del video_files
+                if not staged:
+                    # Staging/enqueue failed — fall back to Celery autoretry of
+                    # this task so we re-download from Samsara rather than
+                    # silently dropping the video.
+                    raise RuntimeError(
+                        "safety video rate-limited and S3 staging/enqueue failed"
+                    ) from exc
+                continue
 
-            # Also deliver to Telegram groups configured via active
-            # "notify_channels" automation rules for this event. Runs after
-            # DM delivery so any DM upload has already populated
-            # file_id_cache — the first group send reuses the cached
-            # file_id (or uploads bytes if there were no DM recipients). A
-            # failure sending to one group chat must not affect DM delivery
-            # (already complete above) or delivery to other group chats.
-            for chat_id in group_chat_ids:
-                try:
-                    await _send_videos_to_chat(
-                        chat_id,
-                        video_files,
-                        caption,
-                        bot_token,
-                        file_id_cache,
-                        automation_delivery=True,
-                    )
-                except Exception:
-                    logger.exception(
-                        "safety_video_telegram_group_failed",
-                        chat_id=chat_id,
-                        event_id=evt.id,
-                        automation_delivery=True,
-                    )
-
-            # Explicitly discard video bytes
+            # Explicitly discard video bytes after successful delivery
             del video_files
 
     logger.info(
@@ -500,7 +583,7 @@ async def _send_videos_to_chat(
         )
 
     # Fast path — reuse already-cached file_ids. Cheap enough (no upload) to
-    # keep sequential; failures are isolated per video.
+    # keep sequential; non-rate-limit failures are isolated per video.
     for filename, cached_id in cached_items:
         try:
             await service.send_video_by_file_id(
@@ -513,6 +596,8 @@ async def _send_videos_to_chat(
                 video_filename=filename,
                 **log_fields,
             )
+        except TelegramRateLimitError:
+            raise
         except Exception:
             logger.exception(
                 "safety_video_telegram_failed",
@@ -525,6 +610,7 @@ async def _send_videos_to_chat(
     # instead of serially awaiting one at a time. Each upload is isolated in
     # its own try/except so one video's upload failure can't block the
     # others or prevent file_id_cache from being populated for the rest.
+    # Rate-limit errors propagate so the caller can stage bytes + retry.
     if upload_items:
 
         async def _upload(filename: str, content: bytes) -> tuple[str, str | None]:
@@ -536,6 +622,8 @@ async def _send_videos_to_chat(
                     caption=send_caption,
                 )
                 return filename, file_id
+            except TelegramRateLimitError:
+                raise
             except Exception:
                 logger.exception(
                     "safety_video_telegram_failed",
@@ -545,9 +633,22 @@ async def _send_videos_to_chat(
                 return filename, None
 
         upload_results = await asyncio.gather(
-            *(_upload(filename, content) for filename, content in upload_items)
+            *(_upload(filename, content) for filename, content in upload_items),
+            return_exceptions=True,
         )
-        for filename, file_id in upload_results:
+        rate_limit_exc: TelegramRateLimitError | None = None
+        for result in upload_results:
+            if isinstance(result, TelegramRateLimitError):
+                rate_limit_exc = result
+                continue
+            if isinstance(result, BaseException):
+                logger.exception(
+                    "safety_video_telegram_upload_unexpected",
+                    error=str(result),
+                    **log_fields,
+                )
+                continue
+            filename, file_id = result
             if file_id:
                 file_id_cache[filename] = file_id
                 logger.debug(
@@ -555,3 +656,262 @@ async def _send_videos_to_chat(
                     video_filename=filename,
                     **log_fields,
                 )
+        if rate_limit_exc is not None:
+            raise rate_limit_exc
+
+
+async def _stage_and_enqueue_retry(
+    *,
+    client_id: int,
+    event_id: int,
+    integration_id: int,
+    video_files: list[tuple[str, bytes]],
+    caption: str,
+    pending_user_ids: list[int],
+    pending_group_chat_ids: list[str],
+    retry_after: int,
+) -> bool:
+    """Persist video bytes to S3 and enqueue a delayed Telegram retry task.
+
+    Returns True when at least one object was staged and the retry task was
+    enqueued; False if there was nothing to send or staging/enqueue failed.
+    """
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    if not pending_user_ids and not pending_group_chat_ids:
+        logger.info(
+            "safety_video_rate_limited_nothing_pending",
+            event_id=event_id,
+            client_id=client_id,
+        )
+        # Nothing left to deliver — treat as handled so the caller does not
+        # raise / re-download.
+        return True
+
+    s3 = get_s3_service()
+    job_id = uuid.uuid4().hex
+    staged: list[dict[str, str]] = []
+    for filename, content in video_files:
+        key = f"{_S3_STAGING_PREFIX}/{client_id}/{event_id}/{job_id}/{filename}"
+        ok = s3.upload_file(content, key, "video/mp4")
+        if not ok:
+            logger.error(
+                "safety_video_stage_upload_failed",
+                event_id=event_id,
+                s3_key=key,
+                video_filename=filename,
+            )
+            continue
+        staged.append({"filename": filename, "s3_key": key})
+
+    if not staged:
+        logger.error(
+            "safety_video_stage_failed_no_objects",
+            event_id=event_id,
+            client_id=client_id,
+        )
+        return False
+
+    countdown = max(int(retry_after or 0), _DEFAULT_RATE_LIMIT_COUNTDOWN)
+    payload = {
+        "client_id": client_id,
+        "event_id": event_id,
+        "integration_id": integration_id,
+        "caption": caption,
+        "pending_user_ids": pending_user_ids,
+        "pending_group_chat_ids": pending_group_chat_ids,
+        "staged_videos": staged,
+    }
+
+    try:
+        import celery as _celery_mod
+
+        celery_app = _celery_mod.current_app
+        celery_app.send_task(
+            "notifications.retry_safety_event_videos",
+            args=[payload],
+            countdown=countdown,
+        )
+    except Exception:
+        logger.exception(
+            "safety_video_retry_enqueue_failed",
+            event_id=event_id,
+            client_id=client_id,
+            staged_count=len(staged),
+        )
+        return False
+
+    logger.warning(
+        "safety_video_staged_for_retry",
+        event_id=event_id,
+        client_id=client_id,
+        staged_count=len(staged),
+        pending_users=len(pending_user_ids),
+        pending_groups=len(pending_group_chat_ids),
+        countdown=countdown,
+    )
+    return True
+
+
+def _cleanup_staged_videos(staged_videos: list[dict[str, str]]) -> None:
+    """Best-effort delete of staged S3 objects after successful delivery."""
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    s3 = get_s3_service()
+    for item in staged_videos:
+        key = item.get("s3_key")
+        if not key:
+            continue
+        try:
+            s3.s3_client.delete_object(Bucket=s3.bucket_name, Key=key)
+        except Exception:
+            logger.warning(
+                "safety_video_stage_cleanup_failed",
+                s3_key=key,
+                exc_info=True,
+            )
+
+
+async def _load_staged_videos(
+    staged_videos: list[dict[str, str]],
+) -> list[tuple[str, bytes]]:
+    """Download previously staged video bytes from S3."""
+    from fleetmule_core.integrations.s3 import get_s3_service
+
+    s3 = get_s3_service()
+    loaded: list[tuple[str, bytes]] = []
+    for item in staged_videos:
+        filename = item.get("filename") or "video.mp4"
+        key = item.get("s3_key")
+        if not key:
+            continue
+        content = s3.download_file(key)
+        if content is None:
+            logger.error(
+                "safety_video_stage_download_failed",
+                s3_key=key,
+                video_filename=filename,
+            )
+            continue
+        loaded.append((filename, content))
+    return loaded
+
+
+async def _retry_safety_event_videos(payload: dict[str, Any]) -> None:
+    """Load staged videos from S3 and deliver to remaining Telegram targets."""
+    from fleetmule_core.models.notification_preferences import (
+        NotificationChannel,
+        NotificationEventType,
+    )
+    from fleetmule_core.models.user import User
+    from fleetmule_core.services.notification_preferences_service import (
+        should_notify_user,
+        user_has_role_for_event,
+    )
+    from sqlmodel import select
+
+    from src.settings import settings
+
+    client_id = int(payload["client_id"])
+    event_id = int(payload["event_id"])
+    staged_videos = list(payload.get("staged_videos") or [])
+    pending_user_ids = list(payload.get("pending_user_ids") or [])
+    pending_group_chat_ids = list(payload.get("pending_group_chat_ids") or [])
+    caption = payload.get("caption") or ""
+
+    video_files = await _load_staged_videos(staged_videos)
+    if not video_files:
+        logger.error(
+            "safety_video_retry_no_staged_bytes",
+            event_id=event_id,
+            client_id=client_id,
+        )
+        return
+
+    bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
+    if not bot_token:
+        logger.warning(
+            "safety_video_retry_skipped_no_bot_token",
+            event_id=event_id,
+        )
+        return
+
+    event_type = NotificationEventType.safety_event_created
+    file_id_cache: dict[str, str] = {}
+
+    async with get_async_db() as db:
+        users: list[User] = []
+        if pending_user_ids:
+            user_result = await db.exec(
+                select(User).where(
+                    User.id.in_(pending_user_ids),
+                    User.is_active.is_(True),
+                )
+            )
+            users = list(user_result.all())
+
+        still_pending_users = list(pending_user_ids)
+        still_pending_groups = list(pending_group_chat_ids)
+
+        for user in users:
+            if not await user_has_role_for_event(db, user.id, client_id, event_type):
+                if user.id in still_pending_users:
+                    still_pending_users.remove(user.id)
+                continue
+            if not user.telegram_chat_id:
+                if user.id in still_pending_users:
+                    still_pending_users.remove(user.id)
+                continue
+            wants_telegram = await should_notify_user(
+                db, user.id, event_type, NotificationChannel.telegram
+            )
+            if not wants_telegram:
+                if user.id in still_pending_users:
+                    still_pending_users.remove(user.id)
+                continue
+            try:
+                await _send_telegram_with_video(
+                    user,
+                    video_files,
+                    caption,
+                    bot_token,
+                    file_id_cache,
+                )
+            except TelegramRateLimitError:
+                payload["pending_user_ids"] = still_pending_users
+                payload["pending_group_chat_ids"] = still_pending_groups
+                raise
+            if user.id in still_pending_users:
+                still_pending_users.remove(user.id)
+
+        for chat_id in pending_group_chat_ids:
+            try:
+                await _send_videos_to_chat(
+                    chat_id,
+                    video_files,
+                    caption,
+                    bot_token,
+                    file_id_cache,
+                    automation_delivery=True,
+                )
+                if chat_id in still_pending_groups:
+                    still_pending_groups.remove(chat_id)
+            except TelegramRateLimitError:
+                payload["pending_user_ids"] = still_pending_users
+                payload["pending_group_chat_ids"] = still_pending_groups
+                raise
+            except Exception:
+                logger.exception(
+                    "safety_video_retry_group_failed",
+                    chat_id=chat_id,
+                    event_id=event_id,
+                )
+                if chat_id in still_pending_groups:
+                    still_pending_groups.remove(chat_id)
+
+    _cleanup_staged_videos(staged_videos)
+    logger.info(
+        "safety_video_retry_complete",
+        event_id=event_id,
+        client_id=client_id,
+    )

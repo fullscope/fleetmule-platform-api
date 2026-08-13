@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import create_access_token, get_password_hash
+from src.settings import get_settings
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -126,8 +127,110 @@ class TestGetApplicationLink:
         data = resp.json()
         assert data["enabled"] is False
         assert data["token"]  # non-empty
-        assert "/apply/start/" in data["url"]
+        # Points at the driver portal, not this app — candidates apply from a
+        # portable profile they can reuse for the next carrier.
+        settings = get_settings()
+        assert data["url"].startswith(
+            f"{settings.DRIVER_PORTAL_BASE_URL.rstrip('/')}/apply/"
+        )
+        assert "/apply/start/" not in data["url"]
         assert data["token"] in data["url"]
+
+    @pytest.mark.asyncio
+    async def test_link_points_at_this_app_when_the_portal_flow_is_off(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """``APP_DRIVER_PORTAL_APPLY_ENABLED=false`` is the kill switch.
+
+        Flipping it hands carriers this app's own intake form instead of the
+        driver portal — no deploy, no data migration, just a different URL to
+        copy. Links already shared keep working either way, because both
+        routes stay live.
+        """
+        carrier = await _make_carrier(db, usdot="AL100009")
+        await _give_owner_access(db, admin_user, carrier)
+
+        # Patch the attribute directly on the shared settings singleton
+        # rather than flipping the env var + clearing the process-wide
+        # get_settings() lru_cache: a cache_clear() here would force every
+        # other `from src.settings import get_settings` call site (which all
+        # share that one cache) to rebuild a brand-new Settings instance
+        # from the environment, silently diverging from the `test_settings`
+        # object other tests monkeypatch attributes onto directly.
+        settings = get_settings()
+        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", False)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+
+        assert data["url"] == (
+            f"{settings.FRONTEND_BASE_URL.rstrip('/')}/apply/start/{data['token']}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_apply_config_matches_the_link_the_api_hands_out(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """One switch drives both the link and the route that receives it.
+
+        The carrier app's ``/apply/start`` reads ``GET /public/apply/config``
+        rather than carrying its own build-time flag, so this asserts the two
+        answers agree at both settings — that agreement is the whole reason
+        the endpoint exists.
+        """
+        carrier = await _make_carrier(db, usdot="AL100010")
+        await _give_owner_access(db, admin_user, carrier)
+
+        async def _both() -> tuple[dict, dict]:
+            link = await client.get(
+                f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            config = await client.get("/api/v1/public/apply/config")
+            assert link.status_code == 200
+            assert config.status_code == 200
+            return link.json(), config.json()
+
+        settings = get_settings()
+
+        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", True)
+        link, config = await _both()
+        assert config["driver_portal_apply_enabled"] is True
+        # The route will forward to the portal, which is where the link
+        # already points — the driver never bounces.
+        assert link["url"].startswith(config["driver_portal_base_url"])
+
+        monkeypatch.setattr(settings, "DRIVER_PORTAL_APPLY_ENABLED", False)
+        link, config = await _both()
+        assert config["driver_portal_apply_enabled"] is False
+        # The route will render the intake form, and the link points at it.
+        assert "/apply/start/" in link["url"]
+
+    @pytest.mark.asyncio
+    async def test_apply_config_needs_no_auth_and_names_no_carrier(
+        self, client: AsyncClient
+    ):
+        """A global kill switch, so it takes no token and leaks nothing."""
+        resp = await client.get("/api/v1/public/apply/config")
+        assert resp.status_code == 200
+        assert set(resp.json()) == {
+            "driver_portal_apply_enabled",
+            "driver_portal_base_url",
+        }
 
     @pytest.mark.asyncio
     async def test_get_application_link_returns_existing_token(

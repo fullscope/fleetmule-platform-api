@@ -191,6 +191,7 @@ class TestAgentToolContract:
             "compliance",
             "safety",
             "settings",
+            "inbox",
         }
         unknown_domains: list[str] = []
         for op in agent_operations:

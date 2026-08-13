@@ -43,7 +43,18 @@ oauth.register(
     client_id=settings.GOOGLE_CLIENT_ID,
     client_secret=settings.GOOGLE_CLIENT_SECRET.get_secret_value(),
     server_metadata_url="https://accounts.google.com/.well-known/openid-configuration",
-    client_kwargs={"scope": "openid email profile"},
+    # Written out rather than as the "email profile" shorthands Google also
+    # accepts: OAuth verification string-matches the authorize URI against the
+    # project's Data Access list, where these are only ever spelled in full.
+    # ``userinfo.profile`` earns its place — ``sync_user_with_db`` reads
+    # ``given_name`` and ``picture`` from the resulting claims.
+    client_kwargs={
+        "scope": (
+            "openid"
+            " https://www.googleapis.com/auth/userinfo.email"
+            " https://www.googleapis.com/auth/userinfo.profile"
+        )
+    },
 )
 
 

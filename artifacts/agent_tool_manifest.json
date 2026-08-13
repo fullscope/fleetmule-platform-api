@@ -1,5 +1,5 @@
 {
-  "entry_count": 406,
+  "entry_count": 412,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -9533,6 +9533,52 @@
     },
     {
       "agent_domains": [
+        "safety"
+      ],
+      "method": "DELETE",
+      "operation_id": "deregister_integration_webhook",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "integration_id": {
+            "title": "Integration Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "integration_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/webhook",
+      "summary": "Deregister Webhook"
+    },
+    {
+      "agent_domains": [
         "compliance"
       ],
       "method": "GET",
@@ -10749,6 +10795,46 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/background-check",
       "summary": "Get Background Check Status"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_basic_percentiles",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/basics/percentiles",
+      "summary": "Get Basic Percentiles"
     },
     {
       "agent_domains": [
@@ -12828,6 +12914,61 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/schedule-prefill",
       "summary": "Get Medstop Schedule Prefill"
+    },
+    {
+      "agent_domains": [
+        "inbox"
+      ],
+      "method": "GET",
+      "operation_id": "get_messages",
+      "parameters_json_schema": {
+        "properties": {
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "limit": {
+            "default": 50,
+            "maximum": 200,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/unifiedchat/conversations/{conversation_id}/messages/",
+      "summary": "List Messages"
     },
     {
       "agent_domains": [
@@ -15318,6 +15459,152 @@
       },
       "path": "/api/v1/carriers/",
       "summary": "List Carriers"
+    },
+    {
+      "agent_domains": [
+        "inbox"
+      ],
+      "method": "GET",
+      "operation_id": "list_chats",
+      "parameters_json_schema": {
+        "properties": {
+          "assignee_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Assignee Id",
+            "x-param-in": "query"
+          },
+          "blocked_only": {
+            "default": false,
+            "title": "Blocked Only",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
+          "carrier_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Carrier Id",
+            "x-param-in": "query"
+          },
+          "channel_type": {
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel Type",
+            "x-param-in": "query"
+          },
+          "contact_type": {
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Contact Type",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "inbox_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inbox Id",
+            "x-param-in": "query"
+          },
+          "limit": {
+            "default": 200,
+            "maximum": 500,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "member_user_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Member User Id",
+            "x-param-in": "query"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "status_filter": {
+            "anyOf": [
+              {
+                "maxLength": 20,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Status Filter",
+            "x-param-in": "query"
+          },
+          "unassigned": {
+            "default": false,
+            "title": "Unassigned",
+            "type": "boolean",
+            "x-param-in": "query"
+          }
+        },
+        "type": "object"
+      },
+      "path": "/api/v1/unifiedchat/conversations/",
+      "summary": "List Conversations"
     },
     {
       "agent_domains": [
@@ -22961,6 +23248,52 @@
     },
     {
       "agent_domains": [
+        "safety"
+      ],
+      "method": "POST",
+      "operation_id": "register_integration_webhook",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "integration_id": {
+            "title": "Integration Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "integration_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/webhook",
+      "summary": "Register Webhook"
+    },
+    {
+      "agent_domains": [
         "hiring"
       ],
       "method": "POST",
@@ -25290,6 +25623,144 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/send-insurance-notification",
       "summary": "Send Insurance Notification"
+    },
+    {
+      "agent_domains": [
+        "inbox"
+      ],
+      "method": "POST",
+      "operation_id": "send_message",
+      "parameters_json_schema": {
+        "properties": {
+          "channel_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel Type"
+          },
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content"
+          },
+          "content_attributes": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Content Attributes"
+          },
+          "content_type": {
+            "default": "text",
+            "title": "Content Type",
+            "type": "string"
+          },
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "include_sender_name": {
+            "default": false,
+            "title": "Include Sender Name",
+            "type": "boolean"
+          },
+          "message_type": {
+            "default": "outgoing",
+            "title": "Message Type",
+            "type": "string"
+          },
+          "private": {
+            "default": false,
+            "title": "Private",
+            "type": "boolean"
+          },
+          "sender_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Email"
+          },
+          "sender_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Name"
+          },
+          "sender_role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Role"
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Subject"
+          }
+        },
+        "required": [
+          "conversation_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/unifiedchat/conversations/{conversation_id}/messages/",
+      "summary": "Create Message"
     },
     {
       "agent_domains": [

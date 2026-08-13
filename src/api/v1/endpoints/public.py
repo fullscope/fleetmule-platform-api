@@ -79,7 +79,11 @@ from starlette.responses import StreamingResponse
 from src.api.deps import AsyncSessionDep
 from src.api.v1.endpoints.auth import limiter
 from src.schemas.application import ApplicationSignatureCreate
-from src.schemas.application_link import UniversalApplicationStart, UniversalLandingInfo
+from src.schemas.application_link import (
+    PublicApplyConfig,
+    UniversalApplicationStart,
+    UniversalLandingInfo,
+)
 from src.schemas.driver_application import (
     AccidentCreate,
     AddressHistoryCreate,
@@ -183,6 +187,25 @@ async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> 
             detail="This application link is not currently active.",
         )
     return carrier
+
+
+@router.get("/apply/config", response_model=PublicApplyConfig)
+async def get_public_apply_config() -> Any:
+    """Which application flow the universal link should open.
+
+    Declared before ``/apply/start/{carrier_token}`` — and it does not clash
+    with ``/apply/{token}`` because that route is registered later — but the
+    ordering is kept explicit anyway so a future edit doesn't let a dynamic
+    route shadow this static one.
+
+    Unauthenticated and carrier-agnostic on purpose; see
+    :class:`PublicApplyConfig`.
+    """
+    settings = get_settings()
+    return PublicApplyConfig(
+        driver_portal_apply_enabled=settings.DRIVER_PORTAL_APPLY_ENABLED,
+        driver_portal_base_url=settings.DRIVER_PORTAL_BASE_URL.rstrip("/"),
+    )
 
 
 @router.get("/apply/start/{carrier_token}", response_model=UniversalLandingInfo)

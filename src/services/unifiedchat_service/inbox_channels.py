@@ -51,12 +51,70 @@ PHONE_PROVIDER_TWILIO = "twilio"
 PHONE_PROVIDER_RINGCENTRAL = "ringcentral"
 PHONE_PROVIDERS: tuple[str, ...] = (PHONE_PROVIDER_TWILIO, PHONE_PROVIDER_RINGCENTRAL)
 
+# How the email channel authenticates to the carrier's mailbox.
+#   ``password`` — operator-entered username + (app) password, used over
+#     IMAP/SMTP.  The original manual path, and still the only one for
+#     self-hosted servers and providers with no OAuth app.
+#   ``oauth``    — tokens from the one-click Gmail/Outlook consent flow (see
+#     ``email_oauth.py``), used as bearer tokens against that provider's mail
+#     API.  See the transport constants below for why it is never IMAP/SMTP.
+EMAIL_AUTH_PASSWORD = "password"
+EMAIL_AUTH_OAUTH = "oauth"
+
+# Email-channel keys that survive removing a mailbox (see
+# :func:`clear_email_mailbox`).  Both describe where mail forwarded *to* the
+# platform lands, are derived from ``carrier_id``, and say nothing about which
+# mailbox — if any — the carrier connected.
+_EMAIL_ROUTING_KEYS = ("carrier_uid", "forwarding_address")
+
+# Which OAuth app a connected mailbox belongs to.  Defined here rather than in
+# ``email_oauth`` because the transport dispatch below reads it and that module
+# already depends on this one.
+EMAIL_OAUTH_PROVIDER_GOOGLE = "google"
+EMAIL_OAUTH_PROVIDER_MICROSOFT = "microsoft"
+
+# How UnifiedChat actually moves mail for an inbox.
+#
+# Both consumer providers are reached through their own HTTP API rather than
+# IMAP/SMTP, and in both cases the reason is the OAuth scope: Gmail's mail
+# protocols need ``https://mail.google.com/`` (which also grants deleting mail
+# and rewriting settings), and Microsoft's need Exchange-specific permissions
+# that a tenant can disable wholesale via its SMTP AUTH switch.  The API scopes
+# — read a message, send a message — say exactly what the product does, so they
+# survive least-privilege review and don't depend on tenant mail-protocol
+# policy.
+#
+# IMAP/SMTP remains the transport for self-hosted and other providers, which
+# authenticate with a username and password.
+MAILBOX_TRANSPORT_IMAP_SMTP = "imap_smtp"
+MAILBOX_TRANSPORT_GMAIL_API = "gmail_api"
+MAILBOX_TRANSPORT_GRAPH_API = "graph_api"
+
+# How many Graph message ids the sync watermark carries alongside its
+# timestamp (see :func:`get_email_graph_seen_ids`).  A single poll can ingest
+# at most ``graph_provider._MAX_MESSAGES_PER_POLL`` messages, so matching that
+# ceiling means the guard can never lose an id it is still responsible for,
+# even in the pathological case where every message in a batch shares one
+# second.
+_GRAPH_SEEN_IDS_LIMIT = 50
+
+# The transport each OAuth provider implies.  A mailbox with no grant has no
+# entry and falls through to IMAP/SMTP.
+_OAUTH_PROVIDER_TRANSPORTS = {
+    EMAIL_OAUTH_PROVIDER_GOOGLE: MAILBOX_TRANSPORT_GMAIL_API,
+    EMAIL_OAUTH_PROVIDER_MICROSOFT: MAILBOX_TRANSPORT_GRAPH_API,
+}
+
 # Sensitive sub-keys per channel (without the ``_encrypted`` suffix).
 # Phone holds both Twilio and RingCentral secrets so a single mask/encrypt
 # pass covers either provider — only the fields the operator filled in are
 # ever non-empty for a given inbox.
 _SECRET_FIELDS: dict[str, tuple[str, ...]] = {
-    CHANNEL_EMAIL: ("smtp_password",),
+    CHANNEL_EMAIL: (
+        "smtp_password",
+        "oauth_access_token",
+        "oauth_refresh_token",
+    ),
     CHANNEL_TELEGRAM: ("bot_token", "secret_key"),
     CHANNEL_PHONE: (
         "twilio_auth_token",
@@ -441,6 +499,138 @@ def get_email_password(inbox: UcInbox) -> str:
     return decrypt_secret(cfg.get("smtp_password_encrypted"))
 
 
+# ---------------------------------------------------------------------------
+# Email OAuth helpers
+# ---------------------------------------------------------------------------
+
+
+def get_email_auth_method(inbox: UcInbox) -> str:
+    """Return how this inbox authenticates to IMAP/SMTP.
+
+    ``oauth`` only when the connect flow actually persisted a refresh token —
+    an ``auth_method`` left over from a half-finished consent would otherwise
+    send the providers down the XOAUTH2 path with nothing to refresh.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    if (cfg.get("auth_method") or EMAIL_AUTH_PASSWORD).lower() != EMAIL_AUTH_OAUTH:
+        return EMAIL_AUTH_PASSWORD
+    if not cfg.get("oauth_refresh_token_encrypted"):
+        return EMAIL_AUTH_PASSWORD
+    return EMAIL_AUTH_OAUTH
+
+
+def has_email_oauth(inbox: UcInbox) -> bool:
+    """True when the inbox holds a usable OAuth grant for its mailbox."""
+    return get_email_auth_method(inbox) == EMAIL_AUTH_OAUTH
+
+
+def get_email_oauth_provider(inbox: UcInbox) -> str:
+    """Return the OAuth app behind this mailbox, or ``""`` for password auth."""
+    if not has_email_oauth(inbox):
+        return ""
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    return (cfg.get("oauth_provider") or "").lower()
+
+
+def get_mailbox_transport(inbox: UcInbox) -> str:
+    """Return how mail is moved for ``inbox`` — one of ``MAILBOX_TRANSPORT_*``.
+
+    Determined solely by which OAuth app holds the grant, because that is what
+    decides which scopes the token carries and therefore what it can drive.  An
+    inbox with no grant — a self-hosted server, or a Gmail/Outlook account set
+    up by hand with a password — uses IMAP/SMTP.
+    """
+    provider = get_email_oauth_provider(inbox)
+    return _OAUTH_PROVIDER_TRANSPORTS.get(provider, MAILBOX_TRANSPORT_IMAP_SMTP)
+
+
+def uses_gmail_api(inbox: UcInbox) -> bool:
+    """True when this mailbox is read and sent through the Gmail REST API."""
+    return get_mailbox_transport(inbox) == MAILBOX_TRANSPORT_GMAIL_API
+
+
+def uses_graph_api(inbox: UcInbox) -> bool:
+    """True when this mailbox is read and sent through Microsoft Graph."""
+    return get_mailbox_transport(inbox) == MAILBOX_TRANSPORT_GRAPH_API
+
+
+def uses_vendor_mail_api(inbox: UcInbox) -> bool:
+    """True when the mailbox is driven by a provider API instead of IMAP/SMTP.
+
+    The distinction most callers actually care about: these inboxes have no
+    usable IMAP/SMTP configuration and must never be judged by one.
+    """
+    return get_mailbox_transport(inbox) != MAILBOX_TRANSPORT_IMAP_SMTP
+
+
+def describe_email_transport(inbox: UcInbox) -> dict[str, Any]:
+    """Return log-safe fields naming how this inbox reaches its mailbox.
+
+    A mail server's rejection text (``Invalid credentials``, ``AUTHENTICATE
+    failed``) says nothing about *which* provider refused us, so an IMAP/SMTP
+    failure logged with an inbox id alone can't be triaged without opening the
+    database.  Splat this into a log call to record whether the inbox is
+    Gmail, Outlook or a custom server, and whether it authenticates with
+    XOAUTH2 or a password::
+
+        logger.warning("imap_auth_failed", inbox_id=inbox.id,
+                       **describe_email_transport(inbox))
+
+    Every value is non-sensitive: hostnames, the ``server_type`` preset key
+    and the auth discriminators — never the username or any credential.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    server_type = (cfg.get("server_type") or "custom").lower()
+    if server_type not in EMAIL_SERVER_PRESETS:
+        # Anything we have no preset for is, by definition, a custom server.
+        server_type = "custom"
+    endpoints = resolve_email_endpoints(cfg)
+    auth_method = get_email_auth_method(inbox)
+    return {
+        "email_server_type": server_type,
+        "email_auth_method": auth_method,
+        "email_oauth_provider": (
+            (cfg.get("oauth_provider") or "") if auth_method == EMAIL_AUTH_OAUTH else ""
+        ),
+        "email_imap_host": endpoints.get("imap_host") or "",
+        "email_smtp_host": endpoints.get("smtp_host") or "",
+    }
+
+
+def get_email_oauth_refresh_token(inbox: UcInbox) -> str:
+    """Decrypt the stored OAuth refresh token (empty when not connected)."""
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    return decrypt_secret(cfg.get("oauth_refresh_token_encrypted"))
+
+
+def clear_email_mailbox(inbox: UcInbox) -> None:
+    """Remove the inbox's mailbox configuration outright.
+
+    Disconnecting means "this inbox no longer has a mailbox", not "fall back to
+    the manual form pre-filled from the grant".  Leaving the address and the
+    ``server_type`` behind presented the inbox as a configured custom mail
+    server that could neither poll nor send — its preset endpoints resolved,
+    but no credential existed for them — and left ``inbox.email`` naming an
+    account we no longer hold, which is enough for outbound routing to keep
+    choosing this inbox and then fail on the missing credentials.
+
+    So everything the mailbox owned goes: the grant and its ciphertexts, the
+    username and password, the endpoints, and every sync watermark (a
+    reconnect may land on a different account, whose position is unrelated).
+    Only the inbound routing identity survives, because it is derived from the
+    carrier rather than the mailbox and its forwarding address stays valid.
+    """
+    channels = _channels(inbox)
+    existing = dict(channels.get(CHANNEL_EMAIL) or {})
+    channels[CHANNEL_EMAIL] = {
+        key: existing[key] for key in _EMAIL_ROUTING_KEYS if key in existing
+    }
+    _set_channels(inbox, channels)
+    # Mirrors the write in :func:`set_channel_config`: the column follows the
+    # configured mailbox address, so it empties along with it.
+    inbox.email = None
+
+
 def get_email_imap_uid(inbox: UcInbox) -> int:
     """Return the highest IMAP UID already ingested for this inbox.
 
@@ -471,31 +661,176 @@ def set_email_imap_uid(inbox: UcInbox, uid: int) -> None:
     _set_channels(inbox, channels)
 
 
+def get_email_history_id(inbox: UcInbox) -> int:
+    """Return the Gmail ``historyId`` this inbox has already ingested up to.
+
+    The Gmail REST equivalent of :func:`get_email_imap_uid`; ``0`` means the
+    mailbox has never been polled, so the first poll anchors a watermark at the
+    newest message instead of ingesting the account's whole history.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    try:
+        return int(cfg.get("gmail_history_id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_email_history_id(inbox: UcInbox, history_id: int) -> None:
+    """Persist the Gmail sync watermark on the inbox."""
+    channels = _channels(inbox)
+    email_cfg = dict(channels.get(CHANNEL_EMAIL) or {})
+    try:
+        email_cfg["gmail_history_id"] = int(history_id)
+    except (TypeError, ValueError):
+        return
+    channels[CHANNEL_EMAIL] = email_cfg
+    _set_channels(inbox, channels)
+
+
+def get_email_graph_received(inbox: UcInbox) -> str:
+    """Return the ``receivedDateTime`` this inbox has ingested Graph mail up to.
+
+    Microsoft Graph offers no monotonic message counter, so position is the
+    arrival timestamp of the last ingested message.  Empty means the mailbox
+    has never been polled.
+
+    Graph *does* expose delta queries, which would be the obvious analogue of
+    Gmail's ``historyId`` — but a delta re-reports a message whenever it
+    changes, including a read-state flip, and nothing downstream de-duplicates
+    on ``source_id``.  A timestamp only ever moves forward.
+
+    It does not move forward far enough to stand alone, though — see
+    :func:`get_email_graph_seen_ids`.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    value = cfg.get("graph_last_received")
+    return value if isinstance(value, str) else ""
+
+
+def get_email_graph_seen_ids(inbox: UcInbox) -> list[str]:
+    """Return the Graph message ids already ingested *at* the watermark second.
+
+    Graph reports ``receivedDateTime`` truncated to whole seconds but filters
+    against the full-precision value Exchange stored, so a message reported as
+    ``10:28:02Z`` still satisfies ``receivedDateTime gt 10:28:02Z`` — the
+    timestamp alone can never advance past its own last message, and the poll
+    re-ingests it forever.  (Observed: one reply duplicated into a carrier's
+    conversation on every 2-minute poll.)
+
+    Position is therefore the timestamp *plus* the ids taken at it: the poll
+    asks for everything from that second onward and skips what this list names.
+    The list resets whenever the watermark moves to a new second, so it holds
+    one id in the ordinary case and only grows when several messages share a
+    second.
+    """
+    cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+    value = cfg.get("graph_last_ids")
+    if not isinstance(value, list):
+        return []
+    return [str(v) for v in value if v]
+
+
+def set_email_graph_received(
+    inbox: UcInbox, received_at: str, message_id: str = ""
+) -> None:
+    """Persist the Microsoft Graph sync watermark on the inbox.
+
+    ``message_id`` joins the seen-id guard described in
+    :func:`get_email_graph_seen_ids` — passed when a message has been ingested,
+    and on the first poll for the message the watermark is anchored at, which is
+    deliberately *not* ingested and must not become one later.
+    """
+    if not received_at:
+        return
+    channels = _channels(inbox)
+    email_cfg = dict(channels.get(CHANNEL_EMAIL) or {})
+    received_at = str(received_at)
+
+    # Ids only guard the second they were taken at; a new second starts empty.
+    if email_cfg.get("graph_last_received") == received_at:
+        seen = [str(v) for v in (email_cfg.get("graph_last_ids") or []) if v]
+    else:
+        seen = []
+    if message_id and str(message_id) not in seen:
+        seen.append(str(message_id))
+
+    email_cfg["graph_last_received"] = received_at
+    email_cfg["graph_last_ids"] = seen[-_GRAPH_SEEN_IDS_LIMIT:]
+    channels[CHANNEL_EMAIL] = email_cfg
+    _set_channels(inbox, channels)
+
+
+def advance_email_watermark(inbox: UcInbox, payload: dict[str, Any]) -> None:
+    """Move the inbox's sync watermark past a processed inbound ``payload``.
+
+    The three incoming transports count position differently — IMAP by UID,
+    Gmail by ``historyId``, Graph by arrival timestamp — and the poll task
+    advances after each message so a mid-batch failure resumes rather than
+    re-ingesting.  Dispatching here keeps that detail out of the worker and out
+    of every provider.
+    """
+    transport = get_mailbox_transport(inbox)
+    if transport == MAILBOX_TRANSPORT_GMAIL_API:
+        set_email_history_id(inbox, int(payload.get("gmail_history_id") or 0))
+        return
+    if transport == MAILBOX_TRANSPORT_GRAPH_API:
+        set_email_graph_received(
+            inbox,
+            str(payload.get("graph_received_at") or ""),
+            str(payload.get("graph_message_id") or ""),
+        )
+        return
+    set_email_imap_uid(inbox, int(payload.get("imap_uid") or 0))
+
+
 __all__ = [
     "CHANNEL_EMAIL",
     "CHANNEL_PHONE",
     "CHANNEL_TELEGRAM",
     "CHANNELS_KEY",
+    "EMAIL_AUTH_OAUTH",
+    "EMAIL_AUTH_PASSWORD",
+    "EMAIL_OAUTH_PROVIDER_GOOGLE",
+    "EMAIL_OAUTH_PROVIDER_MICROSOFT",
     "EMAIL_SERVER_PRESETS",
+    "MAILBOX_TRANSPORT_GMAIL_API",
+    "MAILBOX_TRANSPORT_GRAPH_API",
+    "MAILBOX_TRANSPORT_IMAP_SMTP",
     "PHONE_PROVIDER_RINGCENTRAL",
     "PHONE_PROVIDER_TWILIO",
     "PHONE_PROVIDERS",
     "SECRET_MASK",
+    "advance_email_watermark",
     "build_forwarding_address",
+    "clear_email_mailbox",
     "decrypt_secret",
+    "describe_email_transport",
     "encrypt_secret",
     "ensure_email_carrier_uid",
     "generate_carrier_uid",
     "get_channel_config",
     "get_channels_view",
+    "get_email_auth_method",
+    "get_email_graph_received",
+    "get_email_graph_seen_ids",
+    "get_email_history_id",
     "get_email_imap_uid",
+    "get_email_oauth_provider",
+    "get_email_oauth_refresh_token",
     "get_email_password",
+    "get_mailbox_transport",
+    "has_email_oauth",
     "get_phone_credentials",
     "get_phone_provider",
     "get_ringcentral_credentials",
     "parse_carrier_uid_from_address",
     "resolve_email_endpoints",
     "set_channel_config",
+    "set_email_graph_received",
+    "set_email_history_id",
     "set_email_imap_uid",
     "update_ringcentral_subscription_id",
+    "uses_gmail_api",
+    "uses_graph_api",
+    "uses_vendor_mail_api",
 ]
