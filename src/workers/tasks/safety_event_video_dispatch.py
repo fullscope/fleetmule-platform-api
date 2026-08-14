@@ -451,6 +451,7 @@ async def _resolve_automation_telegram_chat_ids(
                 chat_ids.append(chat_id)
     return chat_ids
 
+
 async def _send_telegram_with_video(
     user,
     video_files: list[tuple[str, bytes]],

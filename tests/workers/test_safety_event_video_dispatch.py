@@ -1098,9 +1098,7 @@ class TestSafetyVideoRateLimitS3LinkFallback:
 
         mock_s3.upload_file.assert_called_once()
         key = mock_s3.upload_file.call_args.args[1]
-        assert key.startswith(
-            f"safety-event-videos/{carrier.id}/{safety_event.id}/"
-        )
+        assert key.startswith(f"safety-event-videos/{carrier.id}/{safety_event.id}/")
         assert key.endswith("safety_event_camera_1.mp4")
 
         # DM user + automation group both still pending → both get the link.
