@@ -1,13 +1,14 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Literal, Self
 
+from fleetmule_core.integrations.fmcsa.fmcsa_constants import get_violation_description
 from fleetmule_core.models.carrier import (
     AlertAcknowledgmentAction,
     AlertSeverity,
     AlertStatus,
 )
 from fleetmule_core.schemas.compliance import BasicScoreItem
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import SQLModel
 
 
@@ -331,6 +332,15 @@ class ViolationRead(SQLModel):
         # Column is a plain str; coerce NULL to empty string on legacy rows.
         return "" if v is None else v
 
+    @model_validator(mode="after")
+    def _fill_missing_description(self) -> Self:
+        # Legacy sync rows may lack descriptions when the code was absent from
+        # VIOLATION_CODE_DESCRIPTIONS at ingest time. Fill from the catalog on
+        # read so the UI does not show "No description available".
+        if not self.violation_description and self.violation_code:
+            self.violation_description = get_violation_description(self.violation_code)
+        return self
+
 
 class CrashRead(SQLModel):
     id: int
@@ -498,6 +508,12 @@ class ViolationWithBasic(BaseModel):
     severity: int | None = None
     citation_number: str | None = None
     unit_number: str | None = None
+
+    @model_validator(mode="after")
+    def _fill_missing_description(self) -> Self:
+        if not self.violation_description and self.violation_code:
+            self.violation_description = get_violation_description(self.violation_code)
+        return self
 
 
 class InspectionCsaImpact(BaseModel):
