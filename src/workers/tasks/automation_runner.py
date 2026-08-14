@@ -1136,6 +1136,12 @@ async def _handle_document_ai_backfill(db, task, _run):
             if expiry_before is None and doc.expiry_date is not None:
                 expiry_captured += 1
 
+            from src.services.screening_document_link_service import (
+                link_and_dispatch_screening_review,
+            )
+
+            await link_and_dispatch_screening_review(db, doc)
+
         # Record Document AI usage for the tokens consumed processing this
         # document — success or failure (partial usage still counts) — so
         # check_credit_limit above actually reflects backfill consumption.
