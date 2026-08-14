@@ -54,6 +54,7 @@ from src.services.autopilot.classifier import (
     classify_message,
 )
 from src.services.autopilot.escalation import notify_rule_transition
+from src.services.autopilot.message_body import render_message_body
 from src.services.unifiedchat_service.usage_tracking import (
     track_autopilot_triage_tokens,
 )
@@ -72,6 +73,14 @@ _THREAD_CONTEXT_CHARS = 400
 #: classifier as preferred slugs. This is what keeps subtypes stable, which is
 #: what makes the ladder able to count anything at all.
 _KNOWN_SUBTYPE_LIMIT = 40
+
+#: Non-claims subtypes that still open a claim matter. An accident report is the
+#: first notice of loss whichever category the classifier files it under, and
+#: the same crash routinely arrives twice — once as the driver's report tagged
+#: ``safety``, once as the insurer's acknowledgement tagged ``claims``. Sending
+#: both down the claim path is what lets the second one match the first instead
+#: of opening a duplicate matter.
+_MATTER_OPENING_SUBTYPES = frozenset({"accident-report"})
 
 
 @dataclass
@@ -133,7 +142,7 @@ async def triage_message(
 
     try:
         verdict, usage = await classify_message(
-            body=_render_body(message),
+            body=render_message_body(message),
             channel=message.channel_type or "unknown",
             sender=_sender_label(message),
             subject=_subject(message),
@@ -174,7 +183,8 @@ async def triage_message(
         usage=usage,
     )
 
-    if classification.category is MessageCategory.claims:
+    opens_matter = _opens_a_matter(classification)
+    if opens_matter:
         await _handle_claims(
             db,
             carrier_id=carrier_id,
@@ -184,7 +194,13 @@ async def triage_message(
             policy=policy,
             result=result,
         )
-    else:
+
+    # A message that opened a matter can still have a learned rule of its own —
+    # an accident report opens the claim *and* gets filed wherever this carrier
+    # files accident reports. Only the claims category is exempt, because it
+    # never had a generic path to begin with. Skipping this would quietly
+    # switch off the ladder for every subtype routed onto the claim spine.
+    if not opens_matter or classification.category is not MessageCategory.claims:
         await _handle_generic(
             db,
             carrier_id=carrier_id,
@@ -193,6 +209,7 @@ async def triage_message(
             classification=classification,
             policy=policy,
             result=result,
+            set_disposition=not opens_matter,
         )
 
     if dispatcher is not None:
@@ -219,6 +236,19 @@ async def triage_message(
 # ──────────────────────────────────────────────
 
 
+def _opens_a_matter(classification: MessageClassification) -> bool:
+    """Does this message belong on the incident/claim spine?
+
+    Every claims-category message does, plus the handful of subtypes elsewhere
+    that describe a loss event (see ``_MATTER_OPENING_SUBTYPES``). The claim
+    workflow itself decides whether that means opening a matter or continuing
+    one — this only decides which spine reads the message.
+    """
+    if classification.category is MessageCategory.claims:
+        return True
+    return classification.subtype in _MATTER_OPENING_SUBTYPES
+
+
 async def _handle_claims(
     db: AsyncSession,
     *,
@@ -229,18 +259,23 @@ async def _handle_claims(
     policy: AutopilotPolicy,
     result: TriageResult,
 ) -> None:
-    """Route a claims-category message into the full claim workflow.
+    """Route a message about a loss event into the full claim workflow.
 
     The disposition check still runs, and still governs: a carrier with claim
     autopilot switched off, or a message under the confidence floor, gets a
-    queue entry and nothing else. What is different about claims is only that a
+    queue entry and nothing else. What is different here is only that a
     *passing* message does not have to wait for the ladder — ``create_claim`` is
     a bootstrap pattern (see ``taxonomy.BOOTSTRAP_PATTERNS``).
+
+    The disposition is resolved under the message's *own* category, not a
+    hardcoded ``claims``: a safety accident report arriving here still counts
+    toward the safety ladder, so an operator reading the rules sees the pattern
+    under the category the message was actually classified as.
     """
     disposition = await pattern_service.resolve_disposition(
         db,
         carrier_id=carrier_id,
-        category=MessageCategory.claims,
+        category=classification.category,
         subtype=classification.subtype,
         action_type=AutopilotActionType.create_claim,
         confidence=classification.confidence,
@@ -290,6 +325,7 @@ async def _handle_generic(
     classification: MessageClassification,
     policy: AutopilotPolicy,
     result: TriageResult,
+    set_disposition: bool = True,
 ) -> None:
     """Apply a learned rule for this subtype, if this carrier has earned one.
 
@@ -306,10 +342,16 @@ async def _handle_generic(
     middle rung. Nothing is executed and no action event is written: an offer the
     operator has not accepted is not a decision, and recording it would let Molly
     count its own suggestions toward promotion.
+
+    ``set_disposition`` is False when this runs *after* the claim spine already
+    handled the message. The rule still executes, but the reported disposition
+    stays the one the claim path decided: a message whose matter was opened on
+    autopilot has not become "manual" just because no filing rule exists yet.
     """
     rule = await _candidate_rule(db, carrier_id, classification)
     if rule is None:
-        result.disposition = "manual"
+        if set_disposition:
+            result.disposition = "manual"
         return
 
     disposition = await pattern_service.resolve_disposition(
@@ -326,7 +368,8 @@ async def _handle_generic(
         policy=policy,
         allow_bootstrap=False,
     )
-    result.disposition = disposition.mode
+    if set_disposition:
+        result.disposition = disposition.mode
     if not disposition.acts:
         return
 
@@ -703,27 +746,6 @@ def _model_version(verdict: MessageTriageOutput) -> str:
     return f"google:{CLASSIFIER_MODEL_SPEC}"
 
 
-def _render_body(message: UcMessage) -> str:
-    """The text the classifier reads, including call transcripts.
-
-    A voice call carries its content under ``content_attributes["data"]`` rather
-    than in ``content``. The full transcript is preferred; the generated call
-    summary is the fallback for a call whose transcription is still pending or
-    failed, since "the adjuster called about claim X" is plenty to classify on.
-    """
-    if message.content_type == "voice_call":
-        data = (message.content_attributes or {}).get("data") or {}
-        transcript = data.get("transcript") or {}
-        dialogue = (transcript.get("dialogue") or "").strip()
-        if dialogue:
-            return f"(call transcript)\n{dialogue}"
-        # The blob written by ``calls/summary_service`` — its own "summary" key
-        # holds the narrative text.
-        summary_blob = data.get("summary") or {}
-        return str(summary_blob.get("summary") or "").strip()
-    return (message.content or "").strip()
-
-
 def _subject(message: UcMessage) -> str | None:
     attrs = message.content_attributes or {}
     subject = attrs.get("subject") or attrs.get("email_subject")
@@ -738,7 +760,16 @@ def _sender_label(message: UcMessage) -> str:
 async def _thread_context(
     db: AsyncSession, conversation_id: int, exclude_message_id: int
 ) -> str | None:
-    """A short digest of the thread's earlier messages, oldest first."""
+    """A short digest of the thread's earlier messages, oldest first.
+
+    Rendered through the same per-channel reader the classified message uses, so
+    an earlier *call* on this thread contributes its transcript rather than the
+    "Incoming call from +1555…" placeholder its ``content`` holds — which is the
+    difference between "the adjuster already called about this claim" and a line
+    of noise. Email bodies are de-quoted for the same reason they are in the
+    message itself: without that, the digest's per-message budget is spent
+    re-reading the message above it instead of showing what that message said.
+    """
     result = await db.exec(
         select(UcMessage)
         .where(
@@ -754,7 +785,7 @@ async def _thread_context(
         return None
     lines = []
     for m in rows:
-        body = (m.content or "").strip().replace("\n", " ")[:_THREAD_CONTEXT_CHARS]
+        body = render_message_body(m).replace("\n", " ")[:_THREAD_CONTEXT_CHARS]
         if not body:
             continue
         direction = "them" if m.message_type == "incoming" else "us"

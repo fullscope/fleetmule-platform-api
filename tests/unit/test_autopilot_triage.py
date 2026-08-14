@@ -209,9 +209,7 @@ class TestClassificationPersistence:
 
     async def test_unclassified_is_stored_and_never_actioned(self, db: AsyncSession):
         _c, _conv, message = await _setup(db, "6660014")
-        with _patched(
-            _verdict(category=MessageCategory.unclassified, confidence=0.0)
-        ):
+        with _patched(_verdict(category=MessageCategory.unclassified, confidence=0.0)):
             result = await triage_service.triage_message(db, message_id=message.id)
 
         assert result.category == "unclassified"
@@ -370,9 +368,12 @@ class TestClaimsHandoff:
             subtype="new-claim-notice",
             claim=ClaimFields(claim_number="CLM-500"),
         )
-        with _patched(verdict), patch(
-            "src.services.autopilot.claim_autopilot.escalate_claim_deadline",
-            new=AsyncMock(return_value=1),
+        with (
+            _patched(verdict),
+            patch(
+                "src.services.autopilot.claim_autopilot.escalate_claim_deadline",
+                new=AsyncMock(return_value=1),
+            ),
         ):
             result = await triage_service.triage_message(db, message_id=message.id)
 
@@ -388,9 +389,7 @@ class TestClaimsHandoff:
         from fleetmule_core.services.autopilot import config_service
 
         carrier, _conv, message = await _setup(db, "6660031")
-        await config_service.upsert(
-            db, carrier.id, {"claim_autopilot_enabled": False}
-        )
+        await config_service.upsert(db, carrier.id, {"claim_autopilot_enabled": False})
         verdict = _verdict(
             category=MessageCategory.claims,
             subtype="new-claim-notice",
@@ -405,9 +404,7 @@ class TestClaimsHandoff:
         # turns off acting, not reading.
         assert result.classification_id is not None
 
-    async def test_autopilot_disabled_carrier_only_classifies(
-        self, db: AsyncSession
-    ):
+    async def test_autopilot_disabled_carrier_only_classifies(self, db: AsyncSession):
         from fleetmule_core.services.autopilot import config_service
 
         carrier, _conv, message = await _setup(db, "6660032")
@@ -438,9 +435,12 @@ class TestClaimsHandoff:
                 matter_type="cargo_damage",
             ),
         )
-        with _patched(verdict), patch(
-            "src.services.autopilot.claim_autopilot.escalate_claim_deadline",
-            new=AsyncMock(return_value=1),
+        with (
+            _patched(verdict),
+            patch(
+                "src.services.autopilot.claim_autopilot.escalate_claim_deadline",
+                new=AsyncMock(return_value=1),
+            ),
         ):
             result = await triage_service.triage_message(db, message_id=message.id)
 
@@ -450,6 +450,109 @@ class TestClaimsHandoff:
         assert row.extracted_fields["claimant"] == "Rivera Trucking"
         assert row.extracted_fields["matter_type"] == "cargo_damage"
         assert row.extracted_fields["summary"]
+
+    async def test_a_safety_accident_report_also_opens_the_matter(
+        self, db: AsyncSession
+    ):
+        """The report is the first notice of loss, whatever category it lands in.
+
+        It carries no claim number and no deadline, and it is classified
+        ``safety`` — none of which stops it opening the file it describes.
+        """
+        from datetime import date, timedelta
+
+        from fleetmule_core.models.driver import Driver
+
+        from src.services.autopilot.classifier import ExtractedField
+
+        carrier, _conv, message = await _setup(db, "6660040")
+        driver = Driver(client_id=carrier.id, first_name="John", last_name="Max")
+        await driver.save(db)
+        verdict = _verdict(
+            category=MessageCategory.safety,
+            subtype="accident-report",
+            confidence=0.9,
+        ).model_copy(
+            update={
+                "fields": [
+                    ExtractedField(name="driver_name", value="john Max"),
+                    ExtractedField(name="unit_number", value="U-100"),
+                    ExtractedField(
+                        name="inspection_date",
+                        value=(date.today() - timedelta(days=2)).isoformat(),
+                    ),
+                ]
+            }
+        )
+        with (
+            _patched(verdict),
+            patch(
+                "src.services.autopilot.claim_autopilot.escalate_claim_deadline",
+                new=AsyncMock(return_value=1),
+            ),
+        ):
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.disposition == "autopilot"
+        assert "create_claim" in result.actions_taken
+        assert result.claim_id is not None
+
+    async def test_a_learned_rule_still_fires_alongside_the_claim(
+        self, db: AsyncSession
+    ):
+        """Opening the matter must not switch the ladder off for the subtype.
+
+        An accident report opens the claim *and* still gets routed wherever this
+        carrier has taught Molly to route accident reports.
+        """
+        from datetime import date, timedelta
+
+        from src.services.autopilot.classifier import ExtractedField
+
+        carrier, conversation, message = await _setup(db, "6660041")
+        policy = AutopilotPolicy(carrier_id=carrier.id)
+        for _ in range(10):
+            await pattern_service.record_action(
+                db,
+                carrier_id=carrier.id,
+                category=MessageCategory.safety,
+                subtype="accident-report",
+                action_type=AutopilotActionType.route,
+                destination="user:9",
+                performed_by=AutopilotActor.human,
+                policy=policy,
+            )
+
+        verdict = _verdict(
+            category=MessageCategory.safety,
+            subtype="accident-report",
+            confidence=0.9,
+        ).model_copy(
+            update={
+                "fields": [
+                    ExtractedField(name="unit_number", value="U-100"),
+                    ExtractedField(
+                        name="inspection_date",
+                        value=(date.today() - timedelta(days=2)).isoformat(),
+                    ),
+                ]
+            }
+        )
+        with (
+            _patched(verdict),
+            patch(
+                "src.services.autopilot.claim_autopilot.escalate_claim_deadline",
+                new=AsyncMock(return_value=1),
+            ),
+        ):
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert "create_claim" in result.actions_taken
+        assert "route" in result.actions_taken
+        await db.refresh(conversation)
+        assert conversation.assignee_id == 9
+        # The claim path decided this one; the filing rule does not downgrade it.
+        assert result.disposition == "autopilot"
 
 
 # ──────────────────────────────────────────────
@@ -507,9 +610,7 @@ class TestDocumentFiling:
             update={"fields": [ExtractedField(name="driver_name", value=driver_name)]}
         )
 
-    async def test_files_the_attachment_to_the_resolved_driver(
-        self, db: AsyncSession
-    ):
+    async def test_files_the_attachment_to_the_resolved_driver(self, db: AsyncSession):
         from fleetmule_core.models.document import EntityDocument, EntityType
         from fleetmule_core.models.driver import Driver
 
@@ -523,11 +624,11 @@ class TestDocumentFiling:
             _patched(self._dq_verdict()),
             patch(
                 "src.services.autopilot.document_filing.fetch_email_attachment_bytes",
-                new=AsyncMock(return_value=(b"%PDF-1.4 fake", "application/pdf", "mvr.pdf")),
+                new=AsyncMock(
+                    return_value=(b"%PDF-1.4 fake", "application/pdf", "mvr.pdf")
+                ),
             ),
-            patch(
-                "src.services.autopilot.document_filing.get_s3_service"
-            ) as s3,
+            patch("src.services.autopilot.document_filing.get_s3_service") as s3,
         ):
             s3.return_value.upload_file.return_value = True
             result = await triage_service.triage_message(db, message_id=message.id)
@@ -576,16 +677,14 @@ class TestDocumentFiling:
         assert result.disposition == "manual"
         assert result.document_id is None
 
-    async def test_a_failed_download_leaves_no_empty_document(
-        self, db: AsyncSession
-    ):
+    async def test_a_failed_download_leaves_no_empty_document(self, db: AsyncSession):
         from fleetmule_core.models.document import EntityDocument
         from fleetmule_core.models.driver import Driver
 
         carrier, _conv, message = await _setup(db, "6660043")
-        await Driver(
-            client_id=carrier.id, first_name="Marcus", last_name="Webb"
-        ).save(db)
+        await Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb").save(
+            db
+        )
         await self._teach_filing_rule(db, carrier)
         await self._with_attachment(db, message)
 
@@ -617,3 +716,80 @@ class TestDocumentFiling:
 
         await db.refresh(conversation)
         assert conversation.assignee_id is None
+
+
+# ──────────────────────────────────────────────
+# Each channel is read its own way
+# ──────────────────────────────────────────────
+
+
+class TestChannelsAreReadTheirOwnWay:
+    """What the classifier is handed differs per channel.
+
+    A call carries nothing in ``content`` — its text is the transcript written
+    onto ``content_attributes`` minutes after the call is persisted — so reading
+    it the way an email is read hands the model a placeholder.
+    """
+
+    async def _call(
+        self,
+        db: AsyncSession,
+        carrier,
+        conversation,
+        *,
+        dialogue: str,
+        created_at=None,
+    ) -> UcMessage:
+        message = UcMessage(
+            carrier_id=carrier.id,
+            conversation_id=conversation.id,
+            inbox_id=conversation.inbox_id,
+            message_type="incoming",
+            channel_type="phone_call",
+            content_type="voice_call",
+            content="Incoming call from +15551234567",
+            content_attributes={
+                "data": {"transcript": {"status": "ready", "dialogue": dialogue}}
+            },
+        )
+        if created_at is not None:
+            message.created_at = created_at
+        await message.save(db)
+        return message
+
+    async def test_a_call_is_classified_from_its_transcript(self, db: AsyncSession):
+        carrier, conversation, _email = await _setup(db, "6670001")
+        call = await self._call(
+            db,
+            carrier,
+            conversation,
+            dialogue="Adjuster: this is about claim CLM-5510, we need the driver.",
+        )
+
+        with _patched(_verdict(category=MessageCategory.claims)) as classify:
+            await triage_service.triage_message(db, message_id=call.id)
+
+        body = classify.await_args.kwargs["body"]
+        assert "CLM-5510" in body
+        # Not the ring-time placeholder.
+        assert "Incoming call from" not in body
+
+    async def test_an_earlier_call_carries_into_the_thread_context(
+        self, db: AsyncSession
+    ):
+        from datetime import UTC, datetime, timedelta
+
+        carrier, conversation, email = await _setup(db, "6670002")
+        await self._call(
+            db,
+            carrier,
+            conversation,
+            dialogue="Adjuster: we spoke about the Rivera collision.",
+            created_at=datetime.now(UTC) - timedelta(hours=1),
+        )
+
+        with _patched(_verdict()) as classify:
+            await triage_service.triage_message(db, message_id=email.id)
+
+        context = classify.await_args.kwargs["thread_context"]
+        assert "Rivera collision" in context

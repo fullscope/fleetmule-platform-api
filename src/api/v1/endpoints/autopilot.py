@@ -42,11 +42,13 @@ from sqlmodel import desc, select
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.autopilot import (
+    ActionEventPage,
     ActionEventRead,
     AutopilotConfigRead,
     AutopilotConfigUpdate,
     ManualActionCreate,
     MessageClassificationRead,
+    PatternRulePage,
     PatternRuleRead,
     RulePauseRequest,
     StarterTemplateApply,
@@ -103,7 +105,7 @@ async def _load_rule(db, carrier_id: int, rule_id: int):
 
 @router.get(
     "/rules",
-    response_model=list[PatternRuleRead],
+    response_model=PatternRulePage,
     dependencies=[_VIEW],
     operation_id="list_autopilot_rules",
 )
@@ -123,18 +125,28 @@ async def list_autopilot_rules(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> Any:
-    """Every pattern Molly is tracking for this carrier, most recent first."""
+    """Every pattern Molly is tracking for this carrier, most recent first.
+
+    Paginated via ``limit``/``offset``. ``has_more`` comes from a ``limit + 1``
+    probe, so no separate COUNT query is needed.
+    """
     statuses = [_parse_status(status_filter)] if status_filter else None
     cat = _parse_category(category) if category else None
+    # Over-fetch one row to detect whether a further page exists.
     rules = await pattern_service.list_rules(
         db,
         client.id,
         statuses=statuses,
         category=cat,
-        limit=limit,
+        limit=limit + 1,
         offset=offset,
     )
-    return [PatternRuleRead.from_model(r) for r in rules]
+    return PatternRulePage(
+        items=[PatternRuleRead.from_model(r) for r in rules[:limit]],
+        limit=limit,
+        offset=offset,
+        has_more=len(rules) > limit,
+    )
 
 
 @router.get(
@@ -405,7 +417,7 @@ async def apply_starter_template(
 
 @router.get(
     "/events",
-    response_model=list[ActionEventRead],
+    response_model=ActionEventPage,
     dependencies=[_VIEW],
     operation_id="list_autopilot_events",
 )
@@ -419,7 +431,11 @@ async def list_autopilot_events(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> Any:
-    """Every action taken on this carrier's messages, newest first."""
+    """Every action taken on this carrier's messages, newest first.
+
+    Paginated via ``limit``/``offset``. ``has_more`` comes from a ``limit + 1``
+    probe, so no separate COUNT query is needed.
+    """
     actor: AutopilotActor | None = None
     if performed_by:
         try:
@@ -430,16 +446,22 @@ async def list_autopilot_events(
                 detail="performed_by must be 'molly' or 'human'.",
             ) from exc
 
+    # Over-fetch one row to detect whether a further page exists.
     events = await pattern_service.list_events(
         db,
         client.id,
         pattern_key=pattern_key,
         conversation_id=conversation_id,
         performed_by=actor,
-        limit=limit,
+        limit=limit + 1,
         offset=offset,
     )
-    return [ActionEventRead.from_model(e) for e in events]
+    return ActionEventPage(
+        items=[ActionEventRead.from_model(e) for e in events[:limit]],
+        limit=limit,
+        offset=offset,
+        has_more=len(events) > limit,
+    )
 
 
 @router.post(

@@ -6,9 +6,11 @@ Two entry points:
     Fired per inbound message by the ``autopilot_triage`` listener. Classifies
     the message and acts as far as the carrier's policy allows. Retries on
     failure, because a transient model or network error should not cost the
-    carrier a claim — the per-message idempotency key is released on the first
-    attempt so a retry is free to re-run, and the classification upsert plus the
-    claim-thread/task dedup keys make re-running safe.
+    carrier a claim — the classification upsert plus the claim-thread/task dedup
+    keys make re-running safe. The per-message enqueue key is released only when
+    a run *fails*, so a message that was never read can be picked up by a later
+    event; releasing it on the way in would leave the listener's idempotency
+    guard covering only the task's own countdown.
 
 ``sweep_claim_deadlines``
     Beat-scheduled safety net for claims drifting toward their response
@@ -61,17 +63,6 @@ async def _process_message_triage_async(payload: dict) -> None:
     async with get_async_db_with_factory() as (db, session_factory):
         redis = Redis.from_url(settings.REDIS_URL)
         try:
-            # Release the enqueue guard up front so a retry (or a later manual
-            # re-run) is not blocked by the key this run set.
-            try:
-                await redis.delete(TRIAGE_KEY_TEMPLATE.format(message_id=message_id))
-            except Exception:
-                logger.warning(
-                    "autopilot_triage_key_release_failed",
-                    message_id=message_id,
-                    exc_info=True,
-                )
-
             dispatcher = UcEventDispatcher(
                 redis=redis, db_session_factory=session_factory, celery=None
             )
@@ -89,6 +80,21 @@ async def _process_message_triage_async(payload: dict) -> None:
                 actions=result.actions_taken,
                 skipped_reason=result.skipped_reason,
             )
+        except Exception:
+            # This run read nothing. Drop the enqueue guard so a later event on
+            # the same message — the transcript landing on a call, a retry of
+            # the ingest that created it — can schedule another attempt. Celery
+            # will also retry this task; both paths are safe because the
+            # classification is an upsert and the claim writes dedup per message.
+            try:
+                await redis.delete(TRIAGE_KEY_TEMPLATE.format(message_id=message_id))
+            except Exception:
+                logger.warning(
+                    "autopilot_triage_key_release_failed",
+                    message_id=message_id,
+                    exc_info=True,
+                )
+            raise
         finally:
             await redis.aclose()
 

@@ -49,13 +49,13 @@ from fleetmule_core.models.autopilot import (
     AutopilotActionStatus,
     AutopilotActionType,
     AutopilotActor,
-    MessageCategory,
     MessageClassification,
 )
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.incident import (
     ClaimEvent,
     ClaimEventType,
+    ClaimLiability,
     ClaimStage,
     Incident,
     IncidentAdjuster,
@@ -65,6 +65,7 @@ from fleetmule_core.models.incident import (
     IncidentVehicle,
     IncidentVehicleRole,
     MatterType,
+    VehicleCondition,
 )
 from fleetmule_core.models.task import Task, TaskCreatedSource, TaskPriority, TaskStatus
 from fleetmule_core.models.uc_conversation import UcConversation
@@ -76,6 +77,8 @@ from fleetmule_core.services.autopilot.taxonomy import normalize_claim_number
 from sqlmodel import col, desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services import incident_activity
+from src.services.autopilot import incident_details
 from src.services.autopilot.attachments import attach_message_files_to_incident
 from src.services.autopilot.escalation import (
     escalate_claim_deadline,
@@ -87,8 +90,10 @@ logger = structlog.get_logger(__name__)
 __all__ = ["ClaimAutopilotResult", "process_claim_message"]
 
 #: Display name stamped on records Molly creates, matching the convention the
-#: conversation-analysis pipeline already uses for AI-created tasks.
-AI_ACTOR_NAME = "Molly (AI Assistant)"
+#: conversation-analysis pipeline already uses for AI-created tasks. Sourced
+#: from ``incident_activity`` so the autopilot's ``claim_events`` and the
+#: incident's attribution columns can never spell Molly's name two ways.
+AI_ACTOR_NAME = incident_activity.AI_ACTOR_NAME
 
 #: Stable dedup key prefix for the response task, so a claim never accumulates
 #: three "respond to this claim" tasks as follow-ups arrive.
@@ -105,13 +110,31 @@ DEFAULT_ASSUMED_DEADLINE_DAYS = 14
 #: still being considered the same event.
 _INCIDENT_MATCH_WINDOW_DAYS = 1
 
-#: Channel → the claim-timeline event kind that channel produces.
+#: Channel → the claim-timeline event kind that channel produces. ``sms`` and
+#: ``telegram`` land on ``internal_note`` because ``ClaimEventType`` has no
+#: member for a chat message; what tells the reader where it came from is the
+#: body, which names the channel (see ``_channel_label``), and the ``channel``
+#: key on the event payload.
 _CHANNEL_EVENT_TYPES: dict[str, ClaimEventType] = {
     "email": ClaimEventType.email_received,
     "phone_call": ClaimEventType.call_logged,
     "sms": ClaimEventType.internal_note,
     "telegram": ClaimEventType.internal_note,
 }
+
+#: How each channel is named in a timeline entry a human reads.
+_CHANNEL_LABELS: dict[str, str] = {
+    "email": "email",
+    "phone_call": "phone call",
+    "sms": "text message",
+    "telegram": "Telegram message",
+}
+
+#: How far back to look for a timeline entry this message already produced. A
+#: claim with more than this many events has been worked for months; a repeat
+#: delivery of a message from that far back is not a case worth paying for on
+#: every intake.
+_EVENT_DEDUP_SCAN = 100
 
 _OPEN_TASK_STATUSES = (TaskStatus.todo, TaskStatus.in_progress)
 
@@ -134,6 +157,11 @@ class ClaimAutopilotResult:
     notified: int = 0
     resolution_detected: bool = False
     response_deadline: datetime | None = None
+    #: Incident columns a follow-up filled in that were blank before — the
+    #: location of a crash we only had a date for, the cargo nobody had named.
+    incident_fields_updated: list[str] = field(default_factory=list)
+    #: Source files pulled onto the incident by this run.
+    attachments_added: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -175,6 +203,38 @@ async def process_claim_message(
     )
     result.matched_by = matched_by
 
+    # Who and what the message says the loss involved. Resolved once here, then
+    # used for both halves of the decision below — matching an existing matter
+    # and, failing that, opening one.
+    subject = await _resolve_subject(db, carrier_id, fields)
+    incident: Incident | None = None
+
+    if claim is None:
+        # Nothing quoted a claim number and this conversation is bound to
+        # nothing, but the same event may already be on file from another
+        # channel — the driver's accident report yesterday, the adjuster's
+        # email today. Match on the incident's own identity before creating.
+        claim, incident = await _match_by_identity(
+            db,
+            carrier_id=carrier_id,
+            subject=subject,
+            claim_number=claim_number,
+            matter_type=_parse_matter_type(fields.get("matter_type")),
+        )
+        if claim is not None:
+            result.matched_by = "incident_identity"
+            logger.info(
+                "claim_autopilot_matched_by_identity",
+                carrier_id=carrier_id,
+                message_id=message.id,
+                claim_id=claim.id,
+                driver_id=subject.driver.id if subject.driver else None,
+                vehicle_id=subject.vehicle.id if subject.vehicle else None,
+                incident_date=(
+                    subject.incident_date.isoformat() if subject.incident_date else None
+                ),
+            )
+
     if claim is None:
         claim = await _materialize_claim(
             db,
@@ -185,6 +245,8 @@ async def process_claim_message(
             claim_number=claim_number,
             policy=policy,
             result=result,
+            subject=subject,
+            incident=incident,
         )
         if claim is None:
             # A claims-category message that opens nothing and matches nothing
@@ -270,6 +332,147 @@ async def process_claim_message(
 
 
 # ──────────────────────────────────────────────
+# Who and what the loss involved
+# ──────────────────────────────────────────────
+
+
+@dataclass
+class _MatterSubject:
+    """The parties and date a message says the loss involved.
+
+    Two kinds of identity, and the difference matters. ``driver``/``vehicle``
+    are *resolved* — they point at real rows, so they can be matched against
+    existing incidents. ``driver_name``/``unit_number``/``claimant`` are only
+    *stated* — the message names someone the roster does not have (a former
+    driver, an owner-operator, the other party's insured). Stated identity is
+    enough to open a matter; only resolved identity is trusted to merge into
+    one.
+    """
+
+    driver: Driver | None
+    vehicle: Vehicle | None
+    incident_date: date | None
+    driver_name: str | None
+    unit_number: str | None
+    claimant: str | None
+    co_driver: Driver | None = None
+    trailer: Vehicle | None = None
+
+    @property
+    def has_resolved_party(self) -> bool:
+        return self.driver is not None or self.vehicle is not None
+
+    @property
+    def names_a_subject(self) -> bool:
+        return bool(self.driver_name or self.unit_number or self.claimant)
+
+
+async def _resolve_subject(
+    db: AsyncSession, carrier_id: int, fields: dict
+) -> _MatterSubject:
+    """Read the loss's parties and date out of the extracted fields."""
+    driver_name = (fields.get("driver_name") or "").strip() or None
+    unit_number = (fields.get("unit_number") or "").strip() or None
+    return _MatterSubject(
+        driver=await _resolve_driver(db, carrier_id, driver_name),
+        vehicle=await _resolve_vehicle(db, carrier_id, unit_number),
+        incident_date=_incident_date_from(fields),
+        driver_name=driver_name,
+        unit_number=unit_number,
+        claimant=(fields.get("claimant") or "").strip() or None,
+        co_driver=await _resolve_driver(db, carrier_id, fields.get("co_driver_name")),
+        trailer=await _resolve_vehicle(db, carrier_id, fields.get("trailer_number")),
+    )
+
+
+def _incident_date_from(fields: dict) -> date | None:
+    """The date of the loss, under whichever key the category uses for it.
+
+    The claims schema calls it ``incident_date``; the safety schema, which is
+    what an accident report is extracted against, has no such key and carries
+    the date of loss in ``inspection_date``. Reading only the first would leave
+    every accident report dateless — and a matter with no date can never be
+    matched to the insurer's email about the same crash.
+    """
+    for key in ("incident_date", "inspection_date", "date_of_loss"):
+        parsed = _parse_date(fields.get(key))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+async def _match_by_identity(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    subject: _MatterSubject,
+    claim_number: str | None,
+    matter_type: MatterType | None,
+) -> tuple[IncidentClaim | None, Incident | None]:
+    """Find the open matter this message belongs to, by who and when.
+
+    The fallback for everything ``claim_thread_service`` cannot see: a message
+    that quotes no claim number, on a conversation bound to nothing. One crash
+    generates a driver's report, an insurer's acknowledgement and an attorney's
+    letter, often on three different threads, and without this each opens its
+    own claim.
+
+    Two things stop it merging matters that only *look* alike:
+
+    - A message that quotes a claim number we could not find is a claim we do
+      not have. One collision legitimately carries an auto-liability claim and
+      a cargo claim, each with its own number, and folding the second into the
+      first would lose a deadline.
+    - A stated matter type that disagrees with the candidate's does the same
+      job when neither side has a number yet.
+
+    Both fall through to creation *on the matched incident*, so a second matter
+    still shares one event rather than opening a duplicate.
+
+    The incident bar itself is ``_find_matching_incident``'s — a date *and* a
+    party must both line up. The incident is returned alongside the claim
+    because an incident that matched but carries no open claim is exactly where
+    a new claim should hang.
+    """
+    incident = await _find_matching_incident(
+        db,
+        carrier_id=carrier_id,
+        incident_date=subject.incident_date,
+        driver_id=subject.driver.id if subject.driver else None,
+        vehicle_id=subject.vehicle.id if subject.vehicle else None,
+    )
+    if incident is None:
+        return None, None
+    if claim_number:
+        return None, incident
+
+    candidate = await _open_claim_on(db, incident.id)
+    if candidate is None:
+        return None, incident
+    if (
+        matter_type is not None
+        and candidate.matter_type is not None
+        and candidate.matter_type != matter_type
+    ):
+        return None, incident
+    return candidate, incident
+
+
+async def _open_claim_on(db: AsyncSession, incident_id: int) -> IncidentClaim | None:
+    """The newest still-open claim on an incident, if it has one."""
+    result = await db.exec(
+        select(IncidentClaim)
+        .where(
+            IncidentClaim.incident_id == incident_id,
+            col(IncidentClaim.stage) != ClaimStage.closed,
+        )
+        .order_by(desc(IncidentClaim.created_at), desc(IncidentClaim.id))
+        .limit(1)
+    )
+    return result.first()
+
+
+# ──────────────────────────────────────────────
 # Materialize a new matter
 # ──────────────────────────────────────────────
 
@@ -284,42 +487,55 @@ async def _materialize_claim(
     claim_number: str | None,
     policy: AutopilotPolicy,
     result: ClaimAutopilotResult,
+    subject: _MatterSubject,
+    incident: Incident | None = None,
 ) -> IncidentClaim | None:
     """Open a real incident + claim for a notice we have not seen before.
 
-    Returns None when the message does not warrant opening a matter — a claims
-    message with no claim number, no deadline, and no amount is more likely a
-    general enquiry than a notice, and opening a claim for it would leave the
-    carrier with a file nobody asked for.
+    Returns None when the message does not warrant opening a matter — claims
+    chatter that names nobody, no date, no number and no amount is a general
+    enquiry, and opening a claim for it would leave the carrier with a file
+    nobody asked for.
+
+    ``incident`` is passed in when identity matching already found the event but
+    it carried no open claim — the new claim is hung on that incident instead of
+    a second one being opened for the same crash.
     """
     fields = classification.extracted_fields or {}
-    if not _warrants_new_matter(classification, fields, claim_number):
+    if not _warrants_new_matter(classification, fields, claim_number, subject):
         return None
 
-    driver = await _resolve_driver(db, carrier_id, fields.get("driver_name"))
-    vehicle = await _resolve_vehicle(db, carrier_id, fields.get("unit_number"))
-    incident_date = _parse_date(fields.get("incident_date"))
+    driver = subject.driver
+    vehicle = subject.vehicle
+    incident_date = subject.incident_date
 
-    incident = await _find_matching_incident(
-        db,
-        carrier_id=carrier_id,
-        incident_date=incident_date,
-        driver_id=driver.id if driver else None,
-        vehicle_id=vehicle.id if vehicle else None,
-    )
+    if incident is None:
+        incident = await _find_matching_incident(
+            db,
+            carrier_id=carrier_id,
+            incident_date=incident_date,
+            driver_id=driver.id if driver else None,
+            vehicle_id=vehicle.id if vehicle else None,
+        )
     if incident is None:
         incident = await _create_incident(
             db,
             carrier_id=carrier_id,
             classification=classification,
             fields=fields,
-            incident_date=incident_date,
-            driver=driver,
+            subject=subject,
             message=message,
         )
         result.created_incident = True
-        if vehicle is not None:
-            await _attach_vehicle(db, incident_id=incident.id, vehicle=vehicle)
+        await _attach_assets(
+            db, incident_id=incident.id, subject=subject, fields=fields
+        )
+        await _record_other_participant(db, incident_id=incident.id, fields=fields)
+    else:
+        # The event is already on file from another channel, but this message
+        # may be the one that describes the scene — the driver's own report
+        # arriving after the insurer's acknowledgement is the usual shape.
+        await _absorb_details(db, incident=incident, fields=fields, result=result)
     result.incident_id = incident.id
 
     claim = IncidentClaim(
@@ -334,6 +550,7 @@ async def _materialize_claim(
         response_deadline=_deadline_from(fields, message),
         stage=ClaimStage.intake,
         stage_changed_at=datetime.now(UTC),
+        liability=_parse_liability(fields.get("liability")) or ClaimLiability.unknown,
     )
     _apply_amount(claim, fields.get("amount"))
     claim_matter_service.seed_workflow(claim)
@@ -344,6 +561,19 @@ async def _materialize_claim(
     result.created_claim = True
     result.matched_by = "created"
 
+    # Also stamps ``updated_by_*`` → Molly, so a matter hung on an incident a
+    # human opened still shows Molly as the last actor on the list page.
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=None,
+        action="incident.claim_added",
+        claim_id=claim.id,
+        label=claim.claim_number or claim.claim_type,
+        metadata={"message_id": message.id, "matched_by": result.matched_by},
+        commit=False,
+    )
+
     await _record_adjuster(
         db, incident_id=incident.id, fields=fields, claim_number=claim_number
     )
@@ -353,7 +583,7 @@ async def _materialize_claim(
         claim_id=claim.id,
         message=message,
         classification=classification,
-        body=_intake_event_body(classification, fields, claim_number),
+        body=_intake_event_body(classification, fields, claim_number, message),
         payload={
             "source": "molly_autopilot",
             "conversation_id": conversation.id,
@@ -365,11 +595,13 @@ async def _materialize_claim(
     )
     result.event_ids.append(event.id)
 
-    attached = await attach_message_files_to_incident(
-        db, incident_id=incident.id, carrier_id=carrier_id, message=message
+    await _attach_source_files(
+        db,
+        carrier_id=carrier_id,
+        incident_id=incident.id,
+        message=message,
+        result=result,
     )
-    if attached:
-        result.notes.append(f"attached {attached} source file(s)")
 
     await _record(
         db,
@@ -404,20 +636,40 @@ async def _materialize_claim(
 
 
 def _warrants_new_matter(
-    classification: MessageClassification, fields: dict, claim_number: str | None
+    classification: MessageClassification,
+    fields: dict,
+    claim_number: str | None,
+    subject: _MatterSubject,
 ) -> bool:
     """Is this really a notice that opens a matter, or just claims chatter?
 
     Opening a claim is cheap to undo but not free — it puts a file on the
-    Claims Manager's desk. Require either an intake-shaped subtype or one of the
-    hard signals a real notice carries (a claim number, a stated deadline, or a
-    demanded amount).
+    Claims Manager's desk. Three ways to clear the bar:
+
+    1. An intake-shaped subtype (``new-claim-notice``, ``accident-report``, …).
+    2. A hard signal a real notice carries — a claim number, a stated deadline,
+       a demanded amount.
+    3. A named subject and a date. This is the one that catches the message an
+       attorney or adjuster actually sends about a matter we have never seen:
+       "the Valenti claim is in discovery" quotes no number and states no
+       deadline, but it names a claimant, a driver and a date of loss. Left
+       out, that message produced nothing at all — no claim, no incident, no
+       task — and the matter stayed invisible until someone happened to read
+       the inbox.
+
+    Note this reads *stated* identity, not resolved: a claim about a driver who
+    left last year, or the other party's insured, is still a real claim. Merging
+    into an existing matter is the decision that demands resolved identity (see
+    ``_match_by_identity``), because that one can corrupt a file rather than
+    just add one.
     """
     from fleetmule_core.services.autopilot.taxonomy import CLAIM_INTAKE_SUBTYPES
 
     if classification.subtype in CLAIM_INTAKE_SUBTYPES:
         return True
-    return bool(claim_number or fields.get("response_deadline") or fields.get("amount"))
+    if claim_number or fields.get("response_deadline") or fields.get("amount"):
+        return True
+    return subject.names_a_subject and subject.incident_date is not None
 
 
 async def _create_incident(
@@ -426,29 +678,50 @@ async def _create_incident(
     carrier_id: int,
     classification: MessageClassification,
     fields: dict,
-    incident_date: date | None,
-    driver: Driver | None,
+    subject: _MatterSubject,
     message: UcMessage,
 ) -> Incident:
     """Open the parent incident for a claim we have no existing incident for."""
-    when = (
-        datetime.combine(incident_date, datetime.min.time(), tzinfo=UTC)
-        if incident_date
-        else _aware(message.created_at) or datetime.now(UTC)
+    when, timezone = incident_details.resolve_incident_moment(
+        fields,
+        incident_date=subject.incident_date,
+        fallback=_aware(message.created_at) or datetime.now(UTC),
     )
     incident = Incident(
         client_id=carrier_id,
         incident_number=await incident_service.generate_incident_number(db, carrier_id),
         incident_datetime=when,
+        timezone=timezone,
         description=_incident_description(classification, fields),
         status=IncidentStatus.open,
         severity=_severity_from(fields),
-        driver_id=driver.id if driver else None,
-        created_by_id=None,  # AI-created
+        driver_id=subject.driver.id if subject.driver else None,
+        co_driver_id=subject.co_driver.id if subject.co_driver else None,
     )
+    # Everything the message says about the scene — where, what was aboard,
+    # who was hurt. On a fresh incident every column is blank, so this fills
+    # all of them; the same call on an existing incident fills only the gaps.
+    incident_details.apply_incident_details(incident, fields)
+    incident_activity.stamp_created(incident, None)  # actor=None → Molly
     await incident.save(db)
     await db.flush()
     await db.refresh(incident)
+    # commit=False: the autopilot writes the incident, its claim, the adjuster
+    # and the intake event inside one transaction. Committing the audit row
+    # here would leave that work half-applied if a later step raised.
+    await incident_activity.record(
+        db,
+        incident=incident,
+        actor=None,
+        action="incident.created",
+        label=incident.incident_number,
+        metadata={
+            "message_id": message.id,
+            "classification_id": classification.id,
+            "reason": "Opened automatically from an inbound claim notice.",
+        },
+        commit=False,
+    )
     return incident
 
 
@@ -514,17 +787,104 @@ async def _find_matching_incident(
     return None
 
 
-async def _attach_vehicle(
-    db: AsyncSession, *, incident_id: int, vehicle: Vehicle
+async def _attach_assets(
+    db: AsyncSession, *, incident_id: int, subject: _MatterSubject, fields: dict
 ) -> None:
-    """Link the unit named in the notice to the incident, as a tractor."""
+    """Link our own equipment to the incident, with whatever damage was stated.
+
+    The tractor and the trailer are separate rows because they are separately
+    owned and separately damaged — an owner-operator's tractor walking away
+    from a wreck that totalled the carrier's trailer is an ordinary outcome,
+    and one row could not say it.
+    """
+    if subject.vehicle is not None:
+        await _attach_vehicle(
+            db,
+            incident_id=incident_id,
+            vehicle=subject.vehicle,
+            role=IncidentVehicleRole.tractor,
+            condition=incident_details.vehicle_condition(
+                fields.get("tractor_condition")
+            ),
+        )
+    if subject.trailer is not None:
+        await _attach_vehicle(
+            db,
+            incident_id=incident_id,
+            vehicle=subject.trailer,
+            role=IncidentVehicleRole.trailer,
+            condition=incident_details.vehicle_condition(
+                fields.get("trailer_condition")
+            ),
+        )
+
+
+async def _attach_vehicle(
+    db: AsyncSession,
+    *,
+    incident_id: int,
+    vehicle: Vehicle,
+    role: IncidentVehicleRole = IncidentVehicleRole.tractor,
+    condition: VehicleCondition | None = None,
+) -> None:
+    """Link one of our units to the incident in the role it played."""
     link = IncidentVehicle(
         incident_id=incident_id,
         vehicle_id=vehicle.id,
-        role=IncidentVehicleRole.tractor,
+        role=role,
+        condition=condition,
     )
     db.add(link)
     await db.flush()
+
+
+async def _record_other_participant(
+    db: AsyncSession, *, incident_id: int, fields: dict
+) -> None:
+    """Capture the third party the message describes, when it describes one."""
+    participant = incident_details.other_participant_from(
+        fields, incident_id=incident_id
+    )
+    if participant is None:
+        return
+    db.add(participant)
+    await db.flush()
+
+
+async def _absorb_details(
+    db: AsyncSession,
+    *,
+    incident: Incident,
+    fields: dict,
+    result: ClaimAutopilotResult,
+) -> None:
+    """Fill in what this message knows about the loss and the incident does not.
+
+    Runs on every path that lands on an incident somebody else opened — a
+    matched event at intake, and every follow-up afterwards. One crash is
+    described by the driver, the police report and the adjuster in that order,
+    and each of the three carries facts the ones before it did not.
+    """
+    changed = incident_details.apply_incident_details(incident, fields)
+    # Severity is the exception to fill-blanks: "the other driver was taken to
+    # hospital" arriving on day two really does change how bad this is, and a
+    # major incident sitting at moderate is one nobody prioritises.
+    #
+    # Only a reading backed by evidence may move it, though. ``_severity_from``
+    # floors at ``moderate`` for any claim at all, and letting that floor apply
+    # here would bump every incident a human deliberately marked ``minor`` on
+    # the next routine email — a change with no fact behind it.
+    candidate = _severity_from(fields)
+    if (
+        candidate is not IncidentSeverity.moderate
+        and incident_details.escalate_severity(incident, candidate)
+    ):
+        changed.append("severity")
+    if not changed:
+        return
+    db.add(incident)
+    await db.flush()
+    result.incident_fields_updated.extend(changed)
 
 
 async def _record_adjuster(
@@ -570,18 +930,57 @@ async def _continue_claim(
     result: ClaimAutopilotResult,
 ) -> None:
     """Append a follow-up to a claim we already have, and backfill what it knows."""
+    if await _message_on_timeline(db, claim_id=claim.id, message_id=message.id):
+        # This message has been here before — a re-triage of the call whose
+        # transcript arrived after it rang, or a redelivered ingest event. Its
+        # entry, its task and its backfill are already on the claim, and doing
+        # them again would double the timeline for one piece of correspondence.
+        logger.info(
+            "claim_autopilot_message_already_logged",
+            carrier_id=carrier_id,
+            claim_id=claim.id,
+            message_id=message.id,
+        )
+        result.notes.append("message already on the timeline")
+        return
+
     fields = classification.extracted_fields or {}
     changes = _backfill_claim(claim, fields, claim_number)
     if changes:
         db.add(claim)
         await db.flush()
 
+    # The follow-up itself lands on the claim timeline below, which the
+    # activity tab already merges in; what that timeline cannot carry is the
+    # parent incident's "last touched by", so stamp it here.
+    incident = await Incident.find(db, claim.incident_id)
+    if incident is not None:
+        # A follow-up routinely knows things the first notice did not — the
+        # driver's report naming the cargo the adjuster's email never
+        # mentioned. Absorb before stamping, so one flush carries both.
+        await _absorb_details(db, incident=incident, fields=fields, result=result)
+        incident_activity.stamp_updated(incident, None)
+        db.add(incident)
+        await db.flush()
+
+        # The police report on the fifth email is the same evidence as the
+        # photo on the first, and it was being dropped: attachments were only
+        # ever pulled at intake, so every file that arrived after the claim
+        # opened stayed in the inbox.
+        await _attach_source_files(
+            db,
+            carrier_id=carrier_id,
+            incident_id=incident.id,
+            message=message,
+            result=result,
+        )
+
     event = await _log_event(
         db,
         claim_id=claim.id,
         message=message,
         classification=classification,
-        body=_summary_of(classification),
+        body=_followup_event_body(classification, message, result),
         payload={
             "source": "molly_autopilot",
             "conversation_id": conversation.id,
@@ -589,6 +988,8 @@ async def _continue_claim(
             "channel": message.channel_type,
             "matched_by": result.matched_by,
             "updated_fields": changes,
+            "incident_fields_updated": result.incident_fields_updated,
+            "attachments_added": result.attachments_added,
             "confidence": classification.confidence,
         },
     )
@@ -625,6 +1026,24 @@ async def _continue_claim(
         )
 
 
+async def _attach_source_files(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    incident_id: int,
+    message: UcMessage,
+    result: ClaimAutopilotResult,
+) -> None:
+    """Pull this message's files onto the incident and note how many landed."""
+    attached = await attach_message_files_to_incident(
+        db, incident_id=incident_id, carrier_id=carrier_id, message=message
+    )
+    if not attached:
+        return
+    result.attachments_added += attached
+    result.notes.append(f"attached {attached} source file(s)")
+
+
 def _backfill_claim(
     claim: IncidentClaim, fields: dict, claim_number: str | None
 ) -> list[str]:
@@ -658,11 +1077,26 @@ def _backfill_claim(
             claim.sla_last_escalated_at = None
             changed.append("response_deadline")
 
+    if claim.coverage_limit is None:
+        amount = _to_decimal(fields.get("amount"))
+        if amount is not None and not fields.get("is_resolution"):
+            claim.coverage_limit = amount
+            changed.append("coverage_limit")
+
     if claim.settlement_amount is None:
         amount = _to_decimal(fields.get("amount"))
         if amount is not None and fields.get("is_resolution"):
             claim.settlement_amount = amount
             changed.append("settlement_amount")
+
+    if claim.liability is ClaimLiability.unknown:
+        # Only ever moves off ``unknown``: a later message reading "we dispute
+        # liability" is a party's position, not a finding, and must not
+        # overwrite the call an adjuster or an operator already made.
+        liability = _parse_liability(fields.get("liability"))
+        if liability is not None:
+            claim.liability = liability
+            changed.append("liability")
 
     return changed
 
@@ -954,6 +1388,40 @@ async def _upsert_task(
 # ──────────────────────────────────────────────
 
 
+def _event_type_for(message: UcMessage) -> ClaimEventType:
+    """The timeline event kind this message's channel produces."""
+    return _CHANNEL_EVENT_TYPES.get(
+        (message.channel_type or "").lower(), ClaimEventType.internal_note
+    )
+
+
+def _channel_label(message: UcMessage) -> str:
+    """How to name this message's channel in prose."""
+    return _CHANNEL_LABELS.get((message.channel_type or "").lower(), "message")
+
+
+async def _message_on_timeline(
+    db: AsyncSession, *, claim_id: int, message_id: int
+) -> bool:
+    """Has this message already produced an entry on this claim's timeline?
+
+    Triage is scheduled from message events, and a message can raise more than
+    one of those — a call is persisted when it rings and updated again when its
+    transcript lands. The listener stops the common cases, but the timeline is
+    where a duplicate would actually show, so the claim path checks for itself:
+    one source message, one entry.
+    """
+    result = await db.exec(
+        select(ClaimEvent)
+        .where(ClaimEvent.claim_id == claim_id)
+        .order_by(desc(ClaimEvent.id))
+        .limit(_EVENT_DEDUP_SCAN)
+    )
+    return any(
+        (event.payload or {}).get("message_id") == message_id for event in result
+    )
+
+
 async def _log_event(
     db: AsyncSession,
     *,
@@ -965,9 +1433,7 @@ async def _log_event(
     event_type: ClaimEventType | None = None,
 ) -> ClaimEvent:
     """Append one entry to the claim's activity timeline."""
-    resolved_type = event_type or _CHANNEL_EVENT_TYPES.get(
-        (message.channel_type or "").lower(), ClaimEventType.internal_note
-    )
+    resolved_type = event_type or _event_type_for(message)
     event = ClaimEvent(
         claim_id=claim_id,
         event_type=resolved_type,
@@ -1002,11 +1468,18 @@ async def _record(
     ``ran_from_rule`` is False — but they still feed the ladder, which is what
     makes them show up in the Rule Manager with a real occurrence count and what
     lets a repeatedly-overridden claim behaviour be paused like any other.
+
+    Recorded under the message's *own* category, which is what keeps that true
+    for the accident reports that reach this module classified ``safety``: the
+    triage service resolves their disposition under ``safety``, so counting
+    their occurrences under ``claims`` would file every one against a pattern
+    key nothing ever reads — an occurrence count that can never promote and an
+    override that can never pause anything.
     """
     await pattern_service.record_action(
         db,
         carrier_id=carrier_id,
-        category=MessageCategory.claims,
+        category=classification.category,
         subtype=classification.subtype,
         action_type=action_type,
         destination="none",
@@ -1107,20 +1580,29 @@ def _parse_matter_type(value) -> MatterType | None:
         return None
 
 
+def _parse_liability(value) -> ClaimLiability | None:
+    """A stated fault position, or None. ``unknown`` is treated as unstated."""
+    if not value:
+        return None
+    try:
+        parsed = ClaimLiability(str(value).strip().lower().replace(" ", "_"))
+    except ValueError:
+        return None
+    return None if parsed is ClaimLiability.unknown else parsed
+
+
 def _severity_from(fields: dict) -> IncidentSeverity:
     """Seed the incident's severity from what the notice implies.
 
-    Only the signals a claim notice actually carries: a large demand, or an
-    injury-shaped matter type. Everything else opens at ``moderate`` — a claim
-    exists, so ``minor`` would understate it, and a human sets the real value.
+    The reading itself lives in ``incident_details`` alongside the condition
+    parsing it depends on; this only supplies the two signals that are the
+    claim's rather than the loss's — the matter type and the demanded amount.
     """
-    matter = _parse_matter_type(fields.get("matter_type"))
-    if matter in (MatterType.driver_injury, MatterType.criminal_charges):
-        return IncidentSeverity.major
-    amount = _to_decimal(fields.get("amount"))
-    if amount is not None and amount >= Decimal("100000"):
-        return IncidentSeverity.major
-    return IncidentSeverity.moderate
+    return incident_details.severity_from(
+        fields,
+        matter_type=_parse_matter_type(fields.get("matter_type")),
+        amount=_to_decimal(fields.get("amount")),
+    )
 
 
 def _raw_claim_number(fields: dict) -> str | None:
@@ -1145,7 +1627,15 @@ def _summary_of(classification: MessageClassification) -> str:
 
 
 def _incident_description(classification: MessageClassification, fields: dict) -> str:
-    parts = [_summary_of(classification)]
+    """The incident's own narrative — what happened, not what the message is.
+
+    ``incident_description`` is preferred over the classification summary
+    because the two answer different questions: the summary says "a driver
+    reported a collision and wants it logged", the narrative says what the
+    collision was. A safety manager opening the incident wants the second.
+    """
+    narrative = (fields.get("incident_description") or "").strip()
+    parts = [narrative or _summary_of(classification)]
     claimant = fields.get("claimant")
     if claimant:
         parts.append(f"Claimant: {claimant}.")
@@ -1153,14 +1643,60 @@ def _incident_description(classification: MessageClassification, fields: dict) -
     return " ".join(parts)
 
 
-def _intake_event_body(
-    classification: MessageClassification, fields: dict, claim_number: str | None
+def _followup_event_body(
+    classification: MessageClassification,
+    message: UcMessage,
+    result: ClaimAutopilotResult,
 ) -> str:
-    lines = ["Claim notice received.", _summary_of(classification)]
+    """The follow-up entry's text, naming the channel when the type cannot.
+
+    An email lands as ``email_received`` and a call as ``call_logged``, so those
+    say where they came from already. A text or a Telegram message lands as a
+    generic internal note, and a claims manager reading "Adjuster confirms the
+    estimate" needs to know it was a text — that is what tells them whether
+    there is a written record to quote.
+
+    What the message *added* is spelled out rather than left to the payload:
+    "filled in: location, cargo type" is the line that tells a reader scanning
+    the timeline that the incident record moved, and without it the only way to
+    notice is to diff the Details tab against memory.
+    """
+    summary = _summary_of(classification)
+    if _event_type_for(message) is ClaimEventType.internal_note:
+        summary = f"{_channel_label(message).capitalize()} received.\n\n{summary}"
+    lines = [summary]
+    if result.incident_fields_updated:
+        filled = ", ".join(
+            name.replace("_", " ") for name in result.incident_fields_updated
+        )
+        lines.append(f"Filled in on the incident: {filled}.")
+    if result.attachments_added:
+        lines.append(f"Attached {result.attachments_added} file(s) to the incident.")
+    return "\n\n".join(lines)
+
+
+def _intake_event_body(
+    classification: MessageClassification,
+    fields: dict,
+    claim_number: str | None,
+    message: UcMessage,
+) -> str:
+    lines = [
+        f"Claim notice received by {_channel_label(message)}.",
+        _summary_of(classification),
+    ]
     if claim_number:
         lines.append(f"Claim number: {claim_number}")
     if fields.get("claimant"):
         lines.append(f"Claimant: {fields['claimant']}")
+    where = incident_details.location_line(fields)
+    if where:
+        lines.append(f"Location: {where}")
+    cargo = incident_details.cargo_type(fields)
+    if cargo:
+        condition = incident_details.vehicle_condition(fields.get("cargo_condition"))
+        suffix = f" ({condition.value.replace('_', ' ')})" if condition else ""
+        lines.append(f"Cargo: {cargo}{suffix}")
     if fields.get("response_deadline"):
         lines.append(f"Stated response deadline: {fields['response_deadline']}")
     else:

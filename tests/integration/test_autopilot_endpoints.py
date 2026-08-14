@@ -351,11 +351,11 @@ class TestLadderThroughTheApi:
         suggested = await client.get(
             f"{_base(carrier.id)}/rules?status=suggested", headers=_auth(admin_token)
         )
-        assert len(suggested.json()) == 1
+        assert len(suggested.json()["items"]) == 1
         learning = await client.get(
             f"{_base(carrier.id)}/rules?status=learning", headers=_auth(admin_token)
         )
-        assert learning.json() == []
+        assert learning.json()["items"] == []
 
     async def test_invalid_status_filter_is_422(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -367,6 +367,99 @@ class TestLadderThroughTheApi:
             f"{_base(carrier.id)}/rules?status=banana", headers=_auth(admin_token)
         )
         assert response.status_code == 422
+
+
+# ──────────────────────────────────────────────
+# Pagination
+# ──────────────────────────────────────────────
+
+
+class TestAutopilotPagination:
+    """Both listings page on ``limit``/``offset`` with a ``limit + 1`` probe.
+
+    The probe row is the thing worth asserting: over-fetching to compute
+    ``has_more`` must not leak the extra row into ``items``, or every page
+    boundary would serve one row twice.
+    """
+
+    async def test_rules_paginate_without_overlap(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, "7770018")
+        await give_carrier_access(db, admin_user, carrier)
+        # Three distinct subtypes → three distinct patterns (one action each is
+        # enough; the ladder stage does not matter for paging).
+        for subtype in ("rate-confirmation", "load-tender", "check-call"):
+            classification = await _classification(db, carrier, subtype=subtype)
+            created = await client.post(
+                f"{_base(carrier.id)}/classifications/{classification.id}/actions",
+                headers=_auth(admin_token),
+                json={"action_type": "route", "assignee_id": 7},
+            )
+            assert created.status_code == 201, created.text
+
+        head = (
+            await client.get(
+                f"{_base(carrier.id)}/rules?limit=2", headers=_auth(admin_token)
+            )
+        ).json()
+        assert head["limit"] == 2
+        assert head["offset"] == 0
+        assert head["has_more"] is True
+        assert len(head["items"]) == 2
+
+        tail = (
+            await client.get(
+                f"{_base(carrier.id)}/rules?limit=2&offset=2",
+                headers=_auth(admin_token),
+            )
+        ).json()
+        assert tail["offset"] == 2
+        assert tail["has_more"] is False
+        assert len(tail["items"]) == 1
+        assert not {r["id"] for r in head["items"]} & {r["id"] for r in tail["items"]}
+
+    async def test_events_paginate_without_overlap(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, "7770019")
+        await give_carrier_access(db, admin_user, carrier)
+        await _record_actions(client, carrier, db, admin_token, 3)
+
+        head = (
+            await client.get(
+                f"{_base(carrier.id)}/events?limit=2", headers=_auth(admin_token)
+            )
+        ).json()
+        assert head["has_more"] is True
+        assert len(head["items"]) == 2
+
+        tail = (
+            await client.get(
+                f"{_base(carrier.id)}/events?limit=2&offset=2",
+                headers=_auth(admin_token),
+            )
+        ).json()
+        assert tail["has_more"] is False
+        assert len(tail["items"]) == 1
+        assert not {e["id"] for e in head["items"]} & {e["id"] for e in tail["items"]}
+
+    async def test_filters_survive_paging(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A filtered page must not be padded out with rows the filter excludes."""
+        carrier = await _carrier(db, "7770025")
+        await give_carrier_access(db, admin_user, carrier)
+        await _record_actions(client, carrier, db, admin_token, 2)
+
+        page = (
+            await client.get(
+                f"{_base(carrier.id)}/events?performed_by=molly&limit=1",
+                headers=_auth(admin_token),
+            )
+        ).json()
+        assert page["items"] == []
+        assert page["has_more"] is False
 
     async def test_invalid_action_type_is_rejected(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -400,7 +493,7 @@ class TestActivityLogAndUndo:
             f"{_base(carrier.id)}/events", headers=_auth(admin_token)
         )
         assert response.status_code == 200
-        events = response.json()
+        events = response.json()["items"]
         assert len(events) == 3
         assert {e["performed_by"] for e in events} == {"human"}
         assert {e["action_type"] for e in events} == {"route"}
@@ -409,7 +502,7 @@ class TestActivityLogAndUndo:
             f"{_base(carrier.id)}/events?performed_by=molly",
             headers=_auth(admin_token),
         )
-        assert molly_only.json() == []
+        assert molly_only.json()["items"] == []
 
     async def test_undoing_a_routing_action_restores_the_assignment(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str

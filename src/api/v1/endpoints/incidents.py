@@ -51,6 +51,7 @@ from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
 from src.schemas.incident import (
+    IncidentActivityPage,
     IncidentAdjusterCreate,
     IncidentAdjusterRead,
     IncidentAdjusterUpdate,
@@ -74,6 +75,7 @@ from src.schemas.incident import (
     PresignedMediaUploadRequest,
     PresignedMediaUploadResponse,
 )
+from src.services import incident_activity
 from src.utils.filenames import (
     resolve_content_type,
     sanitize_filename,
@@ -445,6 +447,117 @@ async def _replace_other_participants(
             incident_id=incident_id, **item.model_dump(exclude_unset=True)
         )
         db.add(row)
+
+
+# Fields that decide whether a replace-all collection actually changed. Owner
+# contact detail is included: correcting the other driver's insurer is exactly
+# the kind of edit an audit trail exists to capture.
+_VEHICLE_COMPARE_FIELDS = (
+    "role",
+    "vehicle_id",
+    "condition",
+    "describe_owner",
+    "owner_name",
+    "owner_email",
+    "owner_phone",
+    "owner_address",
+    "owner_city",
+    "owner_state",
+)
+_PARTICIPANT_COMPARE_FIELDS = ("asset_description",) + _VEHICLE_COMPARE_FIELDS[2:]
+
+
+def _collection_fingerprint(rows: list[Any], fields: tuple[str, ...]) -> list[tuple]:
+    """Order-insensitive comparable form of a replace-all child collection."""
+    out = []
+    for row in rows:
+        get = row.get if isinstance(row, dict) else lambda k, r=row: getattr(r, k, None)
+        out.append(tuple(_enum_value(get(f)) for f in fields))
+    return sorted(out, key=repr)
+
+
+def _describe_vehicles(rows: list[Any]) -> str:
+    parts = []
+    for row in rows:
+        get = row.get if isinstance(row, dict) else lambda k, r=row: getattr(r, k, None)
+        role = _enum_value(get("role")) or "vehicle"
+        who = get("vehicle_id") or get("owner_name")
+        parts.append(f"{role} {who}" if who else str(role))
+    return ", ".join(parts) if parts else "none"
+
+
+def _describe_participants(rows: list[Any]) -> str:
+    if not rows:
+        return "none"
+    parts = []
+    for row in rows:
+        get = row.get if isinstance(row, dict) else lambda k, r=row: getattr(r, k, None)
+        desc = (get("asset_description") or get("owner_name") or "unnamed").strip()
+        parts.append(desc[:40])
+    return ", ".join(parts)
+
+
+async def _child_collection_changes(
+    db: AsyncSessionDep,
+    incident_id: int,
+    *,
+    vehicles: list[dict] | None,
+    other_participants: list[dict] | None,
+) -> dict[str, dict[str, Any]]:
+    """Diff the replace-all child collections against what is already stored.
+
+    Called before the replace runs. The incident drawer posts both collections
+    on every save whether or not they were touched, so comparing content —
+    rather than treating "the key was present" as a change — is what keeps the
+    activity feed from claiming an edit on every no-op save.
+    """
+    changes: dict[str, dict[str, Any]] = {}
+
+    if vehicles is not None:
+        existing = list(
+            (
+                await db.exec(
+                    select(IncidentVehicle).where(
+                        IncidentVehicle.incident_id == incident_id
+                    )
+                )
+            ).all()
+        )
+        # Round-tripped through the create schema so unset fields carry their
+        # defaults — the same defaults the stored rows already hold. Comparing
+        # the raw `exclude_unset` dicts would read every omitted optional as a
+        # change from its default to None.
+        incoming = [IncidentVehicleCreate(**v).model_dump() for v in vehicles]
+        if _collection_fingerprint(
+            existing, _VEHICLE_COMPARE_FIELDS
+        ) != _collection_fingerprint(incoming, _VEHICLE_COMPARE_FIELDS):
+            changes["vehicles"] = {
+                "from": _describe_vehicles(existing),
+                "to": _describe_vehicles(incoming),
+            }
+
+    if other_participants is not None:
+        existing_p = list(
+            (
+                await db.exec(
+                    select(IncidentOtherParticipant).where(
+                        IncidentOtherParticipant.incident_id == incident_id
+                    )
+                )
+            ).all()
+        )
+        incoming_p = [
+            IncidentOtherParticipantCreate(**p).model_dump() for p in other_participants
+        ]
+        if _collection_fingerprint(
+            existing_p, _PARTICIPANT_COMPARE_FIELDS
+        ) != _collection_fingerprint(incoming_p, _PARTICIPANT_COMPARE_FIELDS):
+            changes["other_participants"] = {
+                "from": _describe_participants(existing_p),
+                "to": _describe_participants(incoming_p),
+            }
+
+    return changes
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1249,8 +1362,9 @@ async def create_incident(
     supplied_number = payload.pop("incident_number", None)
     if isinstance(supplied_number, str):
         supplied_number = supplied_number.strip() or None
-    incident_number = supplied_number or await incident_service.generate_incident_number(
-        db, client.id
+    incident_number = (
+        supplied_number
+        or await incident_service.generate_incident_number(db, client.id)
     )
 
     if payload.get("driver_id") is not None:
@@ -1263,9 +1377,9 @@ async def create_incident(
     incident = Incident(
         client_id=client.id,
         incident_number=incident_number,
-        created_by_id=current_user.id,
         **payload,
     )
+    incident_activity.stamp_created(incident, current_user)
     await incident.save(db)
     await db.flush()
 
@@ -1289,6 +1403,13 @@ async def create_incident(
 
     await db.commit()
     await db.refresh(incident)
+    await incident_activity.record(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.created",
+        label=incident.incident_number,
+    )
     return await _load_incident_detail(db, incident)
 
 
@@ -1312,6 +1433,7 @@ async def get_incident(incident_id: int, client: ClientDep, db: AsyncSessionDep)
 async def update_incident(
     incident_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: IncidentUpdate,
 ) -> Any:
@@ -1341,6 +1463,7 @@ async def update_incident(
         )
 
     new_status = update_payload.get("status")
+    previous_status = incident.status
     if new_status == IncidentStatus.resolved and incident.resolved_at is None:
         incident.resolved_at = datetime.now(UTC)
     elif (
@@ -1350,8 +1473,21 @@ async def update_incident(
     ):
         incident.resolved_at = None
 
+    # Captured before the payload lands, while the incident still holds the
+    # old values — the activity tab shows the field-level before/after.
+    changes = incident_activity.diff(incident, update_payload)
+    changes.update(
+        await _child_collection_changes(
+            db,
+            incident.id,
+            vehicles=vehicles,
+            other_participants=other_participants,
+        )
+    )
+
     for key, value in update_payload.items():
         setattr(incident, key, value)
+    incident_activity.stamp_updated(incident, current_user)
     db.add(incident)
     await db.flush()
 
@@ -1371,6 +1507,25 @@ async def update_incident(
 
     await db.commit()
     await db.refresh(incident)
+
+    if changes:
+        # A status flip is the one change worth its own verb: "resolved" and
+        # "reopened" are what a claims manager scans the feed for.
+        if new_status is not None and new_status != previous_status:
+            action = (
+                "incident.resolved"
+                if new_status == IncidentStatus.resolved
+                else "incident.reopened"
+            )
+        else:
+            action = "incident.updated"
+        await incident_activity.record(
+            db,
+            incident=incident,
+            actor=current_user,
+            action=action,
+            changes=changes,
+        )
     return await _load_incident_detail(db, incident)
 
 
@@ -1381,9 +1536,21 @@ async def update_incident(
     operation_id="delete_incident",
 )
 async def delete_incident(
-    incident_id: int, client: ClientDep, db: AsyncSessionDep
+    incident_id: int,
+    client: ClientDep,
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
 ) -> None:
     incident = await _get_incident(db, client.id, incident_id)
+    # Logged before the delete: the audit trail outlives its target (no FK on
+    # audit_logs), but the incident number has to be read off the row first.
+    await incident_activity.record(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.deleted",
+        label=incident.incident_number,
+    )
     await db.delete(incident)
     await db.commit()
 
@@ -1403,6 +1570,7 @@ async def delete_incident(
 async def create_incident_claim(
     incident_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: IncidentClaimCreate,
 ) -> Any:
@@ -1419,7 +1587,61 @@ async def create_incident_claim(
     db.add(claim)
     await db.commit()
     await db.refresh(claim)
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.claim_added",
+        claim_id=claim.id,
+        label=claim.claim_type or claim.claim_number,
+    )
     return IncidentClaimRead.model_validate(claim_matter_service.read_payload(claim))
+
+
+@router.delete(
+    "/incidents/{incident_id}/claims/{claim_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("incidents.manage"))],
+    operation_id="delete_incident_claim",
+)
+async def delete_incident_claim(
+    incident_id: int,
+    claim_id: int,
+    client: ClientDep,
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+) -> None:
+    """Delete a case matter and everything hanging off it.
+
+    Its timeline, stakeholders and estimates go with it through the FK
+    cascade. The incident itself is untouched — deleting the last matter
+    leaves the incident open with none.
+    """
+    incident = await _get_incident(db, client.id, incident_id)
+    claim = (
+        await db.exec(
+            select(IncidentClaim).where(
+                IncidentClaim.id == claim_id,
+                IncidentClaim.incident_id == incident.id,
+            )
+        )
+    ).one_or_none()
+    if claim is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    # Logged before the delete, and with the label spelled out: the activity
+    # entry outlives the row it names, so the feed can no longer look the
+    # title up once the matter is gone.
+    label = claim.claim_type or claim.claim_number
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.claim_deleted",
+        claim_id=claim.id,
+        label=label,
+    )
+    await db.delete(claim)
+    await db.commit()
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1535,6 +1757,14 @@ async def upload_incident_attachment(
     await attachment.save(db)
     await db.commit()
     await db.refresh(attachment)
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.attachment_uploaded",
+        label=attachment.filename,
+        metadata={"attachment_id": attachment.id, "scope": scope},
+    )
 
     out = attachment.model_dump()
     try:
@@ -1559,10 +1789,11 @@ async def update_incident_attachment(
     incident_id: int,
     attachment_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: IncidentAttachmentUpdate,
 ) -> Any:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     stmt = select(IncidentAttachment).where(
         IncidentAttachment.id == attachment_id,
         IncidentAttachment.incident_id == incident_id,
@@ -1570,11 +1801,23 @@ async def update_incident_attachment(
     row = (await db.exec(stmt)).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Attachment not found")
-    for k, v in data.model_dump(exclude_unset=True).items():
+    payload = data.model_dump(exclude_unset=True)
+    changes = incident_activity.diff(row, payload)
+    for k, v in payload.items():
         setattr(row, k, v)
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    if changes:
+        await incident_activity.touch(
+            db,
+            incident=incident,
+            actor=current_user,
+            action="incident.attachment_updated",
+            changes=changes,
+            label=row.filename,
+            metadata={"attachment_id": row.id},
+        )
     out = row.model_dump()
     s3 = get_s3_service()
     try:
@@ -1599,9 +1842,10 @@ async def delete_incident_attachment(
     incident_id: int,
     attachment_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
 ) -> None:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     stmt = select(IncidentAttachment).where(
         IncidentAttachment.id == attachment_id,
         IncidentAttachment.incident_id == incident_id,
@@ -1609,9 +1853,18 @@ async def delete_incident_attachment(
     row = (await db.exec(stmt)).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Attachment not found")
+    filename = row.filename
     # The S3 object is left in place; lifecycle policy is expected to reap it.
     await db.delete(row)
     await db.commit()
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.attachment_deleted",
+        label=filename,
+        metadata={"attachment_id": attachment_id},
+    )
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1653,7 +1906,7 @@ async def create_incident_adjuster(
     db: AsyncSessionDep,
     data: IncidentAdjusterCreate,
 ) -> Any:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     row = IncidentAdjuster(
         incident_id=incident_id,
         created_by_id=current_user.id,
@@ -1662,6 +1915,14 @@ async def create_incident_adjuster(
     await row.save(db)
     await db.commit()
     await db.refresh(row)
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.adjuster_added",
+        label=row.name,
+        metadata={"adjuster_id": row.id, "company": row.company},
+    )
     return IncidentAdjusterRead.model_validate(row.model_dump())
 
 
@@ -1675,10 +1936,11 @@ async def update_incident_adjuster(
     incident_id: int,
     adjuster_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: IncidentAdjusterUpdate,
 ) -> Any:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     stmt = select(IncidentAdjuster).where(
         IncidentAdjuster.id == adjuster_id,
         IncidentAdjuster.incident_id == incident_id,
@@ -1686,11 +1948,23 @@ async def update_incident_adjuster(
     row = (await db.exec(stmt)).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Adjuster not found")
-    for k, v in data.model_dump(exclude_unset=True).items():
+    payload = data.model_dump(exclude_unset=True)
+    changes = incident_activity.diff(row, payload)
+    for k, v in payload.items():
         setattr(row, k, v)
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    if changes:
+        await incident_activity.touch(
+            db,
+            incident=incident,
+            actor=current_user,
+            action="incident.adjuster_updated",
+            changes=changes,
+            label=row.name,
+            metadata={"adjuster_id": row.id},
+        )
     return IncidentAdjusterRead.model_validate(row.model_dump())
 
 
@@ -1704,9 +1978,10 @@ async def delete_incident_adjuster(
     incident_id: int,
     adjuster_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
 ) -> None:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     stmt = select(IncidentAdjuster).where(
         IncidentAdjuster.id == adjuster_id,
         IncidentAdjuster.incident_id == incident_id,
@@ -1714,8 +1989,17 @@ async def delete_incident_adjuster(
     row = (await db.exec(stmt)).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Adjuster not found")
+    name = row.name
     await db.delete(row)
     await db.commit()
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.adjuster_deleted",
+        label=name,
+        metadata={"adjuster_id": adjuster_id},
+    )
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -1799,7 +2083,7 @@ async def create_incident_note(
     db: AsyncSessionDep,
     data: IncidentNoteCreate,
 ) -> Any:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     payload = data.model_dump(exclude_unset=True)
     body = (payload.get("body") or "").strip()
     if not body:
@@ -1813,6 +2097,14 @@ async def create_incident_note(
     await row.save(db)
     await db.commit()
     await db.refresh(row)
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.note_added",
+        label=row.title,
+        metadata={"note_id": row.id, "category": row.category},
+    )
     return await _serialize_note(db, row)
 
 
@@ -1830,7 +2122,7 @@ async def update_incident_note(
     db: AsyncSessionDep,
     data: IncidentNoteUpdate,
 ) -> Any:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     stmt = select(IncidentNote).where(
         IncidentNote.id == note_id, IncidentNote.incident_id == incident_id
     )
@@ -1848,11 +2140,22 @@ async def update_incident_note(
         if not body:
             raise HTTPException(status_code=400, detail="Note body cannot be empty")
         update_payload["body"] = body
+    changes = incident_activity.diff(row, update_payload)
     for k, v in update_payload.items():
         setattr(row, k, v)
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    if changes:
+        await incident_activity.touch(
+            db,
+            incident=incident,
+            actor=current_user,
+            action="incident.note_updated",
+            changes=changes,
+            label=row.title,
+            metadata={"note_id": row.id},
+        )
     return await _serialize_note(db, row)
 
 
@@ -1869,7 +2172,7 @@ async def delete_incident_note(
     current_user: CurrentUser,
     db: AsyncSessionDep,
 ) -> None:
-    await _get_incident(db, client.id, incident_id)
+    incident = await _get_incident(db, client.id, incident_id)
     stmt = select(IncidentNote).where(
         IncidentNote.id == note_id, IncidentNote.incident_id == incident_id
     )
@@ -1881,5 +2184,56 @@ async def delete_incident_note(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only the author can delete this note",
         )
+    title = row.title
     await db.delete(row)
     await db.commit()
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=current_user,
+        action="incident.note_deleted",
+        label=title,
+        metadata={"note_id": note_id},
+    )
+
+
+# ──────────────────────────────────────────────────────────────────
+# Activity log
+# ──────────────────────────────────────────────────────────────────
+
+
+@router.get(
+    "/incidents/{incident_id}/activity",
+    response_model=IncidentActivityPage,
+    dependencies=[Depends(require_carrier_permission("incidents.view"))],
+    operation_id="list_incident_activity",
+)
+async def list_incident_activity(
+    incident_id: int,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    page: int = Query(1, ge=1),
+    size: int = Query(50, ge=1, le=200),
+) -> Any:
+    """Who did what, and when — across the incident and its case matters.
+
+    Gated on ``incidents.view`` rather than a separate ``activity_log.view``:
+    the feed exposes nothing the incident's own tabs don't already show, and a
+    second gate would leave viewers able to read a note but not to see that it
+    was added.
+    """
+    await _get_incident(db, client.id, incident_id)
+    items, total = await incident_activity.list_activity(
+        db,
+        client_id=client.id,
+        incident_id=incident_id,
+        limit=size,
+        offset=(page - 1) * size,
+    )
+    return IncidentActivityPage(
+        items=items,
+        total=total,
+        page=page,
+        size=size,
+        pages=(total + size - 1) // size if total > 0 else 0,
+    )

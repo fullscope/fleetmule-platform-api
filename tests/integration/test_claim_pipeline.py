@@ -1678,3 +1678,248 @@ class TestStagePlanEditing:
             headers=_auth(admin_token),
         )
         assert resp.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Case matters — rename & delete
+# ---------------------------------------------------------------------------
+
+
+class TestRenameCaseMatter:
+    @pytest.mark.asyncio
+    async def test_rename_updates_the_title_and_leaves_the_workflow_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTREN1")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        created = (
+            await client.post(
+                _claims_url(carrier.id, inc.id),
+                json={"claim_type": "Cargo claim", "matter_type": "cargo_damage"},
+                headers=_auth(admin_token),
+            )
+        ).json()
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, created["id"]),
+            json={"claim_type": "  Spoiled reefer load #88213  "},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["claim_type"] == "Spoiled reefer load #88213"
+        # The rename says nothing about the kind of matter this is.
+        assert body["matter_type"] == "cargo_damage"
+        assert body["stage_plan"] == created["stage_plan"]
+        assert body["current_step_id"] == created["current_step_id"]
+
+        # A rename is not a stage move — no timeline event is filed for it.
+        events = (
+            await db.exec(
+                select(ClaimEvent).where(ClaimEvent.claim_id == created["id"])
+            )
+        ).all()
+        assert events == []
+
+    @pytest.mark.asyncio
+    async def test_rename_shows_on_the_incident_activity_feed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTREN2")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, claim_type="Old title")
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, claim.id),
+            json={"claim_type": "New title"},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+
+        feed = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/incidents/{inc.id}/activity",
+            headers=_auth(admin_token),
+        )
+        entry = next(
+            i for i in feed.json()["items"] if i["action"] == "incident.claim_updated"
+        )
+        assert entry["changes"]["claim_type"] == {
+            "from": "Old title",
+            "to": "New title",
+        }
+
+    @pytest.mark.asyncio
+    async def test_rename_to_blank_clears_the_title(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTREN3")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, claim_type="Titled")
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, claim.id),
+            json={"claim_type": "   "},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["claim_type"] is None
+
+    @pytest.mark.asyncio
+    async def test_rename_without_manage_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier = await _carrier(db, "MTREN4")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, claim_type="Old title")
+        await _grant_membership_only(db, test_user, carrier)
+
+        resp = await client.patch(
+            _base(carrier.id, inc.id, claim.id),
+            json={"claim_type": "New title"},
+            headers=_auth(test_token),
+        )
+        assert resp.status_code == 403
+
+
+class TestDeleteCaseMatter:
+    @pytest.mark.asyncio
+    async def test_delete_removes_the_matter_and_leaves_the_incident(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTDEL1")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, claim_type="Rear-end on I-40")
+        other = await _claim(db, inc, claim_type="Cargo")
+
+        resp = await client.delete(
+            _base(carrier.id, inc.id, claim.id), headers=_auth(admin_token)
+        )
+        assert resp.status_code == 204, resp.text
+
+        remaining = (
+            await db.exec(
+                select(IncidentClaim).where(IncidentClaim.incident_id == inc.id)
+            )
+        ).all()
+        assert [c.id for c in remaining] == [other.id]
+        assert await Incident.find(db, inc.id) is not None
+
+    @pytest.mark.asyncio
+    async def test_deleted_matter_still_named_on_the_activity_feed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The entry outlives the row it describes, so the title has to be
+        written into the log rather than looked up when the feed is read."""
+        carrier = await _carrier(db, "MTDEL2")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, claim_type="Rear-end on I-40")
+
+        resp = await client.delete(
+            _base(carrier.id, inc.id, claim.id), headers=_auth(admin_token)
+        )
+        assert resp.status_code == 204, resp.text
+
+        feed = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/incidents/{inc.id}/activity",
+            headers=_auth(admin_token),
+        )
+        entry = next(
+            i for i in feed.json()["items"] if i["action"] == "incident.claim_deleted"
+        )
+        assert entry["summary"] == "Deleted a case matter — Rear-end on I-40"
+
+    @pytest.mark.asyncio
+    async def test_delete_unknown_claim_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTDEL3")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+
+        resp = await client.delete(
+            _base(carrier.id, inc.id, 99999), headers=_auth(admin_token)
+        )
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_delete_claim_of_another_incident_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db, "MTDEL4")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        other_inc = Incident(
+            client_id=carrier.id,
+            incident_number=f"INC-{carrier.id}-B",
+            incident_datetime=datetime(2025, 2, 1, tzinfo=UTC),
+        )
+        await other_inc.save(db)
+        claim = await _claim(db, other_inc, claim_type="Elsewhere")
+
+        resp = await client.delete(
+            _base(carrier.id, inc.id, claim.id), headers=_auth(admin_token)
+        )
+        assert resp.status_code == 404
+        assert await IncidentClaim.find(db, claim.id) is not None
+
+    @pytest.mark.asyncio
+    async def test_delete_without_manage_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+        test_token: str,
+    ):
+        carrier = await _carrier(db, "MTDEL5")
+        await _grant_owner(db, admin_user, carrier)
+        inc = await _incident(db, carrier)
+        claim = await _claim(db, inc, claim_type="Keep me")
+        await _grant_membership_only(db, test_user, carrier)
+
+        resp = await client.delete(
+            _base(carrier.id, inc.id, claim.id), headers=_auth(test_token)
+        )
+        assert resp.status_code == 403
+        assert await IncidentClaim.find(db, claim.id) is not None

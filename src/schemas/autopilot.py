@@ -136,6 +136,20 @@ def _prompt_text(row: Any) -> str:
     )
 
 
+class PatternRulePage(SQLModel):
+    """Paginated envelope for the Rule Manager listing.
+
+    ``has_more`` comes from a ``limit + 1`` probe rather than a COUNT — the same
+    shape the carrier-knowledge list uses, so both screens drive the frontend's
+    ``useInfiniteQuery`` wiring identically.
+    """
+
+    items: list[PatternRuleRead]
+    limit: int
+    offset: int
+    has_more: bool
+
+
 class ActionEventRead(SQLModel):
     id: int
     carrier_id: int
@@ -186,6 +200,20 @@ class ActionEventRead(SQLModel):
             undone_at=row.undone_at,
             created_at=row.created_at,
         )
+
+
+class ActionEventPage(SQLModel):
+    """Paginated envelope for the activity log. See :class:`PatternRulePage`.
+
+    The log grows by one row per action taken on every message, so this is the
+    listing that actually needs paging — a busy carrier passes a single page
+    within days.
+    """
+
+    items: list[ActionEventRead]
+    limit: int
+    offset: int
+    has_more: bool
 
 
 class AutopilotConfigRead(SQLModel):
@@ -342,11 +370,13 @@ class RulePauseRequest(SQLModel):
 
 
 __all__ = [
+    "ActionEventPage",
     "ActionEventRead",
     "AutopilotConfigRead",
     "AutopilotConfigUpdate",
     "ManualActionCreate",
     "MessageClassificationRead",
+    "PatternRulePage",
     "PatternRuleRead",
     "RulePauseRequest",
     "StarterTemplateApply",

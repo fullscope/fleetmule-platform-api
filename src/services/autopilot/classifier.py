@@ -117,12 +117,22 @@ class ExtractedField(BaseModel):
 
 
 class ClaimFields(BaseModel):
-    """Structured extraction for a claims-category message.
+    """Structured extraction for a message about a loss event or a claim.
 
-    Populated only when ``category='claims'``. These feed the claim autopilot
-    directly — the deadline becomes a task due date and an escalation trigger,
-    the claim number becomes the thread key — so every field here is either
-    right or null. There is no partial credit for a guessed claim number.
+    Populated when ``category='claims'`` and for the non-claims subtypes that
+    are themselves a first notice of loss (an ``accident-report`` filed under
+    ``safety`` is the common one — see ``taxonomy.CLAIM_INTAKE_SUBTYPES``).
+    These feed the claim autopilot directly — the deadline becomes a task due
+    date and an escalation trigger, the claim number becomes the thread key —
+    so every field here is either right or null. There is no partial credit for
+    a guessed claim number.
+
+    Two halves, read by two different consumers. The first describes the
+    *matter*: who is claiming, under what number, by when. The second describes
+    the *loss event itself* — where it happened, what was on board, what state
+    each asset and person was left in — and lands on the parent incident, which
+    is the record a safety manager works from and the one that has to be
+    complete when the insurer asks for it.
     """
 
     claim_number: str | None = Field(
@@ -191,6 +201,14 @@ class ClaimFields(BaseModel):
             "Null if you genuinely cannot tell."
         ),
     )
+    liability: str | None = Field(
+        default=None,
+        description=(
+            "Who the message says is at fault, one of: 'our_fault', "
+            "'other_fault', 'disputed'. Null unless fault is actually stated — "
+            "a description of the collision is not an assignment of fault."
+        ),
+    )
     is_resolution: bool = Field(
         default=False,
         description=(
@@ -205,6 +223,144 @@ class ClaimFields(BaseModel):
             "One sentence describing the resolution, when is_resolution=True."
         ),
     )
+
+    # ── The loss event itself ─────────────────────────────────────
+    # These land on the incident rather than the claim. An accident report is
+    # usually the only message that will ever describe the scene, so anything
+    # missed here is generally not recoverable from a later email.
+    incident_time: str | None = Field(
+        default=None,
+        description=(
+            "Time of day the loss happened, as 24-hour 'HH:MM' (convert "
+            "'09:10 AM' to '09:10' and '2:45 PM' to '14:45'). Null if the "
+            "message states no time."
+        ),
+    )
+    timezone: str | None = Field(
+        default=None,
+        description=(
+            "The timezone 'incident_time' is stated in, as one of: EST, CST, "
+            "MST, PST, AKST, HST. Map a daylight-saving abbreviation to its "
+            "standard one (EDT->EST, CDT->CST, MDT->MST, PDT->PST). Null when "
+            "no zone is given — do not infer one from the state."
+        ),
+    )
+    location: str | None = Field(
+        default=None,
+        description=(
+            "Where the loss happened, as precisely as the message puts it — a "
+            "street address, a highway and milepost, an intersection, or a "
+            "plus code. Just the place itself: the city, state and ZIP go in "
+            "their own fields and must NOT be repeated here."
+        ),
+    )
+    city: str | None = Field(default=None, description="City of the loss, if stated.")
+    state: str | None = Field(
+        default=None,
+        description=(
+            "US state of the loss as its FULL name (e.g. 'California', not "
+            "'CA'). Null for a non-US location."
+        ),
+    )
+    zipcode: str | None = Field(
+        default=None, description="ZIP / postal code of the loss, if stated."
+    )
+    incident_description: str | None = Field(
+        default=None,
+        description=(
+            "A factual narrative of WHAT HAPPENED in the loss itself, in the "
+            "message's own terms. This is not the summary of the message — it "
+            "is the account of the event a safety manager would read. Null "
+            "when the message describes no event."
+        ),
+    )
+    cargo_present: bool | None = Field(
+        default=None,
+        description=(
+            "True when the message says the unit was carrying freight, False "
+            "when it says it was empty or bobtail, null when it does not say. "
+            "A report answering 'Cargo: yes' is True even when it never names "
+            "the commodity."
+        ),
+    )
+    cargo_type: str | None = Field(
+        default=None,
+        description=(
+            "What the freight actually was ('frozen poultry', '18 pallets of "
+            "paint'). Null when the message says cargo was aboard but never "
+            "names it — leave it null rather than writing 'yes' or 'unknown'."
+        ),
+    )
+    cargo_condition: str | None = Field(
+        default=None,
+        description=(
+            "What state the freight was left in, one of: 'no_damage', "
+            "'repairable', 'total_loss'. A report that answers a 'cargo "
+            "damaged?' question with 'no', 'none', 'N/A' or 'not damaged' is "
+            "stating 'no_damage' — that is an answer, not a missing value."
+        ),
+    )
+    cargo_owner_name: str | None = Field(
+        default=None,
+        description="Shipper / owner of the freight, if the message names one.",
+    )
+    cargo_owner_email: str | None = Field(default=None)
+    cargo_owner_phone: str | None = Field(default=None)
+    driver_condition: str | None = Field(
+        default=None,
+        description=(
+            "How our driver came out of it, one of: 'good_no_injuries', "
+            "'minor_injuries', 'major_injuries', 'fatality'. 'Driver OK', "
+            "'no injuries' and 'uninjured' all mean 'good_no_injuries'."
+        ),
+    )
+    co_driver_name: str | None = Field(
+        default=None, description="Our co-driver's name, if the message names one."
+    )
+    co_driver_condition: str | None = Field(
+        default=None,
+        description="The co-driver's condition, same values as driver_condition.",
+    )
+    tractor_condition: str | None = Field(
+        default=None,
+        description=(
+            "Damage to OUR tractor, one of: 'no_damage', 'repairable', 'total_loss'."
+        ),
+    )
+    trailer_number: str | None = Field(
+        default=None,
+        description=(
+            "Our trailer's unit number, when the message names one separately "
+            "from the tractor unit in 'unit_number'."
+        ),
+    )
+    trailer_condition: str | None = Field(
+        default=None,
+        description=(
+            "Damage to OUR trailer, one of: 'no_damage', 'repairable', 'total_loss'."
+        ),
+    )
+    other_party_description: str | None = Field(
+        default=None,
+        description=(
+            "The non-company asset or person involved, as described ('2019 "
+            "Honda Civic', 'guardrail and two mailboxes', 'pedestrian'). Null "
+            "when only our own equipment was involved."
+        ),
+    )
+    other_party_condition: str | None = Field(
+        default=None,
+        description=(
+            "How the other party came out of it, one of: 'no_damage', "
+            "'repairable', 'total_loss', 'good_no_injuries', "
+            "'injured_hospitalized', 'fatality'."
+        ),
+    )
+    other_party_owner_name: str | None = Field(
+        default=None, description="Owner or driver of the other party's asset."
+    )
+    other_party_owner_email: str | None = Field(default=None)
+    other_party_owner_phone: str | None = Field(default=None)
 
 
 class MessageTriageOutput(BaseModel):
@@ -260,7 +416,10 @@ class MessageTriageOutput(BaseModel):
     claim: ClaimFields | None = Field(
         default=None,
         description=(
-            "Populate ONLY when category='claims'. Leave null for every other category."
+            "Populate whenever category='claims', AND whenever the message "
+            "reports an accident, collision, cargo loss or injury even if you "
+            "filed it under another category (subtype 'accident-report'). "
+            "Leave null for everything else."
         ),
     )
     fields: list[ExtractedField] = Field(
@@ -268,7 +427,8 @@ class MessageTriageOutput(BaseModel):
         description=(
             "Extracted fields for a NON-claims category, using the field names "
             "listed for that category. Empty for claims (use 'claim' instead) "
-            "and for unclassified."
+            "and for unclassified. An accident report fills BOTH — its safety "
+            "fields here and the loss detail in 'claim'."
         ),
     )
     reasoning: str | None = Field(
@@ -351,6 +511,25 @@ _SYSTEM_PROMPT = (
     "use subtype 'new-claim-notice' when the message opens a matter, and "
     "'claim-status-update' when it continues one (a reply, a status report, a "
     "request for documents on an existing claim). Both are category='claims'.\n\n"
+    "=== LOSS EVENTS (accident reports) ===\n"
+    "A message that reports a crash, a rollover, a cargo loss or an on-duty "
+    "injury is the first notice of loss, whatever category you file it under. "
+    "A driver's own accident report usually belongs to 'safety' with subtype "
+    "'accident-report' — file it there, but fill the 'claim' object as well. "
+    "It is the only message that will ever describe the scene, and the fields "
+    "it carries open the incident record: where it happened, when, what was on "
+    "board, and what state each vehicle and person was left in.\n"
+    "Read a form-style report literally, field by field. These reports arrive "
+    "as labelled lines ('Unit: U-101', 'Cargo: yes', 'Date of Loss: "
+    "07/31/2026', 'Time: 09:10 AM (EDT)', 'Location: ...', 'Driver: ...') and "
+    "every one of those labels maps to a field above. Two habits to avoid:\n"
+    "- Do not drop a line because it looks incidental. A location, a time and "
+    "a unit number are the whole record for an event nobody else witnessed.\n"
+    "- An explicit negative is an ANSWER, not a blank. 'Cargo Damaged: N/A', "
+    "'Damage: none' and 'Injuries: no' mean 'no_damage' and "
+    "'good_no_injuries'. Null means the message never addressed it.\n"
+    "Split a compound location into its parts: '3JVV+VWF Tulare, California, "
+    "USA' is location='3JVV+VWF', city='Tulare', state='California'.\n\n"
     "=== EVERYTHING ELSE ===\n"
     "For non-claims categories, put extractions in 'fields' using ONLY the "
     "field names listed for that category. Omit a field rather than guessing "
@@ -484,12 +663,18 @@ def _sanitize(output: MessageTriageOutput) -> MessageTriageOutput:
     here rather than in the prompt alone:
 
     * Confidence outside [0, 1] — clamped.
-    * A ``claim`` object attached to a non-claims category, or a claims message
-      with no claim object — the first is dropped, the second gets an empty one
-      so downstream code never has to null-check.
+    * A ``claim`` object on a message that describes no loss at all, or a
+      claims message with no claim object — the first is dropped, the second
+      gets an empty one so downstream code never has to null-check.
     * An unclassified verdict carrying a confident-looking score, which would
       let a downstream floor check pass on a message the model just said it
       could not place. Unclassified is pinned to 0.
+
+    The object survives on a *non*-claims category when the subtype is itself a
+    first notice of loss. An accident report is filed under ``safety``, and
+    dropping its object here would throw away the only description of the scene
+    anyone will ever write — the same message then reaches the claim spine (see
+    ``triage_service._opens_a_matter``) with nothing in it.
     """
     confidence = max(0.0, min(1.0, float(output.confidence or 0.0)))
     subtype = taxonomy.normalize_subtype(output.subtype)
@@ -507,7 +692,7 @@ def _sanitize(output: MessageTriageOutput) -> MessageTriageOutput:
 
     if output.category is MessageCategory.claims:
         claim = claim or ClaimFields()
-    else:
+    elif subtype not in taxonomy.CLAIM_INTAKE_SUBTYPES:
         claim = None
 
     return output.model_copy(
