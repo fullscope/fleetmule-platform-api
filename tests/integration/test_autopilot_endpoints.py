@@ -142,9 +142,7 @@ async def _record_actions(
 
 
 class TestAutopilotRbac:
-    async def test_no_carrier_role_is_403(
-        self, client: AsyncClient, db: AsyncSession
-    ):
+    async def test_no_carrier_role_is_403(self, client: AsyncClient, db: AsyncSession):
         carrier = await _carrier(db, "7770001")
         outsider = await _user(db, "outsider@example.com")
 
