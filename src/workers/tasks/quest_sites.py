@@ -63,9 +63,7 @@ async def _sync_daily() -> dict:
                 empty_cache=empty_cache,
                 mode=mode_requested,
             )
-            batch = await sync_quest_collection_sites_all_carriers(
-                db, full=empty_cache
-            )
+            batch = await sync_quest_collection_sites_all_carriers(db, full=empty_cache)
 
         if _batch_failed(batch):
             logger.error(
