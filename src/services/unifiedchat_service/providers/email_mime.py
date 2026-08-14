@@ -219,10 +219,34 @@ def build_outbound_message(
     return msg, message_id, sent_attachments
 
 
+def serialize_message(msg: EmailMessage) -> bytes:
+    """Flatten ``msg`` to RFC 822 bytes with CRLF line endings.
+
+    ``EmailMessage.as_bytes()`` uses the policy's ``linesep``, which is ``\\n``
+    — not the CRLF the wire format is defined in. Two things in a composed
+    message are terminator-sensitive and silently wrong without it:
+
+    * a quoted-printable **soft line break** is ``=`` followed by CRLF, and the
+      HTML part is always quoted-printable (its lines run past the 78-column
+      limit). A parser that doesn't recognise the break leaves the ``=`` in the
+      text and folds the newline into whitespace, so the body arrives sprayed
+      with stray ``=`` mid-word and mid-tag.
+    * a **folded header** continues on a line starting with whitespace after
+      CRLF; unfolded by the same rule, a long ``Subject`` breaks apart instead.
+
+    ``smtplib.send_message`` re-flattens with CRLF on its own, so the SMTP
+    transport never saw this; the two API transports hand over the bytes
+    themselves and must ask for it. Gmail normalises bare LF, but Exchange does
+    not — Outlook recipients got the mangled copy.
+    """
+    return msg.as_bytes(policy=msg.policy.clone(linesep="\r\n"))
+
+
 __all__ = [
     "body_parts",
     "build_outbound_message",
     "decode_header_value",
     "extract_attachments",
     "parse_inbound_message",
+    "serialize_message",
 ]

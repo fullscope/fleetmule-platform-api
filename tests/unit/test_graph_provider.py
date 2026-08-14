@@ -17,6 +17,7 @@ from email.message import EmailMessage
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import jwt
 import pytest
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
@@ -431,10 +432,25 @@ class TestWatermarkDispatch:
         assert get_email_graph_seen_ids(inbox) == ["m1"]
 
 
+def _sent_item(
+    *,
+    internet_message_id: str,
+    conversation_id: str = "conv-1",
+    subject: str = "Re: load",
+    to: str = "shipper@example.com",
+) -> dict:
+    return {
+        "internetMessageId": internet_message_id,
+        "conversationId": conversation_id,
+        "subject": subject,
+        "toRecipients": [{"emailAddress": {"address": to}}],
+    }
+
+
 class TestOutgoing:
-    async def test_send_posts_the_mime_to_sendmail(self):
-        inbox = _connected_inbox()
-        calls: list[tuple] = []
+    @staticmethod
+    def _sender(sent_items: list[dict], calls: list[tuple]):
+        """Answer ``/sendMail`` and the Sent Items read-back that follows it."""
 
         def fake(method, url, token, **kw):
             calls.append((method, url))
@@ -442,11 +458,20 @@ class TestOutgoing:
                 assert kw["content_type"] == "text/plain"
                 calls.append(("mime", base64.b64decode(kw["content"])))
                 return _json_response({})
+            if method == "GET" and "/mailFolders/sentitems/messages" in url:
+                return _json_response({"value": sent_items})
             raise AssertionError(f"unexpected call to {method} {url}")
+
+        return fake
+
+    async def test_send_posts_the_mime_to_sendmail(self):
+        inbox = _connected_inbox()
+        calls: list[tuple] = []
+        sent = [_sent_item(internet_message_id="<exchange-assigned@carrier.com>")]
 
         with (
             patch(f"{_MODULE}.ensure_access_token", return_value=("tok", True)),
-            patch(f"{_MODULE}._send_request", side_effect=fake),
+            patch(f"{_MODULE}._send_request", side_effect=self._sender(sent, calls)),
         ):
             (
                 result,
@@ -458,7 +483,6 @@ class TestOutgoing:
                 body_html="<p>on our way</p>",
             )
 
-        assert result.message_id.endswith("@carrier.com>")
         assert result.oauth_token_refreshed is True
         assert attachments is None
 
@@ -467,6 +491,124 @@ class TestOutgoing:
         mime = next(c[1] for c in calls if c[0] == "mime").decode()
         assert "To: shipper@example.com" in mime
         assert "on our way" in mime
+
+    async def test_send_records_the_ids_exchange_assigned(self):
+        """``/sendMail`` reports neither, and a reply is correlated by both.
+
+        The composed ``Message-ID`` may not survive the trip out, and the
+        conversation a reply arrives on is Exchange's to name — so both are
+        read from the copy filed in Sent Items.
+        """
+        inbox = _connected_inbox()
+        calls: list[tuple] = []
+        sent = [
+            _sent_item(
+                internet_message_id="<exchange-assigned@carrier.com>",
+                conversation_id="AAQkAGconv=",
+            )
+        ]
+
+        with (
+            patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
+            patch(f"{_MODULE}._send_request", side_effect=self._sender(sent, calls)),
+        ):
+            result, _ = await graph_provider.GraphEmailService().send_unifiedchat_email(
+                inbox=inbox,
+                to="shipper@example.com",
+                subject="Re: load",
+                body_html="<p>on our way</p>",
+            )
+
+        assert result.message_id == "<exchange-assigned@carrier.com>"
+        assert result.thread_id == "AAQkAGconv="
+
+    async def test_send_ignores_another_conversation_in_sent_items(self):
+        """The window holds every recent send, not just this one."""
+        inbox = _connected_inbox()
+        calls: list[tuple] = []
+        sent = [
+            _sent_item(
+                internet_message_id="<other@carrier.com>",
+                conversation_id="other-conv",
+                subject="Rate confirmation",
+                to="broker@example.com",
+            ),
+            _sent_item(
+                internet_message_id="<ours@carrier.com>",
+                conversation_id="our-conv",
+            ),
+        ]
+
+        with (
+            patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
+            patch(f"{_MODULE}._send_request", side_effect=self._sender(sent, calls)),
+        ):
+            result, _ = await graph_provider.GraphEmailService().send_unifiedchat_email(
+                inbox=inbox,
+                to="shipper@example.com",
+                subject="Re: load",
+                body_html="<p>on our way</p>",
+            )
+
+        assert result.thread_id == "our-conv"
+
+    async def test_send_keeps_the_composed_id_when_the_copy_never_appears(self):
+        """A send that worked must not fail because the read-back didn't."""
+        inbox = _connected_inbox()
+        calls: list[tuple] = []
+
+        with (
+            patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
+            patch(f"{_MODULE}.time.sleep"),
+            patch(f"{_MODULE}._send_request", side_effect=self._sender([], calls)),
+        ):
+            result, _ = await graph_provider.GraphEmailService().send_unifiedchat_email(
+                inbox=inbox,
+                to="shipper@example.com",
+                subject="Re: load",
+                body_html="<p>on our way</p>",
+            )
+
+        assert result.message_id.endswith("@carrier.com>")
+        assert result.thread_id == ""
+        reads = [c for c in calls if c[0] == "GET"]
+        assert len(reads) == graph_provider._SENT_LOOKUP_ATTEMPTS
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            graph_provider.GraphApiError("ErrorAccessDenied"),
+            httpx.ReadTimeout("read-back timed out"),
+        ],
+        ids=["refused", "network"],
+    )
+    async def test_send_survives_a_failed_sent_items_read(self, failure):
+        """The message is already delivered; the read-back must not undo that.
+
+        ``SendEmailService`` turns anything raised here into a 502 the operator
+        reads as "not sent", so a timeout on the follow-up read would have them
+        send it a second time.
+        """
+        inbox = _connected_inbox()
+
+        def fake(method, url, token, **kw):
+            if method == "POST":
+                return _json_response({})
+            raise failure
+
+        with (
+            patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
+            patch(f"{_MODULE}._send_request", side_effect=fake),
+        ):
+            result, _ = await graph_provider.GraphEmailService().send_unifiedchat_email(
+                inbox=inbox,
+                to="shipper@example.com",
+                subject="Re: load",
+                body_html="<p>on our way</p>",
+            )
+
+        assert result.message_id.endswith("@carrier.com>")
+        assert result.thread_id == ""
 
     async def test_send_never_writes_a_draft(self):
         """Creating a message is a ``Mail.ReadWrite`` operation, and this grant
@@ -481,6 +623,7 @@ class TestOutgoing:
 
         with (
             patch(f"{_MODULE}.ensure_access_token", return_value=("tok", False)),
+            patch(f"{_MODULE}.time.sleep"),
             patch(f"{_MODULE}._send_request", side_effect=fake),
         ):
             await graph_provider.GraphEmailService().send_unifiedchat_email(

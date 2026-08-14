@@ -1,5 +1,5 @@
 {
-  "entry_count": 412,
+  "entry_count": 413,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -12228,6 +12228,78 @@
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}",
       "summary": "Get Inspection Detail"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_inspection_kpi_stats",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Id",
+            "x-param-in": "query"
+          },
+          "window_days": {
+            "default": 730,
+            "maximum": 3650,
+            "minimum": 1,
+            "title": "Window Days",
+            "type": "integer",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/inspections/stats",
+      "summary": "Get Inspection Kpi Stats"
     },
     {
       "agent_domains": [

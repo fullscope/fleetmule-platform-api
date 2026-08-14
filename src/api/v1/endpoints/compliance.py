@@ -33,6 +33,11 @@ from fleetmule_core.services.compliance_service import (
     AlertAcknowledgmentError,
     generate_client_alerts,
 )
+from fleetmule_core.services.sms_clean_rate import (
+    DEFAULT_WINDOW_DAYS,
+    compute_sms_clean_stats,
+    window_cutoff,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
@@ -66,6 +71,7 @@ from src.schemas.compliance import (
     CrashRead,
     CsaTrendResponse,
     InspectionDriverAssign,
+    InspectionKpiStats,
     InspectionRead,
     InspectionUpdate,
     InspectionVehicleAssign,
@@ -968,6 +974,81 @@ def _enrich_inspection(
     data.document_count = document_count
 
     return data
+
+
+@router.get(
+    "/inspections/stats",
+    response_model=InspectionKpiStats,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_kpi_stats",
+)
+async def get_inspection_kpi_stats(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int | None = None,
+    vehicle_id: int | None = None,
+    window_days: int = Query(DEFAULT_WINDOW_DAYS, ge=1, le=3650),
+) -> InspectionKpiStats:
+    """Trailing-window inspection KPIs (count, clean rate, OOS count).
+
+    Clean rate uses exact SMS Appendix A BASIC matching — not ``viol_total``
+    and not the progressive lookup used by CSA / BASIC measure scoring.
+    History list endpoints are unchanged and may still return older rows.
+    """
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    as_of = datetime.now(UTC).date()
+    cutoff = window_cutoff(as_of, days=window_days)
+
+    stmt = select(FmcsaInspection).where(
+        FmcsaInspection.client_id == client.id,
+        FmcsaInspection.inspection_date >= cutoff,
+    )
+    if driver_id is not None:
+        stmt = stmt.where(FmcsaInspection.driver_id == driver_id)
+    if vehicle_id is not None:
+        stmt = stmt.where(FmcsaInspection.vehicle_id == vehicle_id)
+
+    result = await db.execute(stmt)
+    inspections = list(result.scalars().all())
+    insp_ids = [insp.id for insp in inspections if insp.id is not None]
+
+    viol_map: dict[int, list[str | None]] = {iid: [] for iid in insp_ids}
+    if insp_ids:
+        viol_result = await db.execute(
+            select(FmcsaViolation.inspection_id, FmcsaViolation.violation_code).where(
+                FmcsaViolation.inspection_id.in_(insp_ids)
+            )
+        )
+        for insp_id, code in viol_result.all():
+            viol_map.setdefault(int(insp_id), []).append(code)
+
+    payload = [
+        {
+            "id": insp.id,
+            "total_violations_count": insp.total_violations_count or 0,
+            "oos_total": insp.oos_total or 0,
+            "oos_vehicle": bool(insp.oos_vehicle),
+            "oos_driver": bool(insp.oos_driver),
+        }
+        for insp in inspections
+        if insp.id is not None
+    ]
+    stats = compute_sms_clean_stats(payload, viol_map)
+    return InspectionKpiStats(
+        window_days=window_days,
+        as_of=as_of,
+        cutoff_date=cutoff,
+        inspections_total=stats.total,
+        clean_count=stats.clean,
+        clean_rate=stats.clean_rate,
+        oos_count=stats.oos,
+    )
 
 
 @router.get(

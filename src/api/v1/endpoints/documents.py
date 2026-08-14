@@ -585,7 +585,12 @@ async def upload_document(
         try:
             from fleetmule_core.services.docs.documents import extract_document_data
 
+            from src.services.screening_document_link_service import (
+                link_and_dispatch_screening_review,
+            )
+
             await extract_document_data(db, document.id)
+            await link_and_dispatch_screening_review(db, document)
         except Exception as exc:
             import structlog
 
@@ -649,6 +654,12 @@ async def extract_document_data_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
+
+    from src.services.screening_document_link_service import (
+        link_and_dispatch_screening_review,
+    )
+
+    await link_and_dispatch_screening_review(db, document_with_files)
 
     # Reload with files relationship
     result = await db.exec(

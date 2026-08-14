@@ -6,10 +6,11 @@ uses AgentMail/Resend webhooks). This task runs on a fixed cadence, fetches
 messages newer than each inbox's stored watermark, and processes them through
 the same ``IncomingEmailService`` the webhook path uses.
 
-Whether a given inbox is read over IMAP or through the Gmail REST API is
-decided by ``providers.fetch_incoming_email``; the watermark it advances
-differs to match (an IMAP UID or a Gmail ``historyId``), which
-``advance_email_watermark`` hides. Nothing in this task depends on either.
+Whether a given inbox is read over IMAP, through the Gmail REST API or through
+Microsoft Graph is decided by ``providers.fetch_incoming_email``; the watermark
+it advances differs to match (an IMAP UID, a Gmail ``historyId``, a Graph
+arrival timestamp), which ``advance_email_watermark`` hides. Nothing in this
+task depends on either.
 """
 
 import asyncio
@@ -97,18 +98,23 @@ async def _poll_one_inbox(db, dispatcher, inbox) -> None:
     processed = 0
     for payload in payloads:
         # A PEV request or insurance notice sent from this carrier inbox gets
-        # its answer back here, over IMAP — the webhook that carries
-        # platform-mailbox replies never sees it. Capture onto the compliance
-        # record first, then record the message in UnifiedChat as usual: a
-        # carrier inbox is already carrier-scoped, so the recruiter is meant to
-        # see the reply in the thread too.
+        # its answer back here, through whichever mailbox transport the inbox
+        # uses — the webhook that carries platform-mailbox replies never sees
+        # it. Capture onto the compliance record first, then record the message
+        # in UnifiedChat as usual: a carrier inbox is already carrier-scoped,
+        # so the recruiter is meant to see the reply in the thread too.
         #
         # Deliberately non-fatal, and outside the block below that breaks the
         # loop: a correlation failure must cost this one reply its PEV/insurance
         # capture, not stall the inbox's whole mail flow behind an unmoving
         # watermark.
         try:
-            await capture_compliance_reply(db, payload, carrier_inbox_email=inbox.email)
+            await capture_compliance_reply(
+                db,
+                payload,
+                carrier_inbox_email=inbox.email,
+                carrier_id=inbox.carrier_id,
+            )
         except Exception:
             logger.warning(
                 "imap_poll_compliance_capture_failed",

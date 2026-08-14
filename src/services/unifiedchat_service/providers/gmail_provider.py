@@ -49,6 +49,7 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.services.unifiedchat_service.providers.email_mime import (
     build_outbound_message,
     parse_inbound_message,
+    serialize_message,
 )
 
 logger = structlog.get_logger(__name__)
@@ -305,8 +306,11 @@ def _delivered_message_id(access_token: str, gmail_message_id: str) -> str:
     ``In-Reply-To``/``References`` carries Gmail's. Recording the delivered
     value keeps the stored id the one an inbound reply will actually name.
 
-    Best-effort: on failure the caller falls back to the composed id, which
-    costs the fidelity of that one record rather than failing the send.
+    Best-effort, and deliberately catching everything: the message is already
+    delivered by the time this runs, and the caller above turns any exception
+    into "failed to send", which would invite a retry that sends it twice. A
+    dropped connection here costs the fidelity of one record instead — the
+    caller falls back to the composed id.
     """
     try:
         body = _request(
@@ -315,7 +319,7 @@ def _delivered_message_id(access_token: str, gmail_message_id: str) -> str:
             access_token,
             params={"format": "metadata", "metadataHeaders": "Message-ID"},
         )
-    except GmailApiError:
+    except Exception:
         logger.warning(
             "gmail_sent_message_id_lookup_failed", gmail_message_id=gmail_message_id
         )
@@ -373,7 +377,7 @@ class GmailEmailService:
         ``oauth_token_refreshed`` flag tells the caller to persist.
         """
         access_token, refreshed = ensure_access_token(inbox)
-        raw = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+        raw = base64.urlsafe_b64encode(serialize_message(msg)).decode("ascii")
         body = _request("POST", "/messages/send", access_token, json={"raw": raw})
 
         gmail_message_id = str(body.get("id") or "")

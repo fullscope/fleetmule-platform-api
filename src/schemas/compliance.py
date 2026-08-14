@@ -1,13 +1,14 @@
 from datetime import date, datetime
-from typing import Literal
+from typing import Literal, Self
 
+from fleetmule_core.integrations.fmcsa.fmcsa_constants import get_violation_description
 from fleetmule_core.models.carrier import (
     AlertAcknowledgmentAction,
     AlertSeverity,
     AlertStatus,
 )
 from fleetmule_core.schemas.compliance import BasicScoreItem
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import SQLModel
 
 
@@ -268,6 +269,23 @@ class InspectionRead(SQLModel):
     document_count: int = 0
 
 
+class InspectionKpiStats(SQLModel):
+    """Trailing-window inspection KPIs (clean rate uses exact Appendix A BASIC).
+
+    Isolated from CSA / BASIC measure scoring. See
+    ``fleetmule_core.services.sms_clean_rate`` and
+    ``docs/inspection-clean-rate-2yr-window.md``.
+    """
+
+    window_days: int = 730
+    as_of: date
+    cutoff_date: date
+    inspections_total: int = 0
+    clean_count: int = 0
+    clean_rate: int | None = None
+    oos_count: int = 0
+
+
 class InspectionUpdate(SQLModel):
     """Update inspection notes."""
 
@@ -313,6 +331,15 @@ class ViolationRead(SQLModel):
     def _coerce_violation_type(cls, v: str | None) -> str:
         # Column is a plain str; coerce NULL to empty string on legacy rows.
         return "" if v is None else v
+
+    @model_validator(mode="after")
+    def _fill_missing_description(self) -> Self:
+        # Legacy sync rows may lack descriptions when the code was absent from
+        # VIOLATION_CODE_DESCRIPTIONS at ingest time. Fill from the catalog on
+        # read so the UI does not show "No description available".
+        if not self.violation_description and self.violation_code:
+            self.violation_description = get_violation_description(self.violation_code)
+        return self
 
 
 class CrashRead(SQLModel):
@@ -481,6 +508,12 @@ class ViolationWithBasic(BaseModel):
     severity: int | None = None
     citation_number: str | None = None
     unit_number: str | None = None
+
+    @model_validator(mode="after")
+    def _fill_missing_description(self) -> Self:
+        if not self.violation_description and self.violation_code:
+            self.violation_description = get_violation_description(self.violation_code)
+        return self
 
 
 class InspectionCsaImpact(BaseModel):

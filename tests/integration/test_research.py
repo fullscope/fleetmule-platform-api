@@ -9,12 +9,11 @@ Covers all 5 routes under /api/v1/research/:
 
 Auth and permission rules:
 - No token → 401
-- user role (no system.audit.view) → 403
-- admin / super_admin → bypass permission check → 200
+- Any authenticated, active user (regardless of system role/permissions) → 200
 
-Note: The conftest test_user fixture has the `manager` system role.
-The manager role DOES have system.audit.view per the seed matrix.
-For 403 tests we use a user-role fixture (only has system.carriers.create).
+These endpoints are intentionally open to any authenticated user (no
+system-permission gate) so that carrier users can use the "Quick Lookup
+from FMCSA" feature when creating a new carrier.
 """
 
 from datetime import timedelta
@@ -63,7 +62,9 @@ async def unpermissioned_user(db: AsyncSession) -> User:
     """Create a user with the `user` system role.
 
     The `user` role only has system.carriers.create — it does NOT have
-    system.audit.view, so research endpoints return 403 for this user.
+    system.audit.view. Research endpoints have no system-permission gate,
+    so this user should still get 200s (as long as they're authenticated
+    and active).
     """
     user = User(
         email="plain_user@example.com",
@@ -208,17 +209,23 @@ class TestResearchCarrierLookup:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_lookup_unpermissioned_user_returns_403(
-        self, client: AsyncClient, unpermissioned_token: str
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_lookup_unpermissioned_user_returns_200(
+        self, mock_fmcsa_factory, client: AsyncClient, unpermissioned_token: str
     ):
-        """User-role user (no system.audit.view) gets 403."""
+        """Any authenticated user (no system.audit.view needed) can look up a carrier."""
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_by_dot = AsyncMock(return_value=_CARRIER_DOSSIER)
+        mock_fmcsa_factory.return_value = mock_instance
+
         response = await client.get(
             "/api/v1/research/carrier",
             params={"dot": "1234567"},
             headers={"Authorization": f"Bearer {unpermissioned_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 200
+        assert response.json()["dot_number"] == "1234567"
 
 
 # ---------------------------------------------------------------------------
@@ -291,16 +298,22 @@ class TestResearchCarriersByName:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_search_unpermissioned_returns_403(
-        self, client: AsyncClient, unpermissioned_token: str
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_search_unpermissioned_returns_200(
+        self, mock_fmcsa_factory, client: AsyncClient, unpermissioned_token: str
     ):
-        """User-role user (no system.audit.view) gets 403."""
+        """Any authenticated user (no system.audit.view needed) can search by name."""
+        mock_instance = MagicMock()
+        mock_instance.get_carriers_by_name = AsyncMock(return_value=[_CARRIER_DOSSIER])
+        mock_fmcsa_factory.return_value = mock_instance
+
         response = await client.get(
             "/api/v1/research/carriers/name/TestCarrier",
             headers={"Authorization": f"Bearer {unpermissioned_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 200
+        assert isinstance(response.json(), list)
 
 
 # ---------------------------------------------------------------------------
@@ -334,16 +347,17 @@ class TestResearchInspections:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_inspections_unpermissioned_returns_403(
+    async def test_inspections_unpermissioned_returns_200(
         self, client: AsyncClient, unpermissioned_token: str
     ):
-        """User-role user (no system.audit.view) gets 403."""
+        """Any authenticated user (no system.audit.view needed) gets 200."""
         response = await client.get(
             "/api/v1/research/carrier/1234567/inspections",
             headers={"Authorization": f"Bearer {unpermissioned_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 200
+        assert response.json() == []
 
 
 # ---------------------------------------------------------------------------
@@ -377,16 +391,17 @@ class TestResearchCrashes:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_crashes_unpermissioned_returns_403(
+    async def test_crashes_unpermissioned_returns_200(
         self, client: AsyncClient, unpermissioned_token: str
     ):
-        """User-role user (no system.audit.view) gets 403."""
+        """Any authenticated user (no system.audit.view needed) gets 200."""
         response = await client.get(
             "/api/v1/research/carrier/1234567/crashes",
             headers={"Authorization": f"Bearer {unpermissioned_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 200
+        assert response.json() == []
 
 
 # ---------------------------------------------------------------------------
@@ -452,13 +467,19 @@ class TestResearchBasics:
         assert response.status_code == 401
 
     @pytest.mark.asyncio
-    async def test_basics_unpermissioned_returns_403(
-        self, client: AsyncClient, unpermissioned_token: str
+    @patch("src.api.v1.endpoints.research.get_fmcsa_service")
+    async def test_basics_unpermissioned_returns_200(
+        self, mock_fmcsa_factory, client: AsyncClient, unpermissioned_token: str
     ):
-        """User-role user (no system.audit.view) gets 403."""
+        """Any authenticated user (no system.audit.view needed) can fetch BASIC scores."""
+        mock_instance = MagicMock()
+        mock_instance.get_carrier_basics = AsyncMock(return_value=_BASICS_RESPONSE)
+        mock_fmcsa_factory.return_value = mock_instance
+
         response = await client.get(
             "/api/v1/research/carrier/1234567/basics",
             headers={"Authorization": f"Bearer {unpermissioned_token}"},
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 200
+        assert "unsafe_driving" in response.json()

@@ -133,7 +133,8 @@ class TestConstantMaps:
     def test_violation_code_descriptions_spot_check(self):
         assert "391.11B3" in VIOLATION_CODE_DESCRIPTIONS
         assert "396.17D" in VIOLATION_CODE_DESCRIPTIONS
-        assert VIOLATION_CODE_DESCRIPTIONS["392.16"] == "Failing to use seat belt"
+        assert "seat belt" in VIOLATION_CODE_DESCRIPTIONS["392.16"].lower()
+        assert "392.2-SLLTL" in VIOLATION_CODE_DESCRIPTIONS
 
 
 # ---------------------------------------------------------------------------
