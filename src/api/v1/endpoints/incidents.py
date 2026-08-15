@@ -1362,6 +1362,21 @@ async def create_incident(
     supplied_number = payload.pop("incident_number", None)
     if isinstance(supplied_number, str):
         supplied_number = supplied_number.strip() or None
+    if supplied_number is not None:
+        # Numbers are unique per carrier at the database level. Checking here
+        # turns a hand-typed collision into an answer the form can show, rather
+        # than the IntegrityError the index would otherwise raise on insert.
+        taken = await db.exec(
+            select(Incident.id).where(
+                Incident.client_id == client.id,
+                Incident.incident_number == supplied_number,
+            )
+        )
+        if taken.first() is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Incident number {supplied_number} is already in use.",
+            )
     incident_number = (
         supplied_number
         or await incident_service.generate_incident_number(db, client.id)

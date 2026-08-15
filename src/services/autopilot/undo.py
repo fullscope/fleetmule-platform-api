@@ -24,6 +24,17 @@ Undo is not uniform, because "reverse it" means something different per action:
 Every path records the override through ``pattern_service.record_override``,
 which is what can demote a rule that keeps getting corrected — the undo button
 is also the training signal.
+
+Two rules hold across every path, because the ``result`` payload an undo reads
+is not always machine-written: ``record_manual_action`` stores the request
+body's ``result`` verbatim, so a caller can put any id in it.
+
+* Only Molly's own actions are reversed. A human-recorded event describes
+  something the operator did in the inbox themselves — there is no side effect
+  of *ours* to take back, and its payload is client input.
+* Every id in a payload is re-resolved against ``carrier_id`` before anything
+  is touched, including ids reached indirectly (a claim event is scoped through
+  its claim's incident).
 """
 
 from __future__ import annotations
@@ -34,6 +45,7 @@ import structlog
 from fleetmule_core.models.autopilot import (
     AutopilotActionEvent,
     AutopilotActionType,
+    AutopilotActor,
     ClaimThreadLink,
 )
 from fleetmule_core.models.incident import (
@@ -114,6 +126,21 @@ async def _reverse(
     payload = event.result or {}
     action = event.action_type
 
+    if event.performed_by is not AutopilotActor.molly:
+        # A human-recorded triage decision. Its ``result`` came off the wire
+        # (``ManualActionCreate.result``), so the ids in it are caller input,
+        # and there is no autopilot side effect behind them to reverse. The
+        # override is still recorded by the caller — retracting the decision is
+        # signal about the pattern even though nothing is deleted.
+        return UndoOutcome(
+            reversed_=False,
+            reason="not_an_autopilot_action",
+            details=[
+                "This entry records what a person did in the inbox, not "
+                "something Molly did. Reverse it where it was done."
+            ],
+        )
+
     if action is AutopilotActionType.route:
         return await _undo_route(db, carrier_id=carrier_id, payload=payload)
     if action is AutopilotActionType.create_task:
@@ -121,7 +148,7 @@ async def _reverse(
     if action is AutopilotActionType.create_claim:
         return await _undo_claim(db, carrier_id=carrier_id, payload=payload)
     if action is AutopilotActionType.append_claim_event:
-        return await _undo_claim_events(db, payload=payload)
+        return await _undo_claim_events(db, carrier_id=carrier_id, payload=payload)
     if action is AutopilotActionType.resolve_claim:
         # Prepared only — the claim was never closed.
         return await _undo_task(db, carrier_id=carrier_id, payload=payload)
@@ -258,17 +285,39 @@ async def _undo_claim(
     return UndoOutcome(reversed_=True, reason="claim_deleted", details=details)
 
 
-async def _undo_claim_events(db: AsyncSession, *, payload: dict) -> UndoOutcome:
-    event_ids = payload.get("claim_event_ids") or []
+async def _undo_claim_events(
+    db: AsyncSession, *, carrier_id: int, payload: dict
+) -> UndoOutcome:
+    """Remove the timeline entries this action wrote, scoped to the carrier.
+
+    A claim event carries no ``client_id`` of its own, so ownership is resolved
+    through its claim's incident. Selecting the rows that way — rather than
+    fetching each id and trusting it — is what stops a payload naming another
+    carrier's event ids from deleting them.
+    """
+    event_ids: list[int] = []
+    for raw_id in payload.get("claim_event_ids") or []:
+        try:
+            event_ids.append(int(raw_id))
+        except (TypeError, ValueError):
+            continue
+    if not event_ids:
+        return UndoOutcome(reversed_=False, reason="no_events_to_remove")
+
+    rows = await db.exec(
+        select(ClaimEvent)
+        .join(IncidentClaim, IncidentClaim.id == ClaimEvent.claim_id)  # type: ignore[arg-type]
+        .join(Incident, Incident.id == IncidentClaim.incident_id)  # type: ignore[arg-type]
+        .where(
+            col(ClaimEvent.id).in_(event_ids),
+            Incident.client_id == carrier_id,
+            # Only Molly's own entries: actor_id is NULL and actor_name is the
+            # AI label. A human note that happens to be in the payload stays.
+            col(ClaimEvent.actor_id).is_(None),
+        )
+    )
     removed = 0
-    for raw_id in event_ids:
-        claim_event = await ClaimEvent.find(db, int(raw_id))
-        if claim_event is None:
-            continue
-        # Only Molly's own entries: actor_id is NULL and actor_name is the AI
-        # label. A human note that happens to be in the payload stays.
-        if claim_event.actor_id is not None:
-            continue
+    for claim_event in rows.all():
         await db.delete(claim_event)
         removed += 1
     if removed:

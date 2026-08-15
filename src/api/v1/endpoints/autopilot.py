@@ -1,11 +1,11 @@
 """Molly Autopilot REST surface — Rule Manager, activity log, triage queue.
 
 Nested under a carrier and gated by carrier-tier permissions:
-``autopilot.view`` to read anything, ``autopilot.manage`` for every state
-change (promoting a rule, pausing it, reverting an action, editing policy).
-The split follows PRD §12.3: an operator can see what Molly is doing and record
-their own triage decisions, but deciding that a rule becomes real is an admin's
-call.
+``autopilot.view`` to read anything, ``autopilot.triage`` to record a triage
+decision, ``autopilot.manage`` for every state change (promoting a rule,
+pausing it, reverting an action, editing policy). The split follows PRD §12.3:
+an operator can see what Molly is doing and record their own triage decisions,
+but deciding that a rule becomes real is an admin's call.
 
 Three groups of routes:
 
@@ -18,6 +18,15 @@ Three groups of routes:
 Manual-action recording (``POST /classifications/{id}/actions``) is the input
 the whole learning ladder runs on: the Unified Inbox calls it whenever an
 operator triages a message, whether or not Molly suggested anything.
+
+**Two routers, and the split is a security boundary.** ``read_router`` holds
+the GETs and is the one ``api.py`` tags ``agent:compliance``, so the compliance
+sub-agent can read the triage queue and the rule ladder. ``write_router`` holds
+everything that changes state and carries no ``agent:*`` tag, which is what
+keeps it off the MCP tool surface — Molly must not be able to approve her own
+rules, revert her own actions, or loosen her own thresholds. Adding a
+state-changing route to ``read_router`` hands her exactly that, so put new
+writes on ``write_router``.
 """
 
 from typing import Any
@@ -50,20 +59,29 @@ from src.schemas.autopilot import (
     MessageClassificationRead,
     PatternRulePage,
     PatternRuleRead,
+    PromptedResult,
     RulePauseRequest,
     StarterTemplateApply,
     StarterTemplateRead,
+    SuggestionsPrompted,
     UndoResult,
 )
 from src.services.autopilot.escalation import notify_rule_transition
+from src.services.autopilot.membership import is_carrier_member
 from src.services.autopilot.triage_service import record_manual_action
 from src.services.autopilot.undo import undo_action
 
 logger = structlog.get_logger(__name__)
 
-router = APIRouter()
+#: Reads. Tagged for the compliance sub-agent in ``api.py`` — everything on
+#: this router must be side-effect free.
+read_router = APIRouter()
+
+#: Writes. Deliberately untagged so no agent can reach these as tools.
+write_router = APIRouter()
 
 _VIEW = Depends(require_carrier_permission("autopilot.view"))
+_TRIAGE = Depends(require_carrier_permission("autopilot.triage"))
 _MANAGE = Depends(require_carrier_permission("autopilot.manage"))
 
 
@@ -98,12 +116,29 @@ async def _load_rule(db, carrier_id: int, rule_id: int):
     return rule
 
 
+async def _require_member(db, carrier_id: int, assignee_id: int | None) -> None:
+    """Reject a destination naming somebody who is not on this carrier.
+
+    The carrier in the path is the caller's own, so ``ClientDep`` has already
+    passed by the time a foreign ``assignee_id`` arrives in the body. Without
+    this, a pattern keyed ``…:route:user:<outsider>`` is learned here and later
+    executed, assigning this carrier's conversations to another carrier's user.
+    """
+    if assignee_id is None:
+        return
+    if not await is_carrier_member(db, carrier_id=carrier_id, user_id=assignee_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Assignee is not a member of this carrier",
+        )
+
+
 # ──────────────────────────────────────────────────────────────────
 # Rule Manager
 # ──────────────────────────────────────────────────────────────────
 
 
-@router.get(
+@read_router.get(
     "/rules",
     response_model=PatternRulePage,
     dependencies=[_VIEW],
@@ -149,7 +184,7 @@ async def list_autopilot_rules(
     )
 
 
-@router.get(
+@read_router.get(
     "/rules/suggestions",
     response_model=list[PatternRuleRead],
     dependencies=[_VIEW],
@@ -163,19 +198,58 @@ async def list_autopilot_suggestions(
 ) -> Any:
     """Patterns currently offering a one-click prompt, most-repeated first.
 
-    Reading this marks the prompts as surfaced, which is what paces the
-    re-prompt cadence — the ladder steps down in friction based on what a human
-    actually saw, not on what it computed while nobody was looking.
+    Pure read. Marking a prompt as surfaced is what paces the re-prompt cadence,
+    and it belongs to *showing* the card, not to fetching it — the frontend polls
+    this to badge a tab count, and the compliance sub-agent can list it as a
+    tool, neither of which is a human seeing the offer. Both would silently burn
+    the prompt budget on nobody. Call ``POST /rules/suggestions/prompted`` once
+    the cards are actually on screen.
     """
     rules = await pattern_service.list_suggestions(db, client.id, limit=limit)
-    for rule in rules:
-        if pattern_service.mark_prompted(rule):
-            db.add(rule)
-    await db.commit()
     return [PatternRuleRead.from_model(r) for r in rules]
 
 
-@router.post(
+@write_router.post(
+    "/rules/suggestions/prompted",
+    response_model=PromptedResult,
+    dependencies=[_VIEW],
+    operation_id="mark_autopilot_suggestions_prompted",
+)
+async def mark_suggestions_prompted(
+    body: SuggestionsPrompted,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Record that these suggestion cards were actually shown to somebody.
+
+    The other half of ``GET /rules/suggestions``. This is what paces the
+    re-prompt cadence: the ladder steps down in friction based on what a human
+    saw, so the clock starts when the card renders, not when a poll or an agent
+    listing fetched it.
+
+    On ``write_router`` because it writes, but gated on ``autopilot.view``
+    rather than a write key: the question it answers is "did somebody who can
+    see this suggestion see it", and anyone who can read the Rule Manager can.
+    It changes no rule's state — only when the same offer is made again.
+
+    Only rules that are still ``suggested`` and belong to this carrier are
+    marked — the lookup is carrier-scoped — and ids that no longer qualify are
+    skipped rather than erroring, because a card that was on screen when a
+    colleague accepted the rule is a race, not a client bug.
+    """
+    marked = 0
+    for rule_id in body.rule_ids:
+        rule = await pattern_service.get_rule_by_id(db, client.id, rule_id)
+        if rule is None or rule.status is not AutopilotRuleStatus.suggested:
+            continue
+        if await pattern_service.mark_prompted(db, rule):
+            marked += 1
+    await db.commit()
+    return PromptedResult(marked=marked)
+
+
+@write_router.post(
     "/rules/{rule_id}/accept",
     response_model=PatternRuleRead,
     dependencies=[_MANAGE],
@@ -212,7 +286,7 @@ async def accept_autopilot_rule(
     return PatternRuleRead.from_model(rule)
 
 
-@router.post(
+@write_router.post(
     "/rules/{rule_id}/decline",
     response_model=PatternRuleRead,
     dependencies=[_MANAGE],
@@ -232,7 +306,7 @@ async def decline_autopilot_rule(
     return PatternRuleRead.from_model(rule)
 
 
-@router.post(
+@write_router.post(
     "/rules/{rule_id}/pause",
     response_model=PatternRuleRead,
     dependencies=[_MANAGE],
@@ -253,7 +327,7 @@ async def pause_autopilot_rule(
     return PatternRuleRead.from_model(rule)
 
 
-@router.post(
+@write_router.post(
     "/rules/{rule_id}/resume",
     response_model=PatternRuleRead,
     dependencies=[_MANAGE],
@@ -277,7 +351,7 @@ async def resume_autopilot_rule(
     return PatternRuleRead.from_model(rule)
 
 
-@router.post(
+@write_router.post(
     "/rules/{rule_id}/revert",
     response_model=PatternRuleRead,
     dependencies=[_MANAGE],
@@ -307,7 +381,7 @@ async def revert_autopilot_rule(
 # ──────────────────────────────────────────────────────────────────
 
 
-@router.get(
+@read_router.get(
     "/templates",
     response_model=list[StarterTemplateRead],
     dependencies=[_VIEW],
@@ -346,7 +420,7 @@ async def list_starter_templates(
     return out
 
 
-@router.post(
+@write_router.post(
     "/templates/{template_key}/apply",
     response_model=PatternRuleRead,
     status_code=status.HTTP_201_CREATED,
@@ -374,6 +448,7 @@ async def apply_starter_template(
             detail=f"Unknown starter template '{template_key}'",
         )
 
+    await _require_member(db, client.id, body.assignee_id)
     destination = taxonomy.destination_token(
         user_id=body.assignee_id,
         role=body.role,
@@ -415,7 +490,7 @@ async def apply_starter_template(
 # ──────────────────────────────────────────────────────────────────
 
 
-@router.get(
+@read_router.get(
     "/events",
     response_model=ActionEventPage,
     dependencies=[_VIEW],
@@ -464,7 +539,7 @@ async def list_autopilot_events(
     )
 
 
-@router.post(
+@write_router.post(
     "/events/{event_id}/undo",
     response_model=UndoResult,
     dependencies=[_MANAGE],
@@ -505,7 +580,7 @@ async def undo_autopilot_event(
 # ──────────────────────────────────────────────────────────────────
 
 
-@router.get(
+@read_router.get(
     "/classifications",
     response_model=list[MessageClassificationRead],
     dependencies=[_VIEW],
@@ -548,11 +623,11 @@ async def list_classifications(
     return [MessageClassificationRead.from_model(r) for r in result.all()]
 
 
-@router.post(
+@write_router.post(
     "/classifications/{classification_id}/actions",
     response_model=PatternRuleRead,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[_VIEW],
+    dependencies=[_TRIAGE],
     operation_id="record_autopilot_triage_action",
 )
 async def record_triage_action(
@@ -564,10 +639,12 @@ async def record_triage_action(
 ) -> Any:
     """Record what a human did with a triaged message.
 
-    Gated on ``autopilot.view`` rather than ``autopilot.manage`` on purpose:
-    this does not change any rule's state, it records a decision the operator
-    already made in the inbox. Only the ladder decides what that adds up to, and
-    turning a pattern into a running rule still needs ``autopilot.manage``.
+    Gated on ``autopilot.triage`` rather than ``autopilot.manage``: this does
+    not change any rule's state, it records a decision the operator already made
+    in the inbox, and the operator roles that work the inbox are not the ones
+    who promote rules. It is a write key rather than ``autopilot.view`` because
+    a recorded action pushes the ladder toward promotion and writes a payload
+    into the activity log — neither is something a read-only viewer should do.
 
     Returns the pattern the action counted toward, so the caller can show a
     fresh suggestion the moment the threshold is crossed.
@@ -584,6 +661,7 @@ async def record_triage_action(
             status_code=status.HTTP_404_NOT_FOUND, detail="Classification not found"
         )
 
+    await _require_member(db, client.id, body.assignee_id)
     destination = taxonomy.destination_token(
         user_id=body.assignee_id,
         role=body.role,
@@ -611,7 +689,7 @@ async def record_triage_action(
 # ──────────────────────────────────────────────────────────────────
 
 
-@router.get(
+@read_router.get(
     "/config",
     response_model=AutopilotConfigRead,
     dependencies=[_VIEW],
@@ -627,7 +705,7 @@ async def get_autopilot_config(
     return AutopilotConfigRead.from_policy(policy)
 
 
-@router.patch(
+@write_router.patch(
     "/config",
     response_model=AutopilotConfigRead,
     dependencies=[_MANAGE],

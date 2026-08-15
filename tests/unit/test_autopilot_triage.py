@@ -26,17 +26,39 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
-from fleetmule_core.services.autopilot import pattern_service
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.services.autopilot import config_service, pattern_service
 from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.services.autopilot import triage_service
 from src.services.autopilot.classifier import ClaimFields, MessageTriageOutput
+from tests.conftest import give_carrier_access
 
 pytestmark = pytest.mark.asyncio
 
 _USAGE = {"input_tokens": 100, "output_tokens": 20, "model_spec": "test"}
+
+
+async def _member(db: AsyncSession, carrier: Client, email: str) -> User:
+    """A real user with a carrier role — the only kind a route may target.
+
+    Routing re-checks membership at execution time, so a rule pointing at a
+    bare integer resolves to nobody and falls back to the queue. Tests that
+    expect an assignment need a person who is actually on the carrier.
+    """
+    user = User(
+        email=email,
+        first_name="Ops",
+        last_name="Person",
+        hashed_password="x",
+        is_active=True,
+        role=SystemRoleEnum.user,
+    )
+    await user.save(db)
+    await give_carrier_access(db, user, carrier)
+    return user
 
 
 # ──────────────────────────────────────────────
@@ -45,10 +67,20 @@ _USAGE = {"input_tokens": 100, "output_tokens": 20, "model_spec": "test"}
 
 
 async def _setup(
-    db: AsyncSession, usdot: str, *, message_type: str = "incoming"
+    db: AsyncSession,
+    usdot: str,
+    *,
+    message_type: str = "incoming",
+    autopilot: bool = True,
 ) -> tuple[Client, UcConversation, UcMessage]:
     carrier = Client(name="Triage Carrier", usdot_number=usdot)
     await carrier.save(db)
+    if autopilot:
+        # Autopilot ships off, so a carrier that is supposed to act has to be
+        # opted in the same way a real one is — through the config row.
+        await config_service.upsert(
+            db, carrier.id, {"enabled": True, "claim_autopilot_enabled": True}
+        )
     inbox = UcInbox(carrier_id=carrier.id, name="ops@", channel_type="email")
     await inbox.save(db)
     contact = UcContact(carrier_id=carrier.id, name="Broker", email="b@example.com")
@@ -238,9 +270,12 @@ class TestGenericRouting:
 
     async def test_an_active_rule_routes_the_conversation(self, db: AsyncSession):
         carrier, conversation, message = await _setup(db, "6660021")
-        policy = AutopilotPolicy(carrier_id=carrier.id)
+        ops = await _member(db, carrier, "ops21@example.com")
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
 
-        # Teach the ladder: ten human routings of this subtype to user 7.
+        # Teach the ladder: ten human routings of this subtype to the same person.
         for _ in range(10):
             await pattern_service.record_action(
                 db,
@@ -248,12 +283,12 @@ class TestGenericRouting:
                 category=MessageCategory.dispatch,
                 subtype="rate-confirmation",
                 action_type=AutopilotActionType.route,
-                destination="user:7",
+                destination=f"user:{ops.id}",
                 performed_by=AutopilotActor.human,
                 policy=policy,
             )
         rule = await pattern_service.get_rule(
-            db, carrier.id, "dispatch:rate-confirmation:route:user:7"
+            db, carrier.id, f"dispatch:rate-confirmation:route:user:{ops.id}"
         )
         assert rule.status is AutopilotRuleStatus.active
 
@@ -263,7 +298,7 @@ class TestGenericRouting:
         assert result.disposition == "autopilot"
         assert result.actions_taken == ["route"]
         await db.refresh(conversation)
-        assert conversation.assignee_id == 7
+        assert conversation.assignee_id == ops.id
 
         # The action event carries what undo needs to put it back.
         event = (
@@ -274,13 +309,52 @@ class TestGenericRouting:
             )
         ).first()
         assert event.performed_by is AutopilotActor.molly
-        assert event.result["assignee_id"] == 7
+        assert event.result["assignee_id"] == ops.id
         assert event.result["previous_assignee_id"] is None
         assert event.in_grace_window is True
 
+    async def test_a_rule_naming_an_outsider_does_not_route(self, db: AsyncSession):
+        # The destination on a rule outlives the membership it was approved
+        # under, and it can also have been seeded from a request body. Either
+        # way, assigning this carrier's conversation to somebody who is not on
+        # this carrier is a tenant leak, so execution re-checks and falls back
+        # to the queue.
+        carrier, conversation, message = await _setup(db, "6660026")
+        other = Client(name="Someone Else", usdot_number="6660027")
+        await other.save(db)
+        outsider = await _member(db, other, "outsider@example.com")
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
+        for _ in range(10):
+            await pattern_service.record_action(
+                db,
+                carrier_id=carrier.id,
+                category=MessageCategory.dispatch,
+                subtype="rate-confirmation",
+                action_type=AutopilotActionType.route,
+                destination=f"user:{outsider.id}",
+                performed_by=AutopilotActor.human,
+                policy=policy,
+            )
+        rule = await pattern_service.get_rule(
+            db, carrier.id, f"dispatch:rate-confirmation:route:user:{outsider.id}"
+        )
+        assert rule.status is AutopilotRuleStatus.active
+
+        with _patched(_verdict()):
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.disposition == "manual"
+        assert result.actions_taken == []
+        await db.refresh(conversation)
+        assert conversation.assignee_id is None
+
     async def test_a_suggested_rule_does_not_act(self, db: AsyncSession):
         carrier, conversation, message = await _setup(db, "6660022")
-        policy = AutopilotPolicy(carrier_id=carrier.id)
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
         for _ in range(5):
             await pattern_service.record_action(
                 db,
@@ -307,7 +381,9 @@ class TestGenericRouting:
         # The floor is absolute: a promoted rule cannot rescue a message the
         # classifier said it could not read.
         carrier, conversation, message = await _setup(db, "6660023")
-        policy = AutopilotPolicy(carrier_id=carrier.id)
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
         for _ in range(10):
             await pattern_service.record_action(
                 db,
@@ -333,7 +409,9 @@ class TestGenericRouting:
         # A role-destination rule with no resolved user would silently drop the
         # message if it "acted"; it must land in the queue instead.
         carrier, conversation, message = await _setup(db, "6660024")
-        policy = AutopilotPolicy(carrier_id=carrier.id)
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
         for _ in range(10):
             await pattern_service.record_action(
                 db,
@@ -383,11 +461,31 @@ class TestClaimsHandoff:
         assert "create_claim" in result.actions_taken
         assert result.claim_id is not None
 
+    async def test_a_carrier_that_never_opted_in_only_classifies(
+        self, db: AsyncSession
+    ):
+        """The state every existing carrier is in the moment this deploys.
+
+        No config row at all — nobody has been to the settings page. The claim
+        notice is read and queued, and Molly opens nothing.
+        """
+        _c, _conv, message = await _setup(db, "6660033", autopilot=False)
+        verdict = _verdict(
+            category=MessageCategory.claims,
+            subtype="new-claim-notice",
+            claim=ClaimFields(claim_number="CLM-503"),
+        )
+        with _patched(verdict):
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.disposition == "manual"
+        assert result.claim_id is None
+        assert result.actions_taken == []
+        assert result.classification_id is not None
+
     async def test_claim_autopilot_can_be_switched_off_per_carrier(
         self, db: AsyncSession
     ):
-        from fleetmule_core.services.autopilot import config_service
-
         carrier, _conv, message = await _setup(db, "6660031")
         await config_service.upsert(db, carrier.id, {"claim_autopilot_enabled": False})
         verdict = _verdict(
@@ -405,8 +503,6 @@ class TestClaimsHandoff:
         assert result.classification_id is not None
 
     async def test_autopilot_disabled_carrier_only_classifies(self, db: AsyncSession):
-        from fleetmule_core.services.autopilot import config_service
-
         carrier, _conv, message = await _setup(db, "6660032")
         await config_service.upsert(db, carrier.id, {"enabled": False})
         verdict = _verdict(
@@ -510,7 +606,10 @@ class TestClaimsHandoff:
         from src.services.autopilot.classifier import ExtractedField
 
         carrier, conversation, message = await _setup(db, "6660041")
-        policy = AutopilotPolicy(carrier_id=carrier.id)
+        ops = await _member(db, carrier, "ops41@example.com")
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
         for _ in range(10):
             await pattern_service.record_action(
                 db,
@@ -518,7 +617,7 @@ class TestClaimsHandoff:
                 category=MessageCategory.safety,
                 subtype="accident-report",
                 action_type=AutopilotActionType.route,
-                destination="user:9",
+                destination=f"user:{ops.id}",
                 performed_by=AutopilotActor.human,
                 policy=policy,
             )
@@ -550,7 +649,7 @@ class TestClaimsHandoff:
         assert "create_claim" in result.actions_taken
         assert "route" in result.actions_taken
         await db.refresh(conversation)
-        assert conversation.assignee_id == 9
+        assert conversation.assignee_id == ops.id
         # The claim path decided this one; the filing rule does not downgrade it.
         assert result.disposition == "autopilot"
 
@@ -571,7 +670,9 @@ class TestDocumentFiling:
     async def _teach_filing_rule(self, db, carrier, subtype="mvr-result"):
         from fleetmule_core.models.autopilot import AutopilotPatternRule
 
-        policy = AutopilotPolicy(carrier_id=carrier.id)
+        policy = AutopilotPolicy(
+            carrier_id=carrier.id, enabled=True, claim_autopilot_enabled=True
+        )
         for _ in range(10):
             await pattern_service.record_action(
                 db,
@@ -676,6 +777,83 @@ class TestDocumentFiling:
 
         assert result.disposition == "manual"
         assert result.document_id is None
+
+    async def test_a_wildcard_name_does_not_match_a_driver(self, db: AsyncSession):
+        """``%`` is a character in a name, not a pattern.
+
+        The name is extracted from an inbound message by an LLM, so a sender can
+        put anything in it. Under ``ILIKE`` a name of "% %" matches every driver
+        on the carrier, and the two-row probe then files an MVR or a drug-test
+        result against whichever one came back first — a false positive in a
+        DOT-inspectable file, chosen at random. Matching on equality means such
+        a name simply matches nobody.
+        """
+        from fleetmule_core.models.document import EntityDocument
+        from fleetmule_core.models.driver import Driver
+
+        carrier, _conv, message = await _setup(db, "6660044")
+        await Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb").save(
+            db
+        )
+        await self._teach_filing_rule(db, carrier)
+        await self._with_attachment(db, message)
+
+        with _patched(self._dq_verdict(driver_name="% %")):
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.disposition == "manual"
+        assert result.document_id is None
+        assert (await db.exec(select(EntityDocument))).first() is None
+
+    async def test_a_single_char_wildcard_does_not_match_a_driver(
+        self, db: AsyncSession
+    ):
+        # ``_`` is the other ILIKE metacharacter, and it is far likelier to show
+        # up in a real name field than ``%``.
+        from fleetmule_core.models.driver import Driver
+
+        carrier, _conv, message = await _setup(db, "6660045")
+        await Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb").save(
+            db
+        )
+        await self._teach_filing_rule(db, carrier)
+        await self._with_attachment(db, message)
+
+        with _patched(self._dq_verdict(driver_name="M_____ W___")):
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.disposition == "manual"
+        assert result.document_id is None
+
+    async def test_a_name_still_matches_case_insensitively(self, db: AsyncSession):
+        # Equality, but not a stricter match than before: an all-caps name off a
+        # scanned form still finds the driver.
+        from fleetmule_core.models.document import EntityDocument, EntityType
+        from fleetmule_core.models.driver import Driver
+
+        carrier, _conv, message = await _setup(db, "6660046")
+        driver = Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb")
+        await driver.save(db)
+        await self._teach_filing_rule(db, carrier)
+        await self._with_attachment(db, message)
+
+        with (
+            _patched(self._dq_verdict(driver_name="MARCUS WEBB")),
+            patch(
+                "src.services.autopilot.document_filing.fetch_email_attachment_bytes",
+                new=AsyncMock(
+                    return_value=(b"%PDF-1.4 fake", "application/pdf", "mvr.pdf")
+                ),
+            ),
+            patch("src.services.autopilot.document_filing.get_s3_service") as s3,
+        ):
+            s3.return_value.upload_file.return_value = True
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.document_id is not None
+        doc = await EntityDocument.find(db, result.document_id)
+        assert doc.entity_type is EntityType.driver
+        assert doc.entity_id == driver.id
 
     async def test_a_failed_download_leaves_no_empty_document(self, db: AsyncSession):
         from fleetmule_core.models.document import EntityDocument

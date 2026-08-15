@@ -131,32 +131,39 @@ async def attach_message_files_to_incident(
 
     attached = 0
     for file_ref in refs:
+        # SAVEPOINT per file, so "swallowed per file" holds for database errors
+        # too. Without it a failed flush here leaves the session in
+        # InFailedSqlTransaction and the claim intake this is part of — the
+        # thing the module docstring says matters more than the PDF — fails on
+        # its next statement.
         try:
-            if channel in _PROVIDER_FETCH_CHANNELS:
-                row = await _attach_from_provider(
-                    db,
-                    incident_id=incident_id,
-                    carrier_id=carrier_id,
-                    message=message,
-                    channel=channel,
-                    file_ref=file_ref,
-                )
-            elif file_ref.s3_key:
-                row = _attach_from_bucket(
-                    incident_id=incident_id,
-                    carrier_id=carrier_id,
-                    file_ref=file_ref,
-                )
-            else:
-                # A channel we have no fetcher for and a file we do not already
-                # hold — a call recording, which lives behind the telephony
-                # provider's own authenticated URL. Nothing to attach.
-                continue
+            async with db.begin_nested():
+                if channel in _PROVIDER_FETCH_CHANNELS:
+                    row = await _attach_from_provider(
+                        db,
+                        incident_id=incident_id,
+                        carrier_id=carrier_id,
+                        message=message,
+                        channel=channel,
+                        file_ref=file_ref,
+                    )
+                elif file_ref.s3_key:
+                    row = _attach_from_bucket(
+                        incident_id=incident_id,
+                        carrier_id=carrier_id,
+                        file_ref=file_ref,
+                    )
+                else:
+                    # A channel we have no fetcher for and a file we do not
+                    # already hold — a call recording, which lives behind the
+                    # telephony provider's own authenticated URL. Nothing to
+                    # attach.
+                    continue
 
-            if row is None:
-                continue
-            db.add(row)
-            await db.flush()
+                if row is None:
+                    continue
+                db.add(row)
+                await db.flush()
             attached += 1
         except Exception:
             logger.warning(

@@ -703,7 +703,12 @@ async def _create_incident(
     # all of them; the same call on an existing incident fills only the gaps.
     incident_details.apply_incident_details(incident, fields)
     incident_activity.stamp_created(incident, None)  # actor=None → Molly
-    await incident.save(db)
+    # add + flush, never ``.save()``: ``CRUDMixin.save`` commits, and this whole
+    # workflow is one transaction the caller closes. A commit here outlives a
+    # failure in any later step, and since the Celery task retries on every
+    # exception, the retry opens a *second* incident for the same notice — the
+    # duplicate-matter outcome the matching logic above exists to prevent.
+    db.add(incident)
     await db.flush()
     await db.refresh(incident)
     # commit=False: the autopilot writes the incident, its claim, the adjuster
@@ -1377,7 +1382,10 @@ async def _upsert_task(
         source_message_id=message.id,
         ai_dedup_key=dedup_key,
     )
-    await task.save(db)
+    # add + flush, not ``.save()`` — see ``_create_incident``. The dedup key
+    # makes a retry idempotent only while the retry can still see the earlier
+    # row's transaction; committing here breaks that pairing.
+    db.add(task)
     await db.flush()
     await db.refresh(task)
     return task, True

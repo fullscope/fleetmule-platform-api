@@ -344,12 +344,21 @@ api_router.include_router(
     tags=["molly"],
 )
 # autopilot: Molly's inbox triage — learned rules, activity log, triage queue.
-# Tagged agent:compliance so the compliance sub-agent can read the triage queue
-# and the rule ladder; every state-changing route is gated on autopilot.manage.
+# Two routers on one prefix, and the tag is the difference. Only the read half
+# carries agent:compliance, so the compliance sub-agent can read the triage
+# queue and the rule ladder as tools. The write half is untagged and therefore
+# invisible to TagFilter: accepting a rule, reverting one, undoing an action and
+# editing the threshold policy are the controls *over* Molly, and an agent that
+# holds them can approve its own rules and loosen its own limits.
 api_router.include_router(
-    autopilot.router,
+    autopilot.read_router,
     prefix="/carriers/{client_id}/autopilot",
     tags=["molly", "autopilot", "agent:compliance"],
+)
+api_router.include_router(
+    autopilot.write_router,
+    prefix="/carriers/{client_id}/autopilot",
+    tags=["molly", "autopilot"],
 )
 # permits: fleet manages vehicle permits
 api_router.include_router(

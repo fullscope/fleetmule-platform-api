@@ -46,6 +46,7 @@ from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
+from fleetmule_core.services.autopilot import config_service
 from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -60,9 +61,17 @@ pytestmark = pytest.mark.asyncio
 # ──────────────────────────────────────────────
 
 
-async def _carrier(db: AsyncSession, usdot: str = "8880001") -> Client:
+async def _carrier(
+    db: AsyncSession, usdot: str = "8880001", *, autopilot: bool = True
+) -> Client:
     carrier = Client(name="Acme Freight", usdot_number=usdot)
     await carrier.save(db)
+    if autopilot:
+        # The switches ship off, so anything that reads the policy back out of
+        # the database — the SLA sweep, chiefly — needs the carrier opted in.
+        await config_service.upsert(
+            db, carrier.id, {"enabled": True, "claim_autopilot_enabled": True}
+        )
     return carrier
 
 
@@ -137,7 +146,11 @@ async def _classification(
 
 
 def _policy(carrier_id: int, **overrides) -> AutopilotPolicy:
-    return AutopilotPolicy(carrier_id=carrier_id, **overrides)
+    """A carrier that has opted in — the switches default off, so say so."""
+    return AutopilotPolicy(
+        carrier_id=carrier_id,
+        **{"enabled": True, "claim_autopilot_enabled": True, **overrides},
+    )
 
 
 def _in_days(days: int) -> str:
@@ -227,7 +240,7 @@ class TestMaterializeNewClaim:
         )
         assert [link.conversation_id for link in links] == [conversation.id]
         # The link holds the normalized key — that is the matching index.
-        assert links[0].claim_number == "CLM202600481"
+        assert links[0].claim_number_normalized == "CLM202600481"
 
     async def test_captures_the_adjuster_when_named(self, db: AsyncSession):
         carrier = await _carrier(db, "8880002")

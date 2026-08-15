@@ -76,7 +76,9 @@ class PatternRuleRead(SQLModel):
     activated_at: datetime | None
     grace_until: datetime | None
     last_overridden_at: datetime | None
-    paused_reason: str | None
+    #: Why the rule is not running, in the words the card shows: the admin's
+    #: pause note, or the drift explanation behind a demotion.
+    status_reason: str | None
     automation_rule_id: int | None
     #: True while the rule is live but still inside its pending-review window —
     #: the state the Rule Manager flags and offers a one-click revert for.
@@ -108,7 +110,7 @@ class PatternRuleRead(SQLModel):
             activated_at=row.activated_at,
             grace_until=row.grace_until,
             last_overridden_at=row.last_overridden_at,
-            paused_reason=row.paused_reason,
+            status_reason=row.status_reason,
             automation_rule_id=row.automation_rule_id,
             in_grace=row.is_in_grace(datetime.now(UTC)),
             prompt_text=(
@@ -125,8 +127,8 @@ def _prompt_text(row: Any) -> str:
     Written here rather than in the frontend so the number in the sentence and
     the number the ladder counted can never disagree.
     """
-    if row.paused_reason:
-        return row.paused_reason
+    if row.status_reason:
+        return row.status_reason
     subject = row.subtype.replace("-", " ")
     action = row.action_type.value.replace("_", " ")
     where = "" if row.destination == "none" else f" to {row.destination}"
@@ -313,6 +315,23 @@ class UndoResult(SQLModel):
 # Writes
 # ──────────────────────────────────────────────
 
+#: Keys ``services.autopilot.undo`` resolves records from. A client-supplied
+#: payload must never carry them — an undo reading one would be following an id
+#: the caller chose rather than one Molly wrote.
+_REVERSAL_KEYS = frozenset(
+    {
+        "claim_event_ids",
+        "claim_id",
+        "conversation_id",
+        "document_id",
+        "previous_assignee_id",
+        "task_id",
+    }
+)
+
+#: A note for the activity log, not a document store.
+_MAX_RESULT_KEYS = 25
+
 
 class AutopilotConfigUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
@@ -330,12 +349,36 @@ class AutopilotConfigUpdate(SQLModel):
     escalation_roles: dict[str, list[str]] | None = None
 
 
+class SuggestionsPrompted(SQLModel):
+    """The suggestion cards a client has actually put on screen.
+
+    Sent after rendering, not after fetching — see
+    ``POST /rules/suggestions/prompted``.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    rule_ids: list[int] = Field(default_factory=list, max_length=50)
+
+
+class PromptedResult(SQLModel):
+    #: How many rules moved their re-prompt clock. Lower than ``rule_ids`` when
+    #: some were already prompted this cycle or have left ``suggested``.
+    marked: int
+
+
 class ManualActionCreate(SQLModel):
     """A human's triage decision, recorded so the ladder can learn from it.
 
     ``destination`` is optional and free-form on the wire; the endpoint
     normalizes it into a pattern-key token, so a client may send
     ``{"assignee_id": 12}`` or a role name without knowing the key format.
+
+    ``result`` is a note for the activity log, nothing more. It is capped, and
+    the keys an undo would act on are stripped: this payload is caller input,
+    and the ids inside a Molly-written payload are what one-click undo resolves
+    records from. See ``services.autopilot.undo`` — undo also refuses to reverse
+    a human-recorded event outright, so this is the second of two locks.
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -348,6 +391,15 @@ class ManualActionCreate(SQLModel):
     label: str | None = None
     summary: str | None = Field(default=None, max_length=500)
     result: dict = {}
+
+    @field_validator("result")
+    @classmethod
+    def _strip_reversal_keys(cls, v: dict) -> dict:
+        if len(v) > _MAX_RESULT_KEYS:
+            raise ValueError(
+                f"result may hold at most {_MAX_RESULT_KEYS} keys; got {len(v)}."
+            )
+        return {k: val for k, val in v.items() if k not in _REVERSAL_KEYS}
 
     @field_validator("action_type")
     @classmethod
@@ -378,8 +430,10 @@ __all__ = [
     "MessageClassificationRead",
     "PatternRulePage",
     "PatternRuleRead",
+    "PromptedResult",
     "RulePauseRequest",
     "StarterTemplateApply",
     "StarterTemplateRead",
+    "SuggestionsPrompted",
     "UndoResult",
 ]

@@ -24,6 +24,15 @@ claim now exists at all. Without it a claim opened three weeks before its
 deadline is completely silent — the response task is created unassigned, and
 nothing else on this path speaks until the deadline reaches the escalation
 window. That is a long time for an AI-opened file to go unseen.
+
+Every send here is best-effort — the claim is worth more than the alert — and
+every one of them runs inside a SAVEPOINT to make "best-effort" true. Swallowing
+the exception alone does not: a failure *inside the database* leaves the session
+in ``InFailedSqlTransaction``, so the caller's very next flush raises and the
+claim this alert was about is lost anyway, with a misleading error. The
+savepoint discards only the notification rows and hands back a usable session.
+A plain ``db.rollback()`` would be worse than either — it would throw away the
+caller's uncommitted claim by hand.
 """
 
 from __future__ import annotations
@@ -99,18 +108,19 @@ async def escalate_claim_deadline(
     )
 
     try:
-        notifications = await notification_service.notify_client_users_rbac(
-            client_id=carrier_id,
-            event_type=NotificationEventType.claim_response_due,
-            title=title,
-            message=message,
-            db=db,
-            priority=NotificationPriority.high,
-            action_url=action_url,
-            entity_type="incident",
-            entity_id=claim.incident_id,
-            entity_name=carrier.name if carrier else None,
-        )
+        async with db.begin_nested():
+            notifications = await notification_service.notify_client_users_rbac(
+                client_id=carrier_id,
+                event_type=NotificationEventType.claim_response_due,
+                title=title,
+                message=message,
+                db=db,
+                priority=NotificationPriority.high,
+                action_url=action_url,
+                entity_type="incident",
+                entity_id=claim.incident_id,
+                entity_name=carrier.name if carrier else None,
+            )
     except Exception:
         logger.warning(
             "claim_escalation_failed",
@@ -189,18 +199,19 @@ async def notify_claim_created(
     )
 
     try:
-        notifications = await notification_service.notify_client_users_rbac(
-            client_id=carrier_id,
-            event_type=NotificationEventType.claim_created,
-            title=title,
-            message=" ".join(lines),
-            db=db,
-            priority=NotificationPriority.normal,
-            action_url=action_url,
-            entity_type="incident",
-            entity_id=claim.incident_id,
-            entity_name=carrier.name if carrier else None,
-        )
+        async with db.begin_nested():
+            notifications = await notification_service.notify_client_users_rbac(
+                client_id=carrier_id,
+                event_type=NotificationEventType.claim_created,
+                title=title,
+                message=" ".join(lines),
+                db=db,
+                priority=NotificationPriority.normal,
+                action_url=action_url,
+                entity_type="incident",
+                entity_id=claim.incident_id,
+                entity_name=carrier.name if carrier else None,
+            )
     except Exception:
         logger.warning(
             "claim_created_notify_failed",
@@ -269,17 +280,18 @@ async def notify_rule_transition(
         return 0
 
     try:
-        notifications = await notification_service.notify_client_users_rbac(
-            client_id=carrier_id,
-            event_type=event_type,
-            title=title,
-            message=message,
-            db=db,
-            priority=NotificationPriority.normal,
-            action_url="/settings?tab=automations&subtab=autopilot",
-            entity_type="autopilot_rule",
-            entity_id=transition.pattern_rule_id,
-        )
+        async with db.begin_nested():
+            notifications = await notification_service.notify_client_users_rbac(
+                client_id=carrier_id,
+                event_type=event_type,
+                title=title,
+                message=message,
+                db=db,
+                priority=NotificationPriority.normal,
+                action_url="/settings?tab=automations&subtab=autopilot",
+                entity_type="autopilot_rule",
+                entity_id=transition.pattern_rule_id,
+            )
     except Exception:
         logger.warning(
             "autopilot_rule_transition_notify_failed",

@@ -37,6 +37,7 @@ from fleetmule_core.models.document import (
 )
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.uc_message import UcMessage
+from sqlalchemy import func
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -109,6 +110,13 @@ async def resolve_entity(
     resolve to None — and the caller leaves the message in the triage queue —
     because a document filed against the wrong driver sits in a file a DOT
     auditor may one day read, and nothing in the system will flag it.
+
+    Matching is case-insensitive *equality*, never ``ILIKE``. These values are
+    extracted from an inbound message by an LLM, so ``%`` and ``_`` in them are
+    attacker- or accident-supplied wildcards, and under ``ILIKE`` a driver_name
+    of ``"% %"`` matches the whole roster — which does not fail closed, it picks
+    whichever driver the two-row probe happened to return first. Equality has no
+    such reading: an unmatched name resolves to nothing, as intended.
     """
     driver_name = (fields.get("driver_name") or "").strip()
     if driver_name:
@@ -117,8 +125,8 @@ async def resolve_entity(
             result = await db.exec(
                 select(Driver)
                 .where(Driver.client_id == carrier_id)
-                .where(Driver.first_name.ilike(parts[0]))
-                .where(Driver.last_name.ilike(parts[-1]))
+                .where(func.lower(Driver.first_name) == parts[0].lower())
+                .where(func.lower(Driver.last_name) == parts[-1].lower())
                 .limit(2)
             )
             matches = list(result.all())
@@ -142,7 +150,7 @@ async def resolve_entity(
         result = await db.exec(
             select(Vehicle)
             .where(Vehicle.client_id == carrier_id)
-            .where(Vehicle.unit_number.ilike(unit_number))
+            .where(func.lower(Vehicle.unit_number) == unit_number.lower())
             .limit(2)
         )
         matches = list(result.all())
@@ -222,53 +230,70 @@ async def file_message_documents(
         summary=summary,
         notes="Filed automatically by Molly from an inbound message.",
     )
-    await document.save(db)
+    # add + flush, never ``.save()``: ``CRUDMixin.save`` commits, and the triage
+    # workflow that calls this owns the commit. Committing the document here
+    # would survive a later failure in the same run — and because the Celery
+    # task retries on any exception, the retry files a second copy of the same
+    # document onto the driver's DQ file.
+    db.add(document)
     await db.flush()
 
     for index, (ref, filename) in enumerate(refs):
+        # SAVEPOINT per file. The ``except`` below is what makes one bad
+        # attachment lose one file instead of the run, but a *database* error
+        # inside it leaves the session in InFailedSqlTransaction, where every
+        # later statement — the next file, the caller's own writes — fails too.
+        # The savepoint rolls back just this file's row and hands the session
+        # back usable. See the per-row pattern in workers/tasks/
+        # driver_scoring_sync.py.
         try:
-            if channel == "telegram":
-                content, mime, real_name = await fetch_telegram_file_bytes(
-                    db, message, ref
-                )
-            else:
-                content, mime, real_name = await fetch_email_attachment_bytes(
-                    db, message, ref
-                )
+            async with db.begin_nested():
+                if channel == "telegram":
+                    content, mime, real_name = await fetch_telegram_file_bytes(
+                        db, message, ref
+                    )
+                else:
+                    content, mime, real_name = await fetch_email_attachment_bytes(
+                        db, message, ref
+                    )
 
-            if len(content) > _MAX_ATTACHMENT_BYTES:
-                logger.warning(
-                    "autopilot_document_too_large",
-                    message_id=message.id,
-                    size_bytes=len(content),
-                )
-                continue
+                if len(content) > _MAX_ATTACHMENT_BYTES:
+                    logger.warning(
+                        "autopilot_document_too_large",
+                        message_id=message.id,
+                        size_bytes=len(content),
+                    )
+                    continue
 
-            safe_name = sanitize_filename(real_name or filename)
-            uid = uuid.uuid4().hex[:12]
-            s3_key = (
-                f"clients/{carrier_id}/{entity.entity_type.value}/{entity.entity_id}/"
-                f"{_document_type_for(subtype).replace(' ', '_').lower()}/"
-                f"{uid}/{safe_name}"
-            )
-            if not get_s3_service().upload_file(content, s3_key, mime):
-                logger.error(
-                    "autopilot_document_upload_failed",
-                    document_id=document.id,
-                    s3_key=s3_key,
+                safe_name = sanitize_filename(real_name or filename)
+                uid = uuid.uuid4().hex[:12]
+                s3_key = (
+                    f"clients/{carrier_id}/{entity.entity_type.value}/"
+                    f"{entity.entity_id}/"
+                    f"{_document_type_for(subtype).replace(' ', '_').lower()}/"
+                    f"{uid}/{safe_name}"
                 )
-                continue
+                if not get_s3_service().upload_file(content, s3_key, mime):
+                    logger.error(
+                        "autopilot_document_upload_failed",
+                        document_id=document.id,
+                        s3_key=s3_key,
+                    )
+                    continue
 
-            file_row = EntityDocumentFile(
-                document_id=document.id,
-                s3_key=s3_key,
-                filename=safe_name,
-                mime_type=mime,
-                size_bytes=len(content),
-                is_primary=(result.filed == 0),
-                uploaded_by_id=None,
-            )
-            await file_row.save(db)
+                db.add(
+                    EntityDocumentFile(
+                        document_id=document.id,
+                        s3_key=s3_key,
+                        filename=safe_name,
+                        mime_type=mime,
+                        size_bytes=len(content),
+                        is_primary=(result.filed == 0),
+                        uploaded_by_id=None,
+                    )
+                )
+            # Counted only once the savepoint has released — a row that failed
+            # to flush must not show up in the caller's filed count.
             result.filed += 1
             result.filenames.append(safe_name)
         except Exception:

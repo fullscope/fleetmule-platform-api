@@ -12,6 +12,8 @@ Two things these are really checking:
    autopilot action produces an override.
 """
 
+from datetime import UTC, datetime
+
 import pytest
 from fleetmule_core.models.autopilot import (
     AutopilotActionEvent,
@@ -75,6 +77,23 @@ def _token(user: User) -> str:
     return create_access_token(subject=user.id)
 
 
+async def _assignee(db: AsyncSession, carrier: Client) -> User:
+    """A user who is actually on *carrier* — one per carrier, created on demand.
+
+    A route destination is rejected unless it names a member, so the ladder
+    cannot be driven through the API with an arbitrary integer any more. That is
+    the point of the check: an ``assignee_id`` in a request body is otherwise
+    free to name another carrier's user.
+    """
+    email = f"assignee-{carrier.id}@example.com"
+    existing = (await db.exec(select(User).where(User.email == email))).first()
+    if existing is not None:
+        return existing
+    user = await _user(db, email)
+    await give_carrier_access(db, user, carrier)
+    return user
+
+
 async def _classification(
     db: AsyncSession,
     carrier: Client,
@@ -123,13 +142,14 @@ async def _record_actions(
     client: AsyncClient, carrier: Client, db: AsyncSession, token: str, times: int
 ):
     """Drive the ladder through the public endpoint *times* times."""
+    assignee = await _assignee(db, carrier)
     last = None
     for _ in range(times):
         classification = await _classification(db, carrier)
         response = await client.post(
             f"{_base(carrier.id)}/classifications/{classification.id}/actions",
             headers=_auth(token),
-            json={"action_type": "route", "assignee_id": 7},
+            json={"action_type": "route", "assignee_id": assignee.id},
         )
         assert response.status_code == 201, response.text
         last = response.json()
@@ -206,10 +226,11 @@ class TestAutopilotRbac:
         )
         classification = await _classification(db, carrier)
 
+        assignee = await _assignee(db, carrier)
         response = await client.post(
             f"{_base(carrier.id)}/classifications/{classification.id}/actions",
             headers=_auth(_token(operator)),
-            json={"action_type": "route", "assignee_id": 7},
+            json={"action_type": "route", "assignee_id": assignee.id},
         )
         assert response.status_code == 201, response.text
 
@@ -224,9 +245,63 @@ class TestAutopilotRbac:
         response = await client.post(
             f"{_base(mine.id)}/classifications/{foreign.id}/actions",
             headers=_auth(admin_token),
-            json={"action_type": "route", "assignee_id": 7},
+            json={"action_type": "route"},
         )
         assert response.status_code == 404
+
+    async def test_a_viewer_cannot_record_a_triage_action(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+    ):
+        # Recording an action pushes the promotion ladder and writes a payload
+        # into the activity log. autopilot.view ends in ".view", so it is granted
+        # to viewer automatically — gating this on it would make a read-only role
+        # a writer. autopilot.triage is the write key that fixes that.
+        carrier = await _carrier(db, "7770006")
+        viewer = await _user(db, "viewer@example.com")
+        await assign_carrier_role(
+            db,
+            user=viewer,
+            carrier_id=carrier.id,
+            role_name="viewer",
+            actor=super_admin_user,
+        )
+        classification = await _classification(db, carrier)
+        token = _token(viewer)
+
+        # Reading is still fine — that is what viewer is for.
+        assert (
+            await client.get(f"{_base(carrier.id)}/rules", headers=_auth(token))
+        ).status_code == 200
+
+        response = await client.post(
+            f"{_base(carrier.id)}/classifications/{classification.id}/actions",
+            headers=_auth(token),
+            json={"action_type": "route"},
+        )
+        assert response.status_code == 403
+
+    async def test_an_assignee_from_another_carrier_is_rejected(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        # ClientDep passes — the carrier in the path is the caller's own. The
+        # leak is the id in the body, which would be learned into a pattern key
+        # and later assign this carrier's conversations to an outsider.
+        mine = await _carrier(db, "7770007")
+        theirs = await _carrier(db, "7770008")
+        await give_carrier_access(db, admin_user, mine)
+        outsider = await _assignee(db, theirs)
+        classification = await _classification(db, mine)
+
+        response = await client.post(
+            f"{_base(mine.id)}/classifications/{classification.id}/actions",
+            headers=_auth(admin_token),
+            json={"action_type": "route", "assignee_id": outsider.id},
+        )
+        assert response.status_code == 400
+        assert "not a member" in response.json()["detail"]
 
 
 # ──────────────────────────────────────────────
@@ -254,6 +329,61 @@ class TestLadderThroughTheApi:
         )
         assert response.status_code == 200
         assert len(response.json()) == 1
+
+    async def test_listing_suggestions_does_not_burn_the_prompt(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """GET is a read; the prompt clock starts when the card is shown.
+
+        The tab badge polls this listing and the compliance sub-agent can call
+        it as a tool. Neither is a human looking at the offer, so neither may
+        advance the re-prompt cadence.
+        """
+        from fleetmule_core.models.autopilot import AutopilotPatternRule
+
+        carrier = await _carrier(db, "7770013")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+        rule_id = body["id"]
+
+        for _ in range(3):
+            listed = await client.get(
+                f"{_base(carrier.id)}/rules/suggestions", headers=_auth(admin_token)
+            )
+            assert listed.status_code == 200
+
+        rule = await AutopilotPatternRule.find(db, rule_id)
+        await db.refresh(rule)
+        assert rule.last_prompted_at is None
+
+        # Rendering the card is what counts.
+        marked = await client.post(
+            f"{_base(carrier.id)}/rules/suggestions/prompted",
+            headers=_auth(admin_token),
+            json={"rule_ids": [rule_id]},
+        )
+        assert marked.status_code == 200
+        assert marked.json()["marked"] == 1
+
+        await db.refresh(rule)
+        assert rule.last_prompted_at is not None
+
+    async def test_marking_prompted_ignores_another_carriers_rule(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        mine = await _carrier(db, "7770014")
+        theirs = await _carrier(db, "7770015")
+        await give_carrier_access(db, admin_user, mine)
+        await give_carrier_access(db, admin_user, theirs)
+        foreign = await _record_actions(client, theirs, db, admin_token, 5)
+
+        response = await client.post(
+            f"{_base(mine.id)}/rules/suggestions/prompted",
+            headers=_auth(admin_token),
+            json={"rule_ids": [foreign["id"]]},
+        )
+        assert response.status_code == 200
+        assert response.json()["marked"] == 0
 
     async def test_accepting_a_suggestion_activates_with_a_grace_window(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -330,7 +460,7 @@ class TestLadderThroughTheApi:
             json={"reason": "Dispatch lead changed."},
         )
         assert paused.json()["status"] == "paused"
-        assert paused.json()["paused_reason"] == "Dispatch lead changed."
+        assert paused.json()["status_reason"] == "Dispatch lead changed."
 
         resumed = await client.post(
             f"{_base(carrier.id)}/rules/{rule_id}/resume", headers=_auth(admin_token)
@@ -387,12 +517,13 @@ class TestAutopilotPagination:
         await give_carrier_access(db, admin_user, carrier)
         # Three distinct subtypes → three distinct patterns (one action each is
         # enough; the ladder stage does not matter for paging).
+        assignee = await _assignee(db, carrier)
         for subtype in ("rate-confirmation", "load-tender", "check-call"):
             classification = await _classification(db, carrier, subtype=subtype)
             created = await client.post(
                 f"{_base(carrier.id)}/classifications/{classification.id}/actions",
                 headers=_auth(admin_token),
-                json={"action_type": "route", "assignee_id": 7},
+                json={"action_type": "route", "assignee_id": assignee.id},
             )
             assert created.status_code == 201, created.text
 
@@ -622,6 +753,115 @@ class TestActivityLogAndUndo:
         )
         assert response.status_code == 404
 
+    async def test_undo_cannot_delete_another_carriers_claim_events(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The payload names the ids; the carrier decides which ones exist.
+
+        ``result`` is caller-controlled on any human-recorded action, so an
+        append_claim_event undo that trusted the ids in it would delete another
+        carrier's claim timeline. Ownership is resolved through the claim's
+        incident, and events outside this carrier are simply not selected.
+        """
+        from fleetmule_core.models.incident import (
+            ClaimEvent,
+            ClaimEventType,
+            Incident,
+            IncidentClaim,
+            IncidentStatus,
+        )
+
+        mine = await _carrier(db, "7770025")
+        theirs = await _carrier(db, "7770026")
+        await give_carrier_access(db, admin_user, mine)
+
+        # A claim timeline entry belonging to somebody else entirely.
+        foreign_incident = Incident(
+            client_id=theirs.id,
+            incident_number="INC-FOREIGN-1",
+            incident_datetime=datetime.now(UTC),
+            description="Not ours.",
+            status=IncidentStatus.open,
+        )
+        await foreign_incident.save(db)
+        foreign_claim = IncidentClaim(incident_id=foreign_incident.id)
+        await foreign_claim.save(db)
+        foreign_event = ClaimEvent(
+            claim_id=foreign_claim.id,
+            event_type=ClaimEventType.internal_note,
+            body="Their adjuster called.",
+            actor_id=None,  # AI-written, so the actor guard alone would not stop it
+        )
+        await foreign_event.save(db)
+
+        # An action on OUR carrier whose payload points at THEIR event.
+        event = AutopilotActionEvent(
+            carrier_id=mine.id,
+            pattern_key="claims:claim-status-update:append_claim_event:none",
+            category=MessageCategory.claims,
+            subtype="claim-status-update",
+            action_type=AutopilotActionType.append_claim_event,
+            destination="none",
+            performed_by=AutopilotActor.molly,
+            status=AutopilotActionStatus.executed,
+            result={"claim_event_ids": [foreign_event.id]},
+        )
+        await event.save(db)
+
+        response = await client.post(
+            f"{_base(mine.id)}/events/{event.id}/undo", headers=_auth(admin_token)
+        )
+        assert response.status_code == 200
+        assert response.json()["reversed"] is False
+        assert response.json()["reason"] == "no_events_to_remove"
+
+        # Still there.
+        assert await ClaimEvent.find(db, foreign_event.id) is not None
+
+    async def test_undo_refuses_to_reverse_a_human_recorded_action(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        # A human event's ``result`` came off the wire, and there is no autopilot
+        # side effect behind it. The override is still recorded — retracting the
+        # decision is signal about the pattern — but nothing is deleted.
+        carrier = await _carrier(db, "7770027")
+        await give_carrier_access(db, admin_user, carrier)
+        classification = await _classification(db, carrier)
+        conversation = await UcConversation.find(db, classification.conversation_id)
+        conversation.assignee_id = admin_user.id
+        await conversation.save(db)
+
+        event = AutopilotActionEvent(
+            carrier_id=carrier.id,
+            pattern_key="dispatch:rate-confirmation:route:none",
+            category=MessageCategory.dispatch,
+            subtype="rate-confirmation",
+            action_type=AutopilotActionType.route,
+            destination="none",
+            performed_by=AutopilotActor.human,
+            status=AutopilotActionStatus.executed,
+            conversation_id=conversation.id,
+            result={
+                "conversation_id": conversation.id,
+                "previous_assignee_id": 999999,
+            },
+        )
+        await event.save(db)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/events/{event.id}/undo", headers=_auth(admin_token)
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["reversed"] is False
+        assert body["reason"] == "not_an_autopilot_action"
+
+        # The assignment was NOT rewritten from the request-supplied payload.
+        await db.refresh(conversation)
+        assert conversation.assignee_id == admin_user.id
+        await db.refresh(event)
+        assert event.is_override is True
+
 
 # ──────────────────────────────────────────────
 # Triage queue
@@ -684,6 +924,10 @@ class TestConfigEndpoint:
         assert response.status_code == 200
         body = response.json()
         assert body["is_configured"] is False
+        # Thresholds are ready to go; the switches are not. A carrier that has
+        # never opened this page is learning, not acting.
+        assert body["enabled"] is False
+        assert body["claim_autopilot_enabled"] is False
         assert body["suggest_threshold"] == 5
         assert body["autopilot_threshold"] == 10
         assert body["confidence_floor"] == 0.85
@@ -805,8 +1049,12 @@ class TestEventPersistence:
         carrier = await _carrier(db, "7770051")
         await give_carrier_access(db, admin_user, carrier)
         body = await _record_actions(client, carrier, db, admin_token, 1)
+        assignee = await _assignee(db, carrier)
 
-        assert body["pattern_key"] == "dispatch:rate-confirmation:route:user:7"
+        assert (
+            body["pattern_key"]
+            == f"dispatch:rate-confirmation:route:user:{assignee.id}"
+        )
         assert body["status"] == AutopilotRuleStatus.learning.value
         assert body["occurrence_count"] == 1
         assert body["prompt_text"] is None
@@ -843,16 +1091,20 @@ class TestStarterTemplates:
         carrier = await _carrier(db, "7770061")
         await give_carrier_access(db, admin_user, carrier)
 
+        assignee = await _assignee(db, carrier)
         response = await client.post(
             f"{_base(carrier.id)}/templates/rate-cons-to-dispatch/apply",
             headers=_auth(admin_token),
-            json={"assignee_id": 7},
+            json={"assignee_id": assignee.id},
         )
         assert response.status_code == 201, response.text
         rule = response.json()
         # Suggested, never active — a human still clicks.
         assert rule["status"] == "suggested"
-        assert rule["pattern_key"] == "dispatch:rate-confirmation:route:user:7"
+        assert (
+            rule["pattern_key"]
+            == f"dispatch:rate-confirmation:route:user:{assignee.id}"
+        )
         # The count stays honest: this pattern has genuinely never happened here.
         assert rule["occurrence_count"] == 0
 

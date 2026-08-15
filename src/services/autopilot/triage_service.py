@@ -54,6 +54,7 @@ from src.services.autopilot.classifier import (
     classify_message,
 )
 from src.services.autopilot.escalation import notify_rule_transition
+from src.services.autopilot.membership import is_carrier_member
 from src.services.autopilot.message_body import render_message_body
 from src.services.unifiedchat_service.usage_tracking import (
     track_autopilot_triage_tokens,
@@ -402,15 +403,20 @@ async def _execute_route(
     """Assign the conversation to the person the learned rule names."""
     destination = rule.destination
     assignee_id = _assignee_from(destination, rule.config)
-    if assignee_id is None:
-        # An active rule whose destination we cannot turn into a user (a role
-        # with nobody in it, a removed member). Acting would silently drop the
-        # message, so fall back to the queue and say why.
+    # Re-checked at execution, not just at promotion: the id on a rule outlives
+    # the membership it was approved under, so a colleague who has since left
+    # the carrier — or an id that predates the endpoint's own membership check —
+    # would otherwise be handed this carrier's conversation.
+    if not await is_carrier_member(db, carrier_id=carrier_id, user_id=assignee_id):
+        # An active rule whose destination we cannot turn into a member of this
+        # carrier (a role with nobody in it, a removed member). Acting would
+        # silently drop the message, so fall back to the queue and say why.
         logger.info(
             "autopilot_route_destination_unresolved",
             carrier_id=carrier_id,
             pattern_key=rule.pattern_key,
             destination=destination,
+            assignee_id=assignee_id,
         )
         result.disposition = "manual"
         return
@@ -840,6 +846,19 @@ async def _track_usage(
             message_id=message.id,
         )
     except Exception:
+        # Rollback, not a SAVEPOINT — and not nothing. ``record_usage`` commits
+        # (``UsageRecord.save``), so a savepoint around it raises "can't operate
+        # on closed transaction" the moment it succeeds. Swallowing the failure
+        # bare is worse: asyncpg leaves the session rejecting every further
+        # statement, so the next flush dies with InFailedSqlTransaction pointing
+        # at innocent code instead of here.
+        #
+        # The cost is honest: this discards the classification flushed moments
+        # ago, so the run ends here and Celery retries it. That is the right
+        # trade — a usage write failing is a real database problem, not a blip,
+        # and ``_persist_classification`` upserts on ``message_id``, so the
+        # retry re-reads the message rather than stacking a second verdict.
+        await db.rollback()
         logger.warning(
             "autopilot_triage_usage_track_failed",
             conversation_id=conversation.id,
