@@ -58,6 +58,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_poll.poll_permit_sync",
         "schedule": 3600.0,  # every 60 minutes
     },
+    "process-permit-retries": {
+        # Dispatch permit requests operators asked us to retry after the state
+        # portal failed on them. 2 min so a retry fires close to the "in 30
+        # minutes" the failure modal promised, rather than up to 5 late.
+        "task": "src.workers.tasks.permit_retry.process_permit_retries",
+        "schedule": 120.0,
+    },
     "sweep-stale-hut-requests": {
         # Fail NY OSCAR fetches still waiting for the vehicle-list CSV email past
         # the timeout (OSCAR never emailed it). 30 min is well below the default
@@ -183,6 +190,7 @@ app.conf.include = [
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
+    "src.workers.tasks.permit_retry",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_conversations",

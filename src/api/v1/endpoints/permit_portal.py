@@ -28,6 +28,7 @@ from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
     PermitPortalVehicle,
+    PermitRetryJob,
     PermitType,
 )
 from sqlalchemy.exc import IntegrityError
@@ -50,10 +51,12 @@ from src.schemas.permit import (
     PermitInventoryFetchRead,
     PermitInventorySnapshotRead,
     PermitPortalVehicleRead,
+    PermitRetryJobRead,
     PermitTaskStatusResponse,
     PortalInfoRead,
     PortalVehicleRead,
     RemoveVehicleFromPortalRequest,
+    SchedulePermitRetryRequest,
     StartInventoryFetchRequest,
     SyncResultRead,
 )
@@ -1434,8 +1437,153 @@ async def get_permit_task_status(
         if result.successful():
             response["result"] = result.result
         else:
-            response["result"] = {"error": str(result.result)}
+            # The worker converts every failure it can into a structured
+            # result, so reaching here means something escaped it entirely.
+            # ``str(result.result)`` is the raw exception — a Playwright
+            # selector dump, a stack trace — and shipping it to the browser is
+            # what used to put "waiting for locator(\"#VIN\")" in a toast.
+            # Send a clean summary instead; the real text is in the worker
+            # logs and on the engineering ticket.
+            logger.warning(
+                "permit_task_failed_unstructured",
+                task_id=task_id,
+                client_id=client.id,
+                error=str(result.result)[:500],
+            )
+            response["result"] = _opaque_task_failure()
     return response
+
+
+def _opaque_task_failure() -> dict:
+    """The result payload for a permit task that died without classifying itself."""
+    return {
+        "success": False,
+        "error": "automation_error",
+        "message": (
+            "The permit request could not be completed. Our team has been "
+            "notified and is looking into it."
+        ),
+        "failure": {
+            "title": "This permit request could not be completed",
+            "detail": (
+                "The request stopped unexpectedly before the portal could "
+                "return a permit. Nothing was charged and no changes were "
+                "made on the portal."
+            ),
+            "category": "automation_error",
+            "suggested_action": (
+                "Try again in a few minutes. Our engineering team has the "
+                "technical details from this attempt."
+            ),
+            "portal_issue": None,
+            "portal_name": None,
+            "retry_eligible": False,
+            "evidence": {},
+        },
+    }
+
+
+# ── Scheduled retries ─────────────────────────────────────────────────────────
+
+
+@router.post(
+    "/portal/retries",
+    response_model=PermitRetryJobRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="schedule_permit_retry",
+)
+async def schedule_permit_retry(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: SchedulePermitRetryRequest,
+    permit_type: PermitType = PermitType.oregon,
+) -> Any:
+    """Ask us to run this permit request again later.
+
+    Offered by the failure modal only when the state portal was at fault. The
+    job is picked up by a beat sweep once its moment passes, so the promise
+    survives the operator closing the tab, and the result reaches them through
+    a notification (and the in-app modal, if they are still around).
+    """
+    from fleetmule_core.models.driver import Vehicle
+
+    from src.services.permit_retry_service import schedule_retry
+
+    vehicle = await db.get(Vehicle, request_body.vehicle_id)
+    if not vehicle or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vehicle not found",
+        )
+
+    job = await schedule_retry(
+        db,
+        carrier_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        permit_type=permit_type,
+        user_id=current_user.id,
+        delay_minutes=request_body.delay_minutes,
+        failure_category=request_body.failure_category,
+        failure_title=request_body.failure_title,
+    )
+    logger.info(
+        "permit_retry_requested",
+        client_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        permit_type=permit_type.value,
+        job_id=job.id,
+        user_id=current_user.id,
+    )
+    return job
+
+
+@router.get(
+    "/portal/retries",
+    response_model=list[PermitRetryJobRead],
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_permit_retries",
+)
+async def list_permit_retries(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    vehicle_id: int | None = None,
+) -> Any:
+    """Retries still pending, plus any dispatched in the last couple of hours.
+
+    The web client polls this to learn the Celery task id of a retry the
+    worker has started, so it can deliver that run's outcome wherever the
+    operator is in the app.
+    """
+    from src.services.permit_retry_service import list_active_retry_jobs
+
+    return await list_active_retry_jobs(db, carrier_id=client.id, vehicle_id=vehicle_id)
+
+
+@router.post(
+    "/portal/retries/{job_id}/cancel",
+    response_model=PermitRetryJobRead,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="cancel_permit_retry",
+)
+async def cancel_permit_retry(
+    job_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Withdraw a pending retry. A retry already running is left to finish."""
+    from src.services.permit_retry_service import cancel_retry_job
+
+    job = await db.get(PermitRetryJob, job_id)
+    if not job or job.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Retry not found",
+        )
+    return await cancel_retry_job(db, job)
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────

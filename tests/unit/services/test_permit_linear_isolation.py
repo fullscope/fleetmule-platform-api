@@ -1,0 +1,194 @@
+"""Linear reporting must never damage the permit flow it reports on.
+
+Filing an engineering ticket runs inline in the permits worker, in the gap
+between an operator's permit request failing and them being shown why. Every
+way that can go wrong — the API being down, the key being wrong, the team
+being renamed, the response hanging, the failure payload being an odd shape —
+has to end with the operator still getting their result, on time.
+
+These tests assert that from both directions: the reporter itself never
+raises, and the worker's failure funnel returns an intact payload even when
+reporting explodes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from src.services import permit_linear_service
+from src.services.permit_linear_service import report_permit_failure_to_linear
+
+VALID_FAILURE = {
+    "title": "The Oregon Trucking Online portal did not respond as expected",
+    "detail": "Oregon Trucking Online did not load one of the pages needed.",
+    "category": "portal_unavailable",
+    "suggested_action": "Try again in a few minutes.",
+    "portal_issue": "The Oregon Trucking Online portal is having issues right now",
+    "portal_name": "Oregon Trucking Online",
+    "retry_eligible": True,
+    "evidence": {"raw_error": "TimeoutError: Timeout 15000ms exceeded"},
+}
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    """Pretend Linear is configured so the reporter runs its full path."""
+    monkeypatch.setattr(permit_linear_service, "_linear_enabled", lambda: True)
+    monkeypatch.setattr(
+        permit_linear_service, "_engineering_team", lambda: "Engineering"
+    )
+
+    async def _no_db_context(carrier_id, vehicle_id):
+        return {"carrier_name": "Acme Trucking", "unit_number": "104", "vin": "1FUJ"}
+
+    monkeypatch.setattr(permit_linear_service, "_load_context", _no_db_context)
+
+
+def _stub_service(monkeypatch, create_issue):
+    class _Svc:
+        async def create_issue(self, *args, **kwargs):
+            return await create_issue(*args, **kwargs)
+
+    monkeypatch.setattr(permit_linear_service, "get_linear_service", lambda: _Svc())
+
+
+async def _report(**overrides):
+    kwargs = {
+        "carrier_id": 7,
+        "vehicle_id": 42,
+        "permit_type": "oregon",
+        "error_code": "portal_unavailable",
+        "user_message": "The portal did not respond.",
+        "failure": VALID_FAILURE,
+    }
+    kwargs.update(overrides)
+    return await report_permit_failure_to_linear(**kwargs)
+
+
+class TestReporterNeverRaises:
+    async def test_api_error_is_swallowed(self, enabled, monkeypatch):
+        async def boom(*args, **kwargs):
+            raise RuntimeError("Linear GraphQL errors: team not found")
+
+        _stub_service(monkeypatch, boom)
+
+        assert await _report() is None
+
+    async def test_a_hang_is_bounded_by_the_timeout(self, enabled, monkeypatch):
+        """An unresponsive Linear must not hold the operator's modal hostage."""
+        monkeypatch.setattr(permit_linear_service, "_REPORT_TIMEOUT_SECONDS", 0.05)
+
+        async def hang(*args, **kwargs):
+            await asyncio.sleep(30)
+
+        _stub_service(monkeypatch, hang)
+
+        result = await asyncio.wait_for(_report(), timeout=5)
+
+        assert result is None
+
+    async def test_a_malformed_failure_payload_still_files_a_ticket(
+        self, enabled, monkeypatch
+    ):
+        """The description builder walks the failure dict, and a wrong shape
+        there used to escape as an AttributeError. It must now not only be
+        survived but reported: a malformed payload is itself a bug."""
+        bodies: list[str] = []
+
+        async def create(title, description, **kwargs):
+            bodies.append(description)
+            return {"identifier": "ENG-1", "url": "https://linear.app/x"}
+
+        _stub_service(monkeypatch, create)
+
+        # `failure` is a list, not a dict — the shape a future caller could
+        # plausibly get wrong.
+        assert await _report(failure=["not", "a", "dict"]) == "ENG-1"
+        # The ticket still carries the context that does not come from the
+        # failure summary, so it is triageable.
+        assert "Unit 104" in bodies[0]
+        assert "portal_unavailable" in bodies[0]
+
+    async def test_a_broken_settings_lookup_is_survived(self, monkeypatch):
+        def boom():
+            raise RuntimeError("settings blew up")
+
+        monkeypatch.setattr(permit_linear_service, "_linear_enabled", boom)
+
+        assert await _report() is None
+
+    async def test_returns_the_identifier_on_the_happy_path(self, enabled, monkeypatch):
+        """The guard rails must not have broken the thing they protect."""
+
+        async def create(title, description, **kwargs):
+            assert "Oregon Trucking Online" in title
+            assert "Unit 104" in title
+            assert "Acme Trucking" in title
+            assert "Timeout 15000ms exceeded" in description
+            return {"identifier": "ENG-214", "url": "https://linear.app/x"}
+
+        _stub_service(monkeypatch, create)
+
+        assert await _report() == "ENG-214"
+
+
+class TestPermitResultSurvivesReportingFailure:
+    """The other direction: the worker's funnel keeps its contract regardless."""
+
+    async def test_finalize_still_returns_the_failure_payload(self, monkeypatch):
+        from src.workers.tasks import permit_automation
+
+        async def boom(**kwargs):
+            raise RuntimeError("Linear is down")
+
+        monkeypatch.setattr(
+            "src.services.permit_linear_service.report_permit_failure_to_linear",
+            boom,
+        )
+
+        result = await permit_automation._finalize_permit_result(
+            {
+                "success": False,
+                "error": "enrolled_but_no_pdf",
+                "message": "The permit PDF isn't ready yet.",
+            },
+            carrier_id=7,
+            permit_type="oregon",
+            vehicle_id=42,
+            user_id=3,
+            task_id="task-abc",
+            auto_retry=False,
+        )
+
+        # The operator's result is intact and complete...
+        assert result["success"] is False
+        assert result["error"] == "enrolled_but_no_pdf"
+        assert result["failure"]["title"]
+        assert result["failure"]["portal_name"] == "Oregon Trucking Online"
+        # ...and the retry verdict was still decided.
+        assert result["failure"]["retry_eligible"] is True
+
+    async def test_finalize_leaves_a_success_untouched(self, monkeypatch):
+        from src.workers.tasks import permit_automation
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("retry cleanup is down")
+
+        monkeypatch.setattr(
+            "src.services.permit_retry_service.cancel_pending_retries_for", boom
+        )
+
+        success = {"action": "enrolled_and_fetched", "document_id": 9}
+        result = await permit_automation._finalize_permit_result(
+            dict(success),
+            carrier_id=7,
+            permit_type="oregon",
+            vehicle_id=42,
+            user_id=3,
+            task_id="task-abc",
+            auto_retry=False,
+        )
+
+        assert result == success

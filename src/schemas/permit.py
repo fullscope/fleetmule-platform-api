@@ -4,6 +4,7 @@ from typing import Any
 
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
+    PermitRetryStatus,
     PermitStatus,
     PermitType,
 )
@@ -302,6 +303,38 @@ class PermitTaskStatusResponse(SQLModel):
     task_id: str
     status: str  # PENDING, STARTED, SUCCESS, FAILURE, RETRY
     result: dict | None = None
+
+
+class SchedulePermitRetryRequest(SQLModel):
+    """Body for POST /portal/retries — the failure modal's retry offer."""
+
+    vehicle_id: int
+    # Minutes to wait before running the request again. The UI offers 30; the
+    # service clamps anything outside its own sane bounds.
+    delay_minutes: int = 30
+    # Carried through from the failure that prompted the offer, so we can see
+    # which portal-side failure modes actually recover on a second attempt.
+    failure_category: str | None = None
+    failure_title: str | None = None
+
+
+class PermitRetryJobRead(SQLModel):
+    """A scheduled second attempt at a permit request."""
+
+    id: int
+    client_id: int
+    vehicle_id: int
+    permit_type: PermitType
+    status: PermitRetryStatus
+    scheduled_for: datetime
+    dispatched_at: datetime | None = None
+    # Set once the sweep hands the job to the permits worker. The web client
+    # watches this task to deliver the retry's outcome.
+    celery_task_id: str | None = None
+    requested_by: int | None = None
+    source_failure_category: str | None = None
+    source_failure_title: str | None = None
+    created_at: datetime | None = None
 
 
 class AddVehicleToPortalRequest(SQLModel):
