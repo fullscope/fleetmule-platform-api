@@ -4,8 +4,17 @@ End users get a sanitised failure modal — a sentence about their permit, a
 screenshot, and (when the portal is at fault) an offer to retry later. The
 technical half of that same failure has to reach engineering, because a portal
 whose markup changed will keep failing silently otherwise. This module is that
-second half: one issue per failure, carrying everything needed to reproduce it
-without asking the customer anything.
+second half: one issue per *distinct* failure, carrying everything needed to
+reproduce it without asking the customer anything.
+
+"Distinct" is load-bearing. A failing portal does not fail once — it fails on
+every retry, every re-click, and every queued job behind it, and a ticket per
+occurrence buries the signal it was supposed to raise. So filings carry a
+fingerprint (portal, operation, carrier, vehicle, error code) and a repeat
+inside the de-duplication window becomes a comment on the issue already open
+for it. Issues also carry ``created-by/permits-worker``, so a triager can tell
+at a glance that this worker filed them and not one of the other automations
+sharing the same Linear API key.
 
 Reporting is best-effort by construction, and the guarantee is enforced here
 rather than trusted to callers: :func:`report_permit_failure_to_linear` cannot
@@ -22,24 +31,37 @@ import json
 from datetime import UTC, datetime
 
 import structlog
-from fleetmule_core.integrations.linear import get_linear_service
+from fleetmule_core.integrations.linear import (
+    IssueSource,
+    build_fingerprint,
+    file_or_bump_issue,
+    get_linear_service,
+)
 from fleetmule_core.integrations.permits.registry import portal_display_name
 
 logger = structlog.get_logger()
 
 # Labels applied to filed issues when the team defines them; unknown names are
-# dropped by the Linear client rather than failing the create.
-_ISSUE_LABELS = ["permits", "automation", "bug"]
+# dropped by the Linear client rather than failing the create. The
+# ``created-by/permits-worker`` label is not listed here — it comes from
+# ``IssueSource.permits_worker`` and is attached to every issue this module
+# files, without the caller having to remember it.
+#
+# "automation" used to be listed and has never existed in the workspace, so it
+# only ever resolved to nothing. The source label now says the same thing and
+# says it accurately.
+_ISSUE_LABELS = ["permits", "bug"]
 
 # Evidence keys that hold long technical text — rendered in a fenced block at
 # the bottom of the issue rather than inline in the summary table.
 _LONG_EVIDENCE_KEYS = ("raw_error", "portal_message", "body_text")
 
 # Total wall-clock budget for filing one issue. Linear's client allows 10s per
-# HTTP call and filing takes two (team lookup, then create), so an unresponsive
-# API could otherwise add ~20s between the operator's permit failing and their
-# modal appearing. This caps the damage at a few seconds of an already-failed
-# request; a report lost to the timeout is a report we can live without.
+# HTTP call and filing takes up to three (fingerprint search, team lookup, then
+# create or comment), so an unresponsive API could otherwise add ~30s between
+# the operator's permit failing and their modal appearing. This caps the damage
+# at a few seconds of an already-failed request; a report lost to the timeout
+# is a report we can live without.
 _REPORT_TIMEOUT_SECONDS = 12.0
 
 
@@ -206,6 +228,38 @@ def _format_description(
     return "\n".join(lines)
 
 
+def _occurrence_detail(
+    *,
+    task_id: str | None,
+    user_id: int | None,
+    auto_retry: bool,
+    screenshot_url: str | None,
+) -> str:
+    """The parts of a repeat occurrence worth recording on the open issue.
+
+    Only fields that vary between occurrences — everything stable is already
+    in the issue body, and repeating it would bury the one thing a triager is
+    reading the comment for. The screenshot is included because each attempt
+    captures its own, and a fresher one often shows a portal that has moved on
+    since the first failure.
+    """
+    lines = [
+        f"- Celery task: `{task_id}`" if task_id else "- Celery task: —",
+        (
+            f"- Requested by: user id {user_id}"
+            if user_id is not None
+            else "- Requested by: —"
+        ),
+        f"- Was an auto-retry: {'yes' if auto_retry else 'no'}",
+    ]
+    if screenshot_url:
+        lines.append(
+            f"- [Screenshot from this occurrence]({screenshot_url}) "
+            "(presigned link, expires in 24h)"
+        )
+    return "\n".join(lines)
+
+
 async def report_permit_failure_to_linear(
     *,
     carrier_id: int,
@@ -238,8 +292,11 @@ async def report_permit_failure_to_linear(
             different problem from one that blipped once.
 
     Returns:
-        The Linear issue identifier (e.g. ``ENG-214``), or ``None`` when the
-        integration is disabled, timed out, or failed for any reason.
+        The Linear issue identifier (e.g. ``ENG-214``) — of the newly filed
+        issue, or of the open issue this occurrence was recorded on. ``None``
+        when the integration is disabled, timed out, failed for any reason, or
+        deliberately suppressed the occurrence because a concurrent filer was
+        already creating the issue for it.
 
     Never raises, and never blocks for longer than
     :data:`_REPORT_TIMEOUT_SECONDS`. Both guarantees live here rather than in
@@ -335,20 +392,48 @@ async def _file_issue(
         auto_retry=auto_retry,
     )
 
-    issue = await get_linear_service().create_issue(
-        title[:255],
-        description,
-        team_name=_engineering_team(),
-        labels=_ISSUE_LABELS,
+    # What makes two permit failures "the same" for de-duplication. Portal,
+    # operation, carrier, vehicle and error code together describe one broken
+    # thing; a retry, a double-click, or a second worker picking up the same
+    # job all reproduce them exactly. Everything else about the failure —
+    # timestamp, task id, screenshot — varies between occurrences and is
+    # deliberately left out, or nothing would ever match.
+    fingerprint = build_fingerprint(
+        IssueSource.permits_worker,
+        portal=permit_type,
+        operation=operation,
+        carrier_id=carrier_id,
+        vehicle_id=vehicle_id,
+        error_code=error_code,
     )
 
+    filing = await file_or_bump_issue(
+        title=title[:255],
+        description=description,
+        source=IssueSource.permits_worker,
+        fingerprint=fingerprint,
+        team_name=_engineering_team(),
+        labels=_ISSUE_LABELS,
+        occurrence_detail=_occurrence_detail(
+            task_id=task_id,
+            user_id=user_id,
+            auto_retry=auto_retry,
+            screenshot_url=screenshot_url,
+        ),
+    )
+    if filing is None:
+        return None
+
     logger.info(
-        "permit_failure_linear_issue_created",
+        "permit_failure_linear_issue_filed",
         carrier_id=carrier_id,
         vehicle_id=vehicle_id,
         permit_type=permit_type,
         error_code=error_code,
-        issue=issue.get("identifier"),
-        url=issue.get("url"),
+        action=filing.action,
+        occurrences=filing.occurrences,
+        fingerprint=fingerprint,
+        issue=filing.identifier,
+        url=filing.url,
     )
-    return issue.get("identifier")
+    return filing.identifier

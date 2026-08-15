@@ -17,6 +17,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import (
     PermitRetryJob,
     PermitRetryStatus,
@@ -60,8 +61,17 @@ async def schedule_retry(
     runs against the same portal. Operators do double-click, and two
     simultaneous enrollments on a state portal is exactly the duplicate we
     spend the rest of this codebase avoiding.
+
+    The vehicle row is locked first because that idempotency is a read followed
+    by an insert. A double-click puts both requests in flight at once, and
+    unlocked they both read "nothing pending" and both insert — the duplicate
+    the check exists to prevent. Locking serialises them so the second one
+    reads the first one's row. (SQLite ignores FOR UPDATE; the tests that run
+    on it are single-threaded, so there is nothing to serialise there.)
     """
     delay = max(MIN_RETRY_DELAY_MINUTES, min(delay_minutes, MAX_RETRY_DELAY_MINUTES))
+
+    await db.execute(select(Vehicle).where(Vehicle.id == vehicle_id).with_for_update())
 
     existing = (
         (
