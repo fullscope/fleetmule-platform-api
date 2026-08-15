@@ -699,9 +699,7 @@ async def _send_text_to_chat(
 
     service = TelegramShareService(bot_token=bot_token)
     try:
-        ok = await service.send_message(
-            chat_id=chat_id, text=message, parse_mode=None
-        )
+        ok = await service.send_message(chat_id=chat_id, text=message, parse_mode=None)
         if not ok:
             logger.warning("safety_video_link_message_failed", **log_fields)
             return False
