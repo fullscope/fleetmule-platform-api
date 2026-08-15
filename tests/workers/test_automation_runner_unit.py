@@ -1918,6 +1918,78 @@ class TestPersistBackfillExtractionError:
 
 
 # ---------------------------------------------------------------------------
+# TestRepairEligible
+# ---------------------------------------------------------------------------
+
+
+class TestRepairEligible:
+    """Unit tests for _repair_eligible(), the candidate filter used by the
+    document_ai_backfill repair pass (WS3.4). Full end-to-end selection
+    (real DB, expiry_date window, credit-limit stop, marker persistence)
+    lives in tests/integration/test_automation_document_ai_backfill.py.
+    """
+
+    def test_non_dict_extracted_data_is_not_eligible(self):
+        from src.workers.tasks.automation_runner import _repair_eligible
+
+        assert _repair_eligible(None) is False
+        assert _repair_eligible("not a dict") is False
+        assert _repair_eligible([1, 2, 3]) is False
+
+    def test_error_blob_is_not_eligible(self):
+        from src.workers.tasks.automation_runner import _repair_eligible
+
+        assert _repair_eligible({"error": "boom"}) is False
+
+    def test_already_marked_is_not_eligible(self):
+        from src.workers.tasks.automation_runner import (
+            REPAIR_ATTEMPTED_MARKER,
+            _repair_eligible,
+        )
+
+        data = {
+            "expiration_date": "2020-01-01",
+            REPAIR_ATTEMPTED_MARKER: "2026-01-01T00:00:00+00:00",
+        }
+        assert _repair_eligible(data) is False
+
+    def test_test_date_only_expiry_is_not_eligible(self):
+        """A Drug Test result's expiry came only from test_date (always past
+        by design — D5) — must not be repaired."""
+        from src.workers.tasks.automation_runner import _repair_eligible
+
+        assert _repair_eligible({"test_date": "2020-01-01"}) is False
+        assert _repair_eligible({"inspection_date": "2020-01-01"}) is False
+
+    def test_test_date_alongside_true_expiry_field_is_eligible(self):
+        """If a true expiry field is also present, the test_date exemption
+        does not apply."""
+        from src.workers.tasks.automation_runner import _repair_eligible
+
+        assert (
+            _repair_eligible(
+                {"test_date": "2020-01-01", "expiration_date": "2020-01-01"}
+            )
+            is True
+        )
+
+    def test_plain_expiration_fields_are_eligible(self):
+        from src.workers.tasks.automation_runner import _repair_eligible
+
+        assert _repair_eligible({"expiration_date": "2020-01-01"}) is True
+        assert _repair_eligible({"registration_expiry": "2020-01-01"}) is True
+        assert _repair_eligible({"license_expiration": "2020-01-01"}) is True
+
+    def test_extracted_data_with_no_recognized_fields_is_eligible(self):
+        """Neither excluded nor an obvious true-expiry field — still eligible
+        (conservative default: only the documented exclusions opt a document
+        out of repair)."""
+        from src.workers.tasks.automation_runner import _repair_eligible
+
+        assert _repair_eligible({"some_other_field": "value"}) is True
+
+
+# ---------------------------------------------------------------------------
 # TestFmcsaAutoSync
 # ---------------------------------------------------------------------------
 

@@ -557,6 +557,63 @@ class TestScheduledTasksUpdate:
         assert response.status_code == 200
         assert response.json()["name"] == "Clean Update"
 
+    @pytest.mark.asyncio
+    async def test_update_status_null_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH — an explicit {"status": null} must be rejected with 422
+        instead of reaching setattr and dying on the DB's NOT NULL/enum
+        constraint."""
+        carrier = await _make_carrier(db, "1233005")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Null Status Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": None},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_update_status_bogus_value_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH — a junk status value must be rejected with 422 instead of
+        reaching setattr and dying on the DB's enum constraint."""
+        carrier = await _make_carrier(db, "1233006")
+        await _add_membership(db, admin_user, carrier)
+
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Bogus Status Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "bogus"},
+        )
+
+        assert response.status_code == 422
+
 
 class TestScheduledTasksDelete:
     """Test DELETE /api/v1/carriers/{client_id}/scheduled-tasks/{id}"""
@@ -883,17 +940,25 @@ class TestScheduledTaskMetadata:
 # ---------------------------------------------------------------------------
 
 
-async def _make_system_task(db: AsyncSession, carrier: Client) -> ScheduledTask:
-    """Create a system compliance_scan task for testing."""
+async def _make_system_task(
+    db: AsyncSession,
+    carrier: Client,
+    *,
+    task_type: ScheduledTaskType = ScheduledTaskType.compliance_scan,
+    name: str = "Daily Compliance Scan",
+    interval_minutes: int = 1440,
+    status: ScheduledTaskStatus = ScheduledTaskStatus.active,
+) -> ScheduledTask:
+    """Create a system task for testing (defaults to a compliance_scan row)."""
     from datetime import UTC, datetime
 
     task = ScheduledTask(
         client_id=carrier.id,
-        name="Daily Compliance Scan",
+        name=name,
         description="System: scans CDL and document expirations daily.",
-        task_type=ScheduledTaskType.compliance_scan,
-        interval_minutes=1440,
-        status=ScheduledTaskStatus.active,
+        task_type=task_type,
+        interval_minutes=interval_minutes,
+        status=status,
         delivery_channels=[],
         next_run_at=datetime.now(UTC),
         created_by=None,
@@ -942,16 +1007,173 @@ class TestSystemAutomationGuards:
         assert "can only be paused or resumed" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
-    async def test_update_system_task_status_returns_200(
+    async def test_pause_system_compliance_scan_returns_403(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
-        """PATCH /scheduled-tasks/{id} — system tasks can have their status toggled."""
+        """PATCH /scheduled-tasks/{id} — the compliance_scan system task is
+        mandatory and can never be paused, regardless of the carrier's
+        automation policy flag."""
         carrier = await _make_carrier(db, "1238002")
         await _add_membership(db, admin_user, carrier)
         task = await _make_system_task(db, carrier)
 
         response = await client.patch(
             f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "paused"},
+        )
+
+        assert response.status_code == 403
+        assert "compliance scan" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_pause_system_fmcsa_without_flag_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — pausing a non-compliance-scan system
+        task (e.g. fmcsa_auto_sync) is forbidden unless the carrier's
+        ``system_automations_pausable`` settings flag is set."""
+        carrier = await _make_carrier(db, "1238006")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "paused"},
+        )
+
+        assert response.status_code == 403
+        assert "mandatory" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_disable_system_fmcsa_without_flag_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — status='disabled' counts as pausing
+        a system task, same as status='paused'."""
+        carrier = await _make_carrier(db, "1238008")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "disabled"},
+        )
+
+        assert response.status_code == 403
+        assert "mandatory" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_complete_system_fmcsa_without_flag_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — status='completed' also counts as
+        pausing a system task (any status other than 'active')."""
+        carrier = await _make_carrier(db, "1238009")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "completed"},
+        )
+
+        assert response.status_code == 403
+        assert "mandatory" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_pause_system_fmcsa_with_flag_returns_200(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — pausing fmcsa_auto_sync succeeds once
+        the carrier's automation policy flag allows it."""
+        carrier = await _make_carrier(db, "1238007")
+        carrier.settings = {"system_automations_pausable": True}
+        await carrier.save(db)
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "paused"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "paused"
+
+    @pytest.mark.asyncio
+    async def test_resume_system_task_always_returns_200(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — resuming (status=active) a paused
+        system task is always allowed, even without the pausable flag."""
+        carrier = await _make_carrier(db, "1238008")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+            status=ScheduledTaskStatus.paused,
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "active"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["status"] == "active"
+
+    @pytest.mark.asyncio
+    async def test_pause_non_system_compliance_scan_task_returns_200(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks/{id} — a user-created (non-system)
+        compliance_scan task remains pausable like any custom automation."""
+        carrier = await _make_carrier(db, "1238009")
+        await _add_membership(db, admin_user, carrier)
+
+        create_response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "My Custom Scan",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+                "delivery_channels": ["in_app"],
+            },
+        )
+        assert create_response.status_code == 201
+        task_id = create_response.json()["id"]
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"status": "paused"},
         )
@@ -1042,7 +1264,9 @@ class TestEnsureComplianceScanTask:
         assert task.task_type == ScheduledTaskType.compliance_scan
         assert task.is_system is True
         assert task.delivery_channels == []
-        assert task.interval_minutes == 1440
+        assert task.interval_minutes == 360
+        assert task.name == "Compliance Scan"
+        assert task.status == ScheduledTaskStatus.active
 
     @pytest.mark.asyncio
     async def test_idempotent_no_duplicate(self, db: AsyncSession):
@@ -1069,6 +1293,83 @@ class TestEnsureComplianceScanTask:
         result = await db.execute(stmt)
         count = result.scalar_one()
         assert count == 1
+
+    @pytest.mark.asyncio
+    async def test_normalizes_legacy_paused_daily_row(self, db: AsyncSession):
+        """A pre-existing paused "Daily Compliance Scan" row (1440min) is
+        normalized to active/360min/"Compliance Scan" — this is the mandatory
+        6-hourly cadence migration, applied idempotently on every ensure call
+        (startup + carrier create/update)."""
+        from fleetmule_core.services.compliance_service import (
+            ensure_compliance_scan_task,
+        )
+
+        carrier = await _make_carrier(db, "1239005")
+        legacy_task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.compliance_scan,
+            name="Daily Compliance Scan",
+            interval_minutes=1440,
+            status=ScheduledTaskStatus.paused,
+        )
+
+        await ensure_compliance_scan_task(db, carrier.id)
+        await db.refresh(legacy_task)
+
+        assert legacy_task.name == "Compliance Scan"
+        assert legacy_task.interval_minutes == 360
+        assert legacy_task.status == ScheduledTaskStatus.active
+
+
+class TestEnsureFmcsaAutoSyncTask:
+    """Tests for ensure_fmcsa_auto_sync_task's ``pausable`` normalization."""
+
+    @pytest.mark.asyncio
+    async def test_paused_row_force_resumed_when_not_pausable(self, db: AsyncSession):
+        """A paused fmcsa_auto_sync row is force-resumed when the carrier is
+        not flagged as pausable (the mandatory default)."""
+        from fleetmule_core.services.compliance_service import (
+            ensure_fmcsa_auto_sync_task,
+        )
+
+        carrier = await _make_carrier(db, "1239006")
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+            status=ScheduledTaskStatus.paused,
+        )
+
+        await ensure_fmcsa_auto_sync_task(db, carrier.id, pausable=False)
+        await db.refresh(task)
+
+        assert task.status == ScheduledTaskStatus.active
+
+    @pytest.mark.asyncio
+    async def test_flagged_carriers_paused_row_stays_paused(self, db: AsyncSession):
+        """A paused fmcsa_auto_sync row is left untouched when the carrier's
+        automation policy flag allows pausing."""
+        from fleetmule_core.services.compliance_service import (
+            ensure_fmcsa_auto_sync_task,
+        )
+
+        carrier = await _make_carrier(db, "1239007")
+        carrier.settings = {"system_automations_pausable": True}
+        await carrier.save(db)
+        task = await _make_system_task(
+            db,
+            carrier,
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            name="FMCSA Auto-Sync",
+            status=ScheduledTaskStatus.paused,
+        )
+
+        await ensure_fmcsa_auto_sync_task(db, carrier.id, pausable=True)
+        await db.refresh(task)
+
+        assert task.status == ScheduledTaskStatus.paused
 
 
 class TestEnsureDocumentAiBackfillTask:

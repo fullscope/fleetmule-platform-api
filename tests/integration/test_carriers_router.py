@@ -846,6 +846,43 @@ class TestUpdateCarrierPermission:
         )
         assert response.status_code == 200
 
+    @pytest.mark.asyncio
+    async def test_patch_carrier_cannot_sneak_system_automations_pausable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """PATCH /carriers/{id} has no `settings`/`system_automations_pausable`
+        field on ClientUpdate — sending it must be silently dropped
+        (extra='ignore'), not sneak the automation-policy flag past the
+        dedicated super_admin-only endpoint."""
+        from fleetmule_core.services.compliance_service import (
+            system_automations_pausable,
+        )
+
+        carrier = await _make_carrier(db, name="No Sneak Patch Carrier")
+        await auto_assign_carrier_owner(db, user=super_admin_user, carrier=carrier)
+        await _give_membership(db, super_admin_user, carrier)
+        await db.commit()
+
+        assert system_automations_pausable(carrier) is False
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}",
+            json={
+                "name": "Sneaky Update",
+                "system_automations_pausable": True,
+                "settings": {"system_automations_pausable": True},
+            },
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200
+
+        await db.refresh(carrier)
+        assert system_automations_pausable(carrier) is False
+
 
 # ---------------------------------------------------------------------------
 # Class: carrier `phone` field (ENG-345)

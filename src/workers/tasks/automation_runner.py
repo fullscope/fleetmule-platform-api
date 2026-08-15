@@ -953,6 +953,22 @@ async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> N
 # time limit on a carrier with a large document backlog.
 BACKFILL_BATCH_LIMIT = 50
 
+# Repair-pass candidate window — matches the extraction plausibility bound
+# (``_is_plausible_expiry``'s ``max_past_days``) so any ``expiry_date`` this
+# far in the past on a document that already has extracted_data is treated
+# as a suspect bad extraction worth re-running now that the extractor has
+# grounding/validation. Marker key persisted on ``extracted_data`` prevents a
+# still-implausible result from being retried every day.
+REPAIR_EXPIRY_THRESHOLD_DAYS = 730
+REPAIR_ATTEMPTED_MARKER = "_expiry_repair_attempted"
+# Max keyset-pagination pages the repair pass will scan per run while looking
+# for eligible candidates (each page is up to repair_budget * 3 rows).
+_REPAIR_MAX_PAGES = 10
+_REPAIR_EXPIRY_ONLY_FIELDS = frozenset({"test_date", "inspection_date"})
+_REPAIR_TRUE_EXPIRY_FIELDS = frozenset(
+    {"expiration_date", "registration_expiry", "license_expiration"}
+)
+
 
 async def _persist_backfill_extraction_error(
     db, document_id: int, error_message: str, client_id: int
@@ -978,7 +994,12 @@ async def _persist_backfill_extraction_error(
         doc = await EntityDocument.find(db, document_id)
         if doc is None:
             return
-        doc.extracted_data = {"error": error_message}
+        # Merge rather than replace — for repair-pass documents (which by
+        # definition already have extracted_data), a transient failure here
+        # must not destroy the previously extracted fields. This is also
+        # safe for the primary pass, where extracted_data is always None
+        # going in.
+        doc.extracted_data = {**(doc.extracted_data or {}), "error": error_message}
         await doc.save(db)
     except SoftTimeLimitExceeded:
         raise
@@ -995,17 +1016,169 @@ async def _persist_backfill_extraction_error(
         await db.rollback()
 
 
-async def _handle_document_ai_backfill(db, task, _run):
-    """System task: run AI extraction on documents that have never been processed.
+async def _process_backfill_document(db, document_id: int, client_id: int) -> dict:
+    """Run AI extraction on one document; shared by the primary (never-
+    extracted) batch and the repair pass in :func:`_handle_document_ai_backfill`.
 
-    Selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument`` rows per run —
-    oldest first — where ``extracted_data IS NULL``, excluding rejected
-    documents and documents with no attached files. A failed extraction
-    writes an ``{"error": ...}`` blob to ``extracted_data`` (see
-    ``_persist_backfill_extraction_error`` below), so broken documents are
-    not re-attempted on every subsequent daily run. A single failing
-    document cannot abort the rest of the batch. Stops early once the
-    carrier's monthly Document AI credit limit is exhausted.
+    Records Document AI usage regardless of success/failure (partial usage
+    still counts toward the carrier's credit limit) and, on failure, persists
+    an ``{"error": ...}`` blob via :func:`_persist_backfill_extraction_error`
+    (which also rolls back the session). ``SoftTimeLimitExceeded`` is never
+    swallowed here — it always propagates.
+
+    Returns a dict with ``status`` one of:
+    - ``"missing"`` — the document was deleted mid-run; nothing to do.
+    - ``"failed"`` — extraction raised; ``error`` holds the message.
+    - ``"success"`` — extraction completed; ``expiry_before``/``expiry_after``
+      hold the document's ``expiry_date`` immediately before and after.
+    """
+    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.services.docs.documents import extract_document_data
+    from fleetmule_core.services.usage.constants import (
+        CATEGORY_DOCUMENT_AI,
+        SOURCE_DOC_EXTRACTION,
+    )
+    from fleetmule_core.services.usage.usage_service import record_usage
+
+    doc = await EntityDocument.find(db, document_id)
+    if doc is None:
+        # Deleted mid-run — nothing to extract or persist an error onto.
+        logger.warning(
+            "document_ai_backfill_document_missing",
+            client_id=client_id,
+            document_id=document_id,
+        )
+        return {"status": "missing"}
+
+    expiry_before = doc.expiry_date
+    usage_out: list[tuple[int, int]] = []
+    try:
+        await extract_document_data(db, doc.id, usage_out=usage_out)
+    except SoftTimeLimitExceeded:
+        # Never swallow a Celery soft-timeout here — let it propagate so the
+        # outer run is marked as timed-out (automation_runner_run_timed_out /
+        # _mark_run_timeout) instead of silently continuing to burn through
+        # the rest of the batch past the hard limit.
+        raise
+    except Exception as exc:
+        error_message = str(exc)
+        logger.warning(
+            "document_ai_backfill_extraction_failed",
+            client_id=client_id,
+            document_id=document_id,
+            error=error_message,
+        )
+        await _persist_backfill_extraction_error(
+            db, document_id, error_message, client_id
+        )
+        result = {"status": "failed", "error": error_message}
+    else:
+        # ENG-444: a document the backfill just extracted may be an MVR/PSP
+        # screening report — link it onto its driver and dispatch the AI
+        # screening review, same as the interactive upload path. Running this
+        # here (in the shared helper) covers both the primary batch and the
+        # repair pass, so a repaired report is re-linked/re-reviewed too.
+        from src.services.screening_document_link_service import (
+            link_and_dispatch_screening_review,
+        )
+
+        await link_and_dispatch_screening_review(db, doc)
+        result = {
+            "status": "success",
+            "expiry_before": expiry_before,
+            "expiry_after": doc.expiry_date,
+        }
+
+    # Record Document AI usage for the tokens consumed processing this
+    # document — success or failure (partial usage still counts) — so the
+    # caller's next check_credit_limit call reflects consumption so far.
+    if usage_out:
+        total_input = sum(t[0] for t in usage_out)
+        total_output = sum(t[1] for t in usage_out)
+        if total_input or total_output:
+            try:
+                await record_usage(
+                    db=db,
+                    carrier_id=client_id,
+                    user_id=None,
+                    category=CATEGORY_DOCUMENT_AI,
+                    source=SOURCE_DOC_EXTRACTION,
+                    input_tokens=total_input,
+                    output_tokens=total_output,
+                    metadata={
+                        "document_id": document_id,
+                        "trigger": "document_ai_backfill",
+                    },
+                )
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception:
+                logger.warning(
+                    "document_ai_backfill_usage_record_failed",
+                    client_id=client_id,
+                    document_id=document_id,
+                    exc_info=True,
+                )
+
+    return result
+
+
+def _repair_eligible(extracted_data) -> bool:
+    """True if a document with far-past ``expiry_date`` is worth re-extracting.
+
+    Excludes: non-dict/missing extracted_data, previously persisted error
+    blobs, documents already marked with :data:`REPAIR_ATTEMPTED_MARKER`, and
+    documents whose expiry plausibly came only from ``test_date``/
+    ``inspection_date`` (Drug Test/DVIR effective dates, which are legitimately
+    always in the past — see D5 in the automation-policy plan).
+    """
+    if not isinstance(extracted_data, dict):
+        return False
+    if "error" in extracted_data:
+        return False
+    if REPAIR_ATTEMPTED_MARKER in extracted_data:
+        return False
+    # Check truthiness, not just key presence — a field explicitly set to
+    # None (e.g. {"test_date": "...", "expiration_date": None}) must not
+    # count as "has a true expiry field", or Drug Test/DVIR docs lose their
+    # exemption.
+    has_expiry_only_field = any(
+        extracted_data.get(f) for f in _REPAIR_EXPIRY_ONLY_FIELDS
+    )
+    has_true_expiry_field = any(
+        extracted_data.get(f) for f in _REPAIR_TRUE_EXPIRY_FIELDS
+    )
+    if has_expiry_only_field and not has_true_expiry_field:
+        return False
+    return True
+
+
+async def _handle_document_ai_backfill(db, task, _run):
+    """System task: run AI extraction on never-extracted documents, then
+    (budget permitting) repair a batch of already-extracted documents whose
+    stored ``expiry_date`` looks like a bogus far-past extraction.
+
+    Primary pass: selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument``
+    rows — oldest first — where ``extracted_data IS NULL``, excluding
+    rejected documents and documents with no attached files. A failed
+    extraction writes an ``{"error": ...}`` blob to ``extracted_data`` (see
+    ``_persist_backfill_extraction_error``), so broken documents are not
+    re-attempted on every subsequent daily run.
+
+    Repair pass: with whatever batch budget the primary pass didn't use,
+    re-runs extraction on documents that already have ``extracted_data`` but
+    whose ``expiry_date`` is more than ``REPAIR_EXPIRY_THRESHOLD_DAYS`` in the
+    past — a signal (pre-dating the extractor's date-grounding/plausibility
+    fix) that the stored date is bogus rather than a genuinely expired
+    document. Each attempted document is marked with
+    ``REPAIR_ATTEMPTED_MARKER`` (success or failure) so a still-implausible
+    result is not retried every day; see ``_repair_eligible`` for the full
+    exclusion list.
+
+    Both passes share ``_process_backfill_document`` for the actual
+    extraction/error-isolation/usage-recording logic. A single failing
+    document cannot abort the rest of either batch. Both passes stop early
+    once the carrier's monthly Document AI credit limit is exhausted.
     """
     import sqlalchemy as sa
     from fleetmule_core.models.document import (
@@ -1013,15 +1186,8 @@ async def _handle_document_ai_backfill(db, task, _run):
         EntityDocument,
         EntityDocumentFile,
     )
-    from fleetmule_core.services.docs.documents import extract_document_data
-    from fleetmule_core.services.usage.constants import (
-        CATEGORY_DOCUMENT_AI,
-        SOURCE_DOC_EXTRACTION,
-    )
-    from fleetmule_core.services.usage.usage_service import (
-        check_credit_limit,
-        record_usage,
-    )
+    from fleetmule_core.services.usage.constants import CATEGORY_DOCUMENT_AI
+    from fleetmule_core.services.usage.usage_service import check_credit_limit
     from sqlmodel import select
 
     # Capture as a plain int up front. `task` is an ORM object; a rollback
@@ -1073,6 +1239,8 @@ async def _handle_document_ai_backfill(db, task, _run):
     expiry_captured = 0
     failed = 0
     credit_blocked = 0
+    repaired = 0
+    repair_failed = 0
     # True once any per-document rollback happens (see
     # _persist_backfill_extraction_error). A rollback expires every in-session
     # ORM object, including `task` and `_run` — both owned by the caller
@@ -1098,80 +1266,144 @@ async def _handle_document_ai_backfill(db, task, _run):
             )
             break
 
-        doc = await EntityDocument.find(db, doc_id)
-        if doc is None:
-            # Deleted mid-run — nothing to extract or persist an error onto.
-            logger.warning(
-                "document_ai_backfill_document_missing",
-                client_id=client_id,
-                document_id=doc_id,
-            )
+        doc_result = await _process_backfill_document(db, doc_id, client_id)
+        if doc_result["status"] == "missing":
             continue
-
-        expiry_before = doc.expiry_date
-        usage_out: list[tuple[int, int]] = []
-        try:
-            await extract_document_data(db, doc.id, usage_out=usage_out)
-        except SoftTimeLimitExceeded:
-            # Never swallow a Celery soft-timeout here — let it propagate so
-            # the outer run is marked as timed-out (automation_runner_run_
-            # timed_out / _mark_run_timeout) instead of silently continuing
-            # to burn through the rest of the batch past the hard limit.
-            raise
-        except Exception as exc:
+        if doc_result["status"] == "failed":
             failed += 1
-            error_message = str(exc)
-            logger.warning(
-                "document_ai_backfill_extraction_failed",
-                client_id=client_id,
-                document_id=doc_id,
-                error=error_message,
-            )
-            await _persist_backfill_extraction_error(
-                db, doc_id, error_message, client_id
-            )
             any_rollback = True
         else:
             extracted += 1
-            if expiry_before is None and doc.expiry_date is not None:
+            if (
+                doc_result["expiry_before"] is None
+                and doc_result["expiry_after"] is not None
+            ):
                 expiry_captured += 1
 
-            from src.services.screening_document_link_service import (
-                link_and_dispatch_screening_review,
+    # Repair pass — consumes whatever batch budget the primary pass above
+    # didn't use. Skipped entirely if the primary pass already used the full
+    # BACKFILL_BATCH_LIMIT, or if the primary pass already hit the credit
+    # limit (the first check_credit_limit in the repair loop would break
+    # immediately anyway — don't waste the candidate queries).
+    repair_budget = BACKFILL_BATCH_LIMIT - scanned
+    if repair_budget > 0 and not credit_blocked:
+        repair_threshold = datetime.now(UTC) - timedelta(
+            days=REPAIR_EXPIRY_THRESHOLD_DAYS
+        )
+        # Docs the primary pass just extracted in this same run: if such a doc
+        # already carried a far-past expiry_date that extraction didn't
+        # overwrite, it now matches every repair predicate — skip it so one
+        # run can't extract (and bill) the same document twice.
+        primary_doc_id_set = set(doc_ids)
+        # Keyset-paginate the candidate scan until `repair_budget` eligible
+        # docs are collected or candidates run out. Pagination — not a single
+        # generous LIMIT — is what prevents permanent starvation: some
+        # ineligible classes cannot be excluded in SQL (docs whose far-past
+        # expiry legitimately comes only from test_date/inspection_date, or
+        # docs with an explicit-null true-expiry field alongside one), keep a
+        # far-past expiry_date forever, and sort first under expiry_date ASC.
+        # With a single LIMIT they consume the whole window once enough of
+        # them accumulate; with pagination we simply walk past them.
+        # _REPAIR_MAX_PAGES caps the walk so a pathological carrier cannot
+        # turn this into an unbounded table scan. The marker/error SQL
+        # exclusions below keep the walk short in the common case. Note: the
+        # '%"error"%' LIKE could false-positive on a legitimately extracted
+        # field value containing the substring "error" — acceptable, since
+        # that just means the doc is skipped rather than repaired
+        # (defense-in-depth _repair_eligible below is the same trade-off).
+        chunk_size = max(repair_budget * 3, 1)
+        cursor: tuple[datetime, int] | None = None
+        repair_doc_ids: list[int] = []
+        for _page in range(_REPAIR_MAX_PAGES):
+            page_stmt = (
+                select(
+                    EntityDocument.id,
+                    EntityDocument.expiry_date,
+                    EntityDocument.extracted_data,
+                )
+                .where(
+                    EntityDocument.client_id == client_id,
+                    EntityDocument.expiry_date.is_not(None),
+                    EntityDocument.expiry_date < repair_threshold,
+                    EntityDocument.extracted_data.is_not(None),
+                    sa.cast(EntityDocument.extracted_data, sa.Text) != "null",
+                    EntityDocument.status != DocumentStatus.rejected,
+                    has_file_exists,
+                    sa.not_(
+                        sa.cast(EntityDocument.extracted_data, sa.Text).like(
+                            f'%"{REPAIR_ATTEMPTED_MARKER}"%'
+                        )
+                    ),
+                    sa.not_(
+                        sa.cast(EntityDocument.extracted_data, sa.Text).like(
+                            '%"error"%'
+                        )
+                    ),
+                )
+                .order_by(EntityDocument.expiry_date.asc(), EntityDocument.id.asc())
+                .limit(chunk_size)
             )
-
-            await link_and_dispatch_screening_review(db, doc)
-
-        # Record Document AI usage for the tokens consumed processing this
-        # document — success or failure (partial usage still counts) — so
-        # check_credit_limit above actually reflects backfill consumption.
-        if usage_out:
-            total_input = sum(t[0] for t in usage_out)
-            total_output = sum(t[1] for t in usage_out)
-            if total_input or total_output:
-                try:
-                    await record_usage(
-                        db=db,
-                        carrier_id=client_id,
-                        user_id=None,
-                        category=CATEGORY_DOCUMENT_AI,
-                        source=SOURCE_DOC_EXTRACTION,
-                        input_tokens=total_input,
-                        output_tokens=total_output,
-                        metadata={
-                            "document_id": doc_id,
-                            "trigger": "document_ai_backfill",
-                        },
+            if cursor is not None:
+                page_stmt = page_stmt.where(
+                    sa.or_(
+                        EntityDocument.expiry_date > cursor[0],
+                        sa.and_(
+                            EntityDocument.expiry_date == cursor[0],
+                            EntityDocument.id > cursor[1],
+                        ),
                     )
-                except SoftTimeLimitExceeded:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "document_ai_backfill_usage_record_failed",
-                        client_id=client_id,
-                        document_id=doc_id,
-                        exc_info=True,
-                    )
+                )
+            page_rows = list((await db.exec(page_stmt)).all())
+            if not page_rows:
+                break
+            for row_id, _row_expiry, row_extracted in page_rows:
+                if row_id in primary_doc_id_set:
+                    continue
+                if _repair_eligible(row_extracted):
+                    repair_doc_ids.append(row_id)
+                    if len(repair_doc_ids) >= repair_budget:
+                        break
+            if len(repair_doc_ids) >= repair_budget or len(page_rows) < chunk_size:
+                break
+            cursor = (page_rows[-1][1], page_rows[-1][0])
+
+        for i, doc_id in enumerate(repair_doc_ids):
+            allowed, used, limit = await check_credit_limit(
+                db, client_id, CATEGORY_DOCUMENT_AI
+            )
+            if not allowed:
+                # Fold into the same credit_blocked field the primary pass
+                # reports through, so output_data doesn't under-report how
+                # many documents were skipped due to credit exhaustion.
+                credit_blocked += len(repair_doc_ids) - i
+                logger.info(
+                    "document_ai_repair_credit_exhausted",
+                    client_id=client_id,
+                    used=used,
+                    limit=limit,
+                    remaining=len(repair_doc_ids) - i,
+                )
+                break
+
+            doc_result = await _process_backfill_document(db, doc_id, client_id)
+            if doc_result["status"] == "missing":
+                continue
+            if doc_result["status"] == "failed":
+                repair_failed += 1
+                any_rollback = True
+            else:
+                repaired += 1
+
+            # Mark attempted regardless of outcome — success or failure — so
+            # a still-implausible result isn't retried on every subsequent
+            # daily run. Re-fetch a fresh copy: `_process_backfill_document`
+            # may have rolled back the session on failure.
+            marked_doc = await EntityDocument.find(db, doc_id)
+            if marked_doc is not None:
+                merged = dict(marked_doc.extracted_data or {})
+                merged[REPAIR_ATTEMPTED_MARKER] = datetime.now(UTC).isoformat()
+                marked_doc.extracted_data = merged
+                await marked_doc.save(db)
 
     if any_rollback:
         # Restore `task` (and `_run`, if given) to a fully-loaded state
@@ -1196,11 +1428,14 @@ async def _handle_document_ai_backfill(db, task, _run):
         "expiry_captured": expiry_captured,
         "failed": failed,
         "credit_blocked": credit_blocked,
+        "repaired": repaired,
+        "repair_failed": repair_failed,
     }
     output_text = (
         f"Document analysis complete. Scanned: {scanned}, "
         f"Extracted: {extracted}, Expiry captured: {expiry_captured}, "
-        f"Failed: {failed}, Credit blocked: {credit_blocked}."
+        f"Failed: {failed}, Credit blocked: {credit_blocked}, "
+        f"Repaired: {repaired}, Repair failed: {repair_failed}."
     )
 
     return {
