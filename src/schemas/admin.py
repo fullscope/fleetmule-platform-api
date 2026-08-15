@@ -257,3 +257,23 @@ class GrowthResponse(SQLModel):
     """Monthly growth time-series for carriers, users, and drivers."""
 
     data: list[GrowthDataPoint]
+
+
+# ---------------------------------------------------------------------------
+# Carrier automation policy
+# ---------------------------------------------------------------------------
+
+
+class CarrierAutomationPolicyUpdate(SQLModel):
+    """Body for PATCH /admin/carriers/{carrier_id}/automation-policy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    system_automations_pausable: bool
+
+
+class CarrierAutomationPolicyRead(SQLModel):
+    """Response for the carrier automation-policy endpoint."""
+
+    carrier_id: int
+    system_automations_pausable: bool

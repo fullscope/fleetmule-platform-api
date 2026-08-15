@@ -185,13 +185,14 @@ async def lifespan(app: FastAPI):
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
-            # Backfill the document_ai_backfill system automation for
-            # carriers created before ALERT-1 (idempotent, all environments).
+            # Backfill/normalize all three system automations (compliance
+            # scan, FMCSA auto-sync, Document Analysis) for existing
+            # carriers (idempotent, all environments).
             from src.bootstrap.data_seeder import (
-                ensure_document_ai_backfill_for_existing_carriers,
+                ensure_system_automations_for_existing_carriers,
             )
 
-            await ensure_document_ai_backfill_for_existing_carriers(db)
+            await ensure_system_automations_for_existing_carriers(db)
 
             # Close "fetch inventory" runs nothing is executing any more. A
             # deploy both creates them (workers are killed mid-run) and is when
