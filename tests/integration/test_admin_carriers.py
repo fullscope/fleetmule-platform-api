@@ -216,6 +216,39 @@ class TestAdminListCarriersEndpoint:
         assert "member_count" in item
         assert item["member_count"] >= 1
 
+    @pytest.mark.asyncio
+    async def test_list_carriers_reflects_system_automations_pausable_flag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        """Response items must reflect the carrier's actual
+        system_automations_pausable setting, not always default to False."""
+        pausable_carrier = await _make_carrier(
+            db, usdot="ADMC0007", name="Pausable Carrier"
+        )
+        pausable_carrier.settings = {"system_automations_pausable": True}
+        await pausable_carrier.save(db)
+
+        non_pausable_carrier = await _make_carrier(
+            db, usdot="ADMC0008", name="Non Pausable Carrier"
+        )
+
+        response = await client.get(
+            "/api/v1/admin/carriers",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        items_by_id = {c["id"]: c for c in data["items"]}
+
+        assert items_by_id[pausable_carrier.id]["system_automations_pausable"] is True
+        assert (
+            items_by_id[non_pausable_carrier.id]["system_automations_pausable"] is False
+        )
+
 
 # ---------------------------------------------------------------------------
 # Platform statistics endpoint
