@@ -295,6 +295,47 @@ async def update_permit_config(
     return config
 
 
+@router.delete(
+    "/config/{config_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="delete_permit_config",
+)
+async def delete_permit_config(
+    config_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> None:
+    """Remove a carrier's setup for one permit portal.
+
+    Disconnects the portal from the carrier: the stored credential link and
+    sync settings go away, and no further permits can be obtained for that
+    state until it is set up again. Permits already issued are untouched —
+    this does not cancel anything on the state portal, which is what
+    ``remove_vehicle_from_portal`` does.
+
+    Gated on ``permits.credentials`` to match its PATCH sibling, since both
+    govern the portal login binding.
+    """
+    config = await CarrierPermitConfig.find(db, config_id)
+    if not config or config.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Permit config not found",
+        )
+
+    permit_type = config.permit_type
+    await config.delete(db)
+    logger.info(
+        "carrier_permit_config_deleted",
+        config_id=config_id,
+        client_id=client.id,
+        permit_type=permit_type,
+        user_id=current_user.id,
+    )
+
+
 # ── Portal action endpoints (Celery dispatch) ──────────────────────────────────
 
 
@@ -977,17 +1018,78 @@ async def remove_vehicle_from_portal(
     request_body: RemoveVehicleFromPortalRequest,
     permit_type: PermitType = PermitType.kentucky,
 ) -> Any:
-    """Remove a vehicle from the portal inventory (async via Celery).
+    """Cancel a vehicle's permit on the state portal.
 
-    Returns HTTP 202 immediately; the remove operation runs asynchronously.
-    Returns HTTP 404 if the portal does not support REMOVE_VEHICLE.
+    Ends the carrier's registration for that vehicle with New Mexico, Oregon,
+    New York or Kentucky — the portal-side counterpart to deleting the permit
+    record. Identify the vehicle by ``vehicle_id`` (the VIN is read from the
+    fleet record) or by ``vin`` directly; Kentucky additionally needs
+    ``portal_vehicle_guid`` because KYU matches on its own id.
+
+    Cancellation is irreversible and earns no refund on most portals, so the
+    caller is expected to have confirmed with the user first.
+
+    Returns HTTP 202 immediately; the cancellation runs asynchronously and its
+    outcome is read from the task status. Returns HTTP 404 if the portal does
+    not support cancellation, or if ``vehicle_id`` names no vehicle belonging
+    to this carrier.
     """
+    portal_info = get_portal(permit_type)
     if not has_capability(permit_type, PortalCapability.REMOVE_VEHICLE):
-        info = get_portal(permit_type)
-        detail = f"{info.name} does not support removing vehicles"
-        if not info.investigated:
+        detail = f"{portal_info.name} does not support removing vehicles"
+        if not portal_info.investigated:
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    from fleetmule_core.models.driver import Vehicle
+
+    vin = (request_body.vin or "").strip().upper()
+    vehicle_id = request_body.vehicle_id
+
+    # Resolving identifiers here (rather than in the worker) keeps the tenant
+    # check on the request path: a vehicle_id belonging to another carrier must
+    # fail as a 404 now, not as a dispatched job that cancels someone else's
+    # permit.
+    if vehicle_id is not None:
+        vehicle = await db.get(Vehicle, vehicle_id)
+        if not vehicle or vehicle.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Vehicle not found",
+            )
+        if not vin:
+            vin = (vehicle.vin or "").strip().upper()
+
+    if not vin:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "This vehicle has no VIN on file, and the portals look a permit "
+                "up by VIN. Add the VIN to the vehicle record and retry."
+            ),
+        )
+
+    portal_guid = (request_body.portal_vehicle_guid or "").strip()
+    if portal_info.removal_requires_portal_guid and not portal_guid:
+        # Kentucky selects the row by its own id, so a VIN is not enough. The
+        # last inventory sync already stored that id on the permit, so read it
+        # rather than making the caller run a fresh scan to hand back a value
+        # we hold — the same reason the VIN is resolved above.
+        portal_guid = await _stored_portal_guid(
+            db, client.id, permit_type, vehicle_id=vehicle_id, vin=vin
+        )
+        if not portal_guid:
+            # Nothing stored either, so this portal has never been synced for
+            # the vehicle. Refusing now beats dispatching a job that cannot
+            # succeed.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"{portal_info.name} identifies vehicles by its own id, and "
+                    "none is on file for this vehicle. Fetch the portal "
+                    "inventory first, then retry the cancellation."
+                ),
+            )
 
     from src.workers.celery_app import app as celery_app
 
@@ -996,8 +1098,8 @@ async def remove_vehicle_from_portal(
         args=[
             client.id,
             permit_type.value,
-            request_body.vin,
-            request_body.portal_vehicle_guid,
+            vin,
+            portal_guid,
             current_user.id,
         ],
         queue="permits",
@@ -1007,14 +1109,16 @@ async def remove_vehicle_from_portal(
         "permit_remove_vehicle_dispatched",
         client_id=client.id,
         permit_type=permit_type,
-        vin=request_body.vin,
+        vin=vin,
+        vehicle_id=vehicle_id,
+        portal_guid_resolved=bool(portal_guid),
         task_id=task_id,
         user_id=current_user.id,
     )
     return SyncResultRead(
         task_id=task_id,
         status="dispatched",
-        message="Remove vehicle task dispatched",
+        message="Permit cancellation dispatched",
     )
 
 
@@ -1033,7 +1137,14 @@ async def get_permit_document(
     request_body: GetPermitDocumentRequest,
     permit_type: PermitType = PermitType.kentucky,
 ) -> Any:
-    """Fetch a permit document PDF from the portal and save it as a vehicle document.
+    """Obtain a permit: enrolls the vehicle and pays if it is not registered yet.
+
+    Despite the name this is the acquisition path, not a lookup — when the
+    vehicle is not already registered with the state it enrolls it and pays the
+    portal's fee (New Mexico $10/yr, New York $1.50 biennial, California
+    variable). Never call it to inspect or find an existing permit; use
+    ``list_permits_by_vehicle`` for that, and ``remove_vehicle_from_portal``
+    to cancel one. Calling it twice can double-enroll the vehicle.
 
     All portals with browser or hybrid access_mode (KY, OR, NM, NY) dispatch a
     Celery task to the browser-worker and return 202 immediately.
@@ -1755,6 +1866,59 @@ async def cancel_permit_retry(
 
 
 # ── Private helpers ────────────────────────────────────────────────────────────
+
+
+async def _stored_portal_guid(
+    db: AsyncSession,
+    client_id: int,
+    permit_type: PermitType,
+    *,
+    vehicle_id: int | None,
+    vin: str,
+) -> str:
+    """Return the portal's own vehicle id from the last inventory sync, or "".
+
+    Portals that select a vehicle by their own identifier (Kentucky) need a
+    value the caller usually does not hold. The inventory sync already writes
+    it to ``VehiclePermit.portal_vehicle_guid``, so it is read back here
+    instead of sending the caller off to run a fresh scan.
+
+    Matches on ``vehicle_id`` when the caller gave one, otherwise on the
+    vehicle's VIN — both scoped to the carrier, so a VIN that repeats across
+    tenants cannot select another carrier's permit. Newest sync wins when a
+    vehicle somehow carries more than one permit for the portal.
+
+    Blank ids are excluded alongside NULL. Nothing constrains the column to
+    non-empty, and with ``LIMIT 1`` a blank row would otherwise outrank a
+    sibling that holds the real id and be reported as "none on file".
+    """
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.permit import VehiclePermit
+
+    stmt = (
+        select(VehiclePermit.portal_vehicle_guid)
+        .where(
+            VehiclePermit.client_id == client_id,
+            VehiclePermit.permit_type == permit_type,
+            VehiclePermit.portal_vehicle_guid.is_not(None),
+            VehiclePermit.portal_vehicle_guid != "",
+        )
+        .order_by(VehiclePermit.last_synced_at.desc().nullslast())
+        .limit(1)
+    )
+    if vehicle_id is not None:
+        stmt = stmt.where(VehiclePermit.vehicle_id == vehicle_id)
+    else:
+        stmt = stmt.where(
+            VehiclePermit.vehicle_id.in_(
+                select(Vehicle.id).where(
+                    Vehicle.client_id == client_id,
+                    Vehicle.vin == vin,
+                )
+            )
+        )
+
+    return (await db.scalar(stmt)) or ""
 
 
 async def _get_cookie_cache():

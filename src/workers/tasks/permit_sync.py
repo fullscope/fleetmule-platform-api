@@ -1624,11 +1624,19 @@ async def _remove_vehicle(
             }
 
         # New Mexico cancels through its browser automation (see
-        # _get_new_mexico_automation); every other portal uses its HTTP client.
-        portal_client = _get_new_mexico_automation(
-            permit_type, credential, config
-        ) or _get_portal_client(permit_type, credential, config)
-        if not portal_client:
+        # _get_new_mexico_automation), most portals through their HTTP client,
+        # and New York through the browser automation that owns the OSCAR
+        # cancel wizard — it has no HTTP client to fall back on.
+        portal_client = (
+            _get_new_mexico_automation(permit_type, credential, config)
+            or _get_portal_client(permit_type, credential, config)
+            or _get_browser_automation(permit_type, credential, config)
+        )
+        # Not every automation implements cancellation — the browser fallback
+        # in particular serves credential verification for portals that have no
+        # cancel flow. Checking here turns that into a clean failure instead of
+        # an AttributeError the task would retry.
+        if portal_client is None or not hasattr(portal_client, "remove_vehicle"):
             return {"success": False, "error": f"No client for {permit_type}"}
 
         # Browser automations open and log into their own browser per operation
@@ -1682,37 +1690,141 @@ async def _remove_vehicle(
             message=op_result.message,
         )
 
+        # "Our records agree with the portal." True on the failure paths too:
+        # nothing changed on either side, so there is nothing to reconcile.
+        records_updated = True
         if op_result.success:
-            # The unit is gone from the real portal — also drop it from the
-            # persisted snapshot so the settings UI's "fetched results" table
-            # reflects the removal without requiring a fresh full fetch.
+            # The unit is gone from the real portal — bring our own records in
+            # line: drop it from the persisted snapshot so the settings UI's
+            # "fetched results" table reflects the removal without a fresh full
+            # fetch, and retire the permit so it stops reading as active.
+            #
+            # Both writes commit together, and any failure is swallowed on
+            # purpose. The portal has already cancelled, irreversibly; letting
+            # a database error escape would hand the task to Celery's retry,
+            # which would ask the portal to cancel a second time. The caller is
+            # told the cancellation succeeded — because it did — with
+            # ``records_updated`` false so the surface can flag the stale row.
             from fleetmule_core.models.permit import PermitPortalVehicle
             from sqlalchemy import delete
 
-            # Identify the row by the VIN that was actually removed. Only
-            # Kentucky exposes a real per-vehicle GUID; VIN-keyed portals
-            # (Oregon, New Mexico) send back a unit number, and rows
-            # snapshotted before that was captured have no portal_guid at all,
-            # so a GUID-only match would leave the removed unit in the table.
-            await db.execute(
-                delete(PermitPortalVehicle).where(
-                    PermitPortalVehicle.client_id == carrier_id,
-                    PermitPortalVehicle.permit_type == permit_type,
-                    (
-                        PermitPortalVehicle.vin == vin
-                        if vin
-                        else PermitPortalVehicle.portal_guid == portal_vehicle_guid
-                    ),
+            try:
+                # Identify the row by the VIN that was actually removed. Only
+                # Kentucky exposes a real per-vehicle GUID; VIN-keyed portals
+                # (Oregon, New Mexico) send back a unit number, and rows
+                # snapshotted before that was captured have no portal_guid at
+                # all, so a GUID-only match would leave the unit in the table.
+                await db.execute(
+                    delete(PermitPortalVehicle).where(
+                        PermitPortalVehicle.client_id == carrier_id,
+                        PermitPortalVehicle.permit_type == permit_type,
+                        (
+                            PermitPortalVehicle.vin == vin
+                            if vin
+                            else PermitPortalVehicle.portal_guid == portal_vehicle_guid
+                        ),
+                    )
                 )
-            )
-            await db.commit()
+                await _mark_permits_cancelled(db, carrier_id, permit_type, vin)
+                await db.commit()
+            except Exception as exc:
+                records_updated = False
+                await db.rollback()
+                logger.error(
+                    "permit_cancel_bookkeeping_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vin,
+                    error=str(exc),
+                    exc_info=True,
+                )
 
         return {
             "success": op_result.success,
             "message": op_result.message,
             "error": op_result.error,
             "failure": op_result.failure.to_dict() if op_result.failure else None,
+            "records_updated": records_updated,
         }
+
+
+async def _mark_permits_cancelled(
+    db,
+    carrier_id: int,
+    permit_type: str,
+    vin: str,
+) -> None:
+    """Flip the carrier's live permit records for *vin* to ``cancelled``.
+
+    Without this the portal registration is gone but the permit still reads as
+    active everywhere the user looks — the vehicle's permit tab, the carrier
+    summary, and the renewal sweep, which would go on to re-order a permit the
+    carrier deliberately cancelled.
+
+    Only ``completed`` and ``synced`` rows are touched: those are the two that
+    represent a permit the portal is actually holding. ``failed`` and
+    ``expired`` are already terminal and rewriting them would erase why they
+    ended, and an in-flight acquisition (``pending`` / ``triggered`` /
+    ``in_progress``) is a different job whose own completion path owns its
+    status — stamping it here would race that writer.
+
+    Runs inside the caller's transaction so the permit status and the snapshot
+    deletion commit together; a partial commit would leave exactly the
+    inconsistency this fixes.
+    """
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.permit import PermitStatus, VehiclePermit
+    from sqlalchemy import update
+    from sqlmodel import select
+
+    if not vin:
+        return
+
+    # The portals answer in VINs; permits are keyed by vehicle. Scope the
+    # lookup to the carrier so a VIN shared across tenants cannot cross over.
+    #
+    # ``vehicles.vin`` carries no index, but ``client_id`` does and leads the
+    # predicate, so this reads one carrier's vehicles and filters — bounded by
+    # fleet size, not table size. A dedicated vin index would buy little here
+    # and cost every vehicle write, and this path runs once per cancellation.
+    vehicle_ids = (
+        (
+            await db.execute(
+                select(Vehicle.id).where(
+                    Vehicle.client_id == carrier_id,
+                    Vehicle.vin == vin,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not vehicle_ids:
+        logger.info(
+            "permit_cancel_no_matching_vehicle",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            vin=vin,
+        )
+        return
+
+    result = await db.execute(
+        update(VehiclePermit)
+        .where(
+            VehiclePermit.client_id == carrier_id,
+            VehiclePermit.permit_type == permit_type,
+            VehiclePermit.vehicle_id.in_(vehicle_ids),
+            VehiclePermit.status.in_([PermitStatus.completed, PermitStatus.synced]),
+        )
+        .values(status=PermitStatus.cancelled)
+    )
+    logger.info(
+        "permit_records_marked_cancelled",
+        carrier_id=carrier_id,
+        permit_type=permit_type,
+        vin=vin,
+        updated=result.rowcount or 0,
+    )
 
 
 # ── verify_portal_credentials ──────────────────────────────────────────────────
@@ -2636,7 +2748,14 @@ def _get_browser_automation(permit_type: str, credential, config):
 
         # NY OSCAR login: USDOT (username), NYS Tax ID (secondary_identifier,
         # falling back to legacy notes), and password — passed via carrier_info
-        # the same way the acquisition flow builds it. Runs headed for now.
+        # the same way the acquisition flow builds it.
+        #
+        # Headed, matching the acquisition path. Chromium cannot start headed
+        # without a display, and the browser-worker image ships none, so every
+        # New York operation — verify, acquire, and now cancel — depends on
+        # that being resolved before it runs outside a desktop session. Flip
+        # all three together, or none: a mix would make New York behave
+        # differently depending on which operation the user picked.
         return NewYorkPermitAutomation(
             portal_url="",
             username=credential.username,
