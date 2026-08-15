@@ -874,11 +874,18 @@ async def _handle_weekly_kpi_report(db, task, _run):
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
-    from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.services import fleet_service
+    from fleetmule_core.services import client_service, fleet_service
 
-    client_obj = await Client.find(db, task.client_id)
-    if not client_obj or not client_obj.usdot_number:
+    # client_service.find_by_id filters deleted_at — a soft-deleted carrier
+    # must never be synced or notified (the raw Active-Record Client.find
+    # would still return it).
+    client_obj = await client_service.find_by_id(db, task.client_id)
+    if client_obj is None:
+        return {
+            "output_text": "Skipped: client not found or has been deleted.",
+            "output_data": {"status": "skipped", "reason": "client_deleted_or_missing"},
+        }
+    if not client_obj.usdot_number:
         return {
             "output_text": "Skipped: client has no USDOT number configured.",
             "output_data": {"status": "skipped", "reason": "no_usdot"},
