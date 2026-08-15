@@ -668,7 +668,7 @@ def _format_video_links_message(
     *,
     reason: str,
 ) -> str:
-    """Build a Telegram message with bare download URLs (Markdown-safe)."""
+    """Build a plain-text Telegram message with bare download URLs."""
     lines = [caption, "", f"Video link(s) ({reason}):"]
     for filename, url in links:
         lines.append(f"• {filename}\n{url}")
@@ -682,8 +682,12 @@ async def _send_text_to_chat(
     *,
     user_id: int | None = None,
     automation_delivery: bool = False,
-) -> None:
-    """Send a text message to ``chat_id`` (one capped retry on HTTP 429)."""
+) -> bool:
+    """Send a plain-text message to ``chat_id``.
+
+    Uses ``parse_mode=None`` so filenames/URLs with underscores cannot break
+    Telegram Markdown parsing. Returns True on successful delivery.
+    """
     from fleetmule_core.services.telegram_share_service import TelegramShareService
 
     log_fields: dict = {}
@@ -695,10 +699,13 @@ async def _send_text_to_chat(
 
     service = TelegramShareService(bot_token=bot_token)
     try:
-        ok = await service.send_message(chat_id=chat_id, text=message)
+        ok = await service.send_message(
+            chat_id=chat_id, text=message, parse_mode=None
+        )
         if not ok:
             logger.warning("safety_video_link_message_failed", **log_fields)
-            return
+            return False
+        return True
     except TelegramRateLimitError as exc:
         sleep_for = min(
             max(int(exc.retry_after or 0), 1),
@@ -712,17 +719,23 @@ async def _send_text_to_chat(
         )
         await asyncio.sleep(sleep_for)
         try:
-            ok = await service.send_message(chat_id=chat_id, text=message)
+            ok = await service.send_message(
+                chat_id=chat_id, text=message, parse_mode=None
+            )
             if not ok:
                 logger.warning(
                     "safety_video_link_message_failed_after_retry", **log_fields
                 )
+                return False
+            return True
         except Exception:
             logger.exception(
                 "safety_video_link_message_error_after_retry", **log_fields
             )
+            return False
     except Exception:
         logger.exception("safety_video_link_message_error", **log_fields)
+        return False
 
 
 async def _deliver_s3_video_links(
@@ -739,8 +752,9 @@ async def _deliver_s3_video_links(
 ) -> bool:
     """Upload clips to S3 and send download links to pending Telegram targets.
 
-    Returns True if delivery was attempted (or nothing was pending); False if
-    S3 upload/presign produced no links.
+    Returns True only when at least one Telegram link message was delivered
+    (or there was nothing pending). Returns False when S3 produces no links
+    or every send attempt fails — so the caller can Celery-retry.
     """
     if not pending_user_ids and not pending_group_chat_ids:
         return True
@@ -761,24 +775,40 @@ async def _deliver_s3_video_links(
 
     message = _format_video_links_message(caption, links, reason=reason)
 
+    delivery_results: list[bool] = []
     for user_id in pending_user_ids:
         user = users_by_id.get(user_id)
         if user is None or not user.telegram_chat_id:
             continue
-        await _send_text_to_chat(
-            user.telegram_chat_id,
-            message,
-            bot_token,
-            user_id=user_id,
+        delivery_results.append(
+            await _send_text_to_chat(
+                user.telegram_chat_id,
+                message,
+                bot_token,
+                user_id=user_id,
+            )
         )
 
     for chat_id in pending_group_chat_ids:
-        await _send_text_to_chat(
-            chat_id,
-            message,
-            bot_token,
-            automation_delivery=True,
+        delivery_results.append(
+            await _send_text_to_chat(
+                chat_id,
+                message,
+                bot_token,
+                automation_delivery=True,
+            )
         )
+
+    if not delivery_results or not any(delivery_results):
+        logger.error(
+            "safety_video_s3_links_delivery_failed",
+            event_id=event_id,
+            client_id=client_id,
+            link_count=len(links),
+            attempted=len(delivery_results),
+            reason=reason,
+        )
+        return False
 
     logger.info(
         "safety_video_s3_links_delivered",
@@ -787,6 +817,8 @@ async def _deliver_s3_video_links(
         link_count=len(links),
         pending_users=len(pending_user_ids),
         pending_groups=len(pending_group_chat_ids),
+        delivered=sum(1 for ok in delivery_results if ok),
+        attempted=len(delivery_results),
         reason=reason,
     )
     return True
