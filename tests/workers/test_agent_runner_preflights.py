@@ -544,3 +544,42 @@ class TestOutputGuard:
         assert usage_kwargs["input_tokens"] == 0
         assert usage_kwargs["output_tokens"] == 0
         assert usage_kwargs["metadata"]["error"] == "run_failed"
+
+
+# ---------------------------------------------------------------------------
+# Preflight failures still book a usage row
+# ---------------------------------------------------------------------------
+
+
+class TestPreflightUsageRow:
+    async def test_preflight_failure_books_zero_token_usage_row(self):
+        """A run that failed preflight — before the agent ever ran — still
+        books its zero-token usage row; unbooked failures are invisible to
+        per-carrier failure counts."""
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        task = _make_task(created_by=None)
+        run = _make_run()
+        mock_db = _make_mock_db(task=task, run=run, user=None)
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new_callable=AsyncMock,
+            ) as mock_usage,
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        assert run.status == RunStatus.failed
+        mock_usage.assert_awaited_once()
+        usage_kwargs = mock_usage.await_args.kwargs
+        assert usage_kwargs["input_tokens"] == 0
+        assert usage_kwargs["output_tokens"] == 0
+        assert usage_kwargs["metadata"]["error"] == "run_failed"

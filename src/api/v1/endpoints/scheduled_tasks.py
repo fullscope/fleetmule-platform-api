@@ -248,6 +248,19 @@ async def create_scheduled_task(
     """Create a new scheduled task under this client."""
     data = task_in.model_dump(exclude_unset=True)
 
+    # proactive_followup has exactly one management surface — the carrier's
+    # assistant settings toggle. A second, directly-created task would send
+    # duplicate nudges (cooldowns are tracked per task, not per carrier).
+    if data.get("task_type") == ScheduledTaskType.proactive_followup.value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "proactive_followup tasks can't be created directly. Turn on "
+                "Proactive follow-ups in the carrier's Molly settings instead "
+                "(assistant.proactive_followups_enabled)."
+            ),
+        )
+
     # cron_agent-specific validations
     if data.get("task_type") == ScheduledTaskType.cron_agent.value:
         if not data.get("agent_prompt"):
@@ -355,6 +368,17 @@ async def update_scheduled_task(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled task not found",
         )
+    if task.task_type == ScheduledTaskType.proactive_followup:
+        # Even the status-only edits system tasks normally allow are blocked
+        # here: pausing this task from the automations UI would silently
+        # contradict the still-enabled Molly settings switch.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "This automation is managed by the carrier's Molly settings. "
+                "Toggle Proactive follow-ups there instead."
+            ),
+        )
     if task.is_system:
         # System tasks can only have their status toggled (pause/resume)
         update_fields = set(task_in.model_dump(exclude_unset=True).keys())
@@ -444,6 +468,18 @@ async def trigger_scheduled_task(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Scheduled task not found",
+        )
+
+    if task.task_type == ScheduledTaskType.proactive_followup:
+        # Same policy as create and update: the settings toggle is this
+        # automation's whole management surface, and a manual trigger would
+        # also bypass the paused status the toggle controls.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "This automation is managed by the carrier's Molly settings "
+                "and runs on its own schedule; it can't be triggered manually."
+            ),
         )
 
     run = ScheduledTaskRun(

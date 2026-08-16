@@ -876,7 +876,10 @@ class TestAssistantSettings:
         )
 
         assert response.status_code == 200
-        assert response.json()["assistant"] == {"alert_nudge_enabled": True}
+        assert response.json()["assistant"] == {
+            "alert_nudge_enabled": True,
+            "proactive_followups_enabled": False,
+        }
 
     @pytest.mark.asyncio
     async def test_disable_alert_nudge_round_trips(
@@ -964,7 +967,10 @@ class TestAssistantSettings:
         )
 
         assert response.status_code == 200
-        assert response.json()["assistant"] == {"alert_nudge_enabled": True}
+        assert response.json()["assistant"] == {
+            "alert_nudge_enabled": True,
+            "proactive_followups_enabled": False,
+        }
 
         await db.refresh(test_client)
         assert "assistant" not in (test_client.settings or {})

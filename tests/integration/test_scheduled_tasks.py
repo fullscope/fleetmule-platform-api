@@ -177,6 +177,82 @@ class TestScheduledTasksCreate:
         assert data["config"] == {"days": 14}
 
     @pytest.mark.asyncio
+    async def test_create_proactive_followup_directly_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """POST /scheduled-tasks — proactive_followup is settings-managed only."""
+        carrier = await _make_carrier(db, "1230099")
+        await _add_membership(db, admin_user, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Manual Follow-Ups",
+                "task_type": "proactive_followup",
+                "interval_minutes": 1440,
+            },
+        )
+
+        assert response.status_code == 422
+        assert "Molly settings" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_patch_proactive_followup_status_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """PATCH /scheduled-tasks — pausing the settings-managed follow-up
+        task here would contradict the still-enabled Molly settings switch."""
+        carrier = await _make_carrier(db, "1230098")
+        await _add_membership(db, admin_user, carrier)
+
+        task = ScheduledTask(
+            client_id=carrier.id,
+            name="Molly Follow-Ups",
+            task_type=ScheduledTaskType.proactive_followup,
+            interval_minutes=1440,
+            delivery_channels=["in_app", "telegram"],
+            is_system=True,
+        )
+        await task.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"status": "paused"},
+        )
+
+        assert response.status_code == 403
+        assert "Molly settings" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_trigger_proactive_followup_returns_403(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """POST /scheduled-tasks/{id}/trigger — a manual trigger would bypass
+        both the schedule and the paused status the settings toggle controls."""
+        carrier = await _make_carrier(db, "1230097")
+        await _add_membership(db, admin_user, carrier)
+
+        task = ScheduledTask(
+            client_id=carrier.id,
+            name="Molly Follow-Ups",
+            task_type=ScheduledTaskType.proactive_followup,
+            interval_minutes=1440,
+            delivery_channels=["in_app", "telegram"],
+            is_system=True,
+        )
+        await task.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task.id}/trigger",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 403
+        assert "Molly settings" in response.json()["detail"]
+
+    @pytest.mark.asyncio
     async def test_create_cron_agent_without_prompt_returns_422(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
