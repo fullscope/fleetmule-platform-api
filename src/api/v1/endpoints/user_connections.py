@@ -28,11 +28,13 @@ from fleetmule_core.services import user_connection_service
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.schemas.user_connection import (
+    ConnectionAuthorizeRequest,
     ConnectionAuthorizeResponse,
     ConnectorTokenRead,
     UserConnectionRead,
 )
 from src.services import connector_token_service
+from src.services.connector_token_service import ReturnTo
 from src.settings import get_settings
 
 router = APIRouter()
@@ -72,11 +74,17 @@ def _require_google_oauth_configured() -> None:
         )
 
 
-def _settings_redirect(query: str) -> RedirectResponse:
-    """302 back to the web app's settings page with a status query string."""
+def _oauth_redirect(return_to: ReturnTo, query: str) -> RedirectResponse:
+    """302 back to the web app with a status query string.
+
+    ``return_to == "onboarding"`` sends the browser back to the "Meet Molly"
+    setup wizard (``/welcome``); otherwise (default) back to Settings — the
+    existing behaviour, unchanged for every caller that never opts in.
+    """
     base = get_settings().FRONTEND_BASE_URL
+    path = "/welcome" if return_to == "onboarding" else "/settings"
     return RedirectResponse(
-        url=f"{base}/settings?{query}",
+        url=f"{base}{path}?{query}",
         status_code=status.HTTP_302_FOUND,
     )
 
@@ -108,18 +116,21 @@ async def list_my_connections(
 async def authorize_connection(
     provider_slug: str,
     current_user: CurrentUser,
+    body: ConnectionAuthorizeRequest | None = None,
 ) -> ConnectionAuthorizeResponse:
     """Start the consent flow for one Google product.
 
     Returns the Google consent URL for the frontend to open. The signed
     ``state`` token inside it is what the callback later uses to know which
-    user granted consent.
+    user granted consent, and where to send them back to afterwards
+    (``return_to``: Settings by default, or the onboarding wizard).
     """
     provider = _resolve_provider(provider_slug)
     _require_google_oauth_configured()
+    return_to = body.return_to if body is not None else "settings"
     return ConnectionAuthorizeResponse(
         authorize_url=connector_token_service.build_authorize_url(
-            current_user.id, provider
+            current_user.id, provider, return_to=return_to
         )
     )
 
@@ -197,23 +208,37 @@ async def connection_callback(
     """
     provider = _resolve_provider(provider_slug)
 
+    def _return_to_from_state() -> ReturnTo:
+        """Best-effort return_to for error paths reached before/without a
+        successfully-decoded state token — Google echoes ``state`` back even
+        on a denied/cancelled consent, so this recovers ``return_to`` for
+        those paths too. Falls back to Settings when it can't be read."""
+        if not state:
+            return "settings"
+        try:
+            return connector_token_service.decode_state_token(state).return_to
+        except jwt.InvalidTokenError:
+            return "settings"
+
     if error:
         # User clicked "cancel" on Google's consent screen (or policy block).
-        return _settings_redirect("connect_error=consent_denied")
+        return _oauth_redirect(_return_to_from_state(), "connect_error=consent_denied")
 
     if not state or not code:
-        return _settings_redirect("connect_error=invalid_callback")
+        return _oauth_redirect(
+            _return_to_from_state(), "connect_error=invalid_callback"
+        )
 
     try:
-        user_id = connector_token_service.decode_state_token(state)
+        user_id, return_to = connector_token_service.decode_state_token(state)
     except jwt.InvalidTokenError:
         logger.warning("connector_callback_bad_state", provider=provider.value)
-        return _settings_redirect("connect_error=expired_state")
+        return _oauth_redirect("settings", "connect_error=expired_state")
 
     try:
         payload = await connector_token_service.exchange_code(code, provider)
     except connector_token_service.ConnectorOAuthError:
-        return _settings_redirect("connect_error=exchange_failed")
+        return _oauth_redirect(return_to, "connect_error=exchange_failed")
 
     try:
         await user_connection_service.upsert_connection(
@@ -230,11 +255,11 @@ async def connection_callback(
         await db.commit()
     except Exception:
         # The module contract: every failure path redirects back to
-        # settings. An unexpected failure while storing the connection (DB
-        # hiccup, encryption misconfiguration) must not strand the user on
-        # a bare error page at an API URL.
+        # settings (or onboarding). An unexpected failure while storing the
+        # connection (DB hiccup, encryption misconfiguration) must not
+        # strand the user on a bare error page at an API URL.
         logger.exception("connector_callback_store_failed", provider=provider.value)
         await db.rollback()
-        return _settings_redirect("connect_error=server_error")
+        return _oauth_redirect(return_to, "connect_error=server_error")
     logger.info("connection_connected", user_id=user_id, provider=provider.value)
-    return _settings_redirect(f"connected={provider.value}")
+    return _oauth_redirect(return_to, f"connected={provider.value}")
