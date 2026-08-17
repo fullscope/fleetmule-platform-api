@@ -14,6 +14,7 @@ import re
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.integrations.permits.registry import portal_display_name
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -73,14 +74,10 @@ def _billing_address_fields(
 # is itself free of technical markers.
 # ---------------------------------------------------------------------------
 
-_PORTAL_DISPLAY_NAMES = {
-    "kentucky": "Kentucky KYU",
-    "oregon": "Oregon Trucking Online",
-    "new_york": "New York OSCAR",
-    "new_mexico": "New Mexico TAP",
-    "connecticut": "Connecticut",
-    "california_ctc": "California CTC",
-}
+# Portal display names now come from fleetmule_core's single source of truth
+# (`portal_display_name()` in fleetmule_core.integrations.permits.registry) —
+# the local `_PORTAL_DISPLAY_NAMES` dict this module used to keep in parallel
+# has been removed so there is exactly one place that mapping lives.
 
 _CLEAN_MESSAGES = {
     "login_failed": (
@@ -232,6 +229,25 @@ def _is_clean_message(text: str | None) -> bool:
 # same as a portal outage from here) and every validation code — telling an
 # operator "the portal is having issues" when their VIN is malformed sends them
 # to wait instead of to fix it.
+#
+# Also deliberately excludes every mid-checkout / post-cart code and
+# ``automation_interrupted`` (B4 — see
+# docs/tickets/permit-monitoring-2-api-pr503-fixes.md):
+#   - ``cart_checkout_failed``, ``cart_empty_after_enroll``,
+#     ``converge_not_reached``, ``converge_checkout_not_found`` — these fire
+#     at or after the point a payment could already have been submitted to
+#     the portal/payment processor. Only the confirmation step is what
+#     failed; treating them as auto-retryable risks running a full
+#     enrollment + checkout a second time against a card that was already
+#     charged. A human has to look before this runs again.
+#   - ``automation_interrupted`` — an interrupted browser session may have
+#     already enrolled the vehicle or submitted a payment before it dropped;
+#     this must agree with ``classify_portal_exception`` in
+#     ``fleetmule_core.integrations.permits.http_base``, which leaves
+#     ``portal_issue`` unset (``None``) for this category for exactly the
+#     same reason. Both code paths must land on "not retry-eligible" so a
+#     direct retry-scheduling API call and an unhandled-exception path never
+#     disagree about whether it is safe to run the request unattended again.
 _PORTAL_SIDE_ERROR_CODES: frozenset[str] = frozenset(
     {
         "portal_unavailable",
@@ -239,17 +255,12 @@ _PORTAL_SIDE_ERROR_CODES: frozenset[str] = frozenset(
         "transaction_summary_not_reached",
         "payment_options_not_reached",
         "vehicle_details_not_reached",
-        "converge_not_reached",
-        "converge_checkout_not_found",
-        "cart_checkout_failed",
         "cart_checkout_unavailable",
-        "cart_empty_after_enroll",
         "enrolled_but_no_pdf",
         "document_not_ready",
         "portal_error",
         "portal_layout_changed",
         "automation_error",
-        "automation_interrupted",
     }
 )
 
@@ -353,9 +364,7 @@ def _enrollment_exception_result(exc: BaseException, portal_client, permit_type:
         classify_portal_exception,
     )
 
-    portal_display = _PORTAL_DISPLAY_NAMES.get(
-        permit_type, permit_type.replace("_", " ").title()
-    )
+    portal_display = portal_display_name(permit_type)
     summary = classify_portal_exception(
         exc, portal_label=portal_display, operation_label="vehicle enrollment"
     )
@@ -385,9 +394,7 @@ def _fallback_failure_summary(permit_type: str, error_code: str, message: str) -
     action, and a verdict on whose fault it was — so synthesise them from the
     code rather than letting the UI fall back to showing the code itself.
     """
-    portal = _PORTAL_DISPLAY_NAMES.get(
-        permit_type, permit_type.replace("_", " ").title()
-    )
+    portal = portal_display_name(permit_type)
     is_portal_side = error_code in _PORTAL_SIDE_ERROR_CODES
     if is_portal_side:
         title = f"The {portal} portal did not complete this permit request"
@@ -422,9 +429,7 @@ def _user_message(
 
     Appends the portal's own flash/alert text only when it is itself clean.
     """
-    portal = _PORTAL_DISPLAY_NAMES.get(
-        permit_type, permit_type.replace("_", " ").title()
-    )
+    portal = portal_display_name(permit_type)
     base = _CLEAN_MESSAGES.get(error_code, _CLEAN_MESSAGES["default"]).format(p=portal)
     if portal_flash and _is_clean_message(portal_flash):
         return f"{base} Portal said: “{portal_flash.strip()[:200]}”"
@@ -874,9 +879,7 @@ async def _unexpected_failure_result(
         classify_portal_exception,
     )
 
-    portal_display = _PORTAL_DISPLAY_NAMES.get(
-        permit_type, permit_type.replace("_", " ").title()
-    )
+    portal_display = portal_display_name(permit_type)
     summary = classify_portal_exception(
         exc, portal_label=portal_display, operation_label="permit request"
     )
@@ -940,9 +943,7 @@ async def _finalize_permit_result(
             logger.warning("permit_retry_supersede_failed", error=str(exc))
         return result
 
-    portal_display = _PORTAL_DISPLAY_NAMES.get(
-        permit_type, permit_type.replace("_", " ").title()
-    )
+    portal_display = portal_display_name(permit_type)
     error_code = str(result.get("error") or "unknown")
     message = str(result.get("message") or "")
 
@@ -963,7 +964,7 @@ async def _finalize_permit_result(
             report_permit_failure_to_linear,
         )
 
-        issue = await report_permit_failure_to_linear(
+        filing = await report_permit_failure_to_linear(
             carrier_id=carrier_id,
             vehicle_id=vehicle_id,
             permit_type=permit_type,
@@ -976,7 +977,14 @@ async def _finalize_permit_result(
             auto_retry=auto_retry,
         )
         if isinstance(evidence, dict):
-            evidence["linear_issue"] = issue
+            # Both the identifier (short reference, e.g. in a toast) and the
+            # URL (a clickable link for Slack/Telegram fan-out) are recorded
+            # — the identifier alone left the URL to be re-derived downstream.
+            # Set unconditionally (even when reporting was disabled/suppressed
+            # and both are None) so the presence of the key still marks this
+            # failure as "already attempted", matching the prior behaviour.
+            evidence["linear_issue"] = filing.identifier if filing else None
+            evidence["linear_issue_url"] = filing.url if filing else None
     except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
         logger.warning("permit_failure_linear_report_skipped", error=str(exc))
     return result
@@ -1406,7 +1414,7 @@ async def _get_document_browser(
 
                 _or_summary = classify_portal_exception(
                     login_exc,
-                    portal_label=_PORTAL_DISPLAY_NAMES["oregon"],
+                    portal_label=portal_display_name("oregon"),
                     operation_label="permit document download",
                 )
                 _failure_summary = _or_summary.to_dict()
@@ -1722,7 +1730,7 @@ async def _get_document_browser(
                             "CTC portal, then fetch the certificate again."
                         ),
                         "portal_issue": None,
-                        "portal_name": _PORTAL_DISPLAY_NAMES["california_ctc"],
+                        "portal_name": portal_display_name("california_ctc"),
                         "retry_eligible": False,
                         "evidence": {
                             "reasons": reasons,
@@ -2227,9 +2235,7 @@ async def _get_document_browser(
     # which opens its own fresh session internally.
     if _failure_info is not None:
         f_error, f_message, f_screenshot, f_content_type = _failure_info
-        portal_display = _PORTAL_DISPLAY_NAMES.get(
-            permit_type, permit_type.replace("_", " ").title()
-        )
+        portal_display = portal_display_name(permit_type)
         return await _save_failure_proof(
             carrier_id=carrier_id,
             vehicle_id=vehicle_id,
@@ -2276,9 +2282,7 @@ async def _get_document_browser(
             vin=vehicle_vin,
         )
         if action == "enrolled_and_fetched":
-            _portal_display = _PORTAL_DISPLAY_NAMES.get(
-                permit_type, permit_type.replace("_", " ").title()
-            )
+            _portal_display = portal_display_name(permit_type)
             return {
                 "success": False,
                 "error": "enrolled_but_no_pdf",
@@ -2864,7 +2868,7 @@ async def _save_failure_proof(
             report_permit_failure_to_linear,
         )
 
-        issue = await report_permit_failure_to_linear(
+        filing = await report_permit_failure_to_linear(
             carrier_id=carrier_id,
             vehicle_id=vehicle_id,
             permit_type=permit_type,
@@ -2877,13 +2881,15 @@ async def _save_failure_proof(
             user_id=user_id,
             auto_retry=auto_retry,
         )
-        # Recorded as evidence (invisible in the operator's modal) for two
-        # reasons: support can jump straight to the ticket, and it marks this
+        # Recorded as evidence (invisible in the operator's modal) for three
+        # reasons: support can jump straight to the ticket, it marks this
         # failure as already reported so the task-level backstop below does
-        # not file a second issue for the same event.
+        # not file a second issue for the same event, and downstream fan-out
+        # (Slack/Telegram) needs the URL, not just the identifier.
         evidence = failure.setdefault("evidence", {})
         if isinstance(evidence, dict):
-            evidence["linear_issue"] = issue
+            evidence["linear_issue"] = filing.identifier if filing else None
+            evidence["linear_issue_url"] = filing.url if filing else None
     except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
         logger.warning("permit_failure_linear_report_skipped", error=str(exc))
 

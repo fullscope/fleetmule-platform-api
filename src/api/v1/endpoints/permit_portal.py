@@ -93,6 +93,7 @@ _PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
     response_model=list[PortalInfoRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_portals",
+    tags=["agent:fleet"],
 )
 async def list_portals(current_user: CurrentUser) -> Any:
     """List all portals with their capabilities from the registry."""
@@ -115,6 +116,7 @@ async def list_portals(current_user: CurrentUser) -> Any:
     response_model=PortalInfoRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_portal_capabilities",
+    tags=["agent:fleet"],
 )
 async def get_portal_capabilities(
     permit_type: PermitType,
@@ -147,6 +149,7 @@ async def get_portal_capabilities(
     response_model=list[CarrierPermitConfigRead],
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="list_permit_configs",
+    tags=["agent:fleet"],
 )
 async def list_permit_configs(
     db: AsyncSessionDep,
@@ -164,6 +167,7 @@ async def list_permit_configs(
     response_model=AssignedPermitCardRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_assigned_permit_card",
+    tags=["agent:fleet"],
 )
 async def get_assigned_permit_card(
     db: AsyncSessionDep,
@@ -196,6 +200,7 @@ async def get_assigned_permit_card(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="create_permit_config",
+    tags=["agent:fleet"],
 )
 async def create_permit_config(
     db: AsyncSessionDep,
@@ -238,6 +243,7 @@ async def create_permit_config(
     response_model=CarrierPermitConfigRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="update_permit_config",
+    tags=["agent:fleet"],
 )
 async def update_permit_config(
     config_id: int,
@@ -298,6 +304,7 @@ async def update_permit_config(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_sync",
+    tags=["agent:fleet"],
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -345,6 +352,7 @@ async def trigger_sync(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_portal_inventory",
+    tags=["agent:fleet"],
 )
 async def get_portal_inventory(
     db: AsyncSessionDep,
@@ -441,6 +449,7 @@ async def get_portal_inventory(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="start_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def start_inventory_fetch(
     db: AsyncSessionDep,
@@ -617,6 +626,7 @@ async def start_inventory_fetch(
     response_model=PermitInventoryFetchRead | None,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_latest_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def get_latest_inventory_fetch(
     db: AsyncSessionDep,
@@ -642,6 +652,7 @@ async def get_latest_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def get_inventory_fetch(
     fetch_id: int,
@@ -663,6 +674,7 @@ async def get_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def cancel_inventory_fetch(
     fetch_id: int,
@@ -749,6 +761,7 @@ async def cancel_inventory_fetch(
     response_model=PermitInventorySnapshotRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_inventory_snapshot",
+    tags=["agent:fleet"],
 )
 async def get_inventory_snapshot(
     db: AsyncSessionDep,
@@ -831,6 +844,7 @@ async def get_inventory_snapshot(
     "/portal/add-vehicle",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="add_vehicle_to_portal",
+    tags=["agent:fleet"],
 )
 async def add_vehicle_to_portal(
     db: AsyncSessionDep,
@@ -954,6 +968,7 @@ async def add_vehicle_to_portal(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="remove_vehicle_from_portal",
+    tags=["agent:fleet"],
 )
 async def remove_vehicle_from_portal(
     db: AsyncSessionDep,
@@ -1009,6 +1024,7 @@ async def remove_vehicle_from_portal(
     response_model=EntityDocumentRead | None,
     responses={202: {"model": SyncResultRead}},
     operation_id="get_permit_document",
+    tags=["agent:fleet"],
 )
 async def get_permit_document(
     db: AsyncSessionDep,
@@ -1221,6 +1237,7 @@ async def get_permit_document(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="verify_portal_credentials",
+    tags=["agent:fleet"],
 )
 async def verify_portal_credentials(
     db: AsyncSessionDep,
@@ -1326,6 +1343,7 @@ async def verify_portal_credentials(
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     responses={202: {"model": SyncResultRead}},
     operation_id="pay_past_due_fee",
+    tags=["agent:fleet"],
 )
 async def pay_past_due_fee(
     db: AsyncSessionDep,
@@ -1396,6 +1414,7 @@ async def pay_past_due_fee(
     response_model=PermitTaskStatusResponse,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_permit_task_status",
+    tags=["agent:fleet"],
 )
 async def get_permit_task_status(
     task_id: str,
@@ -1498,18 +1517,27 @@ async def schedule_permit_retry(
     current_user: CurrentUser,
     client: ClientDep,
     request_body: SchedulePermitRetryRequest,
-    permit_type: PermitType = PermitType.oregon,
 ) -> Any:
     """Ask us to run this permit request again later.
 
-    Offered by the failure modal only when the state portal was at fault. The
-    job is picked up by a beat sweep once its moment passes, so the promise
-    survives the operator closing the tab, and the result reaches them through
-    a notification (and the in-app modal, if they are still around).
+    Offered by the failure modal only when the state portal was at fault —
+    but the modal's gate is a UI nicety, not a security boundary, so this
+    endpoint independently re-derives eligibility from
+    ``request_body.failure_category`` (B4c) and rejects with 422 when it is
+    not a portal-side, retry-eligible code. In particular, every mid-checkout
+    code and ``automation_interrupted`` are never eligible: a payment may
+    already have been submitted, and an unattended re-run risks charging the
+    card twice. The job is picked up by a beat sweep once its moment passes,
+    so the promise survives the operator closing the tab, and the result
+    reaches them through a notification (and the in-app modal, if they are
+    still around).
     """
     from fleetmule_core.models.driver import Vehicle
 
-    from src.services.permit_retry_service import schedule_retry
+    from src.services.permit_retry_service import (
+        is_retry_eligible_failure,
+        schedule_retry,
+    )
 
     vehicle = await db.get(Vehicle, request_body.vehicle_id)
     if not vehicle or vehicle.client_id != client.id:
@@ -1518,11 +1546,30 @@ async def schedule_permit_retry(
             detail="Vehicle not found",
         )
 
+    if not is_retry_eligible_failure(request_body.failure_category):
+        logger.warning(
+            "permit_retry_rejected_ineligible",
+            client_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            permit_type=request_body.permit_type.value,
+            failure_category=request_body.failure_category,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "This failure is not eligible for an automatic retry. A "
+                "scheduled retry is only offered when the state portal "
+                "itself was at fault, never for a failure at or after "
+                "cart/checkout — a payment may already have been submitted."
+            ),
+        )
+
     job = await schedule_retry(
         db,
         carrier_id=client.id,
         vehicle_id=request_body.vehicle_id,
-        permit_type=permit_type,
+        permit_type=request_body.permit_type,
         user_id=current_user.id,
         delay_minutes=request_body.delay_minutes,
         failure_category=request_body.failure_category,
@@ -1532,7 +1579,7 @@ async def schedule_permit_retry(
         "permit_retry_requested",
         client_id=client.id,
         vehicle_id=request_body.vehicle_id,
-        permit_type=permit_type.value,
+        permit_type=request_body.permit_type.value,
         job_id=job.id,
         user_id=current_user.id,
     )
@@ -1544,6 +1591,7 @@ async def schedule_permit_retry(
     response_model=list[PermitRetryJobRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_permit_retries",
+    tags=["agent:fleet"],
 )
 async def list_permit_retries(
     db: AsyncSessionDep,
@@ -1567,6 +1615,7 @@ async def list_permit_retries(
     response_model=PermitRetryJobRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_permit_retry",
+    tags=["agent:fleet"],
 )
 async def cancel_permit_retry(
     job_id: int,

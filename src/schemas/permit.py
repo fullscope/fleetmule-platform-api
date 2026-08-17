@@ -306,14 +306,22 @@ class PermitTaskStatusResponse(SQLModel):
 
 
 class SchedulePermitRetryRequest(SQLModel):
-    """Body for POST /portal/retries — the failure modal's retry offer."""
+    """Body for POST /portal/retries — the failure modal's retry offer.
+
+    ``permit_type`` used to be a defaulted query param on this POST (silently
+    falling back to ``PermitType.oregon`` if the caller forgot it) — a
+    footgun on a mutating endpoint. It is now a required body field.
+    """
 
     vehicle_id: int
+    permit_type: PermitType
     # Minutes to wait before running the request again. The UI offers 30; the
     # service clamps anything outside its own sane bounds.
     delay_minutes: int = 30
     # Carried through from the failure that prompted the offer, so we can see
     # which portal-side failure modes actually recover on a second attempt.
+    # Also re-validated server-side (B4c) — never trusted as an eligibility
+    # verdict on its own. See `permit_retry_service.is_retry_eligible_failure`.
     failure_category: str | None = None
     failure_title: str | None = None
 

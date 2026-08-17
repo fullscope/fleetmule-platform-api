@@ -43,6 +43,42 @@ MAX_RETRY_DELAY_MINUTES = 24 * 60
 ACTIVE_WINDOW_AFTER_DISPATCH = timedelta(hours=2)
 
 
+def is_retry_eligible_failure(failure_category: str | None) -> bool:
+    """Server-side re-derivation of whether a failure may be auto-retried.
+
+    B4c: ``POST /portal/retries`` used to trust whatever the React failure
+    modal sent — there was no server-side check at all, so a direct API call
+    could schedule an unattended re-run of *any* failure, including one that
+    happened at or after cart/checkout where a payment may already have been
+    submitted. This re-derives the verdict from ``failure_category`` against
+    the same authoritative portal-side/retry-eligible code table the worker
+    uses to build ``failure.retry_eligible`` in the first place
+    (``_PORTAL_SIDE_ERROR_CODES`` in
+    ``src.workers.tasks.permit_automation``, corrected by B4a/B4b to exclude
+    every mid-checkout code and ``automation_interrupted``) — never the
+    client's own say-so.
+
+    A missing/blank category is treated as NOT eligible: silence is not a
+    portal-issue claim, and defaulting open here would just reopen the hole
+    this function exists to close.
+
+    Note this is intentionally conservative in the other direction too: a
+    handful of portal-specific classifiers (Kentucky's ``captcha_failed`` /
+    ``sso_incomplete`` and friends) build their own
+    ``PermitFailureSummary(portal_issue=...)`` directly and use category
+    codes that are not part of this table, so a legitimately portal-side
+    failure from one of those flows will also be rejected here. Given the
+    failure mode being guarded against is a double-charge, erring toward
+    "no automatic retry" for an edge case is the correct trade — the
+    operator can always ask again once the portal is back.
+    """
+    from src.workers.tasks.permit_automation import _PORTAL_SIDE_ERROR_CODES
+
+    if not failure_category:
+        return False
+    return failure_category in _PORTAL_SIDE_ERROR_CODES
+
+
 async def schedule_retry(
     db: AsyncSession,
     *,
@@ -204,30 +240,48 @@ async def claim_due_retry_jobs(
 ) -> list[PermitRetryJob]:
     """Return pending jobs whose moment has passed, marked dispatched.
 
-    Marking happens here, before the Celery message is sent, so a sweep that
-    overlaps the previous one cannot dispatch the same job twice. The cost of
-    the ordering is that a job whose ``send_task`` then fails is marked
-    dispatched without a task id — the caller resets those.
+    This claim is a single transaction: ``SELECT ... FOR UPDATE SKIP LOCKED``,
+    mutate every claimed row in memory, and commit once. That is what makes
+    the claim atomic across overlapping 2-minute beat sweeps — the old
+    implementation did a plain ``SELECT`` followed by a per-row ``.save()``
+    (which commits on every row), so two sweeps racing the same due job could
+    both read it as pending before either one wrote ``dispatched``, and both
+    would go on to dispatch it — duplicate enrollment on the portal.
+    ``FOR UPDATE`` alone is not enough either: without ``SKIP LOCKED`` a
+    second sweeper would simply block on the first sweeper's row lock and
+    then claim the *same* row once the first transaction commits, instead of
+    moving on to the next batch — so both fixes are required together.
+
+    NOTE ON TEST COVERAGE: SQLite (used by the test suite) has no row-level
+    locking — ``FOR UPDATE SKIP LOCKED`` is accepted but is a silent no-op,
+    and SQLite's single database-level writer lock serialises all writers
+    regardless. So the concurrent-sweep-skips-locked-rows guarantee this
+    function exists for is only meaningfully exercised against Postgres. What
+    *is* portable and covered here is the single-commit, claim-once
+    semantics: two sequential calls to this function never return the same
+    job id, and a job whose window has not opened yet is left untouched.
     """
     now = datetime.now(UTC)
-    jobs = (
-        (
-            await db.execute(
-                select(PermitRetryJob)
-                .where(
-                    PermitRetryJob.status == PermitRetryStatus.pending,
-                    PermitRetryJob.scheduled_for <= now,
-                )
-                .order_by(PermitRetryJob.scheduled_for.asc())
-                .limit(limit)
-            )
+    stmt = (
+        select(PermitRetryJob)
+        .where(
+            PermitRetryJob.status == PermitRetryStatus.pending,
+            PermitRetryJob.scheduled_for <= now,
         )
-        .scalars()
-        .all()
+        .order_by(PermitRetryJob.scheduled_for.asc())
+        .limit(limit)
+        .with_for_update(skip_locked=True)
     )
+    jobs = (await db.execute(stmt)).scalars().all()
 
     for job in jobs:
         job.status = PermitRetryStatus.dispatched
         job.dispatched_at = now
-        await job.save(db)
+        db.add(job)
+
+    if jobs:
+        await db.commit()
+        for job in jobs:
+            await db.refresh(job)
+
     return list(jobs)

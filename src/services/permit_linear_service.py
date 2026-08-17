@@ -33,6 +33,7 @@ from datetime import UTC, datetime
 import structlog
 from fleetmule_core.integrations.linear import (
     IssueSource,
+    LinearFiling,
     build_fingerprint,
     file_or_bump_issue,
     get_linear_service,
@@ -273,7 +274,7 @@ async def report_permit_failure_to_linear(
     task_id: str | None = None,
     user_id: int | None = None,
     auto_retry: bool = False,
-) -> str | None:
+) -> LinearFiling | None:
     """File one Linear issue describing a permit failure.
 
     Args:
@@ -292,11 +293,14 @@ async def report_permit_failure_to_linear(
             different problem from one that blipped once.
 
     Returns:
-        The Linear issue identifier (e.g. ``ENG-214``) — of the newly filed
-        issue, or of the open issue this occurrence was recorded on. ``None``
-        when the integration is disabled, timed out, failed for any reason, or
-        deliberately suppressed the occurrence because a concurrent filer was
-        already creating the issue for it.
+        The full :class:`~fleetmule_core.integrations.linear.LinearFiling` —
+        of the newly filed issue, or of the open issue this occurrence was
+        recorded on — so callers can read ``.identifier`` (e.g. ``ENG-214``)
+        *and* ``.url`` (needed downstream to put a clickable Linear link into
+        Slack/Telegram alerts). ``None`` when the integration is disabled,
+        timed out, failed for any reason, or deliberately suppressed the
+        occurrence because a concurrent filer was already creating the issue
+        for it.
 
     Never raises, and never blocks for longer than
     :data:`_REPORT_TIMEOUT_SECONDS`. Both guarantees live here rather than in
@@ -355,7 +359,7 @@ async def _file_issue(
     task_id: str | None,
     user_id: int | None,
     auto_retry: bool,
-) -> str | None:
+) -> LinearFiling | None:
     """Build and file the issue. May raise — the caller is the safety net."""
     if not _linear_enabled():
         return None
@@ -436,4 +440,4 @@ async def _file_issue(
         issue=filing.identifier,
         url=filing.url,
     )
-    return filing.identifier
+    return filing

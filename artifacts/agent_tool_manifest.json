@@ -1,5 +1,5 @@
 {
-  "entry_count": 413,
+  "entry_count": 415,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -1917,6 +1917,52 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/cancel-test-request",
       "summary": "Cancel Medstop Test Request"
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "cancel_permit_retry",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/retries/{job_id}/cancel",
+      "summary": "Cancel Permit Retry"
     },
     {
       "agent_domains": [
@@ -18483,6 +18529,58 @@
         "fleet"
       ],
       "method": "GET",
+      "operation_id": "list_permit_retries",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Id",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/permits/portal/retries",
+      "summary": "List Permit Retries"
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
       "operation_id": "list_permits",
       "parameters_json_schema": {
         "properties": {
@@ -34063,14 +34161,20 @@
           "status": {
             "anyOf": [
               {
+                "enum": [
+                  "active",
+                  "paused",
+                  "disabled",
+                  "completed"
+                ],
+                "title": "ScheduledTaskStatus",
                 "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "description": "Lifecycle status. Valid values: active, paused, disabled, completed. Use 'paused' to temporarily stop runs without deleting the task. 'completed' is set by the scheduler on a schedule_type=once task after its single run — setting it back to 'active' re-arms the task, which needs a future run_once_at. System-managed tasks (is_system=true) can ONLY have this field updated — all other fields are rejected with a 403.",
-            "title": "Status"
+            "description": "Lifecycle status. Valid values: active, paused, disabled, completed. Use 'paused' to temporarily stop runs without deleting the task. 'completed' is set by the scheduler on a schedule_type=once task after its single run — setting it back to 'active' re-arms the task, which needs a future run_once_at. System-managed tasks (is_system=true) can ONLY have this field updated — all other fields are rejected with a 403."
           },
           "telegram_chat_ids": {
             "anyOf": [
