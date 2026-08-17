@@ -661,11 +661,23 @@ async def preview_pdf(
                 )
             from fleetmule_core.integrations.s3 import get_s3_service
 
-            s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
-                None,
-                s3_svc.download_file,
-                request.s3_key,
+            from src.services.esign_pdf_cache import get_esign_pdf_cache
+
+            async def _download_base_pdf() -> bytes | None:
+                s3_svc = get_s3_service()
+                return await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    s3_svc.download_file,
+                    request.s3_key,
+                )
+
+            base_pdf_bytes, cache_hit = await get_esign_pdf_cache().get_or_fetch(
+                request.s3_key, _download_base_pdf
+            )
+            logger.info(
+                "esign_preview_pdf_base_cache",
+                s3_key=request.s3_key,
+                cache_hit=cache_hit,
             )
 
         # Fallback: generate blank placeholder PDF for preview when no base PDF is available

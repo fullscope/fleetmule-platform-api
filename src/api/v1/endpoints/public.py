@@ -2783,16 +2783,31 @@ async def preview_esign_pdf(
 
         preprocessed = _preprocess_overlay_field_values(merged, template.overlay_config)
 
-        # Download base PDF from S3 if template has s3_key
+        # Download base PDF from S3 if template has s3_key (cached — the
+        # same template is repeatedly re-previewed while a signer fills the
+        # form, so this avoids re-downloading the same base PDF every call).
         base_pdf_bytes = None
         if template.s3_key:
             from fleetmule_core.integrations.s3 import get_s3_service
 
-            s3_svc = get_s3_service()
-            base_pdf_bytes = await asyncio.get_running_loop().run_in_executor(
-                None,
-                s3_svc.download_file,
-                template.s3_key,
+            from src.services.esign_pdf_cache import get_esign_pdf_cache
+
+            async def _download_base_pdf() -> bytes | None:
+                s3_svc = get_s3_service()
+                return await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    s3_svc.download_file,
+                    template.s3_key,
+                )
+
+            base_pdf_bytes, cache_hit = await get_esign_pdf_cache().get_or_fetch(
+                template.s3_key, _download_base_pdf
+            )
+            logger.info(
+                "esign_preview_pdf_base_cache",
+                s3_key=template.s3_key,
+                cache_hit=cache_hit,
+                agreement_uuid=str(agreement_uuid_parsed),
             )
 
         try:
