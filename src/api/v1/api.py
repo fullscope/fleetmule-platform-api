@@ -9,6 +9,7 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_delinquency,
     admin_mcp_usage,
+    admin_permit_health,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
@@ -205,6 +206,13 @@ api_router.include_router(
 # ``agent:*`` tag and stays off the MCP tool list.
 api_router.include_router(
     admin_mcp_usage.router,
+    prefix="/admin",
+    tags=["admin"],
+)
+# Permit portal health-check results (R2 synthetic monitoring). Ops/eng
+# surface only — no agent:* tag, so it stays off the MCP tool list.
+api_router.include_router(
+    admin_permit_health.router,
     prefix="/admin",
     tags=["admin"],
 )

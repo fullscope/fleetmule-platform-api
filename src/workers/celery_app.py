@@ -177,6 +177,17 @@ if settings.CLEARINGHOUSE_CONSENT_POLL_ENABLED:
         "schedule": 480.0,  # every 8 minutes
     }
 
+# Permit portal synthetic health checks (R2) — exercises each live state
+# permit portal read-only using a real verified carrier credential. Gated
+# off by default so shipping this is a no-op: no beat entry, no checks, no
+# alerts. See `PERMIT_HEALTH_CHECK_ENABLED` in src/settings/third_party.py.
+if settings.PERMIT_HEALTH_CHECK_ENABLED:
+    app.conf.beat_schedule["run-permit-health-checks"] = {
+        "task": "src.workers.tasks.permit_health.run_permit_health_checks",
+        # Deliberately offset from the top-of-hour poll-permit-sync job.
+        "schedule": crontab(minute=20, hour="*/6"),
+    }
+
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
@@ -191,6 +202,7 @@ app.conf.include = [
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
     "src.workers.tasks.permit_retry",
+    "src.workers.tasks.permit_health",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_conversations",
@@ -256,6 +268,12 @@ app.conf.task_routes = {
     "src.workers.tasks.permit_renewal.*": {"queue": "permits"},
     "src.workers.tasks.permit_sync.*": {"queue": "permits"},
     "src.workers.tasks.permit_poll.*": {"queue": "permits"},
+    # The health-check orchestrator is DB-only (it enqueues per-portal work,
+    # it never touches a portal itself) and must still run when the
+    # `permits` queue's solo-pool browser worker is wedged or dead — same
+    # reasoning as the two sweepers above. Exact name wins over the glob.
+    "src.workers.tasks.permit_health.run_permit_health_checks": {"queue": "celery"},
+    "src.workers.tasks.permit_health.*": {"queue": "permits"},
 }
 
 

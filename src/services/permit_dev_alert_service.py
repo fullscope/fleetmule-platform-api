@@ -115,7 +115,7 @@ _OPERATOR_ERROR_CATEGORIES: frozenset[str] = frozenset(
 )
 
 
-def _looks_like_operator_error(failure: dict) -> bool:
+def _looks_like_operator_error(failure: dict, *, is_health_check: bool = False) -> bool:
     """True when a *structured* summary blames the operator, not the portal.
 
     Conservative by construction: a missing/empty summary (an unclassified
@@ -125,12 +125,24 @@ def _looks_like_operator_error(failure: dict) -> bool:
     engineering. Only a summary that explicitly says "not the portal's fault"
     (``portal_issue`` falsy) *and* names a credential/validation category is
     suppressed.
+
+    ``is_health_check=True`` additionally disables the suppression entirely
+    for credential/lockout-class categories. A health check runs against a
+    credential the carrier already verified once — if it now fails to log in
+    with ``invalid_credentials``/``account_locked``/etc., that is not a typo,
+    it is exactly the credential drift or portal-side lockout this feature
+    exists to catch, and it must page engineering rather than vanish the way
+    a real operator's mistyped password rightly does on the ordinary
+    (non-health-check) path.
     """
     if not failure:
         return False
     if failure.get("portal_issue"):
         return False
-    return str(failure.get("category") or "") in _OPERATOR_ERROR_CATEGORIES
+    if is_health_check:
+        return False
+    category = str(failure.get("category") or "")
+    return category in _OPERATOR_ERROR_CATEGORIES
 
 
 def _summary_dict(summary: PermitFailureSummary | dict | None) -> dict:
@@ -395,7 +407,7 @@ async def _report_permit_failure_impl(
         )
         return
 
-    if _looks_like_operator_error(failure):
+    if _looks_like_operator_error(failure, is_health_check=is_health_check):
         # Wrong portal password (and its siblings — locked account, KYID
         # setup, validation errors) is the dominant failure mode on the
         # credential-verify path, and it is the *operator's* problem, not
@@ -507,6 +519,40 @@ async def _report_permit_failure_impl(
         if evidence is not None:
             evidence["linear_issue"] = filing.identifier if filing else None
             evidence["linear_issue_url"] = filing.url if filing else None
+
+
+async def report_permit_recovery(*, portal: str, carrier_id: int | None) -> None:
+    """Ping developers that a health-checked portal recovered.
+
+    Called by the R2 health-check task when a portal that had previously
+    alerted (``degraded``/``failed``) comes back ``ok``. Deliberately does
+    **not** touch Linear — a recovery is not an incident, and filing one here
+    would leave every quiet, well-behaved portal with a permanent trail of
+    closed tickets. Reuses the same Slack/Telegram senders
+    :func:`report_permit_failure` uses (so it respects
+    ``PERMIT_DEV_ALERTS_ENABLED`` and each channel's own no-op-if-unconfigured
+    behaviour) and never raises, mirroring that function's contract.
+    """
+    try:
+        if not get_dev_alerts_enabled():
+            return
+        portal_label = portal_display_name(portal)
+        carrier_label = (
+            f"carrier #{carrier_id}" if carrier_id is not None else "unknown"
+        )
+        message = f"[HEALTH CHECK] {portal_label} recovered — carrier: {carrier_label}"
+        async with asyncio.timeout(_TOTAL_BUDGET_SECONDS):
+            await asyncio.gather(
+                _send_slack(message), _send_telegram(message), return_exceptions=True
+            )
+    except Exception as exc:  # noqa: BLE001 — this function must never raise
+        logger.warning(
+            "permit_dev_alert_send_failed",
+            channel="orchestration",
+            source="health_check_recovery",
+            portal=portal,
+            error=str(exc),
+        )
 
 
 def get_dev_alerts_enabled() -> bool:

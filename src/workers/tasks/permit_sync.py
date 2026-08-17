@@ -1756,10 +1756,25 @@ async def _alert_credential_verify_failure(
     *,
     error_message: str,
     summary: PermitFailureSummary | None = None,
+    suppress: bool = False,
 ) -> None:
     """File/bump a Linear issue and ping developers for a failed credential
     check, without ever letting an alerting problem surface to the operator
-    verifying their login."""
+    verifying their login.
+
+    ``suppress=True`` skips this entirely — used by the R2 health check
+    (``permit_health.py``), which runs its own ``is_health_check=True`` alert
+    under its own policy (2-consecutive-transient-failures, its own
+    ``health:``-prefixed Linear fingerprint) immediately after this coroutine
+    returns. Without this, a health-check login failure would *also* fire
+    this ordinary, non-health-check alert — on a byte-identical fingerprint
+    to a real operator's failed "Verify Credentials" click — which could
+    dedupe onto (and bump) a real customer's open Linear issue, and would
+    bypass the health check's own alert policy entirely (e.g. paging on
+    every transient blip instead of only the 2nd consecutive one).
+    """
+    if suppress:
+        return
     try:
         from src.services.permit_dev_alert_service import report_permit_failure
 
@@ -1779,8 +1794,15 @@ async def _verify_credentials(
     carrier_id: int,
     permit_type: str,
     user_id: int | None,
+    *,
+    suppress_dev_alert: bool = False,
 ) -> dict:
-    """Attempt to establish a portal session to verify credentials."""
+    """Attempt to establish a portal session to verify credentials.
+
+    ``suppress_dev_alert`` is threaded through to every
+    ``_alert_credential_verify_failure`` call below — see that function's
+    docstring for why the R2 health check (``permit_health.py``) needs it.
+    """
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from sqlmodel import select
 
@@ -1853,7 +1875,11 @@ async def _verify_credentials(
             )
             error_message = result.error or result.message
             await _alert_credential_verify_failure(
-                db, carrier_id, permit_type, error_message=error_message
+                db,
+                carrier_id,
+                permit_type,
+                error_message=error_message,
+                suppress=suppress_dev_alert,
             )
             return {"success": False, "error": error_message}
 
@@ -1890,6 +1916,7 @@ async def _verify_credentials(
                     permit_type,
                     error_message=exc.summary.headline(),
                     summary=exc.summary,
+                    suppress=suppress_dev_alert,
                 )
                 return _failure_result(exc)
             except Exception as exc:
@@ -1914,6 +1941,7 @@ async def _verify_credentials(
                     permit_type,
                     error_message=alert_summary.headline(),
                     summary=alert_summary,
+                    suppress=suppress_dev_alert,
                 )
                 return {"success": False, "error": str(exc)}
 
@@ -1945,6 +1973,7 @@ async def _verify_credentials(
                 permit_type,
                 error_message=exc.summary.headline(),
                 summary=exc.summary,
+                suppress=suppress_dev_alert,
             )
             return _failure_result(exc)
         except Exception as exc:
@@ -1965,6 +1994,7 @@ async def _verify_credentials(
                 permit_type,
                 error_message=alert_summary.headline(),
                 summary=alert_summary,
+                suppress=suppress_dev_alert,
             )
             return {"success": False, "error": str(exc)}
         finally:
