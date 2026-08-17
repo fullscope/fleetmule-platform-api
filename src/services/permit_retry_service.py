@@ -73,12 +73,18 @@ def is_retry_eligible_failure(failure_category: str | None) -> bool:
     (``_PORTAL_SIDE_ERROR_CODES`` in ``src.workers.tasks.permit_automation``,
     corrected by B4a/B4b to exclude every mid-checkout code and
     ``automation_interrupted``, and extended to include ``captcha_failed``/
-    ``ambiguous_response``/``unknown`` so it agrees with categories real
-    portal clients already mark portal-side). Both checks must pass. Belt
-    and suspenders: if the primary gate is ever wrong for a category this
-    table excludes, this still blocks it; if this table is ever stale for a
-    category the primary gate already approved, the primary gate still
-    caught the operation-scoped case that mattered.
+    ``unknown`` so it agrees with categories real portal clients already
+    mark portal-side). Both checks must pass. Belt and suspenders: if the
+    primary gate is ever wrong for a category this table excludes, this
+    still blocks it; if this table is ever stale for a category the primary
+    gate already approved, the primary gate still caught the
+    operation-scoped case that mattered.
+
+    ``ambiguous_response`` is deliberately NOT in that table (review round
+    3): its own emitters (Oregon/NM/NY/CTC "could not confirm the result")
+    warn that a payment may already have gone through, so this table is the
+    only backstop against auto-retrying it today — see the comment on
+    ``_PORTAL_SIDE_ERROR_CODES`` itself for the full reasoning.
 
     A missing/blank category is treated as NOT eligible: silence is not a
     portal-issue claim, and defaulting open here would just reopen the hole
@@ -302,24 +308,50 @@ async def claim_due_retry_jobs(
 
 
 async def reap_stranded_retry_jobs(db: AsyncSession) -> int:
-    """Give back jobs a worker died before it could hand off to Celery.
+    """Close out jobs a worker died before it could hand off to Celery.
 
     ``claim_due_retry_jobs`` marks a job ``dispatched`` and commits *before*
     ``send_task`` runs (see ``_process_permit_retries`` in
     ``workers/tasks/permit_retry.py``) — that ordering is what makes the
     claim itself atomic (B3). But it opens a narrow window: if the sweep
-    worker dies between that commit and writing back ``celery_task_id``
-    (SIGKILL, an OOM kill, an ECS rolling deploy landing mid-sweep), the job
-    is left ``dispatched`` with ``celery_task_id`` permanently ``NULL``.
-    Nothing else is watching it at that point — the beat sweep only looks at
-    ``pending`` jobs, and the web client's "is my retry running" poll keys
-    off ``celery_task_id``, which here was never set — so without this
-    reaper the job would sit stranded forever, neither retried nor visible.
+    worker dies between ``send_task`` succeeding and the ``celery_task_id``
+    write-back (SIGKILL, an OOM kill, an ECS rolling deploy landing
+    mid-sweep), the job is left ``dispatched`` with ``celery_task_id``
+    permanently ``NULL`` — invisible to the beat sweep (only looks at
+    ``pending``) and to the web client's poll (keys off ``celery_task_id``).
+
+    This must NEVER reset such a job back to ``pending``. ``send_task``
+    succeeding means the broker message may already exist and a worker may
+    already be running it (or about to) — we cannot tell, from here, whether
+    the death happened before or after the broker accepted the message. Re-
+    queuing risks a second, concurrent enrolment/payment run for the same
+    job: exactly the duplicate this codebase exists to prevent. The only
+    safe move is to close the job out permanently and tell the operator, the
+    same way a genuine failure would, so they can ask again if they still
+    want it.
+
+    NOTE ON STATUS: ``PermitRetryStatus`` (fleetmule_core) has no ``failed``
+    value today — only ``pending``/``dispatched``/``cancelled`` — and adding
+    one requires a core Alembic migration (``ALTER TYPE ... ADD VALUE``),
+    out of scope for this api-only change. ``cancelled`` is reused as the
+    closest existing terminal state: ``claim_due_retry_jobs`` only ever
+    claims ``pending`` rows, so a ``cancelled`` job can never be
+    re-dispatched, and it drops out of ``list_active_retry_jobs`` like any
+    other closed job. A follow-up core change should add a proper ``failed``
+    status so the reaper (and the UI) can tell "the operator withdrew this"
+    apart from "this was stranded and reaped".
 
     Call this from the same periodic sweep that dispatches due jobs, before
-    ``claim_due_retry_jobs``, so a reaped job gets a chance to be picked back
-    up in the very same sweep (its ``scheduled_for`` is already in the past).
+    ``claim_due_retry_jobs`` — reaped jobs never re-enter the pool, so this
+    ordering is only about keeping the sweep's own bookkeeping tidy, not
+    about giving a reaped job a second chance.
     """
+    from fleetmule_core.integrations.permits.registry import portal_display_name
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.services.notification_service import (
+        notify_permit_retry_result,
+    )
+
     cutoff = datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT
     stmt = select(PermitRetryJob).where(
         PermitRetryJob.status == PermitRetryStatus.dispatched,
@@ -328,17 +360,44 @@ async def reap_stranded_retry_jobs(db: AsyncSession) -> int:
     )
     jobs = (await db.execute(stmt)).scalars().all()
 
-    for job in jobs:
-        job.status = PermitRetryStatus.pending
-        job.dispatched_at = None
-        db.add(job)
+    if not jobs:
+        return 0
 
-    if jobs:
-        await db.commit()
-        logger.warning(
-            "permit_retry_stranded_jobs_reaped",
-            count=len(jobs),
-            job_ids=[job.id for job in jobs],
-        )
+    for job in jobs:
+        job.status = PermitRetryStatus.cancelled
+        db.add(job)
+    await db.commit()
+
+    logger.warning(
+        "permit_retry_stranded_jobs_reaped",
+        count=len(jobs),
+        job_ids=[job.id for job in jobs],
+    )
+
+    for job in jobs:
+        if job.requested_by is None:
+            continue
+        try:
+            vehicle = await db.get(Vehicle, job.vehicle_id)
+            await notify_permit_retry_result(
+                db,
+                user_id=job.requested_by,
+                client_id=job.client_id,
+                vehicle_id=job.vehicle_id,
+                permit_type=str(job.permit_type),
+                portal_label=portal_display_name(str(job.permit_type)),
+                unit_number=vehicle.unit_number if vehicle else None,
+                succeeded=False,
+                failure_headline=(
+                    "We lost track of this retry before it could run — "
+                    "please ask again if you still need it."
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 — notification must not break the reaper
+            logger.warning(
+                "permit_retry_stranded_notification_failed",
+                job_id=job.id,
+                error=str(exc),
+            )
 
     return len(jobs)

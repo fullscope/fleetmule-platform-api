@@ -269,13 +269,25 @@ class TestReapStrandedJobs:
     """B3 review follow-up: a sweep worker can die between claim_due_retry_
     jobs' commit (status=dispatched) and writing back celery_task_id in
     _process_permit_retries, stranding the job dispatched-with-no-task-id
-    forever. reap_stranded_retry_jobs is the recovery for that window."""
+    forever. reap_stranded_retry_jobs is the recovery for that window.
 
-    async def test_a_stranded_dispatched_job_is_reset_to_pending(
-        self, db: AsyncSession
+    Review round 3: reaping must NEVER return a stranded job to `pending`.
+    `send_task` may already have reached the broker before the worker died,
+    so re-queuing risks a second, concurrent enrolment/payment run for the
+    same job — exactly the duplicate this whole feature exists to prevent.
+    The only safe move is to close the job out permanently (there is no
+    `failed` status on `PermitRetryStatus` today — see the docstring on
+    `reap_stranded_retry_jobs` — so `cancelled` is reused as the closest
+    existing terminal one) and notify the operator, the same way a genuine
+    failure would.
+    """
+
+    async def test_a_stranded_dispatched_job_is_closed_out_not_requeued(
+        self, db: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ):
         carrier, vehicle = await _carrier_and_vehicle(db)
         job = await _schedule(db, carrier, vehicle)
+        job.requested_by = 42
         job.status = PermitRetryStatus.dispatched
         job.celery_task_id = None
         job.dispatched_at = (
@@ -283,20 +295,99 @@ class TestReapStrandedJobs:
         )
         await job.save(db)
 
+        notified: dict = {}
+
+        async def fake_notify(session, **kwargs):
+            notified.update(kwargs)
+
+        monkeypatch.setattr(
+            "fleetmule_core.services.notification_service.notify_permit_retry_result",
+            fake_notify,
+        )
+
         reaped = await reap_stranded_retry_jobs(db)
 
         assert reaped == 1
         await db.refresh(job)
-        assert job.status == PermitRetryStatus.pending
-        assert job.dispatched_at is None
+        # Terminal, not pending — a reaped job is never re-dispatched.
+        assert job.status == PermitRetryStatus.cancelled
+        assert job.status != PermitRetryStatus.pending
+
+        # The operator is told, the same way a genuine failure would tell
+        # them — nobody is watching a stranded retry get reaped.
+        assert notified["user_id"] == 42
+        assert notified["client_id"] == carrier.id
+        assert notified["vehicle_id"] == vehicle.id
+        assert notified["succeeded"] is False
+
+    async def test_no_requester_means_no_notification_attempt(
+        self, db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A job nobody explicitly requested (requested_by is None) has
+        no one to notify — the reaper must still close it out."""
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)  # requested_by defaults None
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = None
+        job.dispatched_at = (
+            datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT - timedelta(minutes=1)
+        )
+        await job.save(db)
+
+        called = False
+
+        async def fake_notify(session, **kwargs):
+            nonlocal called
+            called = True
+
+        monkeypatch.setattr(
+            "fleetmule_core.services.notification_service.notify_permit_retry_result",
+            fake_notify,
+        )
+
+        reaped = await reap_stranded_retry_jobs(db)
+
+        assert reaped == 1
+        assert called is False
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.cancelled
+
+    async def test_a_notification_failure_does_not_break_the_reap(
+        self, db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Reaping must not itself get stuck because a notification blew up
+        — the job still has to close out."""
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+        job.requested_by = 7
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = None
+        job.dispatched_at = (
+            datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT - timedelta(minutes=1)
+        )
+        await job.save(db)
+
+        async def boom(session, **kwargs):
+            raise RuntimeError("notification service is down")
+
+        monkeypatch.setattr(
+            "fleetmule_core.services.notification_service.notify_permit_retry_result",
+            boom,
+        )
+
+        reaped = await reap_stranded_retry_jobs(db)
+
+        assert reaped == 1
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.cancelled
 
     async def test_a_dispatched_job_with_a_task_id_is_left_alone(
         self, db: AsyncSession
     ):
         """A job that was actually handed off to Celery — even one still
-        running well past the stranded timeout — must not be reset back to
-        pending, or the sweep would dispatch a second, concurrent run of a
-        job that is already in flight."""
+        running well past the stranded timeout — must not be touched, or
+        the sweep would close out (or worse, re-dispatch) a job that is
+        already in flight."""
         carrier, vehicle = await _carrier_and_vehicle(db)
         job = await _schedule(db, carrier, vehicle)
         job.status = PermitRetryStatus.dispatched
@@ -340,11 +431,12 @@ class TestReapStrandedJobs:
         await db.refresh(job)
         assert job.status == PermitRetryStatus.pending
 
-    async def test_reaping_lets_the_same_sweep_reclaim_the_job(self, db: AsyncSession):
-        """The point of reaping before claiming in the same sweep: a
-        stranded job whose scheduled_for is already in the past is
-        immediately eligible again, not stuck for another full sweep
-        interval."""
+    async def test_a_reaped_job_is_never_reclaimed_by_a_later_sweep(
+        self, db: AsyncSession
+    ):
+        """The opposite of the old (wrong) behaviour: a stranded job, once
+        reaped, must NOT be picked back up by claim_due_retry_jobs — that
+        would be exactly the re-dispatch this fix removes."""
         carrier, vehicle = await _carrier_and_vehicle(db)
         job = await _schedule(db, carrier, vehicle)
         job.status = PermitRetryStatus.dispatched
@@ -358,8 +450,9 @@ class TestReapStrandedJobs:
         await reap_stranded_retry_jobs(db)
         reclaimed = await claim_due_retry_jobs(db)
 
-        assert [j.id for j in reclaimed] == [job.id]
-        assert reclaimed[0].status == PermitRetryStatus.dispatched
+        assert reclaimed == []
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.cancelled
 
 
 class TestListActive:

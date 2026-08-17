@@ -3,11 +3,11 @@
 Two tasks, deliberately split:
 
 ``process_permit_retries``
-    Beat sweep. Reaps any job stranded ``dispatched`` with no
-    ``celery_task_id`` by a previous sweep's worker dying mid-handoff (see
-    ``reap_stranded_retry_jobs``), then claims jobs whose scheduled moment
-    has passed and hands each to the permits queue. Runs on the ordinary
-    worker — it does no browser work, only bookkeeping.
+    Beat sweep. Closes out (never re-queues — see ``reap_stranded_retry_jobs``)
+    any job stranded ``dispatched`` with no ``celery_task_id`` by a previous
+    sweep's worker dying mid-handoff, then claims jobs whose scheduled
+    moment has passed and hands each to the permits queue. Runs on the
+    ordinary worker — it does no browser work, only bookkeeping.
 
 ``run_permit_retry``
     The retry itself, on the permits (browser) queue. It reuses the same
@@ -55,10 +55,11 @@ async def _process_permit_retries() -> int:
 
     dispatched = 0
     async with get_async_db() as db:
-        # Give back any job a previous sweep's worker died before it could
-        # hand off to Celery (dispatched, celery_task_id still NULL, past the
-        # stranded timeout) — before claiming, so a reaped job can be picked
-        # back up in this very same sweep.
+        # Close out (never re-queue) any job a previous sweep's worker died
+        # before it could hand off to Celery (dispatched, celery_task_id
+        # still NULL, past the stranded timeout). send_task may already have
+        # reached the broker, so re-queuing risks a second concurrent run —
+        # the reaper marks it terminal and notifies the operator instead.
         await reap_stranded_retry_jobs(db)
 
         jobs = await claim_due_retry_jobs(db)

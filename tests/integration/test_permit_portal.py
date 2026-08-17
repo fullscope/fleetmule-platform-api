@@ -3227,6 +3227,9 @@ class TestStartInventoryFetchNewYork:
 def _mock_task_result(
     *,
     carrier_id: int,
+    vehicle_id: int | None = None,
+    permit_type: str = "oregon",
+    user_id: int = 1,
     ready: bool = True,
     successful: bool = True,
     result: dict | None = None,
@@ -3239,11 +3242,20 @@ def _mock_task_result(
     ``.args``/``.ready()``/``.successful()``/``.result``), since
     ``schedule_permit_retry`` re-fetches the task the same way
     ``get_permit_task_status`` does.
+
+    Defaults ``args`` to the REAL 4-tuple shape
+    ``get_permit_document_browser`` tasks carry —
+    ``[client_id, permit_type_value, vehicle_id, user_id]`` — so the
+    vehicle/permit_type binding check in ``schedule_permit_retry`` is
+    meaningfully exercised by every test that doesn't override ``args``
+    explicitly, not just the carrier-ownership check.
     """
     from unittest.mock import MagicMock
 
     mock_result = MagicMock()
-    mock_result.args = args if args is not None else [carrier_id]
+    mock_result.args = (
+        args if args is not None else [carrier_id, permit_type, vehicle_id, user_id]
+    )
     mock_result.ready.return_value = ready
     mock_result.successful.return_value = successful
     mock_result.result = result
@@ -3295,6 +3307,7 @@ class TestSchedulePermitRetryEndpoint:
             monkeypatch,
             _mock_task_result(
                 carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
                 result=_eligible_failure_result("portal_unavailable"),
             ),
         )
@@ -3347,7 +3360,9 @@ class TestSchedulePermitRetryEndpoint:
         }
         _patch_async_result(
             monkeypatch,
-            _mock_task_result(carrier_id=carrier.id, result=ineligible_result),
+            _mock_task_result(
+                carrier_id=carrier.id, vehicle_id=vehicle.id, result=ineligible_result
+            ),
         )
 
         response = await client.post(
@@ -3414,7 +3429,12 @@ class TestSchedulePermitRetryEndpoint:
         }
         _patch_async_result(
             monkeypatch,
-            _mock_task_result(carrier_id=carrier.id, result=payment_result),
+            _mock_task_result(
+                carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
+                permit_type="california_ctc",
+                result=payment_result,
+            ),
         )
 
         response = await client.post(
@@ -3447,6 +3467,7 @@ class TestSchedulePermitRetryEndpoint:
             monkeypatch,
             _mock_task_result(
                 carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
                 result=_eligible_failure_result("cart_checkout_failed"),
             ),
         )
@@ -3525,6 +3546,65 @@ class TestSchedulePermitRetryEndpoint:
         assert response.status_code == 422
 
     @pytest.mark.asyncio
+    async def test_schedule_retry_task_for_a_different_vehicle_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Review round 3: an eligible task_id for vehicle A cannot be
+        presented alongside a retry request for vehicle B. Without this
+        binding check, a carrier user could pair a genuinely eligible
+        task_id with a *different* vehicle whose own failure was mid-
+        checkout/payment-adjacent — the double-charge path this whole gate
+        exists to prevent."""
+        carrier = await _create_carrier(db, admin_user, "9950016")
+        vehicle_a = Vehicle(client_id=carrier.id, unit_number="RETRY-16A")
+        await vehicle_a.save(db)
+        vehicle_b = Vehicle(client_id=carrier.id, unit_number="RETRY-16B")
+        await vehicle_b.save(db)
+        # The mocked task is genuinely eligible — but it is vehicle A's task.
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(
+                carrier_id=carrier.id,
+                vehicle_id=vehicle_a.id,
+                permit_type="oregon",
+                result=_eligible_failure_result(),
+            ),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                # ...but the request asks to retry vehicle B.
+                "vehicle_id": vehicle_b.id,
+                "permit_type": "oregon",
+                "task_id": "task-for-vehicle-a",
+            },
+        )
+        assert response.status_code == 422
+        assert "not eligible" in response.json()["detail"].lower()
+
+        from fleetmule_core.models.permit import PermitRetryJob
+
+        rows = (
+            (
+                await db.execute(
+                    select(PermitRetryJob).where(
+                        PermitRetryJob.client_id == carrier.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert rows == []
+
+    @pytest.mark.asyncio
     async def test_schedule_retry_unstructured_task_failure_returns_422(
         self,
         client: AsyncClient,
@@ -3540,7 +3620,12 @@ class TestSchedulePermitRetryEndpoint:
         await vehicle.save(db)
         _patch_async_result(
             monkeypatch,
-            _mock_task_result(carrier_id=carrier.id, successful=False, result=None),
+            _mock_task_result(
+                carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
+                successful=False,
+                result=None,
+            ),
         )
 
         response = await client.post(
@@ -3619,7 +3704,11 @@ class TestSchedulePermitRetryEndpoint:
         )
         _patch_async_result(
             monkeypatch,
-            _mock_task_result(carrier_id=carrier.id, result=_eligible_failure_result()),
+            _mock_task_result(
+                carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
+                result=_eligible_failure_result(),
+            ),
         )
 
         response = await client.post(
@@ -3700,7 +3789,11 @@ class TestCancelPermitRetryEndpoint:
     ) -> int:
         _patch_async_result(
             monkeypatch,
-            _mock_task_result(carrier_id=carrier.id, result=_eligible_failure_result()),
+            _mock_task_result(
+                carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
+                result=_eligible_failure_result(),
+            ),
         )
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",

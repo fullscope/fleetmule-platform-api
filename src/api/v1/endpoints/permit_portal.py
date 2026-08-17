@@ -1547,11 +1547,15 @@ async def schedule_permit_retry(
     always computes it as False regardless of error code, which a
     category-only check could never encode. ``is_retry_eligible_failure()``
     is then applied as a second, defense-in-depth check against that same
-    run's own ``failure.category`` (not anything the client sent). Both
-    checks must pass, or this returns 422 — including when the task result
-    is missing, unowned, not finished, or has expired from the result
-    backend (its TTL means an old run simply cannot be retried through this
-    endpoint any more; the operator has to trigger the request again).
+    run's own ``failure.category`` (not anything the client sent). The task
+    is also bound to the exact vehicle + permit_type this request targets
+    (its own ``args[1]``/``args[2]``) — an eligible task_id for vehicle A
+    cannot be presented alongside a request for vehicle B. All checks must
+    pass, or this returns 422 — including when the task result is missing,
+    unowned, for a different vehicle/portal, not finished, or has expired
+    from the result backend (its TTL means an old run simply cannot be
+    retried through this endpoint any more; the operator has to trigger the
+    request again).
 
     In particular, every mid-checkout code and ``automation_interrupted``
     are never eligible: a payment may already have been submitted, and an
@@ -1604,6 +1608,36 @@ async def schedule_permit_retry(
             ),
         )
 
+    # Bind the task to the exact vehicle/portal this request targets. Without
+    # this, a caller could present an eligible task_id for one vehicle while
+    # asking to retry a different vehicle whose own failure was NOT eligible
+    # (e.g. mid-checkout) — the eligibility check above would pass on the
+    # wrong run entirely, which is exactly the double-charge path this
+    # endpoint exists to close off. get_permit_document_browser tasks carry
+    # args=[client_id, permit_type_value, vehicle_id, user_id]; when args
+    # aren't available yet this falls through unchecked, same as the
+    # ownership check above (task UUIDs are cryptographically random).
+    task_args = task_result.args
+    if task_args and len(task_args) >= 3:
+        if (
+            task_args[1] != request_body.permit_type.value
+            or task_args[2] != request_body.vehicle_id
+        ):
+            logger.warning(
+                "permit_retry_rejected_target_mismatch",
+                client_id=client.id,
+                vehicle_id=request_body.vehicle_id,
+                permit_type=request_body.permit_type.value,
+                task_id=request_body.task_id,
+                task_permit_type=task_args[1],
+                task_vehicle_id=task_args[2],
+                user_id=current_user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=ineligible_detail,
+            )
+
     if not task_result.successful():
         # The task raised instead of returning a structured result (the same
         # condition get_permit_task_status calls _opaque_task_failure() for)
@@ -1652,7 +1686,11 @@ async def schedule_permit_retry(
         delay_minutes=request_body.delay_minutes,
         # Derived from the task's own (authoritative) failure summary, not
         # the client-supplied legacy hint fields — see the schema docstring.
-        failure_category=category or request_body.failure_category,
+        # `category` is always truthy here: is_retry_eligible_failure()
+        # above already rejects a falsy category with a 422, so the
+        # `or request_body.failure_category` fallback this used to have was
+        # dead code.
+        failure_category=category,
         failure_title=(failure or {}).get("title") or request_body.failure_title,
     )
     logger.info(

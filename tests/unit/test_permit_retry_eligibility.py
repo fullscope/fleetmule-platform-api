@@ -110,6 +110,36 @@ class TestAutomationInterruptedReconciliation:
         assert api_summary["portal_issue"] == core_summary.portal_issue is None
 
 
+class TestAmbiguousResponseStaysExcluded:
+    """Review-round-3: do not add ``ambiguous_response`` back to
+    ``_PORTAL_SIDE_ERROR_CODES``.
+
+    Core's own emitters for this category (Oregon's "step 2 form never
+    appeared", NM/NY's ``confirmation_not_parsed``, CTC's
+    ``payment_unconfirmed``) all set ``portal_issue`` truthy — but every one
+    of their own suggested-action strings warns some version of "the payment
+    may have gone through, check before retrying, to avoid a duplicate
+    charge". The ambiguity this category names IS about whether a payment
+    already landed. That is not something the worker's primary gate can rule
+    out for it in the ordinary enrollment/document-fetch flow (only
+    payment-only operations like the CTC past-due fee task force
+    ``retry_offer=False``) — so this table is the ONLY backstop against
+    auto-retrying an unconfirmed-payment failure today, and it must hold
+    until a fleetmule-core follow-up gives payment-confirmation-ambiguous
+    failures their own operation-scoped ineligibility at the source.
+    """
+
+    def test_ambiguous_response_is_not_in_the_portal_side_set(self) -> None:
+        assert "ambiguous_response" not in _PORTAL_SIDE_ERROR_CODES
+
+    def test_captcha_failed_and_unknown_remain_included(self) -> None:
+        """Regression guard: the fix for this category must not have swept
+        the other two review-round-2 additions out with it — those genuinely
+        have no payment-confirmation ambiguity."""
+        assert "captcha_failed" in _PORTAL_SIDE_ERROR_CODES
+        assert "unknown" in _PORTAL_SIDE_ERROR_CODES
+
+
 class TestPaymentPathsNeverOfferRetry:
     """B4d: retry_offer=False must survive `_save_failure_proof` even when
     the failure otherwise looks portal-side."""
