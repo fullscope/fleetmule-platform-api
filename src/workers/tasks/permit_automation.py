@@ -994,32 +994,28 @@ async def _finalize_permit_result(
         return result
 
     failure["retry_eligible"] = bool(failure.get("portal_issue")) and not auto_retry
+    if isinstance(evidence, dict):
+        # Threaded through to permit_dev_alert_service via the (mutable)
+        # `evidence` dict rather than as explicit kwargs — its public
+        # signature deliberately stays narrow (source/portal/carrier_id/
+        # error_message/summary/…), so this is the seam that carries the
+        # extra Linear-filing context the old direct call used to pass.
+        evidence.setdefault("vehicle_id", vehicle_id)
+        evidence.setdefault("task_id", task_id)
+        evidence.setdefault("user_id", user_id)
+        evidence.setdefault("auto_retry", auto_retry)
     try:
-        from src.services.permit_linear_service import (
-            report_permit_failure_to_linear,
-        )
+        from src.services.permit_dev_alert_service import report_permit_failure
 
-        filing = await report_permit_failure_to_linear(
-            carrier_id=carrier_id,
-            vehicle_id=vehicle_id,
-            permit_type=permit_type,
-            error_code=error_code,
-            user_message=message,
-            failure=failure,
-            screenshot_url=(evidence or {}).get("screenshot_url"),
-            task_id=task_id,
-            user_id=user_id,
-            auto_retry=auto_retry,
-        )
-        if isinstance(evidence, dict):
-            # Both the identifier (short reference, e.g. in a toast) and the
-            # URL (a clickable link for Slack/Telegram fan-out) are recorded
-            # — the identifier alone left the URL to be re-derived downstream.
-            # Set unconditionally (even when reporting was disabled/suppressed
-            # and both are None) so the presence of the key still marks this
-            # failure as "already attempted", matching the prior behaviour.
-            evidence["linear_issue"] = filing.identifier if filing else None
-            evidence["linear_issue_url"] = filing.url if filing else None
+        async with get_async_db() as db:
+            await report_permit_failure(
+                db,
+                source="automation",
+                portal=permit_type,
+                carrier_id=carrier_id,
+                error_message=message,
+                summary=failure,
+            )
     except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
         logger.warning("permit_failure_linear_report_skipped", error=str(exc))
     return result
@@ -2895,36 +2891,37 @@ async def _save_failure_proof(
     except Exception as exc:
         logger.warning("permit_failure_proof_save_failed", error=str(exc))
 
-    # File the engineering ticket last, with whatever evidence survived. Never
-    # let it change the outcome the operator gets — the reporter swallows its
-    # own errors, and this guard covers an import-time failure on top.
+    # File the engineering ticket (and ping developers) last, with whatever
+    # evidence survived. Never let it change the outcome the operator gets —
+    # `report_permit_failure` swallows its own errors, and this guard covers
+    # an import-time failure on top.
     try:
-        from src.services.permit_linear_service import (
-            report_permit_failure_to_linear,
-        )
+        from src.services.permit_dev_alert_service import report_permit_failure
 
-        filing = await report_permit_failure_to_linear(
-            carrier_id=carrier_id,
-            vehicle_id=vehicle_id,
-            permit_type=permit_type,
-            operation=operation,
-            error_code=error,
-            user_message=message,
-            failure=failure,
-            screenshot_url=screenshot_url,
-            task_id=task_id,
-            user_id=user_id,
-            auto_retry=auto_retry,
-        )
-        # Recorded as evidence (invisible in the operator's modal) for three
-        # reasons: support can jump straight to the ticket, it marks this
-        # failure as already reported so the task-level backstop below does
-        # not file a second issue for the same event, and downstream fan-out
-        # (Slack/Telegram) needs the URL, not just the identifier.
         evidence = failure.setdefault("evidence", {})
         if isinstance(evidence, dict):
-            evidence["linear_issue"] = filing.identifier if filing else None
-            evidence["linear_issue_url"] = filing.url if filing else None
+            if screenshot_url:
+                evidence.setdefault("screenshot_url", screenshot_url)
+            evidence.setdefault("vehicle_id", vehicle_id)
+            evidence.setdefault("operation", operation)
+            evidence.setdefault("task_id", task_id)
+            evidence.setdefault("user_id", user_id)
+            evidence.setdefault("auto_retry", auto_retry)
+
+        async with get_async_db() as db:
+            await report_permit_failure(
+                db,
+                source="automation",
+                portal=permit_type,
+                carrier_id=carrier_id,
+                error_message=message,
+                summary=failure,
+            )
+        # `report_permit_failure` writes `evidence["linear_issue"]` /
+        # `["linear_issue_url"]` in place on `failure` — that also marks this
+        # failure as "already attempted" for the `_finalize_permit_result`
+        # backstop below, so it does not file a second issue for the same
+        # event.
     except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
         logger.warning("permit_failure_linear_report_skipped", error=str(exc))
 

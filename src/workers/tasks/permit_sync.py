@@ -1749,6 +1749,32 @@ def verify_portal_credentials(
             raise
 
 
+async def _alert_credential_verify_failure(
+    db,
+    carrier_id: int,
+    permit_type: str,
+    *,
+    error_message: str,
+    summary: PermitFailureSummary | None = None,
+) -> None:
+    """File/bump a Linear issue and ping developers for a failed credential
+    check, without ever letting an alerting problem surface to the operator
+    verifying their login."""
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        await report_permit_failure(
+            db,
+            source="credential_verify",
+            portal=permit_type,
+            carrier_id=carrier_id,
+            error_message=error_message,
+            summary=summary,
+        )
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
+
 async def _verify_credentials(
     carrier_id: int,
     permit_type: str,
@@ -1825,7 +1851,11 @@ async def _verify_credentials(
                 permit_type=permit_type,
                 error=result.error,
             )
-            return {"success": False, "error": result.error or result.message}
+            error_message = result.error or result.message
+            await _alert_credential_verify_failure(
+                db, carrier_id, permit_type, error_message=error_message
+            )
+            return {"success": False, "error": error_message}
 
         portal_client = _get_portal_client(permit_type, credential, config)
         if not portal_client:
@@ -1854,6 +1884,13 @@ async def _verify_credentials(
                     permit_type=permit_type,
                     category=exc.summary.category,
                 )
+                await _alert_credential_verify_failure(
+                    db,
+                    carrier_id,
+                    permit_type,
+                    error_message=exc.summary.headline(),
+                    summary=exc.summary,
+                )
                 return _failure_result(exc)
             except Exception as exc:
                 logger.warning(
@@ -1861,6 +1898,9 @@ async def _verify_credentials(
                     carrier_id=carrier_id,
                     permit_type=permit_type,
                     error=str(exc),
+                )
+                await _alert_credential_verify_failure(
+                    db, carrier_id, permit_type, error_message=str(exc)
                 )
                 return {"success": False, "error": str(exc)}
 
@@ -1886,6 +1926,13 @@ async def _verify_credentials(
                 permit_type=permit_type,
                 category=exc.summary.category,
             )
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=exc.summary.headline(),
+                summary=exc.summary,
+            )
             return _failure_result(exc)
         except Exception as exc:
             logger.warning(
@@ -1893,6 +1940,9 @@ async def _verify_credentials(
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 error=str(exc),
+            )
+            await _alert_credential_verify_failure(
+                db, carrier_id, permit_type, error_message=str(exc)
             )
             return {"success": False, "error": str(exc)}
         finally:
@@ -2287,6 +2337,21 @@ async def _finalize_failed(
     if closed_status == PermitFetchStatus.cancelled:
         return await _finalize_cancelled(db, fetch, portal_label)
 
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        await report_permit_failure(
+            db,
+            source="inventory_fetch",
+            portal=str(fetch.permit_type),
+            carrier_id=fetch.client_id,
+            error_message=failure.headline(),
+            summary=failure,
+            fetch_id=fetch.id,
+        )
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
     headline = failure.headline()
     fetch.status = PermitFetchStatus.failed
     fetch.error_message = headline[:2000]
@@ -2352,6 +2417,20 @@ async def _mark_fetch_failed(
             PermitFetchStatus.failed,
         ):
             return
+        try:
+            from src.services.permit_dev_alert_service import report_permit_failure
+
+            await report_permit_failure(
+                db,
+                source="inventory_fetch",
+                portal=permit_type,
+                carrier_id=carrier_id,
+                error_message=failure.headline(),
+                summary=failure,
+                fetch_id=fetch_id,
+            )
+        except Exception as alert_exc:  # noqa: BLE001 — must not mask the failure
+            logger.warning("permit_failure_dev_alert_skipped", error=str(alert_exc))
         fetch.status = PermitFetchStatus.failed
         fetch.error_message = failure.headline()[:2000]
         fetch.failure_summary = failure.to_dict()
