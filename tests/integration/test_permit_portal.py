@@ -3211,3 +3211,344 @@ class TestStartInventoryFetchNewYork:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 409
+
+
+# ===========================================================================
+# POST /portal/retries, GET /portal/retries, POST /portal/retries/{id}/cancel
+#
+# B2/B4 (docs/tickets/permit-monitoring-2-api-pr503-fixes.md): scheduling a
+# retry can enroll a vehicle and drive a checkout with a decrypted card, so
+# these endpoints get their own RBAC coverage plus the server-side
+# eligibility gate on POST — a direct API call must not be able to schedule
+# an unattended re-run of a failure that may already have submitted payment.
+# ===========================================================================
+
+
+class TestSchedulePermitRetryEndpoint:
+    """POST /api/v1/carriers/{client_id}/permits/portal/retries"""
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_portal_side_failure_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A genuinely portal-side failure code schedules a retry (201)."""
+        carrier = await _create_carrier(db, admin_user, "9950001")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-01")
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "delay_minutes": 30,
+                "failure_category": "portal_unavailable",
+                "failure_title": "The Oregon portal did not respond",
+            },
+        )
+        assert response.status_code == 201
+        data = response.json()
+        assert data["vehicle_id"] == vehicle.id
+        assert data["permit_type"] == "oregon"
+        assert data["status"] == "pending"
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_checkout_class_failure_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """B4c: a direct API call cannot schedule a retry for a checkout-class
+        failure — a payment may already have been submitted to the portal."""
+        carrier = await _create_carrier(db, admin_user, "9950002")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-02")
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "failure_category": "cart_checkout_failed",
+            },
+        )
+        assert response.status_code == 422
+        assert "not eligible" in response.json()["detail"].lower()
+
+        # No job was ever created for it.
+        from fleetmule_core.models.permit import PermitRetryJob
+
+        rows = (
+            (
+                await db.execute(
+                    select(PermitRetryJob).where(
+                        PermitRetryJob.client_id == carrier.id,
+                        PermitRetryJob.vehicle_id == vehicle.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_automation_interrupted_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """B4b: automation_interrupted is never retry-eligible — an
+        interrupted run may have already enrolled or paid."""
+        carrier = await _create_carrier(db, admin_user, "9950003")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-03")
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "failure_category": "automation_interrupted",
+            },
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_missing_failure_category_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Silence is not an eligibility claim — omitting failure_category
+        must not default to "eligible"."""
+        carrier = await _create_carrier(db, admin_user, "9950004")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-04")
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id, "permit_type": "oregon"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_vehicle_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9950005")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": 999999,
+                "permit_type": "oregon",
+                "failure_category": "portal_unavailable",
+            },
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_viewer_gets_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer has permits.view only, not permits.manage → 403."""
+        carrier = await _create_carrier(db, admin_user, "9950006")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-06")
+        await vehicle.save(db)
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_retry_schedule@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "failure_category": "portal_unavailable",
+            },
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_fleet_manager_can_schedule(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """fleet_manager has permits.manage → can schedule a retry."""
+        carrier = await _create_carrier(db, admin_user, "9950007")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-07")
+        await vehicle.save(db)
+        _fm, fm_token = await _create_fleet_manager(
+            db, carrier, admin_user, "fm_retry_schedule@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {fm_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "failure_category": "portal_unavailable",
+            },
+        )
+        assert response.status_code == 201
+
+
+class TestListPermitRetriesEndpoint:
+    """GET /api/v1/carriers/{client_id}/permits/portal/retries"""
+
+    @pytest.mark.asyncio
+    async def test_list_retries_viewer_can_access(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer has permits.view → can list scheduled retries (200)."""
+        carrier = await _create_carrier(db, admin_user, "9950008")
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_retry_list@example.com"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json() == []
+
+    @pytest.mark.asyncio
+    async def test_list_retries_no_carrier_membership_returns_403_or_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9950009")
+        no_access_user = User(
+            email="no_access_retry_list@example.com",
+            first_name="No",
+            last_name="Access",
+            hashed_password=get_password_hash("no_pass"),
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await no_access_user.save(db)
+        no_access_token = create_access_token(
+            subject=no_access_user.id, expires_delta=timedelta(hours=24)
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {no_access_token}"},
+        )
+        assert response.status_code in (403, 404)
+
+
+class TestCancelPermitRetryEndpoint:
+    """POST /api/v1/carriers/{client_id}/permits/portal/retries/{job_id}/cancel"""
+
+    async def _schedule_job(
+        self, client: AsyncClient, carrier: Client, vehicle: Vehicle, token: str
+    ) -> int:
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "failure_category": "portal_unavailable",
+            },
+        )
+        assert response.status_code == 201
+        return response.json()["id"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_retry_fleet_manager_can_cancel(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9950010")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-10")
+        await vehicle.save(db)
+        _fm, fm_token = await _create_fleet_manager(
+            db, carrier, admin_user, "fm_retry_cancel@example.com"
+        )
+        job_id = await self._schedule_job(client, carrier, vehicle, fm_token)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries/{job_id}/cancel",
+            headers={"Authorization": f"Bearer {fm_token}"},
+        )
+        assert response.status_code == 200
+        assert response.json()["status"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_cancel_retry_viewer_gets_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """viewer has permits.view only, not permits.manage → 403."""
+        carrier = await _create_carrier(db, admin_user, "9950011")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-11")
+        await vehicle.save(db)
+        job_id = await self._schedule_job(client, carrier, vehicle, admin_token)
+        _viewer, viewer_token = await _create_viewer(
+            db, carrier, admin_user, "viewer_retry_cancel@example.com"
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries/{job_id}/cancel",
+            headers={"Authorization": f"Bearer {viewer_token}"},
+        )
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_cancel_retry_not_found_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9950012")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries/999999/cancel",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404

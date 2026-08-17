@@ -46,6 +46,12 @@ async def _carrier_and_vehicle(db: AsyncSession) -> tuple[Client, Vehicle]:
     return carrier, vehicle
 
 
+async def _new_vehicle(db: AsyncSession, carrier: Client, unit_number: str) -> Vehicle:
+    vehicle = Vehicle(client_id=carrier.id, unit_number=unit_number)
+    await vehicle.save(db)
+    return vehicle
+
+
 async def _schedule(db, carrier, vehicle, **kwargs):
     return await schedule_retry(
         db,
@@ -183,6 +189,69 @@ class TestClaimDueJobs:
         await cancel_retry_job(db, job)
 
         assert await claim_due_retry_jobs(db) == []
+
+    async def test_two_sequential_claims_never_return_the_same_job(
+        self, db: AsyncSession
+    ):
+        """B3: the claim is one transaction — SELECT ... FOR UPDATE SKIP
+        LOCKED, mutate, commit once — so a job claimed by one sweep can never
+        be handed out again by a later sweep. This is the portable half of
+        the guarantee: SQLite has no row-level locking, so it cannot exercise
+        the SKIP LOCKED concurrency behaviour itself (that only matters
+        against Postgres, where two *overlapping* sweeps race), but it does
+        prove the claim-once, single-commit semantics that make repeat
+        claims impossible in the first place.
+        """
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        jobs = []
+        for i in range(3):
+            other_vehicle = (
+                vehicle
+                if i == 0
+                else await _new_vehicle(db, carrier, unit_number=f"20{i}")
+            )
+            job = await _schedule(db, carrier, other_vehicle)
+            job.scheduled_for = datetime.now(UTC) - timedelta(minutes=1)
+            await job.save(db)
+            jobs.append(job)
+
+        first_batch = await claim_due_retry_jobs(db, limit=2)
+        second_batch = await claim_due_retry_jobs(db, limit=2)
+
+        first_ids = {j.id for j in first_batch}
+        second_ids = {j.id for j in second_batch}
+        assert len(first_ids) == 2
+        assert first_ids.isdisjoint(second_ids)
+        assert all(j.status == PermitRetryStatus.dispatched for j in first_batch)
+
+    async def test_claim_commits_exactly_once_for_the_whole_batch(
+        self, db: AsyncSession, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Regression guard for the bug: the old implementation called
+        ``.save()`` per row, which commits once per job. A correct
+        implementation commits the whole claimed batch in a single
+        transaction."""
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        other_vehicle = await _new_vehicle(db, carrier, unit_number="301")
+        for v in (vehicle, other_vehicle):
+            job = await _schedule(db, carrier, v)
+            job.scheduled_for = datetime.now(UTC) - timedelta(minutes=1)
+            await job.save(db)
+
+        commit_calls = 0
+        original_commit = db.commit
+
+        async def counting_commit(*args, **kwargs):
+            nonlocal commit_calls
+            commit_calls += 1
+            return await original_commit(*args, **kwargs)
+
+        monkeypatch.setattr(db, "commit", counting_commit)
+
+        claimed = await claim_due_retry_jobs(db)
+
+        assert len(claimed) == 2
+        assert commit_calls == 1
 
 
 class TestListActive:

@@ -142,7 +142,9 @@ class TestReporterNeverRaises:
 
         # `failure` is a list, not a dict — the shape a future caller could
         # plausibly get wrong.
-        assert await _report(failure=["not", "a", "dict"]) == "ENG-1"
+        filing = await _report(failure=["not", "a", "dict"])
+        assert filing.identifier == "ENG-1"
+        assert filing.url == "https://linear.app/x"
         # The ticket still carries the context that does not come from the
         # failure summary, so it is triageable.
         assert "Unit 104" in bodies[0]
@@ -156,8 +158,13 @@ class TestReporterNeverRaises:
 
         assert await _report() is None
 
-    async def test_returns_the_identifier_on_the_happy_path(self, enabled, monkeypatch):
-        """The guard rails must not have broken the thing they protect."""
+    async def test_returns_the_full_filing_on_the_happy_path(self, enabled, monkeypatch):
+        """The guard rails must not have broken the thing they protect.
+
+        B4/ticket 5: the caller needs the full ``LinearFiling`` — not just the
+        identifier — so downstream Slack/Telegram alerts can link straight to
+        the issue via ``.url``.
+        """
 
         async def create(title, description, **kwargs):
             assert "Oregon Trucking Online" in title
@@ -168,7 +175,10 @@ class TestReporterNeverRaises:
 
         _stub_service(monkeypatch, create)
 
-        assert await _report() == "ENG-214"
+        filing = await _report()
+        assert filing.identifier == "ENG-214"
+        assert filing.url == "https://linear.app/x"
+        assert filing.action == "created"
 
 
 class TestSourceTaggingAndDeduplication:
@@ -259,7 +269,9 @@ class TestSourceTaggingAndDeduplication:
             comments=comments,
         )
 
-        assert await _report(task_id="task-b") == "ENG-480"
+        filing = await _report(task_id="task-b")
+        assert filing.identifier == "ENG-480"
+        assert filing.action == "bumped"
         assert created == []
         assert len(comments) == 1
         issue_id, body = comments[0]
@@ -273,7 +285,12 @@ class TestSourceTaggingAndDeduplication:
     async def test_a_suppressed_occurrence_reports_no_identifier(
         self, enabled, monkeypatch
     ):
-        """Losing the concurrency claim must not file a second issue."""
+        """Losing the concurrency claim must not file a second issue.
+
+        The caller still gets back a ``LinearFiling`` (not bare ``None``) so
+        it can tell "suppressed" apart from "the integration is off/broken"
+        — but with no identifier or URL, since nothing was filed here.
+        """
         created: list[str] = []
 
         async def create(title, description, **kwargs):
@@ -288,7 +305,10 @@ class TestSourceTaggingAndDeduplication:
         monkeypatch.setattr(issue_filer, "_claim", denied)
         monkeypatch.setattr(issue_filer, "_CLAIM_LOSER_BACKOFF_SECONDS", 0)
 
-        assert await _report() is None
+        filing = await _report()
+        assert filing.action == "suppressed"
+        assert filing.identifier is None
+        assert filing.url is None
         assert created == []
 
 
@@ -327,6 +347,38 @@ class TestPermitResultSurvivesReportingFailure:
         assert result["failure"]["portal_name"] == "Oregon Trucking Online"
         # ...and the retry verdict was still decided.
         assert result["failure"]["retry_eligible"] is True
+
+    async def test_evidence_carries_both_the_identifier_and_the_url(
+        self, enabled, monkeypatch
+    ):
+        """`report_permit_failure_to_linear` returns the full `LinearFiling`
+        now, and both halves of it must reach `evidence` — the identifier for
+        the short reference, the URL because downstream Slack/Telegram
+        fan-out needs a clickable link, not just a code."""
+        from src.workers.tasks import permit_automation
+
+        async def create(title, description, **kwargs):
+            return {"identifier": "ENG-777", "url": "https://linear.app/x/ENG-777"}
+
+        _stub_service(monkeypatch, create)
+
+        result = await permit_automation._finalize_permit_result(
+            {
+                "success": False,
+                "error": "portal_unavailable",
+                "message": "The portal did not respond.",
+            },
+            carrier_id=7,
+            permit_type="oregon",
+            vehicle_id=42,
+            user_id=3,
+            task_id="task-xyz",
+            auto_retry=False,
+        )
+
+        evidence = result["failure"]["evidence"]
+        assert evidence["linear_issue"] == "ENG-777"
+        assert evidence["linear_issue_url"] == "https://linear.app/x/ENG-777"
 
     async def test_finalize_leaves_a_success_untouched(self, monkeypatch):
         from src.workers.tasks import permit_automation
