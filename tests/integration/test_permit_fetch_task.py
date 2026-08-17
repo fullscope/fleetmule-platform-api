@@ -688,8 +688,12 @@ class TestTerminalWriteSurvivesDroppedConnection:
             result = await _finalize_failed(db, fetch, failure, "Kentucky KYU")
 
         assert result["error"] == "sso_incomplete"
-        # Retried, and on a different session than the one that died.
-        assert len(saves) == 2
+        # Retried, and on a different session than the one that died: save #1
+        # dies, save #2 is the reconnect retry. Save #3 is
+        # `_finalize_failed`'s follow-up write of the (here: disabled/no-op)
+        # dev-alert result onto the now-terminal row — see
+        # `permit_dev_alert_service.report_permit_failure`.
+        assert len(saves) == 3
         assert saves[1] is not saves[0]
 
         # The instance stays usable after the retry — callers read it for the
