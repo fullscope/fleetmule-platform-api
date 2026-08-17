@@ -72,6 +72,7 @@ from src.api.v1.endpoints import (
     uc_ws,
     usage,
     user_connections,
+    user_onboarding,
     users,
     vehicles,
     webhook_motive,
@@ -507,6 +508,15 @@ api_router.include_router(
     molly_memories.router,
     prefix="/users/me/memories",
     tags=["molly"],
+)
+
+# User onboarding ("Meet Molly" setup wizard state) — user-scoped, no
+# carrier context. No agent:* tag → excluded from the MCP tool surface,
+# matching the other /users/me routers.
+api_router.include_router(
+    user_onboarding.router,
+    prefix="/users/me/onboarding",
+    tags=["users"],
 )
 
 # Public & Webhooks
