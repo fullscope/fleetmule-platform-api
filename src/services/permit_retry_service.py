@@ -42,35 +42,47 @@ MAX_RETRY_DELAY_MINUTES = 24 * 60
 # wait is ~15 min), short enough that yesterday's retries don't reopen a modal.
 ACTIVE_WINDOW_AFTER_DISPATCH = timedelta(hours=2)
 
+# How long a job may sit `dispatched` with no `celery_task_id` before the
+# sweep assumes the worker that claimed it died before it could hand off to
+# Celery, and gives it back. Comfortably longer than the couple of DB
+# round-trips between the claim commit and the celery_task_id write ever
+# take (see reap_stranded_retry_jobs), short enough that a genuinely stuck
+# job does not sit invisible for long.
+STRANDED_RETRY_JOB_TIMEOUT = timedelta(minutes=15)
+
 
 def is_retry_eligible_failure(failure_category: str | None) -> bool:
-    """Server-side re-derivation of whether a failure may be auto-retried.
+    """SECOND, defense-in-depth check on a failure category — not the gate.
 
-    B4c: ``POST /portal/retries`` used to trust whatever the React failure
-    modal sent — there was no server-side check at all, so a direct API call
-    could schedule an unattended re-run of *any* failure, including one that
-    happened at or after cart/checkout where a payment may already have been
-    submitted. This re-derives the verdict from ``failure_category`` against
-    the same authoritative portal-side/retry-eligible code table the worker
-    uses to build ``failure.retry_eligible`` in the first place
-    (``_PORTAL_SIDE_ERROR_CODES`` in
-    ``src.workers.tasks.permit_automation``, corrected by B4a/B4b to exclude
-    every mid-checkout code and ``automation_interrupted``) — never the
-    client's own say-so.
+    B4c/review-round-2: the PRIMARY eligibility gate on ``POST
+    /portal/retries`` is the worker's own ``failure.retry_eligible`` verdict
+    for the *specific run* being retried, read off that run's Celery task
+    result via the required ``task_id`` (see ``schedule_permit_retry`` in
+    ``permit_portal.py``). A category string alone cannot be the primary
+    gate: it is easy for a caller to spoof, and — more fundamentally — it
+    structurally cannot encode *operation-scoped* ineligibility (the same
+    category can be safely retryable during an ordinary document fetch and
+    never retryable during a payment run, e.g. the CTC past-due-fee task
+    always sets ``retry_offer=False`` regardless of category). Only the
+    per-run task result captures that.
+
+    This function is what runs *after* the task result already said
+    ``retry_eligible=True``, checking that run's own ``failure.category`` (not
+    anything client-supplied) against the same portal-side code table the
+    worker uses to build that verdict in the first place
+    (``_PORTAL_SIDE_ERROR_CODES`` in ``src.workers.tasks.permit_automation``,
+    corrected by B4a/B4b to exclude every mid-checkout code and
+    ``automation_interrupted``, and extended to include ``captcha_failed``/
+    ``ambiguous_response``/``unknown`` so it agrees with categories real
+    portal clients already mark portal-side). Both checks must pass. Belt
+    and suspenders: if the primary gate is ever wrong for a category this
+    table excludes, this still blocks it; if this table is ever stale for a
+    category the primary gate already approved, the primary gate still
+    caught the operation-scoped case that mattered.
 
     A missing/blank category is treated as NOT eligible: silence is not a
     portal-issue claim, and defaulting open here would just reopen the hole
     this function exists to close.
-
-    Note this is intentionally conservative in the other direction too: a
-    handful of portal-specific classifiers (Kentucky's ``captcha_failed`` /
-    ``sso_incomplete`` and friends) build their own
-    ``PermitFailureSummary(portal_issue=...)`` directly and use category
-    codes that are not part of this table, so a legitimately portal-side
-    failure from one of those flows will also be rejected here. Given the
-    failure mode being guarded against is a double-charge, erring toward
-    "no automatic retry" for an edge case is the correct trade — the
-    operator can always ask again once the portal is back.
     """
     from src.workers.tasks.permit_automation import _PORTAL_SIDE_ERROR_CODES
 
@@ -280,8 +292,53 @@ async def claim_due_retry_jobs(
         db.add(job)
 
     if jobs:
+        # No post-commit refresh: the session is expire_on_commit=False (see
+        # CLAUDE.md), so `job.status`/`job.dispatched_at` are already valid
+        # on the in-memory objects the caller gets back — refreshing here
+        # would just be an extra round-trip per claimed row for no benefit.
         await db.commit()
-        for job in jobs:
-            await db.refresh(job)
 
     return list(jobs)
+
+
+async def reap_stranded_retry_jobs(db: AsyncSession) -> int:
+    """Give back jobs a worker died before it could hand off to Celery.
+
+    ``claim_due_retry_jobs`` marks a job ``dispatched`` and commits *before*
+    ``send_task`` runs (see ``_process_permit_retries`` in
+    ``workers/tasks/permit_retry.py``) — that ordering is what makes the
+    claim itself atomic (B3). But it opens a narrow window: if the sweep
+    worker dies between that commit and writing back ``celery_task_id``
+    (SIGKILL, an OOM kill, an ECS rolling deploy landing mid-sweep), the job
+    is left ``dispatched`` with ``celery_task_id`` permanently ``NULL``.
+    Nothing else is watching it at that point — the beat sweep only looks at
+    ``pending`` jobs, and the web client's "is my retry running" poll keys
+    off ``celery_task_id``, which here was never set — so without this
+    reaper the job would sit stranded forever, neither retried nor visible.
+
+    Call this from the same periodic sweep that dispatches due jobs, before
+    ``claim_due_retry_jobs``, so a reaped job gets a chance to be picked back
+    up in the very same sweep (its ``scheduled_for`` is already in the past).
+    """
+    cutoff = datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT
+    stmt = select(PermitRetryJob).where(
+        PermitRetryJob.status == PermitRetryStatus.dispatched,
+        PermitRetryJob.celery_task_id.is_(None),
+        PermitRetryJob.dispatched_at < cutoff,
+    )
+    jobs = (await db.execute(stmt)).scalars().all()
+
+    for job in jobs:
+        job.status = PermitRetryStatus.pending
+        job.dispatched_at = None
+        db.add(job)
+
+    if jobs:
+        await db.commit()
+        logger.warning(
+            "permit_retry_stranded_jobs_reaped",
+            count=len(jobs),
+            job_ids=[job.id for job in jobs],
+        )
+
+    return len(jobs)

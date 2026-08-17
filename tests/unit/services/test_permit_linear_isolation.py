@@ -158,7 +158,9 @@ class TestReporterNeverRaises:
 
         assert await _report() is None
 
-    async def test_returns_the_full_filing_on_the_happy_path(self, enabled, monkeypatch):
+    async def test_returns_the_full_filing_on_the_happy_path(
+        self, enabled, monkeypatch
+    ):
         """The guard rails must not have broken the thing they protect.
 
         B4/ticket 5: the caller needs the full ``LinearFiling`` — not just the

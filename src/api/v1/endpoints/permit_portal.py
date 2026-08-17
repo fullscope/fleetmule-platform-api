@@ -1429,23 +1429,12 @@ async def get_permit_task_status(
     The task must have been dispatched for this carrier — returns 404 if the
     task_id is unknown or belongs to a different carrier.
     """
-    from src.workers.celery_app import app as celery_app
-
-    result = celery_app.AsyncResult(task_id)
-
-    # Best-effort carrier ownership check: if Celery stored the task args
-    # (requires result_extended=True), verify args[0] matches the requesting
-    # carrier.  If args aren't available (task still queued, or dispatched
-    # before result_extended was enabled), fall through — task UUIDs are
-    # cryptographically random and not guessable.
-    task_args = result.args  # tuple or None (requires result_extended=True)
-    if task_args and len(task_args) >= 1:
-        task_carrier_id = task_args[0]
-        if task_carrier_id != client.id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Task not found",
-            )
+    result = _resolve_owned_task_result(task_id, client.id)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        )
 
     response = {
         "task_id": task_id,
@@ -1502,6 +1491,32 @@ def _opaque_task_failure() -> dict:
     }
 
 
+def _resolve_owned_task_result(task_id: str, client_id: int):
+    """Resolve a Celery ``AsyncResult`` for *task_id*, scoped to *client_id*.
+
+    Shared by ``get_permit_task_status`` and ``schedule_permit_retry`` — both
+    need the same "is this task even this carrier's" check before trusting
+    anything about it.
+
+    Best-effort carrier ownership check: if Celery stored the task args
+    (requires ``result_extended=True``), verify ``args[0]`` matches the
+    requesting carrier. If args aren't available (task still queued, or
+    dispatched before ``result_extended`` was enabled), fall through — task
+    UUIDs are cryptographically random and not guessable.
+
+    Returns the ``AsyncResult``, or ``None`` when the task is known to
+    belong to a different carrier (callers should treat that the same as
+    "not found" — a 404/422, never revealing the task exists at all).
+    """
+    from src.workers.celery_app import app as celery_app
+
+    result = celery_app.AsyncResult(task_id)
+    task_args = result.args  # tuple or None (requires result_extended=True)
+    if task_args and len(task_args) >= 1 and task_args[0] != client_id:
+        return None
+    return result
+
+
 # ── Scheduled retries ─────────────────────────────────────────────────────────
 
 
@@ -1522,15 +1537,28 @@ async def schedule_permit_retry(
 
     Offered by the failure modal only when the state portal was at fault —
     but the modal's gate is a UI nicety, not a security boundary, so this
-    endpoint independently re-derives eligibility from
-    ``request_body.failure_category`` (B4c) and rejects with 422 when it is
-    not a portal-side, retry-eligible code. In particular, every mid-checkout
-    code and ``automation_interrupted`` are never eligible: a payment may
-    already have been submitted, and an unattended re-run risks charging the
-    card twice. The job is picked up by a beat sweep once its moment passes,
-    so the promise survives the operator closing the tab, and the result
-    reaches them through a notification (and the in-app modal, if they are
-    still around).
+    endpoint independently verifies eligibility itself before scheduling
+    anything. It does NOT trust a client-supplied category or boolean: it
+    re-fetches the Celery result for ``request_body.task_id`` (the run this
+    retry is for — same lookup ``get_permit_task_status`` does, including
+    the carrier-ownership check) and requires the *worker's own* verdict on
+    that specific run: ``failure.retry_eligible is True``. That verdict is
+    already operation-scoped — a payment task (e.g. the CTC past-due fee)
+    always computes it as False regardless of error code, which a
+    category-only check could never encode. ``is_retry_eligible_failure()``
+    is then applied as a second, defense-in-depth check against that same
+    run's own ``failure.category`` (not anything the client sent). Both
+    checks must pass, or this returns 422 — including when the task result
+    is missing, unowned, not finished, or has expired from the result
+    backend (its TTL means an old run simply cannot be retried through this
+    endpoint any more; the operator has to trigger the request again).
+
+    In particular, every mid-checkout code and ``automation_interrupted``
+    are never eligible: a payment may already have been submitted, and an
+    unattended re-run risks charging the card twice. The job is picked up by
+    a beat sweep once its moment passes, so the promise survives the
+    operator closing the tab, and the result reaches them through a
+    notification (and the in-app modal, if they are still around).
     """
     from fleetmule_core.models.driver import Vehicle
 
@@ -1546,23 +1574,73 @@ async def schedule_permit_retry(
             detail="Vehicle not found",
         )
 
-    if not is_retry_eligible_failure(request_body.failure_category):
+    ineligible_detail = (
+        "This failure is not eligible for an automatic retry. A scheduled "
+        "retry is only offered when the state portal itself was at fault, "
+        "never for a failure at or after cart/checkout or from a payment "
+        "run — a payment may already have been submitted."
+    )
+
+    task_result = _resolve_owned_task_result(request_body.task_id, client.id)
+    if task_result is None or not task_result.ready():
+        # Covers all three cases the caller cannot tell apart from a task_id
+        # alone: unknown id, a different carrier's task, and an expired
+        # result-backend entry (TTL) — Celery reports all of them as a
+        # not-ready/PENDING lookup, so they get the same conservative answer.
         logger.warning(
-            "permit_retry_rejected_ineligible",
+            "permit_retry_rejected_task_not_found",
             client_id=client.id,
             vehicle_id=request_body.vehicle_id,
-            permit_type=request_body.permit_type.value,
-            failure_category=request_body.failure_category,
+            task_id=request_body.task_id,
             user_id=current_user.id,
         )
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=(
-                "This failure is not eligible for an automatic retry. A "
-                "scheduled retry is only offered when the state portal "
-                "itself was at fault, never for a failure at or after "
-                "cart/checkout — a payment may already have been submitted."
+                "Could not find the failed run this retry is for — it may "
+                "have expired, already completed, or belong to a different "
+                "carrier. Please try the request again and retry from that "
+                "fresh failure."
             ),
+        )
+
+    if not task_result.successful():
+        # The task raised instead of returning a structured result (the same
+        # condition get_permit_task_status calls _opaque_task_failure() for)
+        # — there is no failure summary to trust, so no retry can be offered.
+        logger.warning(
+            "permit_retry_rejected_unstructured_result",
+            client_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            task_id=request_body.task_id,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ineligible_detail,
+        )
+
+    task_payload = task_result.result
+    failure = task_payload.get("failure") if isinstance(task_payload, dict) else None
+    task_retry_eligible = (
+        isinstance(failure, dict) and failure.get("retry_eligible") is True
+    )
+    category = failure.get("category") if isinstance(failure, dict) else None
+
+    if not task_retry_eligible or not is_retry_eligible_failure(category):
+        logger.warning(
+            "permit_retry_rejected_ineligible",
+            client_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            permit_type=request_body.permit_type.value,
+            task_id=request_body.task_id,
+            task_retry_eligible=task_retry_eligible,
+            failure_category=category,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ineligible_detail,
         )
 
     job = await schedule_retry(
@@ -1572,14 +1650,17 @@ async def schedule_permit_retry(
         permit_type=request_body.permit_type,
         user_id=current_user.id,
         delay_minutes=request_body.delay_minutes,
-        failure_category=request_body.failure_category,
-        failure_title=request_body.failure_title,
+        # Derived from the task's own (authoritative) failure summary, not
+        # the client-supplied legacy hint fields — see the schema docstring.
+        failure_category=category or request_body.failure_category,
+        failure_title=(failure or {}).get("title") or request_body.failure_title,
     )
     logger.info(
         "permit_retry_requested",
         client_id=client.id,
         vehicle_id=request_body.vehicle_id,
         permit_type=request_body.permit_type.value,
+        task_id=request_body.task_id,
         job_id=job.id,
         user_id=current_user.id,
     )

@@ -248,6 +248,23 @@ def _is_clean_message(text: str | None) -> bool:
 #     same reason. Both code paths must land on "not retry-eligible" so a
 #     direct retry-scheduling API call and an unhandled-exception path never
 #     disagree about whether it is safe to run the request unattended again.
+#
+# ``captcha_failed``, ``ambiguous_response`` and ``unknown`` were added after
+# the B2 review round: the *primary* eligibility gate on POST /portal/retries
+# is now the worker's own ``failure.retry_eligible`` verdict for the specific
+# run being retried (read off the Celery task result, keyed by task_id — see
+# ``schedule_permit_retry``), not this table. Several portal clients
+# legitimately build their own ``PermitFailureSummary`` with ``portal_issue``
+# set for these three categories (Kentucky's captcha/SSO fallbacks, Oregon's
+# "step 2 form never appeared", NM/NY/CTC's "could not confirm the result").
+# This table is now only a SECOND, defense-in-depth check against that
+# already-server-computed category, so it must not disagree with codes the
+# primary gate already treats as eligible — that would just make the
+# secondary check reject legitimate retries the worker itself approved.
+# Note this table has no say over *operation-scoped* ineligibility: a
+# failure whose task ran with ``retry_offer=False`` (e.g. the CTC past-due
+# fee payment) is never retry-eligible regardless of category, because that
+# is decided per-run by the worker, not by this table.
 _PORTAL_SIDE_ERROR_CODES: frozenset[str] = frozenset(
     {
         "portal_unavailable",
@@ -261,6 +278,9 @@ _PORTAL_SIDE_ERROR_CODES: frozenset[str] = frozenset(
         "portal_error",
         "portal_layout_changed",
         "automation_error",
+        "captcha_failed",
+        "ambiguous_response",
+        "unknown",
     }
 )
 

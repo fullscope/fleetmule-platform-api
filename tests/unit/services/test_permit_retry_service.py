@@ -20,10 +20,12 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.services.permit_retry_service import (
     MAX_RETRY_DELAY_MINUTES,
     MIN_RETRY_DELAY_MINUTES,
+    STRANDED_RETRY_JOB_TIMEOUT,
     cancel_pending_retries_for,
     cancel_retry_job,
     claim_due_retry_jobs,
     list_active_retry_jobs,
+    reap_stranded_retry_jobs,
     schedule_retry,
 )
 
@@ -230,7 +232,16 @@ class TestClaimDueJobs:
         """Regression guard for the bug: the old implementation called
         ``.save()`` per row, which commits once per job. A correct
         implementation commits the whole claimed batch in a single
-        transaction."""
+        transaction.
+
+        This is a deliberately white-box test — it spies on
+        ``db.commit`` (an implementation detail, not an observable outcome)
+        because "one commit per batch" is exactly the property the old
+        per-row ``.save()`` bug violated and no black-box assertion on the
+        returned jobs can distinguish "committed once" from "committed once
+        per row that all happened to succeed". Pinning the mechanism here is
+        intentional, not an accident of how the test was written.
+        """
         carrier, vehicle = await _carrier_and_vehicle(db)
         other_vehicle = await _new_vehicle(db, carrier, unit_number="301")
         for v in (vehicle, other_vehicle):
@@ -252,6 +263,103 @@ class TestClaimDueJobs:
 
         assert len(claimed) == 2
         assert commit_calls == 1
+
+
+class TestReapStrandedJobs:
+    """B3 review follow-up: a sweep worker can die between claim_due_retry_
+    jobs' commit (status=dispatched) and writing back celery_task_id in
+    _process_permit_retries, stranding the job dispatched-with-no-task-id
+    forever. reap_stranded_retry_jobs is the recovery for that window."""
+
+    async def test_a_stranded_dispatched_job_is_reset_to_pending(
+        self, db: AsyncSession
+    ):
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = None
+        job.dispatched_at = (
+            datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT - timedelta(minutes=1)
+        )
+        await job.save(db)
+
+        reaped = await reap_stranded_retry_jobs(db)
+
+        assert reaped == 1
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.pending
+        assert job.dispatched_at is None
+
+    async def test_a_dispatched_job_with_a_task_id_is_left_alone(
+        self, db: AsyncSession
+    ):
+        """A job that was actually handed off to Celery — even one still
+        running well past the stranded timeout — must not be reset back to
+        pending, or the sweep would dispatch a second, concurrent run of a
+        job that is already in flight."""
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = "task-still-running"
+        job.dispatched_at = (
+            datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT - timedelta(minutes=1)
+        )
+        await job.save(db)
+
+        reaped = await reap_stranded_retry_jobs(db)
+
+        assert reaped == 0
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.dispatched
+        assert job.celery_task_id == "task-still-running"
+
+    async def test_a_recently_stranded_job_is_left_alone(self, db: AsyncSession):
+        """Inside the timeout window, a missing celery_task_id is just the
+        normal in-flight gap between the claim commit and the send_task
+        write — not yet evidence the worker died."""
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = None
+        job.dispatched_at = datetime.now(UTC) - timedelta(minutes=1)
+        await job.save(db)
+
+        reaped = await reap_stranded_retry_jobs(db)
+
+        assert reaped == 0
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.dispatched
+
+    async def test_a_pending_job_is_not_touched(self, db: AsyncSession):
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+
+        reaped = await reap_stranded_retry_jobs(db)
+
+        assert reaped == 0
+        await db.refresh(job)
+        assert job.status == PermitRetryStatus.pending
+
+    async def test_reaping_lets_the_same_sweep_reclaim_the_job(self, db: AsyncSession):
+        """The point of reaping before claiming in the same sweep: a
+        stranded job whose scheduled_for is already in the past is
+        immediately eligible again, not stuck for another full sweep
+        interval."""
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = None
+        job.scheduled_for = datetime.now(UTC) - timedelta(minutes=20)
+        job.dispatched_at = (
+            datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT - timedelta(minutes=1)
+        )
+        await job.save(db)
+
+        await reap_stranded_retry_jobs(db)
+        reclaimed = await claim_due_retry_jobs(db)
+
+        assert [j.id for j in reclaimed] == [job.id]
+        assert reclaimed[0].status == PermitRetryStatus.dispatched
 
 
 class TestListActive:

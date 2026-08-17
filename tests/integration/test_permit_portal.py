@@ -3224,21 +3224,80 @@ class TestStartInventoryFetchNewYork:
 # ===========================================================================
 
 
+def _mock_task_result(
+    *,
+    carrier_id: int,
+    ready: bool = True,
+    successful: bool = True,
+    result: dict | None = None,
+    args: list | None = None,
+):
+    """Build a fake Celery ``AsyncResult`` for schedule_permit_retry's lookup.
+
+    Mirrors the ``AsyncResult`` shape ``TestGetPermitTaskStatusEndpoint``
+    already stubs out (same underlying attributes:
+    ``.args``/``.ready()``/``.successful()``/``.result``), since
+    ``schedule_permit_retry`` re-fetches the task the same way
+    ``get_permit_task_status`` does.
+    """
+    from unittest.mock import MagicMock
+
+    mock_result = MagicMock()
+    mock_result.args = args if args is not None else [carrier_id]
+    mock_result.ready.return_value = ready
+    mock_result.successful.return_value = successful
+    mock_result.result = result
+    mock_result.status = "SUCCESS" if successful else "FAILURE"
+    return mock_result
+
+
+def _patch_async_result(monkeypatch, mock_result) -> None:
+    import src.workers.celery_app as celery_mod
+
+    monkeypatch.setattr(celery_mod.app, "AsyncResult", lambda task_id: mock_result)
+
+
+def _eligible_failure_result(category: str = "portal_unavailable") -> dict:
+    """A task result the worker itself marked retry-eligible."""
+    return {
+        "success": False,
+        "error": category,
+        "message": "The portal did not respond.",
+        "failure": {
+            "title": "The Oregon portal did not respond",
+            "category": category,
+            "portal_issue": "The Oregon portal is having issues right now",
+            "portal_name": "Oregon Trucking Online",
+            "retry_eligible": True,
+            "evidence": {},
+        },
+    }
+
+
 class TestSchedulePermitRetryEndpoint:
     """POST /api/v1/carriers/{client_id}/permits/portal/retries"""
 
     @pytest.mark.asyncio
-    async def test_schedule_retry_portal_side_failure_succeeds(
+    async def test_schedule_retry_eligible_task_result_succeeds(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
-        """A genuinely portal-side failure code schedules a retry (201)."""
+        """The worker's own retry_eligible=True on the referenced task_id,
+        plus a category the defense-in-depth table also allows → 201."""
         carrier = await _create_carrier(db, admin_user, "9950001")
         vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-01")
         await vehicle.save(db)
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(
+                carrier_id=carrier.id,
+                result=_eligible_failure_result("portal_unavailable"),
+            ),
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
@@ -3246,9 +3305,8 @@ class TestSchedulePermitRetryEndpoint:
             json={
                 "vehicle_id": vehicle.id,
                 "permit_type": "oregon",
+                "task_id": "task-eligible-1",
                 "delay_minutes": 30,
-                "failure_category": "portal_unavailable",
-                "failure_title": "The Oregon portal did not respond",
             },
         )
         assert response.status_code == 201
@@ -3256,20 +3314,41 @@ class TestSchedulePermitRetryEndpoint:
         assert data["vehicle_id"] == vehicle.id
         assert data["permit_type"] == "oregon"
         assert data["status"] == "pending"
+        # Bookkeeping fields are derived from the task's own failure summary,
+        # not trusted from the (absent, here) client-supplied hint fields.
+        assert data["source_failure_category"] == "portal_unavailable"
 
     @pytest.mark.asyncio
-    async def test_schedule_retry_checkout_class_failure_returns_422(
+    async def test_schedule_retry_spoofed_category_with_ineligible_task_result_returns_422(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
-        """B4c: a direct API call cannot schedule a retry for a checkout-class
-        failure — a payment may already have been submitted to the portal."""
+        """A client-supplied failure_category is never trusted: even a
+        plausible-looking ``portal_unavailable`` hint cannot buy a retry when
+        the actual task this refers to was not retry-eligible."""
         carrier = await _create_carrier(db, admin_user, "9950002")
         vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-02")
         await vehicle.save(db)
+        ineligible_result = {
+            "success": False,
+            "error": "login_failed",
+            "message": "Invalid credentials.",
+            "failure": {
+                "title": "Login failed",
+                "category": "login_failed",
+                "portal_issue": None,
+                "retry_eligible": False,
+                "evidence": {},
+            },
+        }
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(carrier_id=carrier.id, result=ineligible_result),
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
@@ -3277,13 +3356,15 @@ class TestSchedulePermitRetryEndpoint:
             json={
                 "vehicle_id": vehicle.id,
                 "permit_type": "oregon",
-                "failure_category": "cart_checkout_failed",
+                "task_id": "task-spoofed-1",
+                # Spoofed legacy hint fields — must have no effect.
+                "failure_category": "portal_unavailable",
+                "failure_title": "The Oregon portal did not respond",
             },
         )
         assert response.status_code == 422
         assert "not eligible" in response.json()["detail"].lower()
 
-        # No job was ever created for it.
         from fleetmule_core.models.permit import PermitRetryJob
 
         rows = (
@@ -3301,18 +3382,74 @@ class TestSchedulePermitRetryEndpoint:
         assert rows == []
 
     @pytest.mark.asyncio
-    async def test_schedule_retry_automation_interrupted_returns_422(
+    async def test_schedule_retry_payment_failure_returns_422_even_with_in_set_category(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
-        """B4b: automation_interrupted is never retry-eligible — an
-        interrupted run may have already enrolled or paid."""
+        """B4d: a payment-operation failure (retry_offer=False, so the worker
+        computed retry_eligible=False) is rejected even though its category
+        (portal_unavailable) is in the defense-in-depth allow-list — the
+        category table cannot encode the operation-scoped rule, only the
+        per-run task verdict can."""
+        carrier = await _create_carrier(db, admin_user, "9950013")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-13")
+        await vehicle.save(db)
+        payment_result = {
+            "success": False,
+            "error": "portal_unavailable",
+            "message": "The portal did not respond.",
+            "failure": {
+                "title": "California CTC payment could not be completed",
+                "category": "portal_unavailable",
+                "portal_issue": "The California CTC portal is having issues right now",
+                # retry_offer=False on the payment task forces this False
+                # regardless of the (otherwise in-set) category.
+                "retry_eligible": False,
+                "evidence": {},
+            },
+        }
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(carrier_id=carrier.id, result=payment_result),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "california_ctc",
+                "task_id": "task-payment-1",
+            },
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_checkout_class_category_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """B4a/B4b: even if the task result claimed retry_eligible=True, the
+        defense-in-depth category check independently rejects mid-checkout /
+        automation_interrupted categories."""
         carrier = await _create_carrier(db, admin_user, "9950003")
         vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-03")
         await vehicle.save(db)
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(
+                carrier_id=carrier.id,
+                result=_eligible_failure_result("cart_checkout_failed"),
+            ),
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
@@ -3320,29 +3457,100 @@ class TestSchedulePermitRetryEndpoint:
             json={
                 "vehicle_id": vehicle.id,
                 "permit_type": "oregon",
-                "failure_category": "automation_interrupted",
+                "task_id": "task-checkout-1",
             },
         )
         assert response.status_code == 422
 
     @pytest.mark.asyncio
-    async def test_schedule_retry_missing_failure_category_returns_422(
+    async def test_schedule_retry_expired_or_missing_task_result_returns_422(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
-        """Silence is not an eligibility claim — omitting failure_category
-        must not default to "eligible"."""
+        """An unknown/expired task_id (result backend TTL) → 422, not a
+        silent "eligible" default."""
         carrier = await _create_carrier(db, admin_user, "9950004")
         vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-04")
         await vehicle.save(db)
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(carrier_id=carrier.id, ready=False, result=None),
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"vehicle_id": vehicle.id, "permit_type": "oregon"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "task_id": "task-expired-1",
+            },
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_task_owned_by_different_carrier_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        carrier = await _create_carrier(db, admin_user, "9950014")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-14")
+        await vehicle.save(db)
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(
+                carrier_id=carrier.id,
+                args=[999999],  # a different carrier's task
+                result=_eligible_failure_result(),
+            ),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "task_id": "task-other-carrier-1",
+            },
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_schedule_retry_unstructured_task_failure_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The task raised instead of returning a structured result — no
+        failure summary to trust, so no retry can be offered."""
+        carrier = await _create_carrier(db, admin_user, "9950015")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-15")
+        await vehicle.save(db)
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(carrier_id=carrier.id, successful=False, result=None),
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "vehicle_id": vehicle.id,
+                "permit_type": "oregon",
+                "task_id": "task-crashed-1",
+            },
         )
         assert response.status_code == 422
 
@@ -3361,7 +3569,7 @@ class TestSchedulePermitRetryEndpoint:
             json={
                 "vehicle_id": 999999,
                 "permit_type": "oregon",
-                "failure_category": "portal_unavailable",
+                "task_id": "task-no-vehicle-1",
             },
         )
         assert response.status_code == 404
@@ -3388,7 +3596,7 @@ class TestSchedulePermitRetryEndpoint:
             json={
                 "vehicle_id": vehicle.id,
                 "permit_type": "oregon",
-                "failure_category": "portal_unavailable",
+                "task_id": "task-viewer-1",
             },
         )
         assert response.status_code == 403
@@ -3400,6 +3608,7 @@ class TestSchedulePermitRetryEndpoint:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
         """fleet_manager has permits.manage → can schedule a retry."""
         carrier = await _create_carrier(db, admin_user, "9950007")
@@ -3408,6 +3617,10 @@ class TestSchedulePermitRetryEndpoint:
         _fm, fm_token = await _create_fleet_manager(
             db, carrier, admin_user, "fm_retry_schedule@example.com"
         )
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(carrier_id=carrier.id, result=_eligible_failure_result()),
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
@@ -3415,7 +3628,7 @@ class TestSchedulePermitRetryEndpoint:
             json={
                 "vehicle_id": vehicle.id,
                 "permit_type": "oregon",
-                "failure_category": "portal_unavailable",
+                "task_id": "task-fm-1",
             },
         )
         assert response.status_code == 201
@@ -3478,15 +3691,24 @@ class TestCancelPermitRetryEndpoint:
     """POST /api/v1/carriers/{client_id}/permits/portal/retries/{job_id}/cancel"""
 
     async def _schedule_job(
-        self, client: AsyncClient, carrier: Client, vehicle: Vehicle, token: str
+        self,
+        client: AsyncClient,
+        carrier: Client,
+        vehicle: Vehicle,
+        token: str,
+        monkeypatch,
     ) -> int:
+        _patch_async_result(
+            monkeypatch,
+            _mock_task_result(carrier_id=carrier.id, result=_eligible_failure_result()),
+        )
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries",
             headers={"Authorization": f"Bearer {token}"},
             json={
                 "vehicle_id": vehicle.id,
                 "permit_type": "oregon",
-                "failure_category": "portal_unavailable",
+                "task_id": f"task-for-cancel-{vehicle.id}",
             },
         )
         assert response.status_code == 201
@@ -3499,6 +3721,7 @@ class TestCancelPermitRetryEndpoint:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
         carrier = await _create_carrier(db, admin_user, "9950010")
         vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-10")
@@ -3506,7 +3729,9 @@ class TestCancelPermitRetryEndpoint:
         _fm, fm_token = await _create_fleet_manager(
             db, carrier, admin_user, "fm_retry_cancel@example.com"
         )
-        job_id = await self._schedule_job(client, carrier, vehicle, fm_token)
+        job_id = await self._schedule_job(
+            client, carrier, vehicle, fm_token, monkeypatch
+        )
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/retries/{job_id}/cancel",
@@ -3522,12 +3747,15 @@ class TestCancelPermitRetryEndpoint:
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
+        monkeypatch,
     ):
         """viewer has permits.view only, not permits.manage → 403."""
         carrier = await _create_carrier(db, admin_user, "9950011")
         vehicle = Vehicle(client_id=carrier.id, unit_number="RETRY-11")
         await vehicle.save(db)
-        job_id = await self._schedule_job(client, carrier, vehicle, admin_token)
+        job_id = await self._schedule_job(
+            client, carrier, vehicle, admin_token, monkeypatch
+        )
         _viewer, viewer_token = await _create_viewer(
             db, carrier, admin_user, "viewer_retry_cancel@example.com"
         )
