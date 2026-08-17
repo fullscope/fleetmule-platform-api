@@ -430,3 +430,182 @@ class TestBotGroupsDeleteEndpoint:
 # /api/v1/admin/bot/groups/check behind require_signed_bot_token("tgbot") as
 # part of the MCP auth hardening migration.  Coverage now lives in
 # tests/integration/test_admin_bot.py::TestAdminBotGroupCheckEndpoint.
+
+
+# ===========================================================================
+# Cross-carrier conflicts
+# ===========================================================================
+
+
+class TestBotGroupsCrossCarrierConflict:
+    """One Telegram chat resolves to one carrier, so only one may hold it.
+
+    The bot's own connect flows have always refused a chat another carrier is
+    using. These pin the same refusal on the API surface, which could
+    previously create that state from the other direction — the duplicate
+    check only ever looked within the requesting carrier.
+    """
+
+    @pytest.mark.asyncio
+    async def test_add_group_held_by_another_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Connecting a chat another carrier already uses returns 409."""
+        holder = await _make_client_with_membership(
+            db, admin_user, name="Holding Fleet", usdot="4000001"
+        )
+        claimant = await _make_client_with_membership(
+            db, admin_user, name="Claiming Fleet", usdot="4000002"
+        )
+        await _make_bot_group(
+            db,
+            client_id=holder.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100contested",
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{claimant.id}/bot-groups/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_group_id": "-100contested"},
+        )
+
+        assert response.status_code == 409
+        # The holding carrier is not named — the caller has no membership there.
+        detail = response.json()["detail"]
+        assert "Holding Fleet" not in detail
+        assert str(holder.id) not in detail
+
+    @pytest.mark.asyncio
+    async def test_add_group_when_other_carriers_row_is_inactive(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A deactivated row releases the chat, so the next carrier may take it."""
+        holder = await _make_client_with_membership(
+            db, admin_user, name="Dormant Fleet", usdot="4000003"
+        )
+        claimant = await _make_client_with_membership(
+            db, admin_user, name="Next Fleet", usdot="4000004"
+        )
+        await _make_bot_group(
+            db,
+            client_id=holder.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100released",
+            is_active=False,
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{claimant.id}/bot-groups/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_group_id": "-100released"},
+        )
+
+        assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_reactivating_a_chat_another_carrier_took(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Deactivate releases the chat; switching back on must re-check it.
+
+        This is the path that needs no cross-carrier access at all: the row is
+        the carrier's own, and only the transition back to active can collide.
+        """
+        original = await _make_client_with_membership(
+            db, admin_user, name="First Fleet", usdot="4000005"
+        )
+        successor = await _make_client_with_membership(
+            db, admin_user, name="Second Fleet", usdot="4000006"
+        )
+        dormant = await _make_bot_group(
+            db,
+            client_id=original.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100reclaimed",
+            is_active=False,
+        )
+        await _make_bot_group(
+            db,
+            client_id=successor.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100reclaimed",
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{original.id}/bot-groups/{dormant.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_active": True},
+        )
+
+        assert response.status_code == 409
+
+    @pytest.mark.asyncio
+    async def test_reactivating_an_uncontested_chat_still_works(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The guard fires on the collision, not on reactivation itself."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="4000007"
+        )
+        dormant = await _make_bot_group(
+            db,
+            client_id=fleet_client.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100uncontested",
+            is_active=False,
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/{dormant.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"is_active": True},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["is_active"] is True
+
+    @pytest.mark.asyncio
+    async def test_patching_title_on_an_active_row_is_unaffected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An edit that does not claim the chat must not start failing."""
+        fleet_client = await _make_client_with_membership(
+            db, admin_user, usdot="4000008"
+        )
+        group = await _make_bot_group(
+            db,
+            client_id=fleet_client.id,
+            user_id=admin_user.id,
+            telegram_group_id="-100rename",
+            title="Before",
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{fleet_client.id}/bot-groups/{group.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_group_title": "After", "is_active": True},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_group_title"] == "After"

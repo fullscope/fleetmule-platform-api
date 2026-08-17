@@ -11,7 +11,7 @@ them as agent tools.
 
 import structlog
 from fastapi import APIRouter, Depends
-from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+from fleetmule_core.services import admin_service
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, require_signed_bot_token
@@ -68,28 +68,20 @@ async def check_group_allowed(
     """Check if a Telegram group is whitelisted for any client.
 
     Used by the bot to verify group authorization on join.
+
+    Delegates to ``admin_service.resolve_group`` rather than re-deriving the
+    lookup: this endpoint and the bot's in-process path must name the same
+    carrier for a chat, and a second copy of the query is free to disagree —
+    on ordering, on the active filter, on how ``read_all_messages`` is read.
     """
-    stmt = select(BotAllowedGroup).where(
-        BotAllowedGroup.telegram_group_id == telegram_group_id,
-        BotAllowedGroup.is_active == True,  # noqa: E712
+    allowed, client_id, read_all = await admin_service.resolve_group(
+        db, telegram_group_id
     )
-    result = await db.exec(stmt)
-    group = result.first()
-
-    if group:
-        from fleetmule_core.models.carrier import Carrier as Client
-
-        client_obj = await Client.find(db, group.client_id)
-        read_all = False
-        if client_obj and client_obj.settings:
-            tb = client_obj.settings.get("telegram_bot") or {}
-            read_all = bool(tb.get("read_all_messages", False))
-        return {
-            "allowed": True,
-            "client_id": group.client_id,
-            "read_all_messages": read_all,
-        }
-    return {"allowed": False, "client_id": None, "read_all_messages": False}
+    return {
+        "allowed": allowed,
+        "client_id": client_id,
+        "read_all_messages": read_all,
+    }
 
 
 @router.get("/user/check")
