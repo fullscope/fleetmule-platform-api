@@ -1,7 +1,19 @@
 from datetime import datetime
+from typing import Literal
 
 from fleetmule_core.models.user_connection import ConnectionStatus, ConnectorProvider
 from sqlmodel import SQLModel
+
+
+class ConnectionAuthorizeRequest(SQLModel):
+    """Optional body for the authorize endpoint.
+
+    ``return_to`` tells the OAuth callback where to send the browser once
+    consent is granted — back to Settings (default) or back to the "Meet
+    Molly" onboarding wizard.
+    """
+
+    return_to: Literal["settings", "onboarding"] = "settings"
 
 
 class UserConnectionRead(SQLModel):
