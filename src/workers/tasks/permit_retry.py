@@ -233,6 +233,12 @@ async def _notify_retry_outcome(
                 succeeded=succeeded,
                 failure_headline=headline,
             )
+            # notify_permit_retry_result only db.add()s + flush()es — it
+            # relies on the caller to commit. get_async_db() never commits on
+            # exit, so without this the notification row would be flushed
+            # then discarded when the session closes and the operator would
+            # never actually see it.
+            await db.commit()
     except Exception as exc:  # noqa: BLE001 — notification must not fail the retry
         logger.warning(
             "permit_retry_notification_failed", vehicle_id=vehicle_id, error=str(exc)

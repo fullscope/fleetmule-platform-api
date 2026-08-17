@@ -400,4 +400,10 @@ async def reap_stranded_retry_jobs(db: AsyncSession) -> int:
                 error=str(exc),
             )
 
+    # notify_permit_retry_result only db.add()s + flush()es the notification
+    # row — it relies on the caller to commit. Without this, every stranded-
+    # job notification created above would be flushed then rolled back when
+    # the session closes, and the operator would never actually see it.
+    await db.commit()
+
     return len(jobs)

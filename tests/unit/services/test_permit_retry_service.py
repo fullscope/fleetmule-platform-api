@@ -15,6 +15,7 @@ import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.permit import PermitRetryStatus, PermitType
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.permit_retry_service import (
@@ -319,6 +320,46 @@ class TestReapStrandedJobs:
         assert notified["client_id"] == carrier.id
         assert notified["vehicle_id"] == vehicle.id
         assert notified["succeeded"] is False
+
+    async def test_stranded_job_notification_is_actually_persisted(
+        self, db: AsyncSession
+    ):
+        """Review follow-up: notify_permit_retry_result only db.add()s +
+        flush()es the notification row — it relies on the caller to commit.
+        Without a commit after the notification loop, the row would be
+        flushed then discarded when the session closes and the operator
+        would never see it. Runs the real notify_permit_retry_result (not
+        mocked) and queries the row back out to prove it survived."""
+        from fleetmule_core.models.notification import UserNotification
+
+        carrier, vehicle = await _carrier_and_vehicle(db)
+        job = await _schedule(db, carrier, vehicle)
+        job.requested_by = 42
+        job.status = PermitRetryStatus.dispatched
+        job.celery_task_id = None
+        job.dispatched_at = (
+            datetime.now(UTC) - STRANDED_RETRY_JOB_TIMEOUT - timedelta(minutes=1)
+        )
+        await job.save(db)
+
+        reaped = await reap_stranded_retry_jobs(db)
+        assert reaped == 1
+
+        rows = (
+            (
+                await db.execute(
+                    select(UserNotification).where(
+                        UserNotification.user_id == 42,
+                        UserNotification.entity_type == "vehicle",
+                        UserNotification.entity_id == vehicle.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+        assert rows[0].client_id == carrier.id
 
     async def test_no_requester_means_no_notification_attempt(
         self, db: AsyncSession, monkeypatch: pytest.MonkeyPatch

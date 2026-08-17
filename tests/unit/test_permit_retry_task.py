@@ -209,3 +209,46 @@ class TestRunPermitRetryFailure:
         assert result["success"] is False
         assert result["error"] == "automation_error"
         assert "browser session crashed" in result["message"]
+
+
+class TestNotifyRetryOutcomePersistence:
+    """Review follow-up: notify_permit_retry_result only db.add()s +
+    flush()es the notification row — it relies on the caller to commit.
+    get_async_db() never commits on exit, so without an explicit commit in
+    _notify_retry_outcome the row would be flushed then discarded when the
+    session closes and the operator would never actually see it."""
+
+    async def test_the_outcome_notification_is_actually_persisted(self, db):
+        from fleetmule_core.models.notification import UserNotification
+        from sqlmodel import select
+
+        from src.workers.tasks.permit_retry import _notify_retry_outcome
+
+        carrier, vehicle = await _carrier_and_vehicle(db)
+
+        with patch(
+            "src.workers.tasks.permit_retry.get_async_db", lambda: _db_context(db)
+        ):
+            await _notify_retry_outcome(
+                carrier_id=carrier.id,
+                vehicle_id=vehicle.id,
+                permit_type="oregon",
+                user_id=99,
+                result={"success": False, "failure": {"title": "Retry failed"}},
+            )
+
+        rows = (
+            (
+                await db.execute(
+                    select(UserNotification).where(
+                        UserNotification.user_id == 99,
+                        UserNotification.entity_type == "vehicle",
+                        UserNotification.entity_id == vehicle.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(rows) == 1
+        assert rows[0].client_id == carrier.id
