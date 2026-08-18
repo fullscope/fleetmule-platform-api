@@ -150,13 +150,19 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.subscription_chase.scan_subscription_chase",
         "schedule": crontab(hour=10, minute=0),
     },
-    "sync-quest-sites-incremental": {
-        "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
-        "schedule": crontab(hour=5, minute=15),  # Daily ~off-hours UTC
+    "sync-quest-sites-daily": {
+        # US off-hours (05:15 UTC ≈ late evening / early morning US). Quest
+        # FullRetrieve must not run in US business hours — do not "fix" this
+        # into daytime UTC. Empty cache → FullRetrieve, else UpdateRetrieve.
+        # Logs: quest_sites_daily_sync_succeeded / _failed / _skipped_*.
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_daily",
+        "schedule": crontab(hour=5, minute=15),
     },
-    "sync-quest-sites-full-weekly": {
-        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
-        "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
+    "sync-quest-sites-full-monthly": {
+        # Monthly FullRetrieve on the 1st at 04:00 UTC (US off-hours) for
+        # catalog drift. Shares a Redis lock with the daily task.
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full_monthly",
+        "schedule": crontab(hour=4, minute=0, day_of_month=1),
     },
     "prompt-evolution-daily-pass": {
         # Analyses Molly turn telemetry, files bug candidates, and drafts
