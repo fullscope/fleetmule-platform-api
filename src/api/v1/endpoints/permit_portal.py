@@ -1016,7 +1016,16 @@ async def remove_vehicle_from_portal(
     current_user: CurrentUser,
     client: ClientDep,
     request_body: RemoveVehicleFromPortalRequest,
-    permit_type: PermitType = PermitType.kentucky,
+    # Required, and deliberately without the default its read-only siblings
+    # carry. A default answers "which state" for a caller that never said,
+    # and here that answer cancels a real permit in a state nobody named —
+    # irreversibly, with no refund, and plausibly on a carrier that holds
+    # permits in several states. The wrong-state case is worse than the
+    # unspecified one: a caller that omits it gets a 422 it can correct,
+    # where a default gets a cancellation it cannot. The read-only siblings
+    # keep their default because a wrong guess there costs a re-read; the
+    # other route that ends something identifies its target outright too.
+    permit_type: PermitType,
 ) -> Any:
     """Cancel a vehicle's permit on the state portal.
 
@@ -1026,8 +1035,10 @@ async def remove_vehicle_from_portal(
     fleet record) or by ``vin`` directly; Kentucky additionally needs
     ``portal_vehicle_guid`` because KYU matches on its own id.
 
-    Cancellation is irreversible and earns no refund on most portals, so the
-    caller is expected to have confirmed with the user first.
+    ``permit_type`` names the state and has no default: pass the state the
+    user actually asked about. Cancellation is irreversible and earns no
+    refund on most portals, so the caller is expected to have confirmed both
+    the vehicle and the state with the user first.
 
     Returns HTTP 202 immediately; the cancellation runs asynchronously and its
     outcome is read from the task status. Returns HTTP 404 if the portal does

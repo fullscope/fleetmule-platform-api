@@ -47,13 +47,22 @@ VIN = "3AKJHHDR4NSMX8204"
 class _FakePortalClient:
     """Portal client stand-in. Not a BaseHTTPPermitClient, so no login runs."""
 
-    def __init__(self, result: PermitOperationResult):
+    def __init__(
+        self, result: PermitOperationResult, listing: list[dict] | None = None
+    ):
         self._result = result
+        self._listing = listing or []
         self.calls: list[tuple] = []
 
     async def remove_vehicle(self, vin, vehicle_id=""):
         self.calls.append((vin, vehicle_id))
         return self._result
+
+    async def ensure_session(self, **kwargs):
+        return None
+
+    async def list_vehicles(self):
+        return self._listing
 
 
 def _ok(message: str = "Permit cancelled.") -> PermitOperationResult:
@@ -63,6 +72,13 @@ def _ok(message: str = "Permit cancelled.") -> PermitOperationResult:
 def _remove_vehicle(*args):
     """Call the worker's implementation, importing it only when needed."""
     from src.workers.tasks.permit_sync import _remove_vehicle as impl
+
+    return impl(*args)
+
+
+def _sync_inventory(*args):
+    """Call the worker's inventory sync, importing it only when needed."""
+    from src.workers.tasks.permit_sync import _sync_inventory as impl
 
     return impl(*args)
 
@@ -419,6 +435,157 @@ class TestBookkeepingFailureDoesNotRetryThePortal:
             )
 
         assert result["records_updated"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_failing_rollback_does_not_escape(self, db: AsyncSession):
+        """The rollback is part of the swallowing, so it is swallowed too.
+
+        What sends the handler here is usually a connection that did not
+        survive the multi-minute browser call, and rolling back a dead
+        connection raises again. That second exception leaves the guard the
+        same way an unguarded bookkeeping error would — into Celery's retry,
+        and back to a portal that has already irreversibly cancelled.
+        """
+        carrier, _vehicle, _permit = await _setup(db, "9700015")
+        fake = _FakePortalClient(_ok())
+
+        async def _dead_rollback():
+            raise RuntimeError("connection already closed")
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_NM, return_value=None),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch(
+                "src.workers.tasks.permit_sync._mark_permits_cancelled",
+                side_effect=RuntimeError("database is gone"),
+            ),
+            patch.object(db, "rollback", _dead_rollback),
+        ):
+            result = await _remove_vehicle(
+                carrier.id, PermitType.new_mexico.value, VIN, "", None
+            )
+
+        # Returned rather than raised: the portal is not asked a second time.
+        assert result["success"] is True
+        assert result["records_updated"] is False
+        assert len(fake.calls) == 1
+
+
+class TestInventorySyncDoesNotResurrectACancelledPermit:
+    """The two writers of ``permit.status`` must not disagree.
+
+    A portal inventory answers "is this vehicle registered", which is not the
+    same question as "what is this permit's status". Several states keep
+    listing a cancelled vehicle until its term runs out, so an upsert that
+    reads the listing as ``synced`` flips the cancel straight back — and the
+    cancel path flips it again on the next run. The permit reads as live on
+    the vehicle's permit tab and to the renewal sweep, which re-orders the
+    permit the carrier deliberately ended.
+    """
+
+    @staticmethod
+    def _listing(vin: str = VIN) -> list[dict]:
+        return [{"VIN": vin, "Guid": "portal-guid-1"}]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_permit_survives_the_next_sync(self, db: AsyncSession):
+        carrier, _vehicle, permit = await _setup(
+            db,
+            "9700020",
+            permit_type=PermitType.kentucky,
+            permit_status=PermitStatus.cancelled,
+        )
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            result = await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        assert result["success"] is True
+        await db.refresh(permit)
+        assert permit.status == PermitStatus.cancelled
+
+    @pytest.mark.asyncio
+    async def test_the_sync_still_refreshes_what_the_listing_does_say(
+        self, db: AsyncSession
+    ):
+        """Preserving the status must not stop the row recording the listing."""
+        carrier, _vehicle, permit = await _setup(
+            db,
+            "9700021",
+            permit_type=PermitType.kentucky,
+            permit_status=PermitStatus.cancelled,
+        )
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        await db.refresh(permit)
+        assert permit.portal_vehicle_guid == "portal-guid-1"
+        assert permit.last_synced_at is not None
+
+    @pytest.mark.asyncio
+    async def test_an_active_permit_is_still_marked_synced(self, db: AsyncSession):
+        """The guard is scoped: a normal permit still tracks the portal."""
+        carrier, _vehicle, permit = await _setup(
+            db,
+            "9700022",
+            permit_type=PermitType.kentucky,
+            permit_status=PermitStatus.completed,
+        )
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        await db.refresh(permit)
+        assert permit.status == PermitStatus.synced
+
+    @pytest.mark.asyncio
+    async def test_cancel_then_sync_then_cancel_is_stable(self, db: AsyncSession):
+        """Walk the loop the two writers would otherwise ping-pong around."""
+        carrier, _vehicle, permit = await _setup(
+            db,
+            "9700023",
+            permit_type=PermitType.kentucky,
+            permit_status=PermitStatus.synced,
+        )
+
+        fake = _FakePortalClient(_ok(), listing=self._listing())
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_NM, return_value=None),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+            patch("src.workers.tasks.permit_sync._get_cookie_cache", return_value=None),
+            patch("src.workers.tasks.permit_sync._release_db", return_value=None),
+        ):
+            await _remove_vehicle(
+                carrier.id, PermitType.kentucky.value, VIN, "portal-guid-1", None
+            )
+            await db.refresh(permit)
+            assert permit.status == PermitStatus.cancelled
+
+            # The portal goes on listing the vehicle until its term ends.
+            await _sync_inventory(carrier.id, PermitType.kentucky.value, None)
+
+        await db.refresh(permit)
+        assert permit.status == PermitStatus.cancelled
 
 
 class TestUnsupportedClientFailsCleanly:

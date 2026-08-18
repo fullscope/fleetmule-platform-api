@@ -27,6 +27,33 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
+def _sync_preserves_status(status) -> bool:
+    """Whether an inventory sync must leave this permit's status alone.
+
+    An inventory listing answers "is this vehicle registered with the portal",
+    which is not the same question as "what is this permit's status". The two
+    only look equivalent while every status is something the portal decides.
+    ``cancelled`` is not: it records a carrier's own irreversible instruction,
+    and several states keep listing a cancelled vehicle until its term runs
+    out, so the listing goes on saying "present" long after the answer stopped
+    meaning "active".
+
+    Without this the sync and ``_mark_permits_cancelled`` become two writers
+    of one field that disagree — the cancel flips ``synced`` to ``cancelled``,
+    the next sync flips it back, and each side is reachable from the other's
+    output, so the row alternates for as long as the portal lists the vehicle.
+    The permit reads as live again on the vehicle's permit tab and to the
+    renewal sweep, which is how a deliberately cancelled permit gets re-ordered.
+
+    A status is listed here when the portal's inventory cannot speak to it.
+    ``expired`` is the next candidate — nothing writes it today, so adding it
+    now would be an untested guard for a state that cannot occur.
+    """
+    from fleetmule_core.models.permit import PermitStatus  # noqa: PLC0415
+
+    return status in {PermitStatus.cancelled}
+
+
 def _failure_result(exc: PermitOperationError) -> dict:
     """Convert a structured PermitOperationError into a task result dict.
 
@@ -306,7 +333,11 @@ async def _sync_inventory(
 
             permit = existing_permits.get(vehicle.id)
             if permit:
-                permit.status = PermitStatus.synced
+                # The observational fields still refresh: the portal really
+                # did list this vehicle, and that is worth recording even on
+                # a permit whose status the listing has no say over.
+                if not _sync_preserves_status(permit.status):
+                    permit.status = PermitStatus.synced
                 permit.portal_vehicle_guid = pv.get("Guid")
                 permit.last_synced_at = now
                 permit.portal_data = pv
@@ -658,7 +689,8 @@ async def _persist_portal_inventory(
             now = datetime.now(UTC)
             permit = existing_permits.get(vehicle.id)
             if permit:
-                permit.status = PermitStatus.synced
+                if not _sync_preserves_status(permit.status):
+                    permit.status = PermitStatus.synced
                 permit.portal_vehicle_guid = norm["portal_guid"]
                 permit.last_synced_at = now
                 permit.portal_data = raw
@@ -1729,7 +1761,24 @@ async def _remove_vehicle(
                 await db.commit()
             except Exception as exc:
                 records_updated = False
-                await db.rollback()
+                # The rollback is part of the swallowing, so it has to be
+                # swallowed too. What sends us here is usually a connection
+                # that did not survive the browser call, and rolling back a
+                # dead connection raises again — out of this handler, past
+                # the guard, into Celery's retry, which would ask the portal
+                # to cancel a vehicle it has already irreversibly cancelled.
+                # The bookkeeping is already lost at this point; a failed
+                # rollback only decides whether that stays a bookkeeping
+                # problem or becomes a second real-world cancellation.
+                try:
+                    await db.rollback()
+                except Exception:
+                    logger.warning(
+                        "permit_cancel_rollback_failed",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                        exc_info=True,
+                    )
                 logger.error(
                     "permit_cancel_bookkeeping_failed",
                     carrier_id=carrier_id,

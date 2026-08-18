@@ -1156,6 +1156,49 @@ class TestRemoveVehicleFromPortalEndpoint:
     """POST /api/v1/carriers/{client_id}/permits/portal/remove-vehicle"""
 
     @pytest.mark.asyncio
+    async def test_permit_type_is_required(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Omitting the state must be refused, not defaulted.
+
+        This route reaches an irreversible, non-refundable cancellation, and a
+        carrier can hold permits in several states. A default would answer
+        "which state" for a caller that never said — cancelling a real permit
+        somewhere nobody named. A 422 is recoverable; the cancellation is not.
+        The agent manifest reads ``required`` from this signature, so the
+        assertion also pins what the model is allowed to omit.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800040")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "should-not-be-reached"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "1HGCM82633A123456", "portal_vehicle_guid": "abc-123-guid"},
+        )
+
+        assert response.status_code == 422
+        assert dispatched == []
+
+    @pytest.mark.asyncio
     async def test_remove_vehicle_kentucky_dispatches_task(
         self,
         client: AsyncClient,
