@@ -1749,12 +1749,60 @@ def verify_portal_credentials(
             raise
 
 
+async def _alert_credential_verify_failure(
+    db,
+    carrier_id: int,
+    permit_type: str,
+    *,
+    error_message: str,
+    summary: PermitFailureSummary | None = None,
+    suppress: bool = False,
+) -> None:
+    """File/bump a Linear issue and ping developers for a failed credential
+    check, without ever letting an alerting problem surface to the operator
+    verifying their login.
+
+    ``suppress=True`` skips this entirely — used by the R2 health check
+    (``permit_health.py``), which runs its own ``is_health_check=True`` alert
+    under its own policy (2-consecutive-transient-failures, its own
+    ``health:``-prefixed Linear fingerprint) immediately after this coroutine
+    returns. Without this, a health-check login failure would *also* fire
+    this ordinary, non-health-check alert — on a byte-identical fingerprint
+    to a real operator's failed "Verify Credentials" click — which could
+    dedupe onto (and bump) a real customer's open Linear issue, and would
+    bypass the health check's own alert policy entirely (e.g. paging on
+    every transient blip instead of only the 2nd consecutive one).
+    """
+    if suppress:
+        return
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        await report_permit_failure(
+            db,
+            source="credential_verify",
+            portal=permit_type,
+            carrier_id=carrier_id,
+            error_message=error_message,
+            summary=summary,
+        )
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
+
 async def _verify_credentials(
     carrier_id: int,
     permit_type: str,
     user_id: int | None,
+    *,
+    suppress_dev_alert: bool = False,
 ) -> dict:
-    """Attempt to establish a portal session to verify credentials."""
+    """Attempt to establish a portal session to verify credentials.
+
+    ``suppress_dev_alert`` is threaded through to every
+    ``_alert_credential_verify_failure`` call below — see that function's
+    docstring for why the R2 health check (``permit_health.py``) needs it.
+    """
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from sqlmodel import select
 
@@ -1825,7 +1873,15 @@ async def _verify_credentials(
                 permit_type=permit_type,
                 error=result.error,
             )
-            return {"success": False, "error": result.error or result.message}
+            error_message = result.error or result.message
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=error_message,
+                suppress=suppress_dev_alert,
+            )
+            return {"success": False, "error": error_message}
 
         portal_client = _get_portal_client(permit_type, credential, config)
         if not portal_client:
@@ -1854,6 +1910,14 @@ async def _verify_credentials(
                     permit_type=permit_type,
                     category=exc.summary.category,
                 )
+                await _alert_credential_verify_failure(
+                    db,
+                    carrier_id,
+                    permit_type,
+                    error_message=exc.summary.headline(),
+                    summary=exc.summary,
+                    suppress=suppress_dev_alert,
+                )
                 return _failure_result(exc)
             except Exception as exc:
                 logger.warning(
@@ -1861,6 +1925,23 @@ async def _verify_credentials(
                     carrier_id=carrier_id,
                     permit_type=permit_type,
                     error=str(exc),
+                )
+                # Scrub through the same classifier every other unhandled
+                # portal exception goes through before any of it can reach
+                # Slack/Telegram/Linear — a raw Playwright dump must never
+                # leave this process.
+                alert_summary = failure_summary_from_exception(
+                    exc,
+                    title=f"{permit_type} credential verification failed",
+                    category="unexpected_error",
+                )
+                await _alert_credential_verify_failure(
+                    db,
+                    carrier_id,
+                    permit_type,
+                    error_message=alert_summary.headline(),
+                    summary=alert_summary,
+                    suppress=suppress_dev_alert,
                 )
                 return {"success": False, "error": str(exc)}
 
@@ -1886,6 +1967,14 @@ async def _verify_credentials(
                 permit_type=permit_type,
                 category=exc.summary.category,
             )
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=exc.summary.headline(),
+                summary=exc.summary,
+                suppress=suppress_dev_alert,
+            )
             return _failure_result(exc)
         except Exception as exc:
             logger.warning(
@@ -1893,6 +1982,19 @@ async def _verify_credentials(
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 error=str(exc),
+            )
+            alert_summary = failure_summary_from_exception(
+                exc,
+                title=f"{permit_type} credential verification failed",
+                category="unexpected_error",
+            )
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=alert_summary.headline(),
+                summary=alert_summary,
+                suppress=suppress_dev_alert,
             )
             return {"success": False, "error": str(exc)}
         finally:
@@ -2287,6 +2389,16 @@ async def _finalize_failed(
     if closed_status == PermitFetchStatus.cancelled:
         return await _finalize_cancelled(db, fetch, portal_label)
 
+    # Terminal status FIRST, alerting SECOND. `report_permit_failure` can run
+    # up to ~20s of network I/O (Linear + Slack + Telegram), and this
+    # function's caller holds a NullPool connection open the whole time it
+    # runs. Doing the network call before the write risked: a dropped
+    # connection during that wait leaving the fetch stuck showing "running"
+    # forever (see `_release_db`'s docstring for the exact hazard this
+    # module already guards against elsewhere); a user cancel landing in
+    # that window being clobbered by this write when it finally lands; and
+    # the operator's terminal status being delayed behind alerting that has
+    # nothing to do with what they see.
     headline = failure.headline()
     fetch.status = PermitFetchStatus.failed
     fetch.error_message = headline[:2000]
@@ -2297,6 +2409,28 @@ async def _finalize_failed(
         fetch.client_id, str(fetch.permit_type), "failed", headline
     )
     await _maybe_notify(fetch, portal_label)
+
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        await report_permit_failure(
+            db,
+            source="inventory_fetch",
+            portal=str(fetch.permit_type),
+            carrier_id=fetch.client_id,
+            error_message=headline,
+            summary=failure,
+            fetch_id=fetch.id,
+        )
+        # `report_permit_failure` mutated `failure.evidence` in place with
+        # the Linear issue id/url after the row above was already saved —
+        # persist that follow-up so the failure modal can link straight to
+        # the ticket. Best effort: the fetch is already terminal either way.
+        fetch.failure_summary = failure.to_dict()
+        await _save_fetch(db, fetch)
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
     return _summary_result(failure)
 
 
@@ -2352,12 +2486,35 @@ async def _mark_fetch_failed(
             PermitFetchStatus.failed,
         ):
             return
+        # Terminal status FIRST, alerting SECOND — see `_finalize_failed` for
+        # why the ordering matters (dropped-connection / cancel-clobber
+        # hazard while up to ~20s of network I/O runs on this same session).
+        headline = failure.headline()
         fetch.status = PermitFetchStatus.failed
-        fetch.error_message = failure.headline()[:2000]
+        fetch.error_message = headline[:2000]
         fetch.failure_summary = failure.to_dict()
         fetch.completed_at = datetime.now(UTC)
         await _save_fetch(db, fetch)
         await _maybe_notify(fetch, portal_label)
+
+        try:
+            from src.services.permit_dev_alert_service import report_permit_failure
+
+            await report_permit_failure(
+                db,
+                source="inventory_fetch",
+                portal=permit_type,
+                carrier_id=carrier_id,
+                error_message=headline,
+                summary=failure,
+                fetch_id=fetch_id,
+            )
+            # Best-effort follow-up write of the Linear issue id/url onto the
+            # already-terminal row (see `_finalize_failed`).
+            fetch.failure_summary = failure.to_dict()
+            await _save_fetch(db, fetch)
+        except Exception as alert_exc:  # noqa: BLE001 — must not mask the failure
+            logger.warning("permit_failure_dev_alert_skipped", error=str(alert_exc))
     await _update_config_sync_status(
         carrier_id, permit_type, "failed", failure.headline()
     )

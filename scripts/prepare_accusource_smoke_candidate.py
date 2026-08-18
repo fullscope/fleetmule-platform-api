@@ -114,17 +114,29 @@ async def prepare(
 
         # Unlock Drug Test: prior pipeline steps must be settled (not pending).
         driver.cdl_review_status = driver.cdl_review_status or "passed"
-        driver.mvr_status = "clear" if not driver.mvr_status or driver.mvr_status in (
-            "pending",
-            "ordered",
-            "processing",
-        ) else driver.mvr_status
+        driver.mvr_status = (
+            "clear"
+            if not driver.mvr_status
+            or driver.mvr_status
+            in (
+                "pending",
+                "ordered",
+                "processing",
+            )
+            else driver.mvr_status
+        )
         driver.mvr_result = driver.mvr_result or "pass"
-        driver.psp_status = "clear" if not driver.psp_status or driver.psp_status in (
-            "pending",
-            "processing",
-            "ordered",
-        ) else driver.psp_status
+        driver.psp_status = (
+            "clear"
+            if not driver.psp_status
+            or driver.psp_status
+            in (
+                "pending",
+                "processing",
+                "ordered",
+            )
+            else driver.psp_status
+        )
         driver.clearinghouse_status = (
             driver.clearinghouse_status
             if driver.clearinghouse_status

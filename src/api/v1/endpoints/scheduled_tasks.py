@@ -11,6 +11,7 @@ from fleetmule_core.models.scheduled_task import (
     ScheduleType,
     TriggeredBy,
 )
+from fleetmule_core.services.compliance_service import system_automations_pausable
 from sqlmodel import func, select
 
 from src.api.deps import (
@@ -42,7 +43,11 @@ TASK_TYPES = [
     {
         "type": "compliance_scan",
         "name": "Compliance Scan",
-        "description": "Scan drivers and vehicles for compliance issues and generate alerts",
+        "description": (
+            "Scan drivers and vehicles for compliance issues and generate "
+            "alerts. Runs every 6 hours and is mandatory — it cannot be "
+            "paused by anyone."
+        ),
         "config_schema": None,
     },
     {
@@ -351,7 +356,13 @@ async def get_scheduled_task(
         "now, so resuming a paused automation waits for its next slot instead "
         "of firing immediately. If the task is system-managed "
         "(is_system=true), only the status field may be updated "
-        "(pause/resume) — any other field returns 403."
+        "(pause/resume) — any other field returns 403. The compliance_scan "
+        "system task is mandatory and can never be paused (403). The "
+        "fmcsa_auto_sync and document_ai_backfill system tasks are also "
+        "mandatory unless the carrier's automation policy explicitly allows "
+        "pausing them (see the admin automation-policy endpoint) — "
+        "otherwise pausing them also returns 403. Resuming (status=active) "
+        "is always allowed."
     ),
 )
 async def update_scheduled_task(
@@ -387,6 +398,23 @@ async def update_scheduled_task(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="System automations can only be paused or resumed",
             )
+
+        requested_status = task_in.model_dump(exclude_unset=True).get("status")
+        pausing = (
+            requested_status is not None
+            and str(requested_status).lower() != ScheduledTaskStatus.active.value
+        )
+        if pausing:
+            if task.task_type == ScheduledTaskType.compliance_scan:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="The compliance scan is mandatory and cannot be paused",
+                )
+            if not system_automations_pausable(client):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="System automations are mandatory for this carrier",
+                )
 
     update_data = task_in.model_dump(exclude_unset=True)
     for field, value in update_data.items():

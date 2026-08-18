@@ -15,6 +15,7 @@ Covers:
 """
 
 import re
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -36,15 +37,18 @@ async def _create_announcement(
     content: str = "Test content",
     is_published: bool = True,
     created_by_id: int | None = None,
+    published_at: datetime | None = None,
 ) -> Announcement:
-    """Persist and return an Announcement."""
-    from datetime import UTC, datetime
+    """Persist and return an Announcement.
 
+    ``published_at`` overrides the default timestamp (now when published,
+    None when draft) — used by the account-age cutoff tests.
+    """
     announcement = Announcement(
         title=title,
         content=content,
         is_published=is_published,
-        published_at=datetime.now(UTC) if is_published else None,
+        published_at=published_at or (datetime.now(UTC) if is_published else None),
         created_by_id=created_by_id,
     )
     await announcement.save(db)
@@ -1254,3 +1258,172 @@ class TestAnnouncementImageServeEndpoint:
             )
 
         assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# TestAnnouncementsAccountAgeCutoff
+# ---------------------------------------------------------------------------
+
+
+class TestAnnouncementsAccountAgeCutoff:
+    """Announcements that predate the user's account are treated as viewed.
+
+    A brand-new user must not be greeted with the entire historical back
+    catalog in the "What's new" auto-popup / unread badge (they remain
+    browsable in the list, just never "unread").
+    """
+
+    @pytest.mark.asyncio
+    async def test_list_pre_account_announcement_is_viewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Published before the account existed -> is_viewed True without any view row."""
+        await _create_announcement(
+            db,
+            title="Ancient News",
+            published_at=datetime.now(UTC) - timedelta(days=365),
+        )
+
+        response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = {item["title"]: item for item in response.json()["items"]}
+        assert items["Ancient News"]["is_viewed"] is True
+
+    @pytest.mark.asyncio
+    async def test_list_post_account_announcement_is_unviewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Published after the account was created -> still unviewed until viewed."""
+        await _create_announcement(
+            db,
+            title="Fresh News",
+            published_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+
+        response = await client.get(
+            "/api/v1/announcements/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        items = {item["title"]: item for item in response.json()["items"]}
+        assert items["Fresh News"]["is_viewed"] is False
+
+    @pytest.mark.asyncio
+    async def test_unread_count_excludes_pre_account_announcements(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Only announcements published after account creation count as unread."""
+        await _create_announcement(
+            db,
+            title="Ancient 1",
+            published_at=datetime.now(UTC) - timedelta(days=365),
+        )
+        await _create_announcement(
+            db,
+            title="Ancient 2",
+            published_at=datetime.now(UTC) - timedelta(days=30),
+        )
+        await _create_announcement(
+            db,
+            title="Fresh",
+            published_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+
+        response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_view_still_flips_post_account_announcement(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """POST /{id}/view still works for post-account announcements."""
+        announcement = await _create_announcement(
+            db,
+            title="Fresh Viewable",
+            published_at=datetime.now(UTC) + timedelta(minutes=5),
+        )
+
+        view_response = await client.post(
+            f"/api/v1/announcements/{announcement.id}/view",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert view_response.status_code in (200, 201, 204)
+
+        response = await client.get(
+            "/api/v1/announcements/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.json()["count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_get_single_pre_account_announcement_is_viewed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_token: str,
+    ):
+        """Single-item endpoint applies the same cutoff."""
+        announcement = await _create_announcement(
+            db,
+            title="Ancient Single",
+            published_at=datetime.now(UTC) - timedelta(days=100),
+        )
+
+        response = await client.get(
+            f"/api/v1/announcements/{announcement.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["is_viewed"] is True
+
+    @pytest.mark.asyncio
+    async def test_unpublished_draft_uses_created_at_for_cutoff(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """published_at NULL falls back to created_at for the cutoff (drafts
+        visible to admins created after them count as viewed)."""
+        draft = await _create_announcement(
+            db,
+            title="Old Draft",
+            is_published=False,
+        )
+        # Force the draft's created_at into the past, before the admin account.
+        draft.created_at = datetime.now(UTC) - timedelta(days=365)
+        await draft.save(db)
+
+        response = await client.get(
+            "/api/v1/announcements/?include_drafts=true",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = {item["title"]: item for item in response.json()["items"]}
+        assert items["Old Draft"]["is_viewed"] is True

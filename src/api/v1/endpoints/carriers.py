@@ -54,6 +54,10 @@ from fleetmule_core.rbac.errors import (
     RoleNotFound,
 )
 from fleetmule_core.services.client_service import list_clients_for_user
+from fleetmule_core.services.compliance_service import (
+    ensure_system_automations,
+    system_automations_pausable,
+)
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
@@ -200,6 +204,7 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
         active_driver_count=active_drivers,
         active_vehicle_count=active_vehicles,
         owner=owner_summary,
+        system_automations_pausable=system_automations_pausable(carrier),
     )
 
 
@@ -269,6 +274,7 @@ async def _build_carrier_read_bulk(
             active_driver_count=driver_counts.get(c.id, 0),
             active_vehicle_count=vehicle_counts.get(c.id, 0),
             owner=_owner_summary(c.owner_id),
+            system_automations_pausable=system_automations_pausable(c),
         )
         for c in carriers
     ]
@@ -433,15 +439,9 @@ async def create_carrier(
     db.add(membership)
 
     # Seed system automations for the new carrier (idempotent).
-    from fleetmule_core.services.compliance_service import (
-        ensure_compliance_scan_task,
-        ensure_document_ai_backfill_task,
-        ensure_fmcsa_auto_sync_task,
+    await ensure_system_automations(
+        db, carrier.id, pausable=system_automations_pausable(carrier)
     )
-
-    await ensure_compliance_scan_task(db, carrier.id)
-    await ensure_fmcsa_auto_sync_task(db, carrier.id)
-    await ensure_document_ai_backfill_task(db, carrier.id)
 
     from src.services.permit_credential_service import ensure_permit_portal_credentials
 
@@ -506,15 +506,9 @@ async def update_carrier(
 
     await carrier.save(db)
 
-    from fleetmule_core.services.compliance_service import (
-        ensure_compliance_scan_task,
-        ensure_document_ai_backfill_task,
-        ensure_fmcsa_auto_sync_task,
+    await ensure_system_automations(
+        db, carrier.id, pausable=system_automations_pausable(carrier)
     )
-
-    await ensure_compliance_scan_task(db, carrier.id)
-    await ensure_fmcsa_auto_sync_task(db, carrier.id)
-    await ensure_document_ai_backfill_task(db, carrier.id)
     await db.commit()
 
     return await _build_carrier_read(db, carrier)

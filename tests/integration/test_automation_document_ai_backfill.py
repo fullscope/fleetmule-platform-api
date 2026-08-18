@@ -28,11 +28,13 @@ from fleetmule_core.models.scheduled_task import (
 )
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import StaticPool
-from sqlmodel import SQLModel
+from sqlmodel import SQLModel, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.workers.tasks.automation_runner import (
     BACKFILL_BATCH_LIMIT,
+    REPAIR_ATTEMPTED_MARKER,
+    REPAIR_EXPIRY_THRESHOLD_DAYS,
     _handle_document_ai_backfill,
 )
 
@@ -131,6 +133,7 @@ async def _make_document(
     with_file: bool = True,
     entity_id: int = 1,
     document_type: str = "CDL",
+    expiry_date=None,
 ) -> EntityDocument:
     doc = EntityDocument(
         client_id=client_id,
@@ -139,6 +142,7 @@ async def _make_document(
         document_type=document_type,
         status=status,
         extracted_data=extracted_data,
+        expiry_date=expiry_date,
     )
     await doc.save(db)
     if with_file:
@@ -571,6 +575,48 @@ class TestDocumentAiBackfillCreditLimit:
         assert result["output_data"]["credit_blocked"] == 2
 
 
+class TestDocumentAiBackfillRepairCreditLimit:
+    async def test_repair_pass_credit_exhaustion_is_folded_into_credit_blocked(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """When the carrier's Document AI credit limit is exhausted mid-way
+        through the repair pass, the number of repair candidates skipped
+        must be folded into the same `credit_blocked` field the primary
+        pass reports through (Fix J) — not silently dropped."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992010")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        for i in range(2):
+            await _make_document(
+                db,
+                carrier.id,
+                entity_id=300 + i,
+                extracted_data={"expiration_date": "2020-01-01"},
+                expiry_date=far_past,
+            )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                # Primary pass never runs (no never-extracted docs), so the
+                # repair loop's very first credit check is exhausted.
+                new=AsyncMock(return_value=(False, 2_000_000, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 0
+        assert result["output_data"]["credit_blocked"] == 2
+
+
 class TestDocumentAiBackfillOutputShape:
     async def test_output_data_has_expected_keys(self, sqlmodel_db: AsyncSession):
         """output_data must always contain the five documented count keys."""
@@ -621,3 +667,389 @@ class TestDocumentAiBackfillOutputShape:
             result = await _handle_document_ai_backfill(db, task, run)
 
         assert result["output_data"]["expiry_captured"] == 1
+
+
+class TestDocumentAiRepairPass:
+    """Tests for the WS3.4 repair pass appended to _handle_document_ai_backfill:
+    after the primary never-extracted batch, re-extract already-extracted
+    documents whose stored expiry_date looks like a bogus far-past extraction.
+    """
+
+    async def test_far_past_expiry_document_is_repaired_and_marked(
+        self, sqlmodel_db: AsyncSession
+    ):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992001")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        doc = await _make_document(
+            db,
+            carrier.id,
+            entity_id=1,
+            extracted_data={"expiration_date": "2020-01-01"},
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 1
+        assert result["output_data"]["repair_failed"] == 0
+
+        refreshed = await EntityDocument.find(db, doc.id)
+        assert refreshed.extracted_data.get("field") == "value"
+        assert REPAIR_ATTEMPTED_MARKER in refreshed.extracted_data
+
+    async def test_already_marked_document_is_skipped(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992002")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        await _make_document(
+            db,
+            carrier.id,
+            entity_id=1,
+            extracted_data={
+                "expiration_date": "2020-01-01",
+                REPAIR_ATTEMPTED_MARKER: "2026-01-01T00:00:00+00:00",
+            },
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 0
+
+    async def test_error_blob_document_is_skipped(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992003")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        await _make_document(
+            db,
+            carrier.id,
+            entity_id=1,
+            extracted_data={"error": "Failed to download file from S3"},
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 0
+
+    async def test_test_date_only_expiry_document_is_skipped(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """A Drug Test document whose expiry came only from test_date is
+        legitimately always in the past (D5) — must not be repaired."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992004")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        await _make_document(
+            db,
+            carrier.id,
+            entity_id=1,
+            document_type="Drug Test",
+            extracted_data={"test_date": "2020-01-01"},
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 0
+
+    async def test_null_expiration_date_alongside_test_date_is_skipped(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """A field explicitly set to None (e.g. {"test_date": ..., "expira-
+        tion_date": None}) must not count as "has a true expiry field" —
+        key *presence* is not the same as a *truthy* value. Before Fix G,
+        `"expiration_date" in extracted_data` was True even though the value
+        was None, so this Drug Test/DVIR doc incorrectly lost its test-date-
+        only exemption and was treated as repair-eligible."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992009")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        await _make_document(
+            db,
+            carrier.id,
+            entity_id=1,
+            document_type="Drug Test",
+            extracted_data={"test_date": "2020-01-01", "expiration_date": None},
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 0
+
+    async def test_budget_exhausted_by_primary_batch_skips_repair(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """When the primary never-extracted batch already consumed the full
+        BACKFILL_BATCH_LIMIT, the repair pass must not run at all."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992005")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        for i in range(BACKFILL_BATCH_LIMIT):
+            await _make_document(db, carrier.id, entity_id=100 + i)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        repair_candidate = await _make_document(
+            db,
+            carrier.id,
+            entity_id=999,
+            extracted_data={"expiration_date": "2020-01-01"},
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["scanned"] == BACKFILL_BATCH_LIMIT
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 0
+
+        refreshed = await EntityDocument.find(db, repair_candidate.id)
+        assert REPAIR_ATTEMPTED_MARKER not in (refreshed.extracted_data or {})
+
+    async def test_failed_repair_extraction_is_marked_and_counted(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """A repair-pass extraction failure is counted in repair_failed and
+        still gets the attempted marker so it isn't retried every day — and,
+        critically, the previously-extracted fields survive the failure
+        instead of being destroyed by the error blob (Fix A: merge, not
+        replace, in _persist_backfill_extraction_error)."""
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992006")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        far_past = datetime.now(UTC) - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10)
+        doc = await _make_document(
+            db,
+            carrier.id,
+            entity_id=1,
+            extracted_data={"expiration_date": "2020-01-01"},
+            expiry_date=far_past,
+        )
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=ValueError("boom")),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 0
+        assert result["output_data"]["repair_failed"] == 1
+
+        refreshed = await EntityDocument.find(db, doc.id)
+        assert refreshed.extracted_data.get("error") == "boom"
+        assert REPAIR_ATTEMPTED_MARKER in refreshed.extracted_data
+        # The original extracted field must survive alongside the error and
+        # the attempted marker — a transient repair failure must not destroy
+        # previously extracted data.
+        assert refreshed.extracted_data.get("expiration_date") == "2020-01-01"
+
+    async def test_ineligible_docs_ahead_in_sort_order_do_not_starve_eligible_doc(
+        self, sqlmodel_db: AsyncSession
+    ):
+        """Starvation guard, sized so it genuinely discriminates.
+
+        Ineligible docs keep a far-past expiry_date and sort first (oldest
+        expiry_date first). Two ineligible classes exist:
+        - marker/error blobs — excluded in SQL (Fix D);
+        - test_date/inspection_date-only docs (Drug Test / DVIR: far-past
+          expiry is legitimate and exempt) — cannot be excluded in SQL, so
+          the repair pass keyset-paginates past them.
+
+        With BACKFILL_BATCH_LIMIT patched to 2 and _REPAIR_MAX_PAGES patched
+        to 2 (chunk = budget*3 = 6, max 12 SQL-visible rows scanned):
+        - 12 marked docs with the oldest expiries would consume both pages
+          if the SQL marker exclusion were removed -> test fails;
+        - 7 test_date-only docs ahead of the eligible doc force pagination:
+          page 1 = 6 test-date rows (0 eligible), page 2 = last test-date
+          row + the eligible doc -> repaired. A single non-paginated
+          LIMIT-6 fetch would never reach the eligible doc -> test fails.
+        """
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992008")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        base = datetime.now(UTC)
+        # Class 1 — marked docs, oldest expiries. Must be SQL-excluded or
+        # they exhaust both pages.
+        for i in range(12):
+            await _make_document(
+                db,
+                carrier.id,
+                entity_id=200 + i,
+                extracted_data={
+                    "expiration_date": "2015-01-01",
+                    REPAIR_ATTEMPTED_MARKER: "2026-01-01T00:00:00+00:00",
+                },
+                expiry_date=base
+                - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 2000, minutes=i),
+            )
+        # Class 1b — error blob, also SQL-excluded.
+        await _make_document(
+            db,
+            carrier.id,
+            entity_id=213,
+            extracted_data={"error": "Failed to download file from S3"},
+            expiry_date=base - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 1900),
+        )
+        # Class 2 — test_date-only docs (Python-ineligible, SQL-visible).
+        # Sort ahead of the eligible doc; pagination must walk past them.
+        for i in range(7):
+            await _make_document(
+                db,
+                carrier.id,
+                entity_id=220 + i,
+                extracted_data={"test_date": "2019-06-01"},
+                expiry_date=base
+                - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 1500, minutes=i),
+            )
+
+        # Eligible: far-past expiry, no marker/error, true expiry field,
+        # sorts after every ineligible doc above.
+        eligible = await _make_document(
+            db,
+            carrier.id,
+            entity_id=240,
+            extracted_data={"expiration_date": "2020-01-01"},
+            expiry_date=base - timedelta(days=REPAIR_EXPIRY_THRESHOLD_DAYS + 10),
+        )
+
+        with (
+            patch("src.workers.tasks.automation_runner.BACKFILL_BATCH_LIMIT", 2),
+            patch("src.workers.tasks.automation_runner._REPAIR_MAX_PAGES", 2),
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(side_effect=_ok_extract()),
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new=AsyncMock(return_value=(True, 0, 2_000_000)),
+            ),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        assert result["output_data"]["repaired"] == 1
+        assert result["output_data"]["repair_failed"] == 0
+
+        refreshed = await EntityDocument.find(db, eligible.id)
+        assert refreshed.extracted_data.get("field") == "value"
+        assert REPAIR_ATTEMPTED_MARKER in refreshed.extracted_data
+
+        # Drug Test / DVIR docs were walked past, not repaired or marked.
+        for i in range(7):
+            docs = await db.exec(
+                select(EntityDocument).where(
+                    EntityDocument.client_id == carrier.id,
+                    EntityDocument.entity_id == 220 + i,
+                )
+            )
+            test_date_doc = docs.one()
+            assert test_date_doc.extracted_data == {"test_date": "2019-06-01"}
+
+    async def test_output_data_includes_repair_keys(self, sqlmodel_db: AsyncSession):
+        db = sqlmodel_db
+        carrier = await _make_carrier(db, "9992007")
+        task = await _make_task(db, carrier.id)
+        run = await _make_run(db, task)
+
+        with patch(
+            "fleetmule_core.services.usage.usage_service.check_credit_limit",
+            new=AsyncMock(return_value=(True, 0, 2_000_000)),
+        ):
+            result = await _handle_document_ai_backfill(db, task, run)
+
+        data = result["output_data"]
+        assert "repaired" in data
+        assert "repair_failed" in data
+        assert "Repaired" in result["output_text"]

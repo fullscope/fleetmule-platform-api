@@ -4,6 +4,7 @@ from typing import Any
 
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
+    PermitRetryStatus,
     PermitStatus,
     PermitType,
 )
@@ -302,6 +303,57 @@ class PermitTaskStatusResponse(SQLModel):
     task_id: str
     status: str  # PENDING, STARTED, SUCCESS, FAILURE, RETRY
     result: dict | None = None
+
+
+class SchedulePermitRetryRequest(SQLModel):
+    """Body for POST /portal/retries — the failure modal's retry offer.
+
+    ``permit_type`` used to be a defaulted query param on this POST (silently
+    falling back to ``PermitType.oregon`` if the caller forgot it) — a
+    footgun on a mutating endpoint. It is now a required body field.
+
+    ``task_id`` (required) is the Celery task id of the failed run this
+    retry is for — the web client already has it (it dispatched the run and
+    polled ``GET /portal/task/{task_id}`` for the result). The endpoint
+    re-fetches that task's own result and requires the *worker's* verdict
+    (``failure.retry_eligible is True``) before scheduling anything — see
+    ``schedule_permit_retry`` in ``permit_portal.py``. ``failure_category``/
+    ``failure_title`` are no longer authoritative for eligibility (a client
+    could send any string); they are superseded by the values read off the
+    task's own failure summary and kept here only as an optional legacy
+    hint for older callers.
+    """
+
+    vehicle_id: int
+    permit_type: PermitType
+    task_id: str
+    # Minutes to wait before running the request again. The UI offers 30; the
+    # service clamps anything outside its own sane bounds.
+    delay_minutes: int = 30
+    # Legacy/optional — see class docstring. Not used to decide eligibility;
+    # the server derives the persisted category/title from the task's own
+    # failure summary instead.
+    failure_category: str | None = None
+    failure_title: str | None = None
+
+
+class PermitRetryJobRead(SQLModel):
+    """A scheduled second attempt at a permit request."""
+
+    id: int
+    client_id: int
+    vehicle_id: int
+    permit_type: PermitType
+    status: PermitRetryStatus
+    scheduled_for: datetime
+    dispatched_at: datetime | None = None
+    # Set once the sweep hands the job to the permits worker. The web client
+    # watches this task to deliver the retry's outcome.
+    celery_task_id: str | None = None
+    requested_by: int | None = None
+    source_failure_category: str | None = None
+    source_failure_title: str | None = None
+    created_at: datetime | None = None
 
 
 class AddVehicleToPortalRequest(SQLModel):

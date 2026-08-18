@@ -9,6 +9,7 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_delinquency,
     admin_mcp_usage,
+    admin_permit_health,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
@@ -72,6 +73,7 @@ from src.api.v1.endpoints import (
     uc_ws,
     usage,
     user_connections,
+    user_onboarding,
     users,
     vehicles,
     webhook_motive,
@@ -205,6 +207,13 @@ api_router.include_router(
 # ``agent:*`` tag and stays off the MCP tool list.
 api_router.include_router(
     admin_mcp_usage.router,
+    prefix="/admin",
+    tags=["admin"],
+)
+# Permit portal health-check results (R2 synthetic monitoring). Ops/eng
+# surface only — no agent:* tag, so it stays off the MCP tool list.
+api_router.include_router(
+    admin_permit_health.router,
     prefix="/admin",
     tags=["admin"],
 )
@@ -349,10 +358,17 @@ api_router.include_router(
     tags=["permits", "agent:fleet"],
 )
 # permit_portal: portal interaction endpoints (portal metadata, config, sync)
+# NOTE: no router-level "agent:fleet" tag here (unlike permits.router above).
+# schedule_permit_retry can enroll a vehicle and drive a decrypted-card
+# checkout, so it must never be an agent/MCP tool (see B2 in
+# docs/tickets/permit-monitoring-2-api-pr503-fixes.md). Every other endpoint
+# in this router opts in individually via its own `tags=["agent:fleet"]`
+# (the same per-endpoint opt-in pattern used by carriers.router /
+# client_users.router), so this mount intentionally omits it.
 api_router.include_router(
     permit_portal.router,
     prefix="/carriers/{client_id}/permits",
-    tags=["permits", "agent:fleet"],
+    tags=["permits"],
 )
 # Telematics integrations (Samsara)
 api_router.include_router(
@@ -507,6 +523,15 @@ api_router.include_router(
     molly_memories.router,
     prefix="/users/me/memories",
     tags=["molly"],
+)
+
+# User onboarding ("Meet Molly" setup wizard state) — user-scoped, no
+# carrier context. No agent:* tag → excluded from the MCP tool surface,
+# matching the other /users/me routers.
+api_router.include_router(
+    user_onboarding.router,
+    prefix="/users/me/onboarding",
+    tags=["users"],
 )
 
 # Public & Webhooks

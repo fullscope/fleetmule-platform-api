@@ -401,6 +401,40 @@ class TestCarrierSettingsPipelinePatch:
         step_ids = {s["id"] for s in data["hiring_pipeline"]["steps"]}
         assert step_ids == {"psp", "contracts"}
 
+    @pytest.mark.asyncio
+    async def test_patch_settings_cannot_sneak_system_automations_pausable(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ClientSettingsUpdate has no `system_automations_pausable` field —
+        sending it must be silently dropped (extra='ignore'), not sneak the
+        automation-policy flag past the dedicated super_admin-only admin
+        endpoint."""
+        from fleetmule_core.services.compliance_service import (
+            system_automations_pausable,
+        )
+
+        carrier = await _make_carrier(db, usdot="7800009")
+        await _give_carrier_access(db, admin_user, carrier)
+
+        assert system_automations_pausable(carrier) is False
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "system_automations_pausable": True,
+                "required_documents": {"driver": ["CDL Front"]},
+            },
+        )
+        assert response.status_code == 200
+
+        await db.refresh(carrier)
+        assert system_automations_pausable(carrier) is False
+
 
 # ---------------------------------------------------------------------------
 # Class: PATCH /carriers/{carrier_id}/settings — auto_advance config

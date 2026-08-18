@@ -70,6 +70,7 @@ class CarrierRead(SQLModel):
     settings: dict | None = None
     owner_id: int | None = None
     owner: OwnerSummary | None = None
+    system_automations_pausable: bool = False
 
 
 # ---------------------------------------------------------------------------
