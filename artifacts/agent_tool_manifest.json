@@ -29436,6 +29436,25 @@
       "operation_id": "update_carrier_settings",
       "parameters_json_schema": {
         "properties": {
+          "assistant": {
+            "anyOf": [
+              {
+                "description": "Per-carrier assistant (Molly) behavior settings.\n\nCarrier-wide and surface-independent: a change here applies to every\nmember of the carrier, wherever they talk to the assistant.",
+                "properties": {
+                  "alert_nudge_enabled": {
+                    "default": true,
+                    "title": "Alert Nudge Enabled",
+                    "type": "boolean"
+                  }
+                },
+                "title": "AssistantSettings",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "carrier_id": {
             "title": "Carrier Id",
             "type": "integer",
