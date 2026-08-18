@@ -43,7 +43,7 @@ from src.schemas.task import (
     TaskRead,
     TaskUpdate,
 )
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import is_inline_unsafe, sanitize_filename
 
 logger = structlog.get_logger(__name__)
 
@@ -913,6 +913,12 @@ async def download_task_attachment(
 ) -> Any:
     """Get a presigned download URL for a task attachment."""
     await _ensure_task_visible(db, task, current_user, client.id)
+
+    # The upload allowlist keeps markup out, but attachments predating it (or
+    # written by another path) must not be previewable either.
+    if is_inline_unsafe(attachment.mime_type):
+        disposition = "attachment"
+
     s3 = get_s3_service()
     url = s3.get_presigned_download_url(
         attachment.s3_key,

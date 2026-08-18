@@ -487,6 +487,32 @@ class TestUploadEsignAttachment:
 
         assert resp.status_code == 400
 
+    def test_html_content_is_rejected(self):
+        """HTML is a recognized type, but not one this endpoint accepts.
+
+        The content sniffer identifies markup (document uploads need that), so
+        this gate has to check membership in the allowed set rather than
+        "did the sniffer recognize anything".
+        """
+        app = _build_app()
+        http = TestClient(app, raise_server_exceptions=False)
+
+        find_patch, perm_patch = _all_rbac_patches()
+        with (
+            find_patch,
+            perm_patch,
+        ):
+            resp = http.post(
+                "/carriers/42/esign/attachments/upload",
+                files=_make_upload_file(
+                    b"<html><body><script>alert(1)</script></body></html>",
+                    "payload.html",
+                    "text/html",
+                ),
+            )
+
+        assert resp.status_code == 400
+
     # -----------------------------------------------------------------------
     # S3 upload failure → 500
     # -----------------------------------------------------------------------

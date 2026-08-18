@@ -4339,11 +4339,19 @@ async def _store_application_document(
         f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
     )
 
+    # Markup is stored as inert text carrying an attachment disposition, so an
+    # applicant cannot get a URL that renders their own HTML in a reviewer's
+    # browser (see ``storage_headers``).
+    from src.utils.filenames import storage_headers
+
+    storage_type, storage_disposition = storage_headers(content_type)
+
     s3 = get_s3_service()
     if not s3.upload_file(
         file_content=file_content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     ):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -4396,7 +4404,7 @@ async def upload_application_document(
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+        file_content, file.content_type or "application/octet-stream", file.filename
     )
 
     doc = await _store_application_document(

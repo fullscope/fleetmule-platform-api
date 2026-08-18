@@ -174,6 +174,7 @@ from src.schemas.driver_application import (
 )
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
 
 router = APIRouter()
@@ -5495,8 +5496,14 @@ async def get_cdl_documents(
     items = []
     for doc in docs:
         for f in doc.files:
+            # Markup is never previewed inline — an uploaded .html would
+            # otherwise render as a page from the storage origin (stored XSS).
             url = s3_service.get_presigned_download_url(
-                f.s3_key, expiration=900, disposition="inline"
+                f.s3_key,
+                expiration=900,
+                disposition=(
+                    "attachment" if is_inline_unsafe(f.mime_type) else "inline"
+                ),
             )
             items.append(
                 {
