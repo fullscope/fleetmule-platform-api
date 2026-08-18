@@ -7222,7 +7222,8 @@
               "inactive_candidate_followup",
               "weekly_kpi_report",
               "cron_agent",
-              "document_ai_backfill"
+              "document_ai_backfill",
+              "proactive_followup"
             ],
             "title": "ScheduledTaskType",
             "type": "string"
@@ -29444,6 +29445,11 @@
                   "alert_nudge_enabled": {
                     "default": true,
                     "title": "Alert Nudge Enabled",
+                    "type": "boolean"
+                  },
+                  "proactive_followups_enabled": {
+                    "default": false,
+                    "title": "Proactive Followups Enabled",
                     "type": "boolean"
                   }
                 },

@@ -7,7 +7,10 @@ from fleetmule_core.schemas.pipeline import (
     AutoAdvanceConfig,
     HiringPipelineStepConfig,
 )
-from fleetmule_core.services.assistant_settings import DEFAULT_ALERT_NUDGE_ENABLED
+from fleetmule_core.services.assistant_settings import (
+    DEFAULT_ALERT_NUDGE_ENABLED,
+    DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED,
+)
 from pydantic import ConfigDict, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
@@ -112,6 +115,7 @@ class AssistantSettings(SQLModel):
     """
 
     alert_nudge_enabled: bool = DEFAULT_ALERT_NUDGE_ENABLED
+    proactive_followups_enabled: bool = DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED
 
 
 class InsuranceNotificationSettings(SQLModel):

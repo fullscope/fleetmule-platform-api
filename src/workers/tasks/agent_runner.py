@@ -313,6 +313,12 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
         db.add(run)
         await db.commit()
 
+        # Bound before the try so the usage-row write after it can never hit
+        # an unbound name — a preflight failure raises before the run block
+        # (re)assigns these, and that failed run still books a usage row.
+        turn_note: dict = {}
+        turn_trace: str | None = None
+
         try:
             # ── Preflight: fleetmule_agents configured on this worker ──────
             ensure_worker_agents_configured()
@@ -416,11 +422,6 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 current_trace_id,
                 molly_turn_span,
             )
-
-            # Bound before the run so the usage-row write far below can never
-            # hit an unbound name if this path is ever restructured.
-            turn_note: dict = {}
-            turn_trace: str | None = None
 
             # ── Run the agent ───────────────────────────────────────────────
             # Built inside the span so the note carries the run's trace id;
@@ -545,66 +546,103 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             await db.rollback()
             raise
 
-        # Record usage for every finished run, success or not: a failed run
-        # that books no row is invisible to per-carrier failure counts, the
-        # same reason the chat surfaces write a zero-token row on their error
-        # paths. Output delivery below still happens only on success — the
-        # one-shot guard guarantees success means a clean, non-interactive
-        # report, never junk.
         if task is not None:
-            succeeded = run.status == RunStatus.success
-            try:
-                from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-                    CATEGORY_MOLLY_AGENT,
-                )
-                from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-                    record_usage,
-                )
+            await _record_usage_and_deliver(
+                db, task, run, turn_note=turn_note, turn_trace=turn_trace
+            )
 
-                from src.settings import get_settings  # noqa: PLC0415
 
-                usage_metadata: dict = {
-                    "scheduled_task_id": task.id,
-                    "run_id": run.id,
-                    **turn_note,
-                }
-                if not succeeded:
-                    usage_metadata["error"] = "run_failed"
-                    # turn_note is empty when the very first run raised, so
-                    # fall back to the trace captured at span entry.
-                    if turn_trace is not None:
-                        usage_metadata.setdefault("trace", turn_trace)
+async def _record_usage_and_deliver(
+    db, task, run, *, turn_note: dict, turn_trace: str | None
+) -> None:
+    """Book the run's usage row, then deliver its output — both durably.
 
-                await record_usage(
-                    db=db,
-                    carrier_id=task.client_id,
-                    user_id=task.created_by,
-                    category=CATEGORY_MOLLY_AGENT,
-                    source="cron_agent",
-                    input_tokens=run.input_tokens or 0 if succeeded else 0,
-                    output_tokens=run.output_tokens or 0 if succeeded else 0,
-                    model_spec=get_settings().CRON_AGENT_MODEL if succeeded else None,
-                    metadata=usage_metadata,
-                )
-            except Exception:
-                logger.warning(
-                    "cron_agent_usage_record_failed",
-                    task_id=task_id,
-                    run_id=run_id,
-                    exc_info=True,
-                )
+    Usage is recorded for every finished run, success or not: a failed run
+    that books no row is invisible to per-carrier failure counts, the same
+    reason the chat surfaces write a zero-token row on their error paths.
+    Delivery still happens only on success — the one-shot guard guarantees
+    success means a clean, non-interactive report, never junk.
 
-            if succeeded:
-                try:
-                    from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
-                        deliver_output,
-                    )
+    ``record_usage`` commits its own row, but ``deliver_output`` only
+    flushes — and the worker session's close rolls back anything
+    uncommitted, so delivery needs the explicit commit below. A failed
+    usage write must not take delivery down with it, and its rollback
+    expires every in-session object (reading an expired attribute in an
+    async context raises MissingGreenlet) — hence the re-fetch between
+    the two steps.
+    """
+    from fleetmule_core.models.scheduled_task import (  # noqa: PLC0415
+        RunStatus,
+        ScheduledTask,
+        ScheduledTaskRun,
+    )
 
-                    await deliver_output(db, task, run)
-                except Exception:
-                    logger.error(
-                        "cron_agent_delivery_error",
-                        task_id=task_id,
-                        run_id=run_id,
-                        exc_info=True,
-                    )
+    task_id, run_id = task.id, run.id
+    succeeded = run.status == RunStatus.success
+    try:
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_MOLLY_AGENT,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            record_usage,
+        )
+
+        from src.settings import get_settings  # noqa: PLC0415
+
+        usage_metadata: dict = {
+            "scheduled_task_id": task.id,
+            "run_id": run.id,
+            **turn_note,
+        }
+        if not succeeded:
+            usage_metadata["error"] = "run_failed"
+            # turn_note is empty when the very first run raised, so
+            # fall back to the trace captured at span entry.
+            if turn_trace is not None:
+                usage_metadata.setdefault("trace", turn_trace)
+
+        await record_usage(
+            db=db,
+            carrier_id=task.client_id,
+            user_id=task.created_by,
+            category=CATEGORY_MOLLY_AGENT,
+            source="cron_agent",
+            input_tokens=run.input_tokens or 0 if succeeded else 0,
+            output_tokens=run.output_tokens or 0 if succeeded else 0,
+            model_spec=get_settings().CRON_AGENT_MODEL if succeeded else None,
+            metadata=usage_metadata,
+        )
+    except Exception:
+        logger.warning(
+            "cron_agent_usage_record_failed",
+            task_id=task_id,
+            run_id=run_id,
+            exc_info=True,
+        )
+        await db.rollback()
+        run = await db.get(ScheduledTaskRun, run_id)
+        task = await db.get(ScheduledTask, task_id)
+        if run is None or task is None:
+            logger.error(
+                "cron_agent_finalize_missing_after_rollback",
+                task_id=task_id,
+                run_id=run_id,
+            )
+            return
+
+    if succeeded:
+        try:
+            from fleetmule_core.services.tasks_service import (  # noqa: PLC0415
+                deliver_output,
+            )
+
+            await deliver_output(db, task, run)
+            await db.commit()
+        except Exception:
+            logger.error(
+                "cron_agent_delivery_error",
+                task_id=task_id,
+                run_id=run_id,
+                exc_info=True,
+            )
+            await db.rollback()

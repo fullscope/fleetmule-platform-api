@@ -773,6 +773,21 @@ async def update_carrier_settings(
 
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
+
+    if "assistant" in update_data:
+        from fleetmule_core.services.assistant_settings import (
+            is_proactive_followups_enabled,
+        )
+        from fleetmule_core.services.proactive_followup_service import (
+            sync_proactive_followup_task,
+        )
+
+        # Flushed into the same transaction as the settings write below, so
+        # the toggle and its automation cannot commit independently.
+        await sync_proactive_followup_task(
+            db, carrier.id, is_proactive_followups_enabled(carrier.settings)
+        )
+
     await carrier.save(db)
 
     return _to_client_settings_read(carrier.settings or {})
