@@ -1,11 +1,11 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import VehicleStatus, VehicleType
 from fleetmule_core.services import fleet_service
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -39,6 +39,57 @@ class OdometerUpdate(BaseModel):
 class UnassignDriver(BaseModel):
     driver_id: int
     notes: str | None = None
+
+
+class ChainsTagRequest(BaseModel):
+    """Bulk chain tag/untag — the fleet list's multi-select action."""
+
+    vehicle_ids: list[int] = Field(min_length=1, max_length=500)
+    has_chains: bool
+    note: str | None = Field(default=None, max_length=255)
+
+
+class ChainsTagResult(BaseModel):
+    updated: int
+
+
+class ChainsSummaryRead(BaseModel):
+    """Drives the chains chip counts and the seasonal banner.
+
+    ``enabled=False`` is the whole payload for a carrier that has not opted in
+    — the UI renders no chain surfaces at all in that case.
+    """
+
+    enabled: bool
+    in_season: bool = False
+    pre_season: bool = False
+    season_label: str | None = None
+    starts_on: date | None = None
+    ends_on: date | None = None
+    states_open: list[str] = []
+    states: list[str] = []
+    applies_to: list[str] = []
+    tagged: int = 0
+    untagged: int = 0
+    total: int = 0
+
+
+def _require_chains_enabled(client) -> None:
+    """400 unless the carrier switched winter chains on in Settings.
+
+    Keeps a disabled carrier's data untouched: with the feature off there is no
+    UI to tag from, so a tag arriving anyway is a client bug or a stale tab.
+    """
+    from fleetmule_core.services.chains_season import is_chains_enabled
+
+    if not is_chains_enabled(client.settings):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Winter chains is disabled for this carrier. "
+                "Enable it in Settings → General → Winter Chains."
+            ),
+        )
 
 
 # Accepted permit document_type names by permit_type — see
@@ -193,6 +244,9 @@ async def list_vehicles(
     status: VehicleStatus | None = None,
     search: str | None = Query(None, max_length=200),
     archived_only: bool = False,
+    has_chains: bool | None = Query(
+        None, description="Filter by winter-chain tag (true = tagged)."
+    ),
 ):
     """List all vehicles for a carrier."""
     from fleetmule_core.models.driver import Vehicle
@@ -203,6 +257,7 @@ async def list_vehicles(
         status=status,
         search=search,
         archived_only=archived_only,
+        has_chains=has_chains,
     )
 
     # Permit-count plumbing (denominator + document_type map), computed once and
@@ -219,6 +274,7 @@ async def list_vehicles(
         "vin": Vehicle.vin,
         "odometer_miles": Vehicle.odometer_miles,
         "archived_at": Vehicle.archived_at,
+        "has_chains": Vehicle.has_chains,
     }
     if permit_doctype_map:
         allowed_columns["permits"] = _permit_count_expr(client.id, permit_doctype_map)
@@ -256,6 +312,8 @@ async def create_vehicle(
     vehicle_in: VehicleCreate,
 ):
     """Create a new vehicle."""
+    if vehicle_in.has_chains:
+        _require_chains_enabled(client)
     try:
         return await fleet_service.create_vehicle(
             db,
@@ -265,6 +323,95 @@ async def create_vehicle(
         )
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get(
+    "/chains-summary",
+    response_model=ChainsSummaryRead,
+    dependencies=[Depends(require_carrier_permission("fleet.view"))],
+    operation_id="get_vehicle_chains_summary",
+)
+async def get_chains_summary(
+    client: ClientDep,
+    db: AsyncSessionDep,
+):
+    """Chain-tag coverage plus where today sits in the carrier's chain season.
+
+    Declared ahead of ``/{vehicle_id}``: FastAPI matches in declaration order,
+    and a literal path registered after the int param would never be reached.
+    """
+    from fleetmule_core.services.chains_season import (
+        resolve_chains_settings,
+        season_window,
+    )
+
+    cfg = resolve_chains_settings(client.settings)
+    if not cfg.enabled:
+        return ChainsSummaryRead(enabled=False)
+
+    window = season_window(cfg)
+    summary = await fleet_service.chains_summary(
+        db, client_id=client.id, vehicle_types=cfg.applies_to
+    )
+    return ChainsSummaryRead(
+        enabled=True,
+        in_season=window.is_open,
+        pre_season=window.is_pre_season,
+        season_label=window.label or None,
+        starts_on=window.starts_on,
+        ends_on=window.ends_on,
+        states_open=window.states_open,
+        states=window.states,
+        applies_to=list(cfg.applies_to),
+        tagged=summary.tagged,
+        untagged=summary.untagged,
+        total=summary.total,
+    )
+
+
+@router.post(
+    "/chains",
+    response_model=ChainsTagResult,
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="set_vehicle_chains_tag",
+)
+async def set_chains_tag(
+    client: ClientDep,
+    current_user: CurrentUser,
+    db: AsyncSessionDep,
+    data: ChainsTagRequest,
+):
+    """Tag (or untag) a batch of units as carrying winter chains.
+
+    Ids are re-selected under this carrier's ``client_id``, so an id belonging
+    to another carrier simply does not come back and is never touched.
+    """
+    from fleetmule_core.models.driver import Vehicle
+    from sqlmodel import select
+
+    _require_chains_enabled(client)
+
+    rows = await db.execute(
+        select(Vehicle).where(
+            Vehicle.client_id == client.id,
+            Vehicle.id.in_(data.vehicle_ids),
+            Vehicle.archived_at.is_(None),
+        )
+    )
+    vehicles = list(rows.scalars().all())
+    if not vehicles:
+        raise HTTPException(
+            status_code=404, detail="No matching vehicles for this carrier"
+        )
+
+    updated = await fleet_service.set_chains_tag(
+        db,
+        actor=current_user,
+        vehicles=vehicles,
+        tagged=data.has_chains,
+        note=data.note,
+    )
+    return ChainsTagResult(updated=len(updated))
 
 
 @router.get(
@@ -289,6 +436,7 @@ async def get_vehicle_detail(
     operation_id="update_vehicle",
 )
 async def update_vehicle(
+    client: ClientDep,
     vehicle: VehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
@@ -305,6 +453,28 @@ async def update_vehicle(
             else:
                 data["reviewed_at"] = None
                 data["reviewed_by"] = None
+
+        # Only a real *change* counts as using the feature: the edit form
+        # round-trips every field, so an unchanged has_chains/chains_note must
+        # neither trip the disabled gate nor re-stamp the tag date.
+        chains_changed = (
+            "has_chains" in data and data["has_chains"] != vehicle.has_chains
+        )
+        note_changed = (
+            "chains_note" in data
+            and (data["chains_note"] or None) != vehicle.chains_note
+        )
+        if chains_changed or note_changed:
+            _require_chains_enabled(client)
+        if not chains_changed:
+            data.pop("has_chains", None)
+        elif data["has_chains"]:
+            data["chains_tagged_at"] = datetime.now(UTC)
+            data["chains_tagged_by"] = current_user.email
+        else:
+            data["chains_tagged_at"] = None
+            data["chains_tagged_by"] = None
+            data["chains_note"] = None
 
         return await fleet_service.update_vehicle(
             db,
