@@ -21,10 +21,12 @@ from src.services.overlay_ai_service import (
     DetectedTextFieldPixel,
     OverlayAiPageLimitExceeded,
     PageRender,
+    _anchor_bbox_to_underline_row,
     _get_agent,
     anthropic_vision_image_size,
     build_field_metadata_from_detected,
     detect_overlay_fields,
+    draw_y_ruler_on_page_image,
     enrich_overlay_from_field_defs,
     expand_bbox_height_upward,
     extract_pdf_page_dimensions,
@@ -239,6 +241,74 @@ class TestRenderPdfPagesToPng:
                 native_height_px,
             )[1]
         )
+
+
+class TestYRulerOnAiImage:
+    def test_paints_red_ticks_without_changing_size(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGB", (200, 400), "white")
+        marked = draw_y_ruler_on_page_image(image)
+        assert marked.size == (200, 400)
+        left = marked.getpixel((2, 100))
+        right = marked.getpixel((197, 100))
+        assert left[0] > 180 and left[1] < 80
+        assert right[0] > 180 and right[1] < 80
+        assert image.getpixel((2, 100)) == (255, 255, 255)
+
+    def test_ai_png_has_ruler_native_png_does_not(self) -> None:
+        from PIL import Image
+
+        pdf = _make_blank_pdf(1)
+        render = render_pdf_pages_to_png(pdf, dpi=OVERLAY_AI_RENDER_DPI)[0]
+        ai = Image.open(BytesIO(render.image_png)).convert("RGB")
+        native = Image.open(BytesIO(render.native_png)).convert("RGB")
+        assert ai.size == (render.width_px, render.height_px)
+        tick_y = 100 if render.height_px > 120 else 50
+        ai_px = ai.getpixel((2, tick_y))
+        native_px = native.getpixel((2, round(tick_y * native.size[1] / ai.size[1])))
+        assert ai_px[0] > 180 and ai_px[1] < 80
+        assert native_px[0] > 200 and native_px[1] > 200
+
+
+class TestAnchorBBoxToUnderlineRow:
+    def test_underline_y_sets_box_bottom(self) -> None:
+        cfg = _anchor_bbox_to_underline_row(
+            {"x": 10, "y": 20, "width": 80, "height": 16, "underline_y": 400},
+            1232,
+        )
+        assert cfg["y"] == 384
+        assert cfg["height"] == 16
+
+    def test_y_ratio_used_when_underline_y_missing(self) -> None:
+        cfg = _anchor_bbox_to_underline_row(
+            {"x": 10, "y": 20, "width": 80, "height": 20, "y_ratio": 0.5},
+            1000,
+        )
+        assert cfg["y"] == pytest.approx(480.0)
+
+    def test_normalize_uses_underline_y_not_guessed_y(self) -> None:
+        renders = _letter_page_renders(1)
+        render = renders[0]
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0,
+                    x=80,
+                    y=50,
+                    width=200,
+                    height=20,
+                    underline_y=400,
+                ),
+            },
+        )
+        overlay, _meta = normalize_detected_overlay(detected, renders)
+        field = overlay["fields"]["name"]
+        scale_y = render.height_pt / render.height_px
+        # Box bottom must sit on underline_y=400, not the guessed y=50.
+        expected_pdf_y = render.height_pt - (400 * scale_y)
+        assert field["y"] == pytest.approx(round(expected_pdf_y, 2), abs=0.05)
 
 
 class TestAnthropicVisionImageSize:
@@ -826,6 +896,77 @@ class TestDetectOverlayFieldsIntegration:
         assert meta["pages_per_batch"] == 10
         assert overlay["page_count"] == 25
         assert len(overlay["fields"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_detects_two_pages_per_batch_and_emits_progress(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 50
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 2
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(5)
+        events: list[dict] = []
+
+        async def _on_progress(event: dict) -> None:
+            events.append(event)
+
+        async def _run(parts: list) -> MagicMock:
+            pages = [
+                int(part.split()[2])
+                for part in parts
+                if isinstance(part, str) and part.startswith("--- Page ")
+            ]
+            result = MagicMock()
+            result.output = DetectedOverlayConfig(
+                page_count=5,
+                fields={
+                    f"field_{page}": DetectedTextFieldPixel(
+                        page=page,
+                        x=10,
+                        y=20,
+                        width=100,
+                        height=20,
+                    )
+                    for page in pages
+                },
+            )
+            result.usage = MagicMock(
+                return_value=MagicMock(input_tokens=10, output_tokens=5)
+            )
+            return result
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(side_effect=_run)
+
+        pdf = _make_blank_pdf(5)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=pdf,
+                on_progress=_on_progress,
+            )
+
+        assert mock_agent.run.await_count == 3
+        assert meta["pages_per_batch"] == 2
+        assert meta["batch_count"] == 3
+        assert overlay["page_count"] == 5
+        detecting = [e for e in events if e.get("page_status") == "detecting"]
+        done = [e for e in events if e.get("page_status") == "done"]
+        assert [e["page_indexes"] for e in detecting] == [[0, 1], [2, 3], [4]]
+        assert done[-1]["field_counts"][4] == 1
+        assert any(e.get("stage") == "done" for e in events)
 
     @pytest.mark.asyncio
     async def test_detect_overlay_fields_returns_metadata(self) -> None:

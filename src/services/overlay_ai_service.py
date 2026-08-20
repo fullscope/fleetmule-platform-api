@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
@@ -22,7 +23,7 @@ logger = structlog.get_logger(__name__)
 
 MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 DEFAULT_MAX_AI_DETECT_PAGES = 50
-DEFAULT_AI_DETECT_PAGES_PER_BATCH = 10
+DEFAULT_AI_DETECT_PAGES_PER_BATCH = 1
 DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
@@ -34,23 +35,20 @@ OVERLAY_AI_VISION_MAX_TOKENS = 1568
 # PDF geometry defaults (US Letter) — used when metadata cannot be read.
 PDF_LETTER_WIDTH = 612.0
 PDF_LETTER_HEIGHT = 792.0
-DEFAULT_PAGE_MARGIN = 36.0
-DEFAULT_TEXT_MAX_WIDTH = 150.0
-MIN_TEXT_MAX_WIDTH = 40.0
-DEFAULT_FONT_SIZE = 10.0
-DEFAULT_CHECKBOX_SIZE = 12.0
 MIN_CHECKBOX_SIZE = 8.0
 MAX_CHECKBOX_SIZE = 20.0
 PDF_COORD_DECIMALS = 2
 
 
 _PROMPT_VERSION = (
-    17  # restore pixel-tight bbox accuracy; expand thin lines in normalize
+    19  # Y ruler on page PNG; underline_y / y_ratio from ticks
 )
 
 MIN_TEXT_BBOX_HEIGHT_PX = 22.0
 MIN_SIGNATURE_BBOX_HEIGHT_PX = 36.0
 FIELD_META_KEYS = ("label", "placeholder", "description", "auto_fill", "signer_role")
+
+OverlayAiProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
 
 def _round_pt(value: float) -> float:
@@ -142,6 +140,7 @@ class PageRender:
     origin_y_pt: float = 0.0
     native_width_px: int = 0
     native_height_px: int = 0
+    native_png: bytes = b""
 
 
 def _count_vision_image_tokens(width_px: int, height_px: int) -> int:
@@ -186,6 +185,96 @@ def anthropic_vision_image_size(width_px: int, height_px: int) -> tuple[int, int
     return lo, max(round(lo / aspect_ratio), 1)
 
 
+Y_RULER_COLOR = (220, 32, 32)
+Y_RULER_TICK_PX = 50
+Y_RULER_LABEL_PX = 100
+
+
+def _y_ruler_font(size: int = 10):
+    """Return a small bitmap-capable font for ruler labels."""
+    from PIL import ImageFont
+
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+    ):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+def draw_y_ruler_on_page_image(image: Any) -> Any:
+    """Paint a red pixel-Y scale on the left and right edges.
+
+    Claude estimates vertical position; numbered ticks on the image it sees
+    let it *read* y instead of guessing the section. Does not change size.
+    """
+    from PIL import ImageDraw
+
+    overlay = image.copy()
+    draw = ImageDraw.Draw(overlay)
+    width, height = overlay.size
+    font = _y_ruler_font(10)
+    major = Y_RULER_LABEL_PX
+    minor = Y_RULER_TICK_PX
+    for y in range(0, height, minor):
+        is_major = y % major == 0
+        tick_len = 16 if is_major else 8
+        draw.line([(0, y), (tick_len, y)], fill=Y_RULER_COLOR, width=2)
+        draw.line(
+            [(width - 1, y), (width - 1 - tick_len, y)],
+            fill=Y_RULER_COLOR,
+            width=2,
+        )
+        if is_major and y + 12 < height:
+            label = str(y)
+            draw.text((tick_len + 1, y + 1), label, fill=Y_RULER_COLOR, font=font)
+            try:
+                bbox = draw.textbbox((0, 0), label, font=font)
+                text_w = bbox[2] - bbox[0]
+            except Exception:
+                text_w = 6 * len(label)
+            draw.text(
+                (width - tick_len - 2 - text_w, y + 1),
+                label,
+                fill=Y_RULER_COLOR,
+                font=font,
+            )
+    return overlay
+
+
+def _anchor_bbox_to_underline_row(
+    cfg: dict[str, Any],
+    image_height_px: int,
+) -> dict[str, Any]:
+    """Set box y from Claude's ruler reading (underline_y or y_ratio)."""
+    height = float(cfg.get("height") or 0)
+    if height <= 0 or image_height_px <= 0:
+        return cfg
+    underline = cfg.get("underline_y")
+    y_ratio = cfg.get("y_ratio")
+    if underline is None and y_ratio is not None:
+        ratio = float(y_ratio)
+        if 0.0 <= ratio <= 1.5:
+            underline = ratio * float(image_height_px)
+    if underline is None:
+        return cfg
+    underline = max(0.0, min(float(underline), float(image_height_px)))
+    new_y = underline - height
+    if new_y < 0:
+        new_y = 0.0
+    return {**cfg, "y": new_y}
+
+
+def _png_bytes_from_image(image: Any) -> bytes:
+    out = BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
 class DetectedPixelBBox(BaseModel):
     """Top-left pixel bounding box on a rasterized page image."""
 
@@ -194,6 +283,15 @@ class DetectedPixelBBox(BaseModel):
     y: float = Field(ge=0, description="Top-left Y in image pixels")
     width: float = Field(gt=0, description="Box width in image pixels")
     height: float = Field(gt=0, description="Box height in image pixels")
+    underline_y: float | None = Field(
+        default=None,
+        ge=0,
+        description="Pixel row of the printed underline, read from the red Y ruler",
+    )
+    y_ratio: float | None = Field(
+        default=None,
+        description="underline_y / image_height (0-1), must match the ruler",
+    )
     label: str | None = Field(
         default=None,
         description="Human-readable field label from printed form text",
@@ -255,9 +353,12 @@ You will receive one PNG image per PDF page (a batch of pages from a larger PDF 
 - Coordinates MUST be measured from the visible pixels in the provided images ONLY.
 - Output bounding boxes in **image pixel space** with a **top-left origin** (x increases right, y increases down).
 - Every field MUST include: `page`, `x`, `y`, `width`, `height` (all in pixels).
-- **DO NOT** output PDF points, normalized 0–1 coordinates, or guessed layout positions.
-- **x and width MUST tightly match** the visible underline / underscore / box / blank span (left edge and right edge of the ink or clear blank).
-- **y and height MUST be ink-accurate**: for underlines/underscores, place the box so the underline sits on (or just inside) the **bottom edge** of the box; do not float the box above/below the line.
+- **DO NOT** output PDF points or guessed layout positions.
+- **x and width MUST tightly match** the visible underline / underscore / box / blank span (left edge and right edge of the ink or clear blank). Count the pixels — do not round to a “typical” form width.
+- **Y comes from the red ruler, not from estimating the section.** Each page image has red tick marks and numbers on the left and right edges. Those numbers are pixel rows of THIS image (0 = top). Read the red number at the printed underline (interpolate between 50-px ticks). That number is `underline_y`. Also set `y_ratio` = underline_y / image_height (0–1, three decimals). Then set box `y` = underline_y − height so the underline sits on the **bottom edge** of the box.
+- Do **not** detect the red ticks or numbers as form fields. They are a measuring scale only.
+- Never place a field on a heading or paragraph just because it shares words with the field label. The box must cover the fill-in blank / underline in its actual section.
+- Use **integer pixel** x, y, width, height (no fractions). x≥0, y≥0, x+width ≤ image width, y+height ≤ image height.
 - Measure carefully — small x/y/width errors are unacceptable. Prefer a tight box over a loose padded box.
 - If a fillable area cannot be visually located in the image, **omit it** — do not guess.
 - Use the absolute 0-indexed `page` number from each image label (do not renumber within a batch).
@@ -265,7 +366,7 @@ You will receive one PNG image per PDF page (a batch of pages from a larger PDF 
 ## Field categories
 
 1. **Text fields** (`fields`): underlines, boxes, and blanks for typed entry
-   - Draw the box around the fillable ink area (underline span, underscore run, or empty box), not the printed label
+   - Draw the box around the fillable ink area (underline span, underscore run, or empty box), not the printed label. x is the left end of the ink; width is the full ink length.
    - Also detect these when present:
      - sequences of underscore characters (`____`, `_______`)
      - thin or short horizontal underline strokes (including day/month/year date blanks)
@@ -292,8 +393,8 @@ You will receive one PNG image per PDF page (a batch of pages from a larger PDF 
 
 - **field_id**: descriptive snake_case; prefer IDs from field-definition hints when they visually match
 - **page**: 0-indexed page number matching the image label
-- **x, y**: top-left corner of the bounding box in **pixels** of that page image
-- **width, height**: box size in **pixels** (integers or one decimal), measured from visible ink/blank edges
+- **x, y**: top-left corner of the bounding box in **integer pixels** of that page image
+- **width, height**: box size in **integer pixels**, measured from visible ink/blank edges
 - **label**: concise label from the printed text next to the field (e.g. "Driver License Number", not the field_id)
 - **placeholder**: short format example the signer sees inside an empty box — e.g. "(555) 123-4567", "MM/DD/YYYY", "CA"
 - **description**: one sentence of help text explaining what to enter and any format rules
@@ -328,7 +429,8 @@ You will receive one PNG image per PDF page (a batch of pages from a larger PDF 
 
 ## Field-definition hints (when provided)
 
-- Match visible areas to known field IDs when labels align
+- Match visible **fill-in blanks** to known field IDs when labels align
+- Do not attach a field to a section heading that merely contains similar words
 - Preserve hinted signer_role and auto_fill when the visible field matches
 - For radio hints with `options=[...]`, emit `field_id::option` checkbox IDs per visible square"""
 
@@ -415,6 +517,37 @@ def _unique_field_id(existing: set[str], field_id: str, page: int) -> str:
         if candidate not in existing:
             return candidate
         n += 1
+
+
+def field_counts_by_page(detected: DetectedOverlayConfig) -> dict[int, int]:
+    """Count detected fields/checkboxes/signatures per 0-indexed page."""
+    counts: dict[int, int] = {}
+    for section in (detected.fields, detected.checkboxes, detected.signatures):
+        for raw_cfg in section.values():
+            cfg = _cfg_to_dict(raw_cfg)
+            page = int(cfg.get("page") or 0)
+            counts[page] = counts.get(page, 0) + 1
+    return counts
+
+
+def _format_page_range(page_indexes: list[int]) -> str:
+    """Human-readable 1-indexed page range for progress messages."""
+    if not page_indexes:
+        return "pages"
+    first = page_indexes[0] + 1
+    last = page_indexes[-1] + 1
+    if first == last:
+        return f"page {first}"
+    return f"pages {first}–{last}"
+
+
+async def _emit_progress(
+    on_progress: OverlayAiProgressCallback | None,
+    event: dict[str, Any],
+) -> None:
+    if on_progress is None:
+        return
+    await on_progress(event)
 
 
 def merge_detected_overlay_configs(
@@ -509,26 +642,47 @@ def _rasterize_page_to_ai_png(
     dpi: int,
     ai_width_px: int,
     ai_height_px: int,
-) -> tuple[bytes, int, int]:
-    """Rasterize one PDF page to PNG at Claude vision dimensions."""
+) -> tuple[bytes, int, int, bytes, int, int]:
+    """Rasterize one PDF page at native DPI, plus a Claude-sized PNG.
+
+    Native pixels are used to snap AI boxes onto printed underlines. The
+    downscaled PNG (with a red Y ruler) is what Claude sees, so returned
+    boxes stay 1:1 with ``ai_width_px`` × ``ai_height_px``.
+    """
     crop_margins = _pdfium_crop_margins(page)
-    # Render at target width scale; uniform scale preserves aspect for CropBox pages.
-    render_scale = ai_width_px / width_pt if width_pt > 0 else dpi / 72
-    bitmap = page.render(scale=render_scale, crop=crop_margins)
+    native_scale = dpi / 72 if dpi > 0 else 1.0
+    bitmap = page.render(scale=native_scale, crop=crop_margins)
     try:
         from PIL import Image
 
-        image = bitmap.to_pil().convert("RGB")
-        width_px, height_px = image.size
-        if (width_px, height_px) != (ai_width_px, ai_height_px):
-            image = image.resize(
+        native_image = bitmap.to_pil().convert("RGB")
+        expected_w = max(1, round(width_pt * native_scale)) if width_pt > 0 else native_image.size[0]
+        expected_h = max(1, round(height_pt * native_scale)) if height_pt > 0 else native_image.size[1]
+        if native_image.size != (expected_w, expected_h):
+            native_image = native_image.resize(
+                (expected_w, expected_h),
+                Image.Resampling.LANCZOS,
+            )
+        native_w, native_h = native_image.size
+        native_out = BytesIO()
+        native_image.save(native_out, format="PNG")
+        native_png = native_out.getvalue()
+        if (native_w, native_h) != (ai_width_px, ai_height_px):
+            ai_image = native_image.resize(
                 (ai_width_px, ai_height_px),
                 Image.Resampling.LANCZOS,
             )
-            width_px, height_px = ai_width_px, ai_height_px
-        out = BytesIO()
-        image.save(out, format="PNG")
-        return out.getvalue(), width_px, height_px
+        else:
+            ai_image = native_image
+        ai_image = draw_y_ruler_on_page_image(ai_image)
+        return (
+            _png_bytes_from_image(ai_image),
+            ai_width_px,
+            ai_height_px,
+            native_png,
+            native_w,
+            native_h,
+        )
     finally:
         bitmap.close()
 
@@ -568,7 +722,14 @@ def render_pdf_pages_to_png(
                 native_width_px,
                 native_height_px,
             )
-            png_bytes, width_px, height_px = _rasterize_page_to_ai_png(
+            (
+                png_bytes,
+                width_px,
+                height_px,
+                native_png,
+                native_w,
+                native_h,
+            ) = _rasterize_page_to_ai_png(
                 page,
                 width_pt=width_pt,
                 height_pt=height_pt,
@@ -576,6 +737,9 @@ def render_pdf_pages_to_png(
                 ai_width_px=ai_width_px,
                 ai_height_px=ai_height_px,
             )
+            if native_w > 0 and native_h > 0:
+                native_width_px = native_w
+                native_height_px = native_h
             if (ai_width_px, ai_height_px) != (native_width_px, native_height_px):
                 logger.info(
                     "overlay_ai_image_sized_for_vision",
@@ -598,6 +762,7 @@ def render_pdf_pages_to_png(
                     origin_y_pt=float(geom["origin_y"]),
                     native_width_px=native_width_px,
                     native_height_px=native_height_px,
+                    native_png=native_png,
                 )
             )
         return renders
@@ -672,10 +837,10 @@ def _clamp_pdf_rect(
     page_h: float,
 ) -> tuple[float, float, float, float]:
     """Clamp a bottom-left PDF rectangle to page bounds (deterministic)."""
-    width = max(1.0, width)
-    height = max(1.0, height)
-    x = max(0.0, min(x, page_w - width - DEFAULT_PAGE_MARGIN))
-    y = max(0.0, min(y, page_h - height - DEFAULT_PAGE_MARGIN))
+    width = max(1.0, min(width, page_w))
+    height = max(1.0, min(height, page_h))
+    x = max(0.0, min(x, max(0.0, page_w - width)))
+    y = max(0.0, min(y, max(0.0, page_h - height)))
     return _round_pt(x), _round_pt(y), _round_pt(width), _round_pt(height)
 
 
@@ -705,6 +870,162 @@ def _page_render_for(
     )
 
 
+def _snap_raster_for(render: PageRender) -> tuple[int, int, bytes | None]:
+    """Pixel grid used for ink-snapping (native DPI when available)."""
+    if render.native_png and render.native_width_px > 8 and render.native_height_px > 8:
+        return render.native_width_px, render.native_height_px, render.native_png
+    if render.image_png and len(render.image_png) > 32:
+        return render.width_px, render.height_px, render.image_png
+    return render.width_px, render.height_px, None
+
+
+def _merge_snap_stats(into: dict[str, Any], page_stats: dict[str, Any]) -> None:
+    into["rules_found"] = int(into.get("rules_found") or 0) + int(
+        page_stats.get("rules_found") or 0
+    )
+    into["boxes_found"] = int(into.get("boxes_found") or 0) + int(
+        page_stats.get("boxes_found") or 0
+    )
+    into["fields_snapped"] = int(into.get("fields_snapped") or 0) + int(
+        page_stats.get("fields_snapped") or 0
+    )
+    into["fields_total"] = int(into.get("fields_total") or 0) + int(
+        page_stats.get("fields_total") or 0
+    )
+    into["signatures_snapped"] = int(into.get("signatures_snapped") or 0) + int(
+        page_stats.get("signatures_snapped") or 0
+    )
+    into["signatures_total"] = int(into.get("signatures_total") or 0) + int(
+        page_stats.get("signatures_total") or 0
+    )
+    into["checkboxes_snapped"] = int(into.get("checkboxes_snapped") or 0) + int(
+        page_stats.get("checkboxes_snapped") or 0
+    )
+    into["checkboxes_total"] = int(into.get("checkboxes_total") or 0) + int(
+        page_stats.get("checkboxes_total") or 0
+    )
+    into["max_dx"] = max(float(into.get("max_dx") or 0), float(page_stats.get("max_dx") or 0))
+    into["max_dy"] = max(float(into.get("max_dy") or 0), float(page_stats.get("max_dy") or 0))
+
+
+def _geometry_snap_detected(
+    detected: DetectedOverlayConfig,
+    page_renders: list[PageRender],
+    page_count: int,
+) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict], dict[int, tuple[int, int]], dict]:
+    """Scale AI pixel boxes to native DPI and snap x/width to printed ink."""
+    from collections import defaultdict
+
+    from src.services.overlay_ai_geometry import (
+        scale_pixel_bbox,
+        snap_page_fields,
+    )
+
+    space: dict[int, tuple[int, int, bytes | None]] = {}
+    grouped: dict[str, dict[int, dict[str, dict]]] = {
+        "fields": defaultdict(dict),
+        "checkboxes": defaultdict(dict),
+        "signatures": defaultdict(dict),
+    }
+
+    def add_section(section_name: str, section: dict) -> None:
+        for field_id, raw_cfg in section.items():
+            cfg = _cfg_to_dict(raw_cfg)
+            page_idx = normalize_page_index(cfg.get("page"), page_count)
+            render = _page_render_for(page_renders, page_idx)
+            if page_idx not in space:
+                space[page_idx] = _snap_raster_for(render)
+            space_w, space_h, _png = space[page_idx]
+            if section_name != "checkboxes":
+                cfg = _anchor_bbox_to_underline_row(cfg, render.height_px)
+            x, y, w, h = scale_pixel_bbox(
+                float(cfg["x"]),
+                float(cfg["y"]),
+                float(cfg["width"]),
+                float(cfg["height"]),
+                src_w=render.width_px,
+                src_h=render.height_px,
+                dst_w=space_w,
+                dst_h=space_h,
+            )
+            grouped[section_name][page_idx][field_id] = {
+                **cfg,
+                "page": page_idx,
+                "x": x,
+                "y": y,
+                "width": w,
+                "height": h,
+            }
+
+    add_section("fields", detected.fields)
+    add_section("checkboxes", detected.checkboxes)
+    add_section("signatures", detected.signatures)
+
+    stats: dict[str, Any] = {
+        "applied": False,
+        "reason": "no_pages",
+        "rules_found": 0,
+        "boxes_found": 0,
+        "fields_snapped": 0,
+        "fields_total": 0,
+        "signatures_snapped": 0,
+        "signatures_total": 0,
+        "checkboxes_snapped": 0,
+        "checkboxes_total": 0,
+        "max_dx": 0.0,
+        "max_dy": 0.0,
+    }
+    out_fields: dict[str, dict] = {}
+    out_chk: dict[str, dict] = {}
+    out_sig: dict[str, dict] = {}
+    dims: dict[int, tuple[int, int]] = {}
+
+    page_indexes = sorted(
+        set(grouped["fields"]) | set(grouped["checkboxes"]) | set(grouped["signatures"])
+    )
+    for page_idx in page_indexes:
+        space_w, space_h, png = space.get(
+            page_idx,
+            (1, 1, None),
+        )
+        dims[page_idx] = (space_w, space_h)
+        page_fields = dict(grouped["fields"].get(page_idx, {}))
+        page_chk = dict(grouped["checkboxes"].get(page_idx, {}))
+        page_sig = dict(grouped["signatures"].get(page_idx, {}))
+        if png:
+            page_fields, page_chk, page_sig, page_stats = snap_page_fields(
+                fields=page_fields,
+                checkboxes=page_chk,
+                signatures=page_sig,
+                png_bytes=png,
+                image_width_px=space_w,
+                image_height_px=space_h,
+            )
+            _merge_snap_stats(stats, page_stats)
+        else:
+            stats["fields_total"] += len(page_fields)
+            stats["checkboxes_total"] += len(page_chk)
+            stats["signatures_total"] += len(page_sig)
+        out_fields.update(page_fields)
+        out_chk.update(page_chk)
+        out_sig.update(page_sig)
+
+    stats["applied"] = bool(
+        stats["fields_snapped"]
+        or stats["signatures_snapped"]
+        or stats["checkboxes_snapped"]
+    )
+    if not page_indexes:
+        stats["reason"] = "no_fields"
+    elif stats["applied"]:
+        stats["reason"] = "ink_raster"
+    elif int(stats["rules_found"] or 0) or int(stats["boxes_found"] or 0):
+        stats["reason"] = "no_confident_match"
+    else:
+        stats["reason"] = "no_ink_marks"
+    return out_fields, out_chk, out_sig, dims, stats
+
+
 def normalize_detected_overlay(
     detected: DetectedOverlayConfig,
     page_renders: list[PageRender],
@@ -730,19 +1051,52 @@ def normalize_detected_overlay(
         key = str(page_idx)
         field_summary[key] = field_summary.get(key, 0) + 1
 
-    fields_out: dict[str, dict] = {}
-    for field_id, raw_cfg in detected.fields.items():
-        cfg = _cfg_to_dict(raw_cfg)
-        page_idx = normalize_page_index(cfg.get("page"), page_count)
-        render = _page_render_for(page_renders, page_idx)
+    from src.services.overlay_ai_geometry import INK_TOP_Y_KEY, sit_bbox_on_ink_top
 
+    snapped_fields, snapped_chk, snapped_sig, snap_dims, snap_stats = (
+        _geometry_snap_detected(detected, page_renders, page_count)
+    )
+
+    def _space_for(page_idx: int, render: PageRender) -> tuple[int, int]:
+        if page_idx in snap_dims:
+            return snap_dims[page_idx]
+        return render.width_px, render.height_px
+
+    def _expand_and_sit(
+        cfg: dict[str, Any],
+        *,
+        min_h: float,
+        space_h: int,
+    ) -> tuple[float, float, float, float]:
         x_px, y_px, width_px, height_px = expand_bbox_height_upward(
             float(cfg["x"]),
             float(cfg["y"]),
             float(cfg["width"]),
             float(cfg["height"]),
-            min_height=MIN_TEXT_BBOX_HEIGHT_PX,
-            image_height_px=render.height_px,
+            min_height=min_h,
+            image_height_px=space_h,
+        )
+        ink_top = cfg.get(INK_TOP_Y_KEY)
+        if ink_top is None:
+            return x_px, y_px, width_px, height_px
+        return sit_bbox_on_ink_top(
+            x_px,
+            y_px,
+            width_px,
+            height_px,
+            float(ink_top),
+            image_height_px=space_h,
+        )
+
+    fields_out: dict[str, dict] = {}
+    for field_id, cfg in snapped_fields.items():
+        page_idx = normalize_page_index(cfg.get("page"), page_count)
+        render = _page_render_for(page_renders, page_idx)
+        space_w, space_h = _space_for(page_idx, render)
+        min_h = MIN_TEXT_BBOX_HEIGHT_PX * (space_h / max(render.height_px, 1))
+
+        x_px, y_px, width_px, height_px = _expand_and_sit(
+            cfg, min_h=min_h, space_h=space_h
         )
 
         pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
@@ -752,13 +1106,13 @@ def normalize_detected_overlay(
             height_px,
             page_width_pt=render.width_pt,
             page_height_pt=render.height_pt,
-            image_width_px=render.width_px,
-            image_height_px=render.height_px,
+            image_width_px=space_w,
+            image_height_px=space_h,
         )
         max_lines = max(1, int(cfg.get("max_lines") or 1))
         line_height = _round_pt(height_pt / max_lines)
         font_size = round(max(6.0, line_height / 1.4), 1)
-        max_width = max(MIN_TEXT_MAX_WIDTH, width_pt)
+        max_width = max(8.0, width_pt)
         pdf_x, pdf_y, max_width, bbox_height = _clamp_pdf_rect(
             pdf_x, pdf_y, max_width, height_pt, render.width_pt, render.height_pt
         )
@@ -779,12 +1133,11 @@ def normalize_detected_overlay(
         record_page(page_idx)
 
     checkboxes_out: dict[str, dict] = {}
-    for field_id, raw_cfg in detected.checkboxes.items():
-        cfg = _cfg_to_dict(raw_cfg)
+    for field_id, cfg in snapped_chk.items():
         page_idx = normalize_page_index(cfg.get("page"), page_count)
         render = _page_render_for(page_renders, page_idx)
+        space_w, space_h = _space_for(page_idx, render)
 
-        # Use a square pixel bbox so pdf_y matches the rendered checkbox size.
         chk_w_px = float(cfg["width"])
         chk_h_px = float(cfg["height"])
         size_px = min(chk_w_px, chk_h_px)
@@ -795,8 +1148,8 @@ def normalize_detected_overlay(
             size_px,
             page_width_pt=render.width_pt,
             page_height_pt=render.height_pt,
-            image_width_px=render.width_px,
-            image_height_px=render.height_px,
+            image_width_px=space_w,
+            image_height_px=space_h,
         )
         size = max(MIN_CHECKBOX_SIZE, min(MAX_CHECKBOX_SIZE, min(width_pt, height_pt)))
         pdf_x, pdf_y, size, _ = _clamp_pdf_rect(
@@ -810,18 +1163,14 @@ def normalize_detected_overlay(
         record_page(page_idx)
 
     signatures_out: dict[str, dict] = {}
-    for field_id, raw_cfg in detected.signatures.items():
-        cfg = _cfg_to_dict(raw_cfg)
+    for field_id, cfg in snapped_sig.items():
         page_idx = normalize_page_index(cfg.get("page"), page_count)
         render = _page_render_for(page_renders, page_idx)
+        space_w, space_h = _space_for(page_idx, render)
+        min_h = MIN_SIGNATURE_BBOX_HEIGHT_PX * (space_h / max(render.height_px, 1))
 
-        x_px, y_px, width_px, height_px = expand_bbox_height_upward(
-            float(cfg["x"]),
-            float(cfg["y"]),
-            float(cfg["width"]),
-            float(cfg["height"]),
-            min_height=MIN_SIGNATURE_BBOX_HEIGHT_PX,
-            image_height_px=render.height_px,
+        x_px, y_px, width_px, height_px = _expand_and_sit(
+            cfg, min_h=min_h, space_h=space_h
         )
 
         pdf_x, pdf_y, width_pt, height_pt = pixel_bbox_to_pdf_bottom_left(
@@ -831,8 +1180,8 @@ def normalize_detected_overlay(
             height_px,
             page_width_pt=render.width_pt,
             page_height_pt=render.height_pt,
-            image_width_px=render.width_px,
-            image_height_px=render.height_px,
+            image_width_px=space_w,
+            image_height_px=space_h,
         )
         width_pt = max(40.0, width_pt)
         height_pt = max(20.0, height_pt)
@@ -883,6 +1232,11 @@ def normalize_detected_overlay(
             }
             for r in page_renders
         ],
+        "geometry_snap": {
+            **snap_stats,
+            "max_dx": round(float(snap_stats.get("max_dx") or 0), 2),
+            "max_dy": round(float(snap_stats.get("max_dy") or 0), 2),
+        },
     }
 
     return overlay_config, meta
@@ -907,6 +1261,8 @@ def _raw_ai_sample(detected: DetectedOverlayConfig, limit: int = 8) -> dict:
                     "y": cfg.get("y"),
                     "width": cfg.get("width"),
                     "height": cfg.get("height"),
+                    "underline_y": cfg.get("underline_y"),
+                    "y_ratio": cfg.get("y_ratio"),
                 }
             )
         if rows:
@@ -925,9 +1281,11 @@ def _format_page_image_hints(page_renders: list[PageRender]) -> str:
     return (
         f"\n\nThis request includes {len(page_renders)} page image(s).\n"
         + "\n".join(lines)
-        + "\n\nReport all bounding boxes in the pixel coordinate system of the "
-        "matching page image (top-left origin). x/width must match the visible "
-        "span; keep underlines on the bottom edge of text/signature boxes."
+        + "\n\nReport bounding boxes as integer pixels in THIS image "
+        "(top-left origin). Read y from the red ruler ticks (underline_y "
+        "and y_ratio = underline_y / image_height). x and width must match "
+        "the underline or box ink endpoints; keep underlines on the bottom "
+        "edge of text/signature boxes."
     )
 
 
@@ -944,8 +1302,9 @@ def _build_detect_user_parts(
     for render in page_renders:
         user_parts.append(
             f"--- Page {render.page_index} (0-indexed) — "
-            f"image is exactly {render.width_px}×{render.height_px} pixels; "
-            f"measure all boxes in this pixel grid ---"
+            f"image is exactly {render.width_px}×{render.height_px} pixels "
+            f"(red Y ruler: 0 at top, {render.height_px} at bottom); "
+            f"read underline_y from the red tick numbers ---"
         )
         user_parts.append(
             BinaryContent(data=render.image_png, media_type="image/png"),
@@ -988,6 +1347,8 @@ def _build_detect_user_parts(
 async def detect_overlay_fields(
     pdf_bytes: bytes,
     fields_definition: dict | None = None,
+    *,
+    on_progress: OverlayAiProgressCallback | None = None,
 ) -> tuple[dict, int, int, dict]:
     """Analyze a PDF and detect form fields using vision-grounded AI.
 
@@ -997,6 +1358,7 @@ async def detect_overlay_fields(
     Args:
         pdf_bytes: Raw PDF file bytes
         fields_definition: Optional fields_definition with field IDs/labels as context
+        on_progress: Optional callback for per-batch UI progress updates
 
     Returns:
         A 4-tuple of overlay_config, input_tokens, output_tokens, metadata
@@ -1033,6 +1395,18 @@ async def detect_overlay_fields(
         )
         raise OverlayAiPageLimitExceeded(pdf_page_count, max_pages)
 
+    all_page_indexes = list(range(pdf_page_count))
+    await _emit_progress(
+        on_progress,
+        {
+            "stage": "rendering",
+            "message": "Preparing page images…",
+            "page_indexes": all_page_indexes,
+            "page_status": "rendering",
+            "page_count": pdf_page_count,
+        },
+    )
+
     page_renders = await asyncio.to_thread(
         render_pdf_pages_to_png,
         pdf_bytes,
@@ -1067,7 +1441,30 @@ async def detect_overlay_fields(
         model=OVERLAY_AI_MODEL_SPEC,
     )
 
+    await _emit_progress(
+        on_progress,
+        {
+            "stage": "detecting",
+            "message": "Page images ready — starting field detection…",
+            "page_indexes": [r.page_index for r in page_renders],
+            "page_status": "pending",
+            "page_count": pdf_page_count,
+        },
+    )
+
     for batch_index, batch_renders in enumerate(batches):
+        page_indexes = [r.page_index for r in batch_renders]
+        page_range = _format_page_range(page_indexes)
+        await _emit_progress(
+            on_progress,
+            {
+                "stage": "detecting",
+                "message": f"Finding fields on {page_range}…",
+                "page_indexes": page_indexes,
+                "page_status": "detecting",
+                "current_page_index": page_indexes[0] if page_indexes else None,
+            },
+        )
         user_parts = _build_detect_user_parts(
             batch_renders,
             fields_definition=fields_definition,
@@ -1079,7 +1476,7 @@ async def detect_overlay_fields(
             "overlay_ai_detect_batch_start",
             batch_index=batch_index,
             batch_count=len(batches),
-            page_indexes=[r.page_index for r in batch_renders],
+            page_indexes=page_indexes,
         )
         result = await agent.run(user_parts)
         batch_detected: DetectedOverlayConfig = result.output
@@ -1087,6 +1484,8 @@ async def detect_overlay_fields(
         batch_in, batch_out = _usage_tokens(result)
         input_tokens += batch_in
         output_tokens += batch_out
+        counts = field_counts_by_page(batch_detected)
+        batch_counts = {idx: counts.get(idx, 0) for idx in page_indexes}
         logger.info(
             "overlay_ai_detect_batch_complete",
             batch_index=batch_index,
@@ -1096,6 +1495,25 @@ async def detect_overlay_fields(
             input_tokens=batch_in,
             output_tokens=batch_out,
         )
+        await _emit_progress(
+            on_progress,
+            {
+                "stage": "detecting",
+                "message": f"Finished {page_range}",
+                "page_indexes": page_indexes,
+                "page_status": "done",
+                "field_counts": batch_counts,
+                "current_page_index": page_indexes[-1] if page_indexes else None,
+            },
+        )
+
+    await _emit_progress(
+        on_progress,
+        {
+            "stage": "reviewing",
+            "message": "Combining detected fields…",
+        },
+    )
 
     detected = merge_detected_overlay_configs(
         batch_results,
@@ -1136,6 +1554,11 @@ async def detect_overlay_fields(
         pages_per_batch=pages_per_batch,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
+    )
+
+    await _emit_progress(
+        on_progress,
+        {"stage": "done", "message": "Detection complete"},
     )
 
     return overlay_config, input_tokens, output_tokens, meta

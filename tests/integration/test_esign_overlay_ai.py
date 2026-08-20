@@ -1,9 +1,11 @@
 """
-Integration tests for the AI overlay field detection endpoint.
+Integration tests for the AI overlay field detection job endpoints.
 
 POST /api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay
+GET  /api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay/{job_id}
 """
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -14,13 +16,12 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from tests.conftest import give_carrier_access
+from tests.fakes import FakeRedis
 
-# The endpoint uses local imports so we patch at the source module level:
-#   from fleetmule_core.integrations.s3 import get_s3_service
-#   from src.services.overlay_ai_service import detect_overlay_fields
-
+# Patch at the source module: submit/run import these inside the functions.
 _PATCH_S3 = "fleetmule_core.integrations.s3.get_s3_service"
 _PATCH_DETECT = "src.services.overlay_ai_service.detect_overlay_fields"
+_PATCH_REDIS = "src.services.overlay_ai_jobs.make_redis"
 
 _DETECT_META = {
     "field_summary": {"0": 4},
@@ -60,8 +61,40 @@ _SAMPLE_OVERLAY_CONFIG = {
 }
 
 
+def _detect_url(carrier_id: int, job_id: str | None = None) -> str:
+    base = f"/api/v1/carriers/{carrier_id}/esign/templates/ai-detect-overlay"
+    return f"{base}/{job_id}" if job_id else base
+
+
+async def _wait_for_job(
+    client: AsyncClient,
+    carrier_id: int,
+    job_id: str,
+    token: str,
+) -> dict:
+    """Poll until the background job reaches a terminal status."""
+    data: dict = {}
+    for _ in range(40):
+        response = await client.get(
+            _detect_url(carrier_id, job_id),
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        if data["status"] in ("succeeded", "failed"):
+            return data
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"job {job_id} did not finish: {data}")
+
+
 class TestAIDetectOverlayEndpoint:
     """Tests for POST /carriers/{client_id}/esign/templates/ai-detect-overlay."""
+
+    @pytest.fixture(autouse=True)
+    def overlay_ai_redis(self):
+        redis = FakeRedis()
+        with patch(_PATCH_REDIS, return_value=redis):
+            yield redis
 
     @pytest.mark.asyncio
     async def test_ai_detect_overlay_returns_detected_config(
@@ -96,17 +129,23 @@ class TestAIDetectOverlayEndpoint:
             ),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                _detect_url(carrier.id),
                 json={"s3_key": f"esign/{carrier.id}/templates/test.pdf"},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["overlay_config"] == _SAMPLE_OVERLAY_CONFIG
+            assert response.status_code == 200
+            queued = response.json()
+            assert queued["job_id"]
+            assert queued["status"] in ("queued", "running", "succeeded")
+            job = await _wait_for_job(client, carrier.id, queued["job_id"], admin_token)
+
+        assert job["status"] == "succeeded"
+        result = job["result"]
+        assert result["overlay_config"] == _SAMPLE_OVERLAY_CONFIG
         # 2 fields + 1 checkbox + 1 signature
-        assert data["detected_fields_count"] == 4
-        assert data["pages_analyzed"] == 1
+        assert result["detected_fields_count"] == 4
+        assert result["pages_analyzed"] == 1
 
     @pytest.mark.asyncio
     async def test_ai_detect_overlay_with_fields_definition_hint(
@@ -150,8 +189,10 @@ class TestAIDetectOverlayEndpoint:
         captured_args: dict = {}
 
         async def _mock_detect(
-            pdf_bytes: bytes, fields_definition: dict | None = None
-        ) -> tuple[dict, int, int]:
+            pdf_bytes: bytes,
+            fields_definition: dict | None = None,
+            **_kwargs,
+        ) -> tuple[dict, int, int, dict]:
             captured_args["pdf_bytes"] = pdf_bytes
             captured_args["fields_definition"] = fields_definition
             return _SAMPLE_OVERLAY_CONFIG, 100, 50, _DETECT_META
@@ -161,15 +202,19 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_DETECT, new=_mock_detect),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                _detect_url(carrier.id),
                 json={
                     "s3_key": f"esign/{carrier.id}/templates/test2.pdf",
                     "fields_definition": fields_def,
                 },
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
+            assert response.status_code == 200
+            job = await _wait_for_job(
+                client, carrier.id, response.json()["job_id"], admin_token
+            )
 
-        assert response.status_code == 200
+        assert job["status"] == "succeeded"
         assert captured_args["pdf_bytes"] == fake_pdf_bytes
         assert captured_args["fields_definition"] == fields_def
 
@@ -212,7 +257,7 @@ class TestAIDetectOverlayEndpoint:
         admin_user: User,
         admin_token: str,
     ) -> None:
-        """Returns 503 when the AI service raises an exception."""
+        """Job fails when the AI service raises an exception."""
         carrier = Client(
             name="Carrier4",
             usdot_number="9990004",
@@ -226,8 +271,8 @@ class TestAIDetectOverlayEndpoint:
         mock_s3.download_file.return_value = b"%PDF-1.4 pdf bytes"
 
         async def _failing_detect(
-            pdf_bytes: bytes, fields_definition: dict | None = None
-        ) -> tuple[dict, int, int]:
+            pdf_bytes: bytes, fields_definition: dict | None = None, **_kwargs
+        ) -> tuple[dict, int, int, dict]:
             raise RuntimeError("Anthropic API is unreachable")
 
         with (
@@ -235,13 +280,17 @@ class TestAIDetectOverlayEndpoint:
             patch(_PATCH_DETECT, new=_failing_detect),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                _detect_url(carrier.id),
                 json={"s3_key": f"esign/{carrier.id}/templates/test.pdf"},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
+            assert response.status_code == 200
+            job = await _wait_for_job(
+                client, carrier.id, response.json()["job_id"], admin_token
+            )
 
-        assert response.status_code == 503
-        assert "unavailable" in response.json()["detail"].lower()
+        assert job["status"] == "failed"
+        assert "unavailable" in (job["error"] or "").lower()
 
     @pytest.mark.asyncio
     async def test_ai_detect_overlay_rejects_invalid_s3_key(
@@ -444,12 +493,15 @@ class TestAIDetectOverlayEndpoint:
             ),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                _detect_url(carrier.id),
                 json={"s3_key": attachment_key},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
-
-        assert response.status_code == 200
+            assert response.status_code == 200
+            job = await _wait_for_job(
+                client, carrier.id, response.json()["job_id"], admin_token
+            )
+        assert job["status"] == "succeeded"
 
     @pytest.mark.asyncio
     async def test_ai_detect_overlay_accepts_own_tenant_clients_prefix(
@@ -485,12 +537,15 @@ class TestAIDetectOverlayEndpoint:
             ),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                _detect_url(carrier.id),
                 json={"s3_key": own_key},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
-
-        assert response.status_code == 200
+            assert response.status_code == 200
+            job = await _wait_for_job(
+                client, carrier.id, response.json()["job_id"], admin_token
+            )
+        assert job["status"] == "succeeded"
 
     @pytest.mark.asyncio
     async def test_ai_detect_overlay_rejects_oversized_pdf(
@@ -540,8 +595,6 @@ class TestAIDetectOverlayEndpoint:
         from reportlab.lib.pagesizes import letter
         from reportlab.pdfgen import canvas as rl_canvas
 
-        from src.services.overlay_ai_service import OverlayAiPageLimitExceeded
-
         carrier = Client(
             name="CarrierPageLimit",
             usdot_number="9990013",
@@ -564,14 +617,12 @@ class TestAIDetectOverlayEndpoint:
         with (
             patch(_PATCH_S3, return_value=mock_s3),
             patch(
-                _PATCH_DETECT,
-                new=AsyncMock(
-                    side_effect=OverlayAiPageLimitExceeded(20, 15),
-                ),
+                "src.services.overlay_ai_service.get_max_ai_detect_pages",
+                return_value=15,
             ),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/esign/templates/ai-detect-overlay",
+                _detect_url(carrier.id),
                 json={"s3_key": f"esign/{carrier.id}/long.pdf"},
                 headers={"Authorization": f"Bearer {admin_token}"},
             )
@@ -579,6 +630,29 @@ class TestAIDetectOverlayEndpoint:
         assert response.status_code == 413
         assert "20 pages" in response.json()["detail"]
         assert "15" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_get_ai_detect_job_returns_404_for_unknown_job(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        carrier = Client(
+            name="CarrierMissingJob",
+            usdot_number="9990015",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.get(
+            _detect_url(carrier.id, "missingjobid"),
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
 
     @pytest.mark.asyncio
     async def test_get_overlay_ai_config_returns_page_limit(
