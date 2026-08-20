@@ -4,16 +4,22 @@ Mounted globally at ``/api/v1/users/me/billing`` (not nested under a carrier):
 the balance belongs to the carrier-owner *user*, and any MVR/PSP run in any of
 their carriers debits it.  Access is gated by :func:`require_billing_manager`
 (the owner, or a member holding both the Admin and Billing Manager roles).
+
+The two history endpoints (``/topups``, ``/ledger``) take an optional
+``start``/``end`` period and each has a matching ``/export`` that downloads the
+**whole** filtered period as CSV, XLSX, or a branded PDF statement.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated, Any
+import re
+from datetime import UTC, datetime
+from typing import Annotated, Any, Literal
 
 import stripe
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.billing import LedgerEntry, Topup, TopupStatus
@@ -38,7 +44,8 @@ from src.schemas.billing import (
     TopupCreate,
     TopupRead,
 )
-from src.services import billing_service
+from src.services import billing_export, billing_service
+from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger()
 
@@ -138,8 +145,6 @@ async def save_billing_details(
     details: BillingDetailsUpdate, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> BillingDetailsRead:
     """Save/replace the owner's billing details, reused on every receipt."""
-    from datetime import UTC, datetime  # noqa: PLC0415
-
     account = await balance_service.get_or_create_account(db, owner)
     account.billing_name = details.name
     account.billing_email = details.email
@@ -389,15 +394,77 @@ async def create_topup(
 
 
 # ---------------------------------------------------------------------------
-# History (paginated)
+# History (paginated + period filter + exports)
 # ---------------------------------------------------------------------------
+# Period bounds shared by the list + export endpoints.  Both are inclusive and
+# optional (omit one for an open-ended range, both for all time).
+StartParam = Annotated[
+    datetime | None,
+    Query(description="Only include entries created at/after this instant (UTC)."),
+]
+EndParam = Annotated[
+    datetime | None,
+    Query(description="Only include entries created at/before this instant (UTC)."),
+]
+
+# Spreadsheet exports stream the whole period; this is a sanity ceiling so one
+# request can never materialize an unbounded result set in memory.
+_EXPORT_MAX_ROWS = 50_000
+
+
+def _apply_period(stmt: Any, column: Any, start: datetime | None, end: datetime | None):
+    """Constrain *stmt* to the ``[start, end]`` window on *column* (inclusive)."""
+    if start is not None:
+        stmt = stmt.where(column >= start)
+    if end is not None:
+        stmt = stmt.where(column <= end)
+    return stmt
+
+
+def _export_response(
+    payload: bytes, export_format: str, stem: str, period: str
+) -> Response:
+    """Wrap rendered export bytes in an attachment response."""
+    slug = re.sub(r"[^a-z0-9]+", "-", period.lower()).strip("-")
+    filename = sanitize_filename(f"{stem}_{slug}.{export_format}")
+    return Response(
+        content=payload,
+        media_type=billing_export.MEDIA_TYPES[export_format],
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _account_lines(owner: User, account: Any) -> list[str]:
+    """The "Account" block of a statement PDF (saved billing details, or profile)."""
+    details = _billing_details_read(account, owner)
+    city_line = ", ".join(p for p in [details.city, details.state] if p)
+    if details.postal_code:
+        city_line = f"{city_line} {details.postal_code}".strip()
+    return [
+        line
+        for line in (
+            details.name,
+            details.address_line1,
+            details.address_line2,
+            city_line,
+            details.country,
+            details.email,
+        )
+        if line
+    ]
+
+
 @router.get("/topups", response_model=FleetPage[TopupRead])
 async def list_topups(
     owner: BillingManagerDep,
     db: AsyncSessionDep,
+    start: StartParam = None,
+    end: EndParam = None,
     sort: SortParams = Depends(),
 ) -> Any:
-    stmt = select(Topup).where(Topup.user_id == owner.id)
+    stmt = _apply_period(
+        select(Topup).where(Topup.user_id == owner.id), Topup.created_at, start, end
+    )
     stmt = apply_sorting(
         stmt,
         sort,
@@ -419,15 +486,20 @@ async def list_topups(
 async def list_ledger(
     owner: BillingManagerDep,
     db: AsyncSessionDep,
+    start: StartParam = None,
+    end: EndParam = None,
     sort: SortParams = Depends(),
 ) -> Any:
     # Outer-join the carrier so its name comes back in the same query (no N+1)
     # and can be used as a sort key. carrier_name is NULL for direct topups /
     # carrier-less entries.
-    stmt = (
+    stmt = _apply_period(
         select(LedgerEntry, Carrier.name)
         .outerjoin(Carrier, Carrier.id == LedgerEntry.carrier_id)
-        .where(LedgerEntry.user_id == owner.id)
+        .where(LedgerEntry.user_id == owner.id),
+        LedgerEntry.created_at,
+        start,
+        end,
     )
     stmt = apply_sorting(
         stmt,
@@ -451,6 +523,194 @@ async def list_ledger(
         db,
         stmt,
         transformer=lambda rows: [_to_read(entry, name) for entry, name in rows],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Exports (CSV / XLSX / PDF over the same period filter)
+# ---------------------------------------------------------------------------
+_TOPUP_COLUMNS = [
+    billing_export.ExportColumn("created_at", "Date", "datetime"),
+    billing_export.ExportColumn("amount_cents", "Amount", "money"),
+    billing_export.ExportColumn("status", "Status"),
+    billing_export.ExportColumn("source", "Source"),
+    billing_export.ExportColumn("card", "Card"),
+    billing_export.ExportColumn("receipt_number", "Receipt #"),
+]
+
+_LEDGER_COLUMNS = [
+    billing_export.ExportColumn("created_at", "Date", "datetime"),
+    billing_export.ExportColumn("entry_type", "Type"),
+    billing_export.ExportColumn("carrier_name", "Carrier"),
+    billing_export.ExportColumn("description", "Description"),
+    billing_export.ExportColumn("amount_cents", "Amount", "money"),
+    billing_export.ExportColumn("balance_after_cents", "Balance", "money"),
+]
+
+_LEDGER_TYPE_LABELS = {
+    "topup": "Top-up",
+    "mvr": "MVR",
+    "psp": "PSP",
+    "clearinghouse": "Clearinghouse",
+    "adjustment": "Adjustment",
+    "refund": "Refund",
+}
+
+
+async def _render_export(
+    *,
+    export_format: str,
+    columns: list[billing_export.ExportColumn],
+    rows: list[dict[str, Any]],
+    truncated: bool,
+    title: str,
+    stem: str,
+    owner: User,
+    account: Any,
+    start: datetime | None,
+    end: datetime | None,
+    extra_meta: list[tuple[str, str]],
+) -> Response:
+    """Render *rows* in the requested format and wrap them in a download."""
+    period = billing_export.period_label(start, end)
+    if export_format == "csv":
+        payload = billing_export.build_csv(columns, rows)
+    elif export_format == "xlsx":
+        payload = billing_export.build_xlsx(columns, rows, sheet_name=title)
+    else:
+        meta = [
+            ("Period", period),
+            ("Entries", f"{len(rows):,}"),
+            *extra_meta,
+        ]
+        payload = await billing_export.build_pdf(
+            columns,
+            rows,
+            title=title,
+            account_lines=_account_lines(owner, account),
+            meta=meta,
+            truncated=truncated,
+        )
+    logger.info(
+        "billing_export_downloaded",
+        user_id=owner.id,
+        export=stem,
+        format=export_format,
+        rows=len(rows),
+        truncated=truncated,
+    )
+    return _export_response(payload, export_format, stem, period)
+
+
+@router.get("/topups/export")
+async def export_topups(
+    owner: BillingManagerDep,
+    db: AsyncSessionDep,
+    export_format: Literal["csv", "xlsx", "pdf"] = Query(default="csv", alias="format"),
+    start: StartParam = None,
+    end: EndParam = None,
+) -> Response:
+    """Download the owner's top-up history for a period as CSV, XLSX, or PDF.
+
+    Covers the whole period (not just the page shown in the table); the PDF is
+    capped at ``billing_export.PDF_MAX_ROWS`` with a note on the page.
+    """
+    cap = billing_export.PDF_MAX_ROWS if export_format == "pdf" else _EXPORT_MAX_ROWS
+    stmt = _apply_period(
+        select(Topup).where(Topup.user_id == owner.id), Topup.created_at, start, end
+    ).order_by(Topup.created_at.desc())
+    topups = (await db.exec(stmt.limit(cap + 1))).all()
+    truncated = len(topups) > cap
+    topups = topups[:cap]
+
+    rows = [
+        {
+            "created_at": topup.created_at,
+            "amount_cents": topup.amount_cents,
+            "status": str(topup.status).title(),
+            "source": "Auto top-up" if topup.is_auto else "Manual",
+            "card": (
+                f"{(topup.card_brand or 'Card').title()} ****{topup.card_last4}"
+                if topup.card_last4
+                else ""
+            ),
+            "receipt_number": topup.receipt_number,
+        }
+        for topup in topups
+    ]
+
+    account = await balance_service.get_or_create_account(db, owner)
+    succeeded = sum(t.amount_cents for t in topups if t.status == TopupStatus.succeeded)
+    return await _render_export(
+        export_format=export_format,
+        columns=_TOPUP_COLUMNS,
+        rows=rows,
+        truncated=truncated,
+        title="Top-up history",
+        stem="fleetmule_topups",
+        owner=owner,
+        account=account,
+        start=start,
+        end=end,
+        extra_meta=[("Total topped up", f"${succeeded / 100:,.2f}")],
+    )
+
+
+@router.get("/ledger/export")
+async def export_ledger(
+    owner: BillingManagerDep,
+    db: AsyncSessionDep,
+    export_format: Literal["csv", "xlsx", "pdf"] = Query(default="csv", alias="format"),
+    start: StartParam = None,
+    end: EndParam = None,
+) -> Response:
+    """Download the owner's balance ledger for a period as CSV, XLSX, or PDF."""
+    cap = billing_export.PDF_MAX_ROWS if export_format == "pdf" else _EXPORT_MAX_ROWS
+    stmt = _apply_period(
+        select(LedgerEntry, Carrier.name)
+        .outerjoin(Carrier, Carrier.id == LedgerEntry.carrier_id)
+        .where(LedgerEntry.user_id == owner.id),
+        LedgerEntry.created_at,
+        start,
+        end,
+    ).order_by(LedgerEntry.created_at.desc())
+    entries = (await db.exec(stmt.limit(cap + 1))).all()
+    truncated = len(entries) > cap
+    entries = entries[:cap]
+
+    rows = [
+        {
+            "created_at": entry.created_at,
+            "entry_type": _LEDGER_TYPE_LABELS.get(
+                str(entry.entry_type), str(entry.entry_type)
+            ),
+            "carrier_name": carrier_name or "",
+            "description": entry.description,
+            "amount_cents": entry.amount_cents,
+            "balance_after_cents": entry.balance_after_cents,
+        }
+        for entry, carrier_name in entries
+    ]
+
+    account = await balance_service.get_or_create_account(db, owner)
+    charged = sum(-e.amount_cents for e, _ in entries if e.amount_cents < 0)
+    credited = sum(e.amount_cents for e, _ in entries if e.amount_cents > 0)
+    return await _render_export(
+        export_format=export_format,
+        columns=_LEDGER_COLUMNS,
+        rows=rows,
+        truncated=truncated,
+        title="Balance ledger",
+        stem="fleetmule_ledger",
+        owner=owner,
+        account=account,
+        start=start,
+        end=end,
+        extra_meta=[
+            ("Charges", f"${charged / 100:,.2f}"),
+            ("Credits", f"${credited / 100:,.2f}"),
+            ("Closing balance", f"${account.balance_cents / 100:,.2f}"),
+        ],
     )
 
 

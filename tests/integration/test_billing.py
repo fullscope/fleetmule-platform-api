@@ -934,3 +934,181 @@ class TestAutoTopupCardValidation:
         assert body["enabled"] is True
         assert body["is_active"] is True
         assert body["payment_method_id"] == "pm_ok"
+
+
+class TestHistoryPeriodFilter:
+    """``start``/``end`` narrow the top-up + ledger lists to one period."""
+
+    async def _seed(self, db: AsyncSession, test_user, carrier_id: int) -> None:
+        for day, amount in ((1, 5000), (20, 7000)):
+            topup = Topup(
+                user_id=test_user.id,
+                amount_cents=amount,
+                status=TopupStatus.succeeded,
+            )
+            await topup.save(db)
+            # created_at is set by the mixin; move it into the target month.
+            topup.created_at = datetime(2026, 6, day, 12, 0, tzinfo=UTC)
+            await topup.save(db)
+
+            entry = await balance_service.credit(
+                db,
+                test_user.id,
+                amount,
+                entry_type=LedgerEntryType.topup,
+                description=f"Top-up {day}",
+                carrier_id=carrier_id,
+            )
+            entry.created_at = datetime(2026, 6, day, 12, 0, tzinfo=UTC)
+            await entry.save(db)
+
+    async def test_period_narrows_both_histories(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990101")
+        await give_carrier_access(db, test_user, carrier)
+        await self._seed(db, test_user, carrier.id)
+        headers = {"Authorization": f"Bearer {test_token}"}
+        window = {"start": "2026-06-10T00:00:00Z", "end": "2026-06-30T23:59:59Z"}
+
+        topups = await client.get(
+            "/api/v1/users/me/billing/topups", headers=headers, params=window
+        )
+        assert topups.status_code == 200
+        assert [t["amount_cents"] for t in topups.json()["items"]] == [7000]
+
+        ledger = await client.get(
+            "/api/v1/users/me/billing/ledger", headers=headers, params=window
+        )
+        assert ledger.status_code == 200
+        assert [e["amount_cents"] for e in ledger.json()["items"]] == [7000]
+
+    async def test_no_period_returns_everything(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990102")
+        await give_carrier_access(db, test_user, carrier)
+        await self._seed(db, test_user, carrier.id)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/topups",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 200
+        assert res.json()["total"] == 2
+
+
+class TestHistoryExports:
+    """The export endpoints render the filtered period in each format."""
+
+    async def _seed_ledger(self, db: AsyncSession, test_user, carrier_id: int) -> None:
+        await balance_service.credit(
+            db,
+            test_user.id,
+            5000,
+            entry_type=LedgerEntryType.topup,
+            description="Balance top-up",
+            carrier_id=carrier_id,
+        )
+        await balance_service.debit(
+            db,
+            test_user.id,
+            1895,
+            entry_type=LedgerEntryType.mvr,
+            description="MVR screening",
+            carrier_id=carrier_id,
+        )
+
+    async def test_ledger_csv_contains_rows(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990103")
+        await give_carrier_access(db, test_user, carrier)
+        await self._seed_ledger(db, test_user, carrier.id)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/ledger/export",
+            headers={"Authorization": f"Bearer {test_token}"},
+            params={"format": "csv"},
+        )
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("text/csv")
+        assert "attachment; filename=" in res.headers["content-disposition"]
+        body = res.content.decode("utf-8-sig")
+        assert "Date,Type,Carrier,Description,Amount,Balance" in body
+        assert "MVR screening" in body
+        assert "-18.95" in body
+
+    async def test_ledger_xlsx_and_pdf_render(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990104")
+        await give_carrier_access(db, test_user, carrier)
+        await self._seed_ledger(db, test_user, carrier.id)
+        headers = {"Authorization": f"Bearer {test_token}"}
+
+        xlsx = await client.get(
+            "/api/v1/users/me/billing/ledger/export",
+            headers=headers,
+            params={"format": "xlsx"},
+        )
+        assert xlsx.status_code == 200
+        assert xlsx.content[:2] == b"PK"  # zip container = xlsx
+
+        pdf = await client.get(
+            "/api/v1/users/me/billing/ledger/export",
+            headers=headers,
+            params={"format": "pdf"},
+        )
+        assert pdf.status_code == 200
+        assert pdf.content[:5] == b"%PDF-"
+
+    async def test_topup_export_honors_the_period(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990105")
+        await give_carrier_access(db, test_user, carrier)
+        for day, amount in ((1, 5000), (20, 7000)):
+            topup = Topup(
+                user_id=test_user.id,
+                amount_cents=amount,
+                status=TopupStatus.succeeded,
+            )
+            await topup.save(db)
+            topup.created_at = datetime(2026, 6, day, 12, 0, tzinfo=UTC)
+            await topup.save(db)
+
+        res = await client.get(
+            "/api/v1/users/me/billing/topups/export",
+            headers={"Authorization": f"Bearer {test_token}"},
+            params={
+                "format": "csv",
+                "start": "2026-06-10T00:00:00Z",
+                "end": "2026-06-30T23:59:59Z",
+            },
+        )
+        assert res.status_code == 200
+        body = res.content.decode("utf-8-sig")
+        assert "70.00" in body
+        assert "50.00" not in body
+
+    async def test_export_rejects_an_unknown_format(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token: str
+    ):
+        carrier = await _make_carrier(db, usdot="9990106")
+        await give_carrier_access(db, test_user, carrier)
+        res = await client.get(
+            "/api/v1/users/me/billing/ledger/export",
+            headers={"Authorization": f"Bearer {test_token}"},
+            params={"format": "docx"},
+        )
+        assert res.status_code == 422
+
+    async def test_export_requires_a_billing_manager(
+        self, client: AsyncClient, test_token: str
+    ):
+        res = await client.get(
+            "/api/v1/users/me/billing/topups/export",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert res.status_code == 403

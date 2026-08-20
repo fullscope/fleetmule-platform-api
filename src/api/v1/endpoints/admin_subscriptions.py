@@ -6,7 +6,8 @@ Mounted at:
   search, sort) with billing totals (lifetime collected + current MRR)
 - ``GET  /api/v1/admin/subscription/clients/{user_id}/config``       — read full config
 - ``PUT  /api/v1/admin/subscription/clients/{user_id}/config``       — set discount(+period),
-  custom price, and free-use window in one call (drives the admin detail drawer)
+  custom price, free-use window, and prepaid-balance floor in one call (drives
+  the admin detail drawer)
 - ``GET  /api/v1/admin/subscription/clients/{user_id}/discount``     — read a discount
 - ``PUT  /api/v1/admin/subscription/clients/{user_id}/discount``     — set a discount
 - ``GET  /api/v1/admin/subscription/clients/{user_id}/custom-price`` — read custom price
@@ -344,6 +345,9 @@ async def list_subscription_clients(
                         pricing.custom_price_cents or pricing.custom_annual_price_cents
                     )
                 ),
+                min_balance_cents=subscription_service.client_min_balance_cents(
+                    pricing
+                ),
                 total_collected_cents=int(collected or 0),
                 current_mrr_cents=_monthly_mrr_cents(sub, tier, pricing),
                 free_use_active=subscription_service.free_use_active(pricing),
@@ -497,6 +501,7 @@ def _config_read(user: User, row: ClientDiscount | None) -> ClientConfigRead:
         custom_annual_price_cents=row.custom_annual_price_cents if row else None,
         free_use_start_at=row.free_use_start_at if row else None,
         free_use_end_at=row.free_use_end_at if row else None,
+        min_balance_cents=subscription_service.client_min_balance_cents(row),
         note=row.note if row else None,
         updated_by=row.updated_by if row else None,
         updated_at=row.updated_at if row else None,
@@ -524,7 +529,8 @@ async def set_client_config(
     body: ClientConfigUpdate,
     user_id: int = Path(...),
 ) -> Any:
-    """Set the client's discount(+period), custom price, and free-use window at once.
+    """Set the client's discount(+period), custom price, free-use window, and
+    prepaid-balance floor at once.
 
     One round-trip for the config drawer.  Persists via the individual core
     setters (so the same normalization/Stripe-price invalidation applies), records
@@ -631,6 +637,21 @@ async def set_client_config(
         end_at=body.free_use_end_at,
         updated_by=current_user.id,
     )
+    old_floor = subscription_service.client_min_balance_cents(row)
+    row = await subscription_service.set_min_balance(
+        db,
+        user_id,
+        min_balance_cents=body.min_balance_cents,
+        updated_by=current_user.id,
+    )
+    # A changed credit limit moves where this client's charge block sits, so
+    # re-evaluate their delinquency step now instead of waiting for the daily
+    # scan (best-effort — the pricing write must not fail on it).
+    if subscription_service.client_min_balance_cents(row) != old_floor:
+        try:
+            await delinquency_service.evaluate_for_owner(db, user_id)
+        except Exception:  # noqa: BLE001
+            log.warning("config_min_balance_reevaluate_failed", target_user_id=user_id)
 
     # A non-zero custom-price *change* on an active custom subscription is applied
     # to the live Stripe subscription in place (prorated), not just offered at the
@@ -693,6 +714,7 @@ async def set_client_config(
             "free_use_end_at": (
                 row.free_use_end_at.isoformat() if row.free_use_end_at else None
             ),
+            "min_balance_cents": row.min_balance_cents,
         },
     )
 

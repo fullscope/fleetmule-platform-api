@@ -2404,3 +2404,109 @@ class TestSubscriptionChaseSweep:
 
         result = await subscription_chase._async_scan()
         assert result == {"notified_count": 0, "skipped": True}
+
+
+class TestClientMinBalance:
+    """Per-client prepaid-balance floor (negotiated credit limit)."""
+
+    _BASE = {
+        "discount_cents": 0,
+        "custom_price_cents": None,
+        "custom_annual_price_cents": None,
+        "free_use_start_at": None,
+        "free_use_end_at": None,
+    }
+
+    async def test_config_round_trips_the_floor(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8881310")
+        await give_carrier_access(db, test_user, carrier)
+        headers = {"Authorization": f"Bearer {super_admin_token}"}
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers=headers,
+            json={**self._BASE, "min_balance_cents": -50_000},
+        )
+        assert res.status_code == 200
+        assert res.json()["min_balance_cents"] == -50_000
+
+        res = await client.get(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers=headers,
+        )
+        assert res.status_code == 200
+        assert res.json()["min_balance_cents"] == -50_000
+
+    async def test_positive_floor_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={**self._BASE, "min_balance_cents": 5_000},
+        )
+        assert res.status_code == 422
+
+    async def test_setting_a_floor_reevaluates_delinquency(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        from fleetmule_core.services.billing import balance_service, delinquency_service
+
+        carrier = await _make_carrier(db, usdot="8881311")
+        await give_carrier_access(db, test_user, carrier)
+        account = await balance_service.get_or_create_account(db, test_user)
+        account.balance_cents = -50_000  # Suspended under the default global flow
+        await account.save(db)
+        await delinquency_service.evaluate_account(db, account)
+        assert (await delinquency_service.evaluate_own_status(db, test_user))[
+            "blocks_charges"
+        ]
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={**self._BASE, "min_balance_cents": -100_000},
+        )
+        assert res.status_code == 200
+
+        status = await delinquency_service.evaluate_own_status(db, test_user)
+        assert status["blocks_charges"] is False
+
+    async def test_client_list_row_carries_the_floor(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8881312")
+        carrier.owner_id = test_user.id
+        await carrier.save(db)
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.set_min_balance(
+            db, test_user.id, min_balance_cents=-25_000
+        )
+
+        res = await client.get(
+            "/api/v1/admin/subscription/clients",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert res.status_code == 200
+        row = next(
+            item for item in res.json()["items"] if item["user_id"] == test_user.id
+        )
+        assert row["min_balance_cents"] == -25_000
