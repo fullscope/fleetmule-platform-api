@@ -709,3 +709,82 @@ class TestPublicStartUniversalApplication:
         )
         activity = result.one()
         assert activity.metadata_["sms_consent"] is True
+
+
+class TestApplicationLinkCustomSources:
+    """The carrier's own `utm_source` names, saved from the link dialog.
+
+    There is one link per carrier, so "a link for Indeed" is that same link
+    with a tag on it. Custom names are persisted so next month's job-fair link
+    is picked from a list rather than retyped into a second spelling that
+    splits the channel's numbers in half.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sources_start_empty_and_round_trip(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200001")
+        await _give_owner_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/candidates/application-link"
+
+        assert (await client.get(url, headers=headers)).json()["custom_sources"] == []
+
+        saved = await client.patch(
+            url,
+            json={"custom_sources": ["career_fair_dallas", "  ", "yard_flyer"]},
+            headers=headers,
+        )
+
+        assert saved.status_code == 200
+        assert saved.json()["custom_sources"] == ["career_fair_dallas", "yard_flyer"]
+        assert (await client.get(url, headers=headers)).json()["custom_sources"] == [
+            "career_fair_dallas",
+            "yard_flyer",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_spellings_are_collapsed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200002")
+        await _give_owner_access(db, admin_user, carrier)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            json={"custom_sources": ["Job_Fair", "job_fair", "JOB_FAIR"]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.json()["custom_sources"] == ["Job_Fair"]
+
+    @pytest.mark.asyncio
+    async def test_toggling_the_link_leaves_saved_sources_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """`custom_sources` is only rewritten when the body carries it."""
+        carrier = await _make_carrier(db, usdot="AL200003")
+        await _give_owner_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/candidates/application-link"
+
+        await client.patch(
+            url, json={"custom_sources": ["yard_flyer"]}, headers=headers
+        )
+        toggled = await client.patch(url, json={"enabled": True}, headers=headers)
+
+        assert toggled.json()["enabled"] is True
+        assert toggled.json()["custom_sources"] == ["yard_flyer"]

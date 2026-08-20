@@ -50,6 +50,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
+from fleetmule_core.services import referral_service
 from fleetmule_core.services.docs.esign import (
     expand_repeat_blocks as _expand_repeat_blocks,
 )
@@ -299,6 +300,15 @@ async def start_universal_application(
         application_link_last_sent_via="universal_link",
         notes="\n".join(notes_lines) if notes_lines else None,
     )
+
+    # Where they came from, as the link said. Stamped before the first save so
+    # it lands in the same row rather than as a follow-up write, and so the
+    # coarse ``source`` bucket above is corrected from `universal_link` to
+    # `job_board`/`referral` where the tags say so.
+    attribution = await referral_service.resolve_attribution(
+        db, body.attribution_params()
+    )
+    referral_service.stamp(driver, attribution)
 
     # Handle IntegrityError on the unique application_token defensively:
     # regenerate and retry once.

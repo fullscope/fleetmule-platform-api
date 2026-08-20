@@ -15,6 +15,7 @@ from src.api.v1.endpoints import (
     admin_subscriptions,
     admin_usage,
     announcements,
+    application_questions,
     auth,
     billing,
     bot_dms,
@@ -254,6 +255,14 @@ api_router.include_router(
 api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
+    tags=["candidates", "agent:hiring"],
+)
+# application questions: the carrier's own questions appended to the driver
+# application. Edited in Settings → Hiring Pipeline, answered in the driver
+# portal.
+api_router.include_router(
+    application_questions.router,
+    prefix="/carriers/{client_id}/application-questions",
     tags=["candidates", "agent:hiring"],
 )
 # pev: candidate-scoped concern, owned by hiring
