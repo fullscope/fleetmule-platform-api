@@ -4750,8 +4750,10 @@ async def backfill_mvr_pdf(
     provider = (candidate.mvr_provider or "").strip().lower()
     if provider == "tazworks":
         mvr_service = get_tazworks_mvr_service()
-        unavailable_detail = "TazWorks report not available yet — try again shortly."
-        service_label = "TazWorks"
+        unavailable_detail = (
+            "MVRCheck.com report not available yet — try again shortly."
+        )
+        service_label = "MVRCheck.com"
     elif provider == "accusource":
         try:
             mvr_service = AccuSourceMVRService(client=build_accusource_client())
