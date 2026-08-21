@@ -1309,7 +1309,7 @@ class TestRemoveVehicleFromPortalEndpoint:
         assert dispatched[0]["args"][3] == "0002"
 
     @pytest.mark.asyncio
-    async def test_remove_vehicle_new_york_dispatches_task(
+    async def test_remove_vehicle_new_york_returns_503_and_dispatches_nothing(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -1317,7 +1317,14 @@ class TestRemoveVehicleFromPortalEndpoint:
         admin_token: str,
         monkeypatch,
     ):
-        """New York cancels HUT/AFC certificates — OSCAR matches on VIN alone."""
+        """OSCAR's automation only runs headed, and the worker image has no display.
+
+        Dispatching anyway burns a worker slot until the soft time limit and
+        then reports a failure that reads like the portal's fault — the one
+        message that must not be sent about a cancellation whose outcome
+        nobody knows. 503 says the portal supports this and we cannot run it,
+        which is the true statement.
+        """
         carrier = await _create_carrier(db, admin_user, "9800004")
 
         dispatched: list = []
@@ -1339,9 +1346,142 @@ class TestRemoveVehicleFromPortalEndpoint:
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vin": "1FUJGLDR5CLBP8834"},
         )
-        assert response.status_code == 202
-        assert dispatched[0]["args"][1] == "new_york"
-        assert dispatched[0]["args"][2] == "1FUJGLDR5CLBP8834"
+        assert response.status_code == 503
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancellation_for_the_same_vehicle_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A double-click must not put two cancellations on the same vehicle.
+
+        The second job may reach the portal after the first has cancelled —
+        or after the carrier has bought the permit again.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800020")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-dupe-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        claimed: set[str] = set()
+
+        async def fake_claim(client_id, permit_type, vin):
+            key = f"{client_id}:{permit_type.value}:{vin}"
+            if key in claimed:
+                return False
+            claimed.add(key)
+            return True
+
+        import src.api.v1.endpoints.permit_portal as endpoint_mod
+
+        monkeypatch.setattr(endpoint_mod, "_claim_cancellation", fake_claim)
+
+        url = (
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle"
+            "?permit_type=new_mexico"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        body = {"vin": "3AKJHHDR4NSMX8204", "portal_vehicle_guid": "0002"}
+
+        first = await client.post(url, headers=headers, json=body)
+        second = await client.post(url, headers=headers, json=body)
+
+        assert first.status_code == 202
+        assert second.status_code == 409
+        assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_for_a_different_vehicle_is_not_blocked(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The claim is per vehicle and state, not per carrier."""
+        carrier = await _create_carrier(db, admin_user, "9800021")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-other-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        claimed: set[str] = set()
+
+        async def fake_claim(client_id, permit_type, vin):
+            key = f"{client_id}:{permit_type.value}:{vin}"
+            if key in claimed:
+                return False
+            claimed.add(key)
+            return True
+
+        import src.api.v1.endpoints.permit_portal as endpoint_mod
+
+        monkeypatch.setattr(endpoint_mod, "_claim_cancellation", fake_claim)
+
+        url = (
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle"
+            "?permit_type=new_mexico"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        first = await client.post(
+            url, headers=headers, json={"vin": "3AKJHHDR4NSMX8204"}
+        )
+        second = await client.post(
+            url, headers=headers, json={"vin": "1FUJGLDR5CLBP8834"}
+        )
+
+        assert first.status_code == 202
+        assert second.status_code == 202
+        assert len(dispatched) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_claim_grants_when_redis_is_unavailable(self, monkeypatch):
+        """A Redis outage must not take permit cancellation down with it."""
+        from src.api.v1.endpoints.permit_portal import _claim_cancellation
+
+        class _Boom:
+            @staticmethod
+            def from_url(url):
+                raise ConnectionError("redis unreachable")
+
+        import redis.asyncio as redis_asyncio
+
+        monkeypatch.setattr(redis_asyncio, "Redis", _Boom)
+
+        from src.settings.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "REDIS_URL", "redis://unreachable:6379/0")
+
+        assert await _claim_cancellation(1, PermitType.new_mexico, "VIN") is True
 
     @pytest.mark.asyncio
     async def test_remove_vehicle_unsupported_portal_returns_404(
@@ -4296,3 +4436,51 @@ class TestCancelPermitRetryEndpoint:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
+
+
+class TestOpaqueFailurePayloadNamesItsUncertainty:
+    """A task that died unclassified recorded nothing about what the portal did.
+
+    Both the web UI and Molly read this payload and act on it, so anything it
+    asserts is acted on as fact. Telling the reader "nothing was changed, try
+    again" after a cancellation that may already have landed is how a
+    re-bought permit gets cancelled a second time.
+    """
+
+    CANCEL = "src.workers.tasks.permit_sync.remove_vehicle_from_portal"
+    ACQUIRE = "src.workers.tasks.permit_sync.get_permit_document_browser"
+
+    def test_a_dead_cancellation_says_the_outcome_is_unknown(self):
+        from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+
+        payload = _opaque_task_failure(self.CANCEL)
+
+        assert "unknown" in payload["message"].lower()
+        assert "state portal" in payload["failure"]["suggested_action"].lower()
+        assert payload["failure"]["retry_eligible"] is False
+
+    def test_an_unnamed_task_gets_the_cautious_branch(self):
+        """A payload that cannot tell which task it describes promises nothing."""
+        from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+
+        assert "unknown" in _opaque_task_failure(None)["message"].lower()
+
+    def test_no_branch_claims_nothing_was_charged(self):
+        """The claim is unbacked on both: an unclassified death recorded nothing.
+
+        The retry endpoint next door already refuses post-checkout retries
+        because a payment may have been submitted — this payload cannot
+        promise the opposite.
+        """
+        from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+
+        for name in (self.CANCEL, self.ACQUIRE, None):
+            text = " ".join(
+                [
+                    _opaque_task_failure(name)["message"],
+                    _opaque_task_failure(name)["failure"]["detail"],
+                    _opaque_task_failure(name)["failure"]["suggested_action"],
+                ]
+            ).lower()
+            assert "nothing was charged" not in text
+            assert "no changes were made" not in text

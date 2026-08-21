@@ -219,6 +219,7 @@ async def _sync_inventory(
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from fleetmule_core.models.driver import Vehicle
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
+    from sqlalchemy import func
     from sqlmodel import select
 
     from src.services.permit_credential_service import resolve_permit_credential
@@ -300,16 +301,27 @@ async def _sync_inventory(
             return _failure_result(exc)
 
         # 6. Batch-load local vehicles and existing permits (avoids N+1 queries)
-        portal_vins = [pv.get("VIN", "") for pv in portal_vehicles]
+        #
+        # Matched on the normalized VIN on both sides, the way
+        # _persist_portal_inventory already does: nothing validates
+        # ``vehicles.vin`` on write, so an exact match drops a vehicle stored
+        # with padding or in lower case and the sync then treats it as one we
+        # do not have — no permit row, and nothing for a later cancellation to
+        # mark cancelled.
+        portal_vins = [(pv.get("VIN") or "").strip().upper() for pv in portal_vehicles]
         portal_vins = [v for v in portal_vins if v]  # strip empty
 
         # Batch: all carrier vehicles whose VIN is in the portal list
         v_stmt = select(Vehicle).where(
             Vehicle.client_id == carrier_id,
-            Vehicle.vin.in_(portal_vins),
+            func.upper(func.trim(Vehicle.vin)).in_(portal_vins),
         )
         v_result = await db.execute(v_stmt)
-        local_vehicles = {v.vin: v for v in v_result.scalars().all()}
+        local_vehicles = {
+            v.vin.strip().upper(): v
+            for v in v_result.scalars().all()
+            if v.vin and v.vin.strip()
+        }
 
         # Batch: all existing permits for this carrier + permit_type
         p_stmt = select(VehiclePermit).where(
@@ -323,7 +335,7 @@ async def _sync_inventory(
         synced_count = 0
         now = datetime.now(UTC)
         for pv in portal_vehicles:
-            vin = pv.get("VIN", "")
+            vin = (pv.get("VIN") or "").strip().upper()
             if not vin:
                 continue
 
@@ -1580,12 +1592,89 @@ async def _add_vehicle(
 # ── remove_vehicle_from_portal ─────────────────────────────────────────────────
 
 
+def _unknown_cancellation_outcome(*, portal_call_attempted: bool) -> dict:
+    """Result for a cancellation that died without classifying itself.
+
+    Two different facts, and the difference is the whole point. A failure
+    before anything was sent to the portal leaves the registration untouched,
+    so saying "try again" is safe and true. A failure once the portal call was
+    under way leaves the outcome genuinely unknown — the cancellation may have
+    landed — and telling the operator to try again there is how a re-bought
+    permit gets cancelled a second time.
+
+    Both branches are read by the web UI and by Molly, and both act on what
+    this says. So the ambiguous case asserts nothing it cannot back: it names
+    the uncertainty and sends the reader to the portal, which is the only
+    place that holds the answer.
+    """
+    if portal_call_attempted:
+        return {
+            "success": False,
+            "error": "automation_error",
+            "message": (
+                "The cancellation stopped partway through and its outcome is "
+                "unknown. Check the portal before trying again."
+            ),
+            "failure": {
+                "title": "This cancellation did not finish",
+                "detail": (
+                    "The request reached the state portal but stopped before "
+                    "confirming. The permit may or may not have been "
+                    "cancelled, and our records were not updated either way."
+                ),
+                "category": "automation_error",
+                "suggested_action": (
+                    "Check the vehicle in the state portal before doing "
+                    "anything else. Do not run the cancellation again until "
+                    "you know whether the first one went through — a second "
+                    "run can cancel a permit that was bought again."
+                ),
+                "portal_issue": None,
+                "portal_name": None,
+                "retry_eligible": False,
+                "evidence": {},
+            },
+        }
+    return {
+        "success": False,
+        "error": "automation_error",
+        "message": (
+            "The cancellation could not be started. Nothing was sent to the "
+            "portal, so the permit is unchanged."
+        ),
+        "failure": {
+            "title": "This cancellation could not be started",
+            "detail": (
+                "The request stopped before anything was sent to the state "
+                "portal. The permit is untouched and nothing was cancelled."
+            ),
+            "category": "automation_error",
+            "suggested_action": "Try again in a few minutes.",
+            "portal_issue": None,
+            "portal_name": None,
+            "retry_eligible": False,
+            "evidence": {},
+        },
+    }
+
+
 @app.task(
     name="src.workers.tasks.permit_sync.remove_vehicle_from_portal",
     bind=True,
     queue="permits",
-    max_retries=3,
-    retry_backoff=True,
+    # Deliberately no retries. Every other permit task can be re-run at worst
+    # for the cost of a wasted portal session; this one ends a registration
+    # with the state, irreversibly and with no refund on most portals. An
+    # automatic retry cannot tell a failure that never reached the portal from
+    # one that reached it and then lost the connection, so it would ask the
+    # state to cancel a vehicle that may already be cancelled — or one the
+    # carrier has since re-registered.
+    #
+    # Pricing the two misfires decides the direction: without retries a
+    # transient blip before the portal call surfaces as a failure the operator
+    # re-runs by hand — cheap, loud, and their choice. With them, the misfire
+    # is a second real cancellation — expensive, silent, and irreversible.
+    max_retries=0,
     soft_time_limit=420,
     time_limit=480,
 )
@@ -1598,9 +1687,21 @@ def remove_vehicle_from_portal(
     user_id: int | None = None,
 ) -> dict:
     """Remove a vehicle from the portal inventory."""
+    # The one fact the handler below cannot recover on its own: an exception
+    # can arrive at any point (a soft time limit is raised into whatever frame
+    # is running), and what the operator must be told depends entirely on
+    # whether the portal was reached before it did.
+    progress = {"portal_call_attempted": False}
     try:
         return run_async(
-            _remove_vehicle(carrier_id, permit_type, vin, portal_vehicle_guid, user_id)
+            _remove_vehicle(
+                carrier_id,
+                permit_type,
+                vin,
+                portal_vehicle_guid,
+                user_id,
+                progress=progress,
+            )
         )
     except Exception as exc:
         logger.error(
@@ -1611,10 +1712,14 @@ def remove_vehicle_from_portal(
             error=str(exc),
             exc_info=True,
         )
-        try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+        # Returned rather than raised so the surface gets a result it can read.
+        # A raised exception reaches the poller as an unclassified death, and
+        # the only honest thing it can say then is "we do not know" — which is
+        # a worse answer than the one available here, where the coroutine has
+        # already recorded whether the portal was reached.
+        return _unknown_cancellation_outcome(
+            portal_call_attempted=progress["portal_call_attempted"]
+        )
 
 
 async def _remove_vehicle(
@@ -1623,8 +1728,19 @@ async def _remove_vehicle(
     vin: str,
     portal_vehicle_guid: str,
     user_id: int | None,
+    *,
+    progress: dict[str, bool] | None = None,
 ) -> dict:
-    """Load credentials, call remove_vehicle on the portal client."""
+    """Load credentials, call remove_vehicle on the portal client.
+
+    *progress* is an out-channel, not an input: the flag is flipped the
+    instant the portal call is entered, so a caller holding the dict can tell
+    a failure that never reached the state from one that may already have
+    cancelled. It only matters when this coroutine does not get to return —
+    a soft time limit, a killed connection — which is exactly when the
+    difference is worth the most. Callers that never see such a failure (the
+    tests) can leave it off.
+    """
     from fleetmule_core.integrations.permits.http_base import BaseHTTPPermitClient
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from sqlmodel import select
@@ -1698,6 +1814,10 @@ async def _remove_vehicle(
         # The snapshot row is deleted below, after a removal that runs a browser
         # for minutes on some portals — don't hold the connection through it.
         await _release_db(db)
+        if progress is not None:
+            # Set before the await, not after: everything past this line is
+            # ambiguous, including the await never returning.
+            progress["portal_call_attempted"] = True
         try:
             op_result = await portal_client.remove_vehicle(vin, portal_vehicle_guid)
         except PermitOperationError as exc:
@@ -1712,6 +1832,22 @@ async def _remove_vehicle(
                 category=exc.summary.category,
             )
             return _failure_result(exc)
+        except Exception as exc:
+            # Anything the automation did not classify — a browser timeout, a
+            # dropped connection. Converted here rather than allowed to escape
+            # because escaping makes it an unclassified task death, and the
+            # only thing the poller can say about one of those is "we do not
+            # know" for every task alike. Here the portal call is known to
+            # have been under way, so the operator gets the specific warning.
+            logger.error(
+                "permit_remove_vehicle_unclassified_error",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vin,
+                error=str(exc),
+                exc_info=True,
+            )
+            return _unknown_cancellation_outcome(portal_call_attempted=True)
 
         logger.info(
             "permit_remove_vehicle_result",
@@ -1740,6 +1876,8 @@ async def _remove_vehicle(
             from fleetmule_core.models.permit import PermitPortalVehicle
             from sqlalchemy import delete
 
+            from src.services.permit_vin_match import vin_matches
+
             try:
                 # Identify the row by the VIN that was actually removed. Only
                 # Kentucky exposes a real per-vehicle GUID; VIN-keyed portals
@@ -1751,7 +1889,7 @@ async def _remove_vehicle(
                         PermitPortalVehicle.client_id == carrier_id,
                         PermitPortalVehicle.permit_type == permit_type,
                         (
-                            PermitPortalVehicle.vin == vin
+                            vin_matches(PermitPortalVehicle.vin, vin)
                             if vin
                             else PermitPortalVehicle.portal_guid == portal_vehicle_guid
                         ),
@@ -1826,6 +1964,8 @@ async def _mark_permits_cancelled(
     from sqlalchemy import update
     from sqlmodel import select
 
+    from src.services.permit_vin_match import vin_matches
+
     if not vin:
         return
 
@@ -1841,7 +1981,7 @@ async def _mark_permits_cancelled(
             await db.execute(
                 select(Vehicle.id).where(
                     Vehicle.client_id == carrier_id,
-                    Vehicle.vin == vin,
+                    vin_matches(Vehicle.vin, vin),
                 )
             )
         )

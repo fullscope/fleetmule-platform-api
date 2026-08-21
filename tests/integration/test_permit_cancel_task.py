@@ -69,11 +69,11 @@ def _ok(message: str = "Permit cancelled.") -> PermitOperationResult:
     return PermitOperationResult(success=True, message=message)
 
 
-def _remove_vehicle(*args):
+def _remove_vehicle(*args, **kwargs):
     """Call the worker's implementation, importing it only when needed."""
     from src.workers.tasks.permit_sync import _remove_vehicle as impl
 
-    return impl(*args)
+    return impl(*args, **kwargs)
 
 
 def _sync_inventory(*args):
@@ -611,3 +611,150 @@ class TestUnsupportedClientFailsCleanly:
         assert "No client" in result["error"]
         await db.refresh(permit)
         assert permit.status == PermitStatus.completed
+
+
+class TestAVinStoredUnnormalizedStillMatches:
+    """The VIN the caller sends is normalized; the one on the row is not.
+
+    The endpoint upper-cases and strips the VIN before dispatch, but nothing
+    validates ``vehicles.vin`` or ``permit_portal_vehicles.vin`` on write. An
+    exact comparison therefore cancels with the state and then quietly fails
+    to mark the permit cancelled — and the renewal sweep, which selects on
+    exactly that status, re-orders and re-charges the permit the carrier just
+    cancelled.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_padded_lowercase_vin_is_still_marked_cancelled(
+        self, db: AsyncSession
+    ):
+        carrier, _vehicle, permit = await _setup(db, "9700020", vin=f"  {VIN.lower()} ")
+        fake = _FakePortalClient(_ok())
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_NM, return_value=None),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+        ):
+            result = await _remove_vehicle(
+                carrier.id, PermitType.new_mexico.value, VIN, "", None
+            )
+
+        assert result["success"] is True
+        assert result["records_updated"] is True
+        await db.refresh(permit)
+        assert permit.status == PermitStatus.cancelled
+
+    @pytest.mark.asyncio
+    async def test_a_padded_vin_still_leaves_another_carrier_alone(
+        self, db: AsyncSession
+    ):
+        """Normalizing must not widen the match past the carrier."""
+        carrier, _v, permit = await _setup(db, "9700021", vin=f" {VIN.lower()}")
+        other, _ov, other_permit = await _setup(db, "9700022", vin=VIN)
+        fake = _FakePortalClient(_ok())
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_NM, return_value=None),
+            patch(_PATCH_GET_CLIENT, return_value=fake),
+        ):
+            await _remove_vehicle(
+                carrier.id, PermitType.new_mexico.value, VIN, "", None
+            )
+
+        await db.refresh(permit)
+        await db.refresh(other_permit)
+        assert permit.status == PermitStatus.cancelled
+        assert other_permit.status == PermitStatus.completed
+
+
+class TestAnUnclassifiedFailureIsNotCalledHarmless:
+    """What the operator is told turns on whether the portal was reached.
+
+    Both surfaces read this payload and act on it. "Try again" after a
+    cancellation that may already have landed is how a re-bought permit gets
+    cancelled a second time, so the ambiguous case must say so instead.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_browser_timeout_reports_an_unknown_outcome(self, db: AsyncSession):
+        carrier, _vehicle, permit = await _setup(db, "9700030")
+
+        class _TimingOutClient(_FakePortalClient):
+            async def remove_vehicle(self, vin, vehicle_id=""):
+                raise TimeoutError("page.wait_for_selector timed out")
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_NM, return_value=None),
+            patch(_PATCH_GET_CLIENT, return_value=_TimingOutClient(_ok())),
+        ):
+            result = await _remove_vehicle(
+                carrier.id, PermitType.new_mexico.value, VIN, "", None
+            )
+
+        assert result["success"] is False
+        assert result["failure"]["retry_eligible"] is False
+        assert "unknown" in result["message"].lower()
+        assert "state portal" in result["failure"]["suggested_action"].lower()
+        # The permit is untouched: we do not know what the portal did.
+        await db.refresh(permit)
+        assert permit.status == PermitStatus.completed
+
+    @pytest.mark.asyncio
+    async def test_a_failure_before_the_portal_says_nothing_was_sent(self):
+        from src.workers.tasks.permit_sync import _unknown_cancellation_outcome
+
+        result = _unknown_cancellation_outcome(portal_call_attempted=False)
+
+        assert "unchanged" in result["message"]
+        assert "Try again" in result["failure"]["suggested_action"]
+
+    @pytest.mark.asyncio
+    async def test_the_flag_is_set_before_the_portal_call_not_after(
+        self, db: AsyncSession
+    ):
+        """The window that matters is the await never returning.
+
+        Setting the flag after the call would report "nothing was sent" for
+        exactly the failure this exists to describe.
+        """
+        carrier, _vehicle, _permit = await _setup(db, "9700031")
+        progress: dict[str, bool] = {"portal_call_attempted": False}
+
+        class _HangingClient(_FakePortalClient):
+            async def remove_vehicle(self, vin, vehicle_id=""):
+                assert progress["portal_call_attempted"] is True
+                raise RuntimeError("connection lost mid-wizard")
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_NM, return_value=None),
+            patch(_PATCH_GET_CLIENT, return_value=_HangingClient(_ok())),
+        ):
+            await _remove_vehicle(
+                carrier.id,
+                PermitType.new_mexico.value,
+                VIN,
+                "",
+                None,
+                progress=progress,
+            )
+
+        assert progress["portal_call_attempted"] is True
+
+
+class TestTheCancelTaskNeverRetriesItself:
+    """Celery's retry cannot tell "never reached the portal" from "may have"."""
+
+    def test_the_task_declares_no_retries(self):
+        from src.workers.tasks.permit_sync import remove_vehicle_from_portal
+
+        assert remove_vehicle_from_portal.max_retries == 0
+
+    def test_no_sibling_permit_task_lost_its_retries(self):
+        """The choice is this task's, not a blanket policy — pin the contrast."""
+        from src.workers.tasks.permit_sync import sync_permit_inventory
+
+        assert sync_permit_inventory.max_retries != 0

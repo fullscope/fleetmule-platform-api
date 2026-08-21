@@ -1003,6 +1003,102 @@ async def add_vehicle_to_portal(
     )
 
 
+# Long enough to outlast a cancellation that runs to its hard time limit, so a
+# job still working the portal keeps its claim; short enough that a worker that
+# died without releasing it does not strand the vehicle for long.
+_CANCEL_CLAIM_TTL_SECONDS = 480
+
+
+def _cancel_claim_key(client_id: int, permit_type: PermitType, vin: str) -> str:
+    """Key the claim by exactly what a duplicate would repeat."""
+    return f"permit:cancel:{client_id}:{permit_type.value}:{vin}"
+
+
+async def _claim_cancellation(
+    client_id: int, permit_type: PermitType, vin: str
+) -> bool:
+    """Take an exclusive claim on cancelling one vehicle's permit.
+
+    A second dispatch for the same vehicle and state is never something the
+    user meant — it is a double-click, an impatient refresh, or a model
+    re-issuing a call whose result it did not see. The first job may already
+    have cancelled by the time the second reaches the portal, and the second
+    then either fails confusingly or cancels a permit bought again since.
+
+    Best-effort by design: without Redis, or with Redis unreachable, this
+    grants the claim rather than refusing. The guard is a second line — the
+    surfaces track their own in-flight jobs — and a Redis outage must not take
+    permit cancellation down with it. The failure is logged so the degraded
+    state is visible rather than silent.
+
+    The claim expires on its own rather than being released when the job
+    finishes: the worker is the only party that knows the outcome, and a
+    cancellation whose outcome is unknown is precisely one that must not be
+    re-run. Waiting out the TTL is the correct behaviour for that case and an
+    acceptable cost for the rest.
+    """
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return True
+
+    from redis.asyncio import Redis as AsyncRedis
+
+    try:
+        r = AsyncRedis.from_url(settings.REDIS_URL)
+        try:
+            took = await r.set(
+                _cancel_claim_key(client_id, permit_type, vin),
+                "1",
+                nx=True,
+                ex=_CANCEL_CLAIM_TTL_SECONDS,
+            )
+        finally:
+            await r.aclose()
+    except Exception:
+        logger.warning("permit_cancel_claim_unavailable", exc_info=True)
+        return True
+    return bool(took)
+
+
+async def _release_cancellation_claim(
+    client_id: int, permit_type: PermitType, vin: str
+) -> None:
+    """Give a claim back after a dispatch that never produced a job."""
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return
+
+    from redis.asyncio import Redis as AsyncRedis
+
+    try:
+        r = AsyncRedis.from_url(settings.REDIS_URL)
+        try:
+            await r.delete(_cancel_claim_key(client_id, permit_type, vin))
+        finally:
+            await r.aclose()
+    except Exception:
+        logger.debug("permit_cancel_claim_release_failed", exc_info=True)
+
+
+# Portals whose automation only runs headed. Chromium cannot start headed
+# without a display and the browser-worker image ships none, so a job
+# dispatched for one of these cannot succeed — it burns a worker slot until
+# the soft time limit kills it and reports a failure that reads like the
+# portal's fault. Named here rather than in the portal registry because the
+# constraint belongs to how we run the worker, not to what the portal can do:
+# the same automation works on a desktop session today, and resolving the
+# image is what removes the entry.
+#
+# Acquisition and credential verification for these portals have the same
+# problem and are deliberately left alone — they are existing flows with
+# their own failure handling, and changing them is not this route's job.
+_PORTALS_NEEDING_A_DISPLAY: frozenset[PermitType] = frozenset({PermitType.new_york})
+
+
 @router.post(
     "/portal/remove-vehicle",
     response_model=SyncResultRead,
@@ -1029,11 +1125,12 @@ async def remove_vehicle_from_portal(
 ) -> Any:
     """Cancel a vehicle's permit on the state portal.
 
-    Ends the carrier's registration for that vehicle with New Mexico, Oregon,
-    New York or Kentucky — the portal-side counterpart to deleting the permit
-    record. Identify the vehicle by ``vehicle_id`` (the VIN is read from the
-    fleet record) or by ``vin`` directly; Kentucky additionally needs
-    ``portal_vehicle_guid`` because KYU matches on its own id.
+    Ends the carrier's registration for that vehicle with New Mexico, Oregon
+    or Kentucky — the portal-side counterpart to deleting the permit record.
+    Identify the vehicle by ``vehicle_id`` (the VIN is read from the fleet
+    record) or by ``vin`` directly; Kentucky additionally needs
+    ``portal_vehicle_guid`` because KYU matches on its own id. New York
+    supports cancellation but cannot be run from here yet and returns 503.
 
     ``permit_type`` names the state and has no default: pass the state the
     user actually asked about. Cancellation is irreversible and earns no
@@ -1043,7 +1140,9 @@ async def remove_vehicle_from_portal(
     Returns HTTP 202 immediately; the cancellation runs asynchronously and its
     outcome is read from the task status. Returns HTTP 404 if the portal does
     not support cancellation, or if ``vehicle_id`` names no vehicle belonging
-    to this carrier.
+    to this carrier; HTTP 503 for a portal we cannot drive right now; and
+    HTTP 409 when a cancellation for the same vehicle and state is already
+    running.
     """
     portal_info = get_portal(permit_type)
     if not has_capability(permit_type, PortalCapability.REMOVE_VEHICLE):
@@ -1051,6 +1150,27 @@ async def remove_vehicle_from_portal(
         if not portal_info.investigated:
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
+
+    if permit_type in _PORTALS_NEEDING_A_DISPLAY:
+        # 503 rather than 404: the portal does support cancellation, we
+        # cannot run it right now. Refusing here is the whole point — a
+        # dispatched job would sit for the soft time limit and then report a
+        # failure indistinguishable from the portal being down, which is the
+        # one message that must not be sent about a cancellation.
+        logger.warning(
+            "permit_remove_vehicle_rejected_no_display",
+            client_id=client.id,
+            permit_type=permit_type,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"Cancelling a {portal_info.name} permit is temporarily "
+                "unavailable. Cancel it directly in the portal for now — "
+                "nothing has been changed here."
+            ),
+        )
 
     from fleetmule_core.models.driver import Vehicle
 
@@ -1102,19 +1222,42 @@ async def remove_vehicle_from_portal(
                 ),
             )
 
+    if not await _claim_cancellation(client.id, permit_type, vin):
+        logger.info(
+            "permit_remove_vehicle_already_in_flight",
+            client_id=client.id,
+            permit_type=permit_type,
+            vin=vin,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "A cancellation is already running for this vehicle and "
+                "state. Wait for it to finish before starting another — "
+                "running two can cancel a permit twice."
+            ),
+        )
+
     from src.workers.celery_app import app as celery_app
 
-    task = celery_app.send_task(
-        "src.workers.tasks.permit_sync.remove_vehicle_from_portal",
-        args=[
-            client.id,
-            permit_type.value,
-            vin,
-            portal_guid,
-            current_user.id,
-        ],
-        queue="permits",
-    )
+    try:
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_sync.remove_vehicle_from_portal",
+            args=[
+                client.id,
+                permit_type.value,
+                vin,
+                portal_guid,
+                current_user.id,
+            ],
+            queue="permits",
+        )
+    except Exception:
+        # A claim with no job behind it would lock the vehicle out for the
+        # full TTL for nothing.
+        await _release_cancellation_claim(client.id, permit_type, vin)
+        raise
     task_id = task.id if task is not None else "mock"
     logger.info(
         "permit_remove_vehicle_dispatched",
@@ -1580,12 +1723,64 @@ async def get_permit_task_status(
                 client_id=client.id,
                 error=str(result.result)[:500],
             )
-            response["result"] = _opaque_task_failure()
+            response["result"] = _opaque_task_failure(result.name)
     return response
 
 
-def _opaque_task_failure() -> dict:
-    """The result payload for a permit task that died without classifying itself."""
+# The task whose unclassified death is ambiguous rather than harmless: it ends
+# a state registration, so "it stopped, try again" is the one thing that must
+# never be said about it without knowing whether it landed.
+_CANCEL_TASK_NAME = "src.workers.tasks.permit_sync.remove_vehicle_from_portal"
+
+
+def _opaque_task_failure(task_name: str | None) -> dict:
+    """The result payload for a permit task that died without classifying itself.
+
+    An unclassified death is by definition a run whose outcome nobody
+    recorded, so nothing here may assert what did or did not happen at the
+    portal. What it can do is say which way the uncertainty cuts, and that
+    depends on what was being attempted.
+
+    A cancellation may already have ended the registration, and both the web
+    UI and Molly read this payload and act on it — so it says the outcome is
+    unknown and sends the reader to the portal. Anything else keeps the
+    original wording, minus the claim that nothing was charged: a request
+    that died after checkout cannot promise that either, and the retry
+    endpoint next door already refuses post-checkout retries for exactly
+    that reason.
+
+    *task_name* comes from the result backend and is ``None`` when the name
+    was not recorded. Unknown is treated as the cautious branch: a payload
+    that cannot tell which task it describes cannot promise anything about
+    it.
+    """
+    if task_name is None or task_name == _CANCEL_TASK_NAME:
+        return {
+            "success": False,
+            "error": "automation_error",
+            "message": (
+                "This request stopped partway through and its outcome is "
+                "unknown. Check the portal before trying again."
+            ),
+            "failure": {
+                "title": "This request did not finish",
+                "detail": (
+                    "The request stopped unexpectedly, and we have no record "
+                    "of what the portal did. If this was a cancellation, the "
+                    "permit may or may not have been cancelled."
+                ),
+                "category": "automation_error",
+                "suggested_action": (
+                    "Check the vehicle in the state portal before doing "
+                    "anything else. Do not run the same request again until "
+                    "you know whether the first one went through."
+                ),
+                "portal_issue": None,
+                "portal_name": None,
+                "retry_eligible": False,
+                "evidence": {},
+            },
+        }
     return {
         "success": False,
         "error": "automation_error",
@@ -1596,14 +1791,14 @@ def _opaque_task_failure() -> dict:
         "failure": {
             "title": "This permit request could not be completed",
             "detail": (
-                "The request stopped unexpectedly before the portal could "
-                "return a permit. Nothing was charged and no changes were "
-                "made on the portal."
+                "The request stopped unexpectedly before the portal returned "
+                "a permit. We have no record of what the portal did."
             ),
             "category": "automation_error",
             "suggested_action": (
-                "Try again in a few minutes. Our engineering team has the "
-                "technical details from this attempt."
+                "Check the portal before requesting this permit again, in "
+                "case the run got far enough to charge. Our engineering team "
+                "has the technical details from this attempt."
             ),
             "portal_issue": None,
             "portal_name": None,
@@ -1906,6 +2101,8 @@ async def _stored_portal_guid(
     from fleetmule_core.models.driver import Vehicle
     from fleetmule_core.models.permit import VehiclePermit
 
+    from src.services.permit_vin_match import vin_matches
+
     stmt = (
         select(VehiclePermit.portal_vehicle_guid)
         .where(
@@ -1924,7 +2121,7 @@ async def _stored_portal_guid(
             VehiclePermit.vehicle_id.in_(
                 select(Vehicle.id).where(
                     Vehicle.client_id == client_id,
-                    Vehicle.vin == vin,
+                    vin_matches(Vehicle.vin, vin),
                 )
             )
         )
