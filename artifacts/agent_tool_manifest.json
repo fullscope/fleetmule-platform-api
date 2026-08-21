@@ -1,5 +1,5 @@
 {
-  "entry_count": 414,
+  "entry_count": 416,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -7600,6 +7600,18 @@
             ],
             "title": "Body Class"
           },
+          "chains_note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chains Note"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -7666,6 +7678,11 @@
               }
             ],
             "title": "Gvwr"
+          },
+          "has_chains": {
+            "default": false,
+            "title": "Has Chains",
+            "type": "boolean"
           },
           "inspection_expiry": {
             "anyOf": [
@@ -14426,6 +14443,47 @@
     },
     {
       "agent_domains": [
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_vehicle_chains_summary",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/vehicles/chains-summary",
+      "summary": "Chain-tag coverage plus where today sits in the carrier's chain season."
+    },
+    {
+      "agent_domains": [
         "fleet"
       ],
       "method": "GET",
@@ -19997,6 +20055,19 @@
               }
             ],
             "title": "Env",
+            "x-param-in": "query"
+          },
+          "has_chains": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Filter by winter-chain tag (true = tagged).",
+            "title": "Has Chains",
             "x-param-in": "query"
           },
           "page": {
@@ -26167,6 +26238,74 @@
     },
     {
       "agent_domains": [
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "set_vehicle_chains_tag",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "has_chains": {
+            "title": "Has Chains",
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "vehicle_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Vehicle Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "has_chains",
+          "vehicle_ids"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/vehicles/chains",
+      "summary": "Tag (or untag) a batch of units as carrying winter chains."
+    },
+    {
+      "agent_domains": [
         "fleet"
       ],
       "method": "POST",
@@ -29826,6 +29965,182 @@
                   }
                 },
                 "title": "TelegramBotSettings",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "winter_chains": {
+            "anyOf": [
+              {
+                "description": "Per-carrier winter-chains configuration. Disabled unless opted in.",
+                "properties": {
+                  "applies_to": {
+                    "items": {
+                      "enum": [
+                        "tractor",
+                        "trailer"
+                      ],
+                      "type": "string"
+                    },
+                    "title": "Applies To",
+                    "type": "array"
+                  },
+                  "enabled": {
+                    "default": false,
+                    "title": "Enabled",
+                    "type": "boolean"
+                  },
+                  "notify_drivers": {
+                    "description": "Whether — and how persistently — drivers are chased about their unit.",
+                    "properties": {
+                      "channels": {
+                        "items": {
+                          "enum": [
+                            "sms",
+                            "email"
+                          ],
+                          "type": "string"
+                        },
+                        "title": "Channels",
+                        "type": "array"
+                      },
+                      "custom_message": {
+                        "anyOf": [
+                          {
+                            "maxLength": 500,
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Custom Message"
+                      },
+                      "enabled": {
+                        "default": false,
+                        "title": "Enabled",
+                        "type": "boolean"
+                      },
+                      "interval_days": {
+                        "default": 7,
+                        "maximum": 30.0,
+                        "minimum": 1.0,
+                        "title": "Interval Days",
+                        "type": "integer"
+                      },
+                      "max_reminders": {
+                        "default": 3,
+                        "maximum": 10.0,
+                        "minimum": 0.0,
+                        "title": "Max Reminders",
+                        "type": "integer"
+                      }
+                    },
+                    "title": "ChainsDriverNotify",
+                    "type": "object"
+                  },
+                  "notify_staff": {
+                    "description": "Who on the carrier's team hears about units missing chains, and how often.",
+                    "properties": {
+                      "day_of_week": {
+                        "default": 0,
+                        "maximum": 6.0,
+                        "minimum": 0.0,
+                        "title": "Day Of Week",
+                        "type": "integer"
+                      },
+                      "enabled": {
+                        "default": false,
+                        "title": "Enabled",
+                        "type": "boolean"
+                      },
+                      "frequency": {
+                        "default": "weekly",
+                        "enum": [
+                          "daily",
+                          "weekly"
+                        ],
+                        "title": "Frequency",
+                        "type": "string"
+                      },
+                      "min_untagged": {
+                        "default": 1,
+                        "maximum": 1000.0,
+                        "minimum": 1.0,
+                        "title": "Min Untagged",
+                        "type": "integer"
+                      },
+                      "roles": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Roles",
+                        "type": "array"
+                      }
+                    },
+                    "title": "ChainsStaffNotify",
+                    "type": "object"
+                  },
+                  "pre_season_lead_days": {
+                    "default": 45,
+                    "maximum": 120.0,
+                    "minimum": 0.0,
+                    "title": "Pre Season Lead Days",
+                    "type": "integer"
+                  },
+                  "states": {
+                    "items": {
+                      "description": "One state's chain-law window, as month/day pairs (year-agnostic).\n\n``end`` before ``start`` means the window wraps the new year — the common\ncase (Nov 1 → Mar 31).",
+                      "properties": {
+                        "end_day": {
+                          "default": 31,
+                          "maximum": 31.0,
+                          "minimum": 1.0,
+                          "title": "End Day",
+                          "type": "integer"
+                        },
+                        "end_month": {
+                          "maximum": 12.0,
+                          "minimum": 1.0,
+                          "title": "End Month",
+                          "type": "integer"
+                        },
+                        "start_day": {
+                          "default": 1,
+                          "maximum": 31.0,
+                          "minimum": 1.0,
+                          "title": "Start Day",
+                          "type": "integer"
+                        },
+                        "start_month": {
+                          "maximum": 12.0,
+                          "minimum": 1.0,
+                          "title": "Start Month",
+                          "type": "integer"
+                        },
+                        "state": {
+                          "maxLength": 2,
+                          "minLength": 2,
+                          "title": "State",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "start_month",
+                        "end_month"
+                      ],
+                      "title": "ChainStateSeason",
+                      "type": "object"
+                    },
+                    "title": "States",
+                    "type": "array"
+                  }
+                },
+                "title": "WinterChainsSettings",
                 "type": "object"
               },
               {
@@ -34470,6 +34785,18 @@
             ],
             "title": "Body Class"
           },
+          "chains_note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chains Note"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -34536,6 +34863,17 @@
               }
             ],
             "title": "Gvwr"
+          },
+          "has_chains": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Chains"
           },
           "inspection_expiry": {
             "anyOf": [
