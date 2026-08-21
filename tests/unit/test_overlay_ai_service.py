@@ -271,7 +271,9 @@ class TestRenderPdfPagesToPng:
         render = render_pdf_pages_to_png(shifted_pdf, dpi=OVERLAY_AI_RENDER_DPI)[0]
         assert render.height_pt == pytest.approx(792.0, abs=0.02)
         assert render.origin_y_pt == pytest.approx(0.0, abs=0.02)
-        assert render.native_height_px == round(render.height_pt * OVERLAY_AI_RENDER_DPI / 72)
+        assert render.native_height_px == round(
+            render.height_pt * OVERLAY_AI_RENDER_DPI / 72
+        )
 
 
 class TestYRulerOnAiImage:

@@ -40,9 +40,7 @@ MAX_CHECKBOX_SIZE = 20.0
 PDF_COORD_DECIMALS = 2
 
 
-_PROMPT_VERSION = (
-    19  # Y ruler on page PNG; underline_y / y_ratio from ticks
-)
+_PROMPT_VERSION = 19  # Y ruler on page PNG; underline_y / y_ratio from ticks
 
 MIN_TEXT_BBOX_HEIGHT_PX = 20.0
 MIN_SIGNATURE_BBOX_HEIGHT_PX = 36.0
@@ -657,8 +655,16 @@ def _rasterize_page_to_ai_png(
         from PIL import Image
 
         native_image = bitmap.to_pil().convert("RGB")
-        expected_w = max(1, round(width_pt * native_scale)) if width_pt > 0 else native_image.size[0]
-        expected_h = max(1, round(height_pt * native_scale)) if height_pt > 0 else native_image.size[1]
+        expected_w = (
+            max(1, round(width_pt * native_scale))
+            if width_pt > 0
+            else native_image.size[0]
+        )
+        expected_h = (
+            max(1, round(height_pt * native_scale))
+            if height_pt > 0
+            else native_image.size[1]
+        )
         if native_image.size != (expected_w, expected_h):
             native_image = native_image.resize(
                 (expected_w, expected_h),
@@ -905,8 +911,12 @@ def _merge_snap_stats(into: dict[str, Any], page_stats: dict[str, Any]) -> None:
     into["checkboxes_total"] = int(into.get("checkboxes_total") or 0) + int(
         page_stats.get("checkboxes_total") or 0
     )
-    into["max_dx"] = max(float(into.get("max_dx") or 0), float(page_stats.get("max_dx") or 0))
-    into["max_dy"] = max(float(into.get("max_dy") or 0), float(page_stats.get("max_dy") or 0))
+    into["max_dx"] = max(
+        float(into.get("max_dx") or 0), float(page_stats.get("max_dx") or 0)
+    )
+    into["max_dy"] = max(
+        float(into.get("max_dy") or 0), float(page_stats.get("max_dy") or 0)
+    )
     into["y_center_fallback"] = int(into.get("y_center_fallback") or 0) + int(
         page_stats.get("y_center_fallback") or 0
     )
@@ -916,7 +926,9 @@ def _geometry_snap_detected(
     detected: DetectedOverlayConfig,
     page_renders: list[PageRender],
     page_count: int,
-) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict], dict[int, tuple[int, int]], dict]:
+) -> tuple[
+    dict[str, dict], dict[str, dict], dict[str, dict], dict[int, tuple[int, int]], dict
+]:
     """Scale AI pixel boxes to native DPI and snap x/width to printed ink."""
     from collections import defaultdict
 
@@ -1117,7 +1129,9 @@ def normalize_detected_overlay(
         max_lines = max(1, int(cfg.get("max_lines") or 1))
         # Snug typing line so designer boxes stay compact on underlines;
         # keep the full detected height as bbox_height for anchor.
-        font_size = round(max(_MIN_TEXT_FONT_SIZE_PT, height_pt / _TEXT_LINE_HEIGHT_RATIO), 1)
+        font_size = round(
+            max(_MIN_TEXT_FONT_SIZE_PT, height_pt / _TEXT_LINE_HEIGHT_RATIO), 1
+        )
         line_height = _round_pt(
             min(height_pt / max_lines, font_size * _TEXT_LINE_HEIGHT_RATIO)
         )

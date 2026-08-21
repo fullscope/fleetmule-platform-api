@@ -76,9 +76,7 @@ class TestSnapTextBBoxToLine:
         assert h == 22
 
     def test_sit_on_ink_top_after_expand(self) -> None:
-        x, y, w, h = sit_bbox_on_ink_top(
-            80, 90, 200, 40, 130.0, image_height_px=300
-        )
+        x, y, w, h = sit_bbox_on_ink_top(80, 90, 200, 40, 130.0, image_height_px=300)
         assert (x, w, h) == (80, 200, 40)
         assert y + h == pytest.approx(130.0)
 
@@ -198,9 +196,7 @@ class TestNormalizeSnapsToNativeInk:
         detected = DetectedOverlayConfig(
             page_count=1,
             fields={
-                "name": DetectedTextFieldPixel(
-                    page=0, x=50, y=80, width=80, height=20
-                ),
+                "name": DetectedTextFieldPixel(page=0, x=50, y=80, width=80, height=20),
             },
         )
         overlay, meta = normalize_detected_overlay(detected, [render])
@@ -242,9 +238,7 @@ class TestNormalizeSnapsToNativeInk:
         detected = DetectedOverlayConfig(
             page_count=1,
             fields={
-                "name": DetectedTextFieldPixel(
-                    page=0, x=50, y=80, width=80, height=20
-                ),
+                "name": DetectedTextFieldPixel(page=0, x=50, y=80, width=80, height=20),
             },
         )
         overlay, meta = normalize_detected_overlay(detected, [render])
@@ -282,9 +276,7 @@ class TestNormalizeSnapsToNativeInk:
         detected = DetectedOverlayConfig(
             page_count=1,
             fields={
-                "name": DetectedTextFieldPixel(
-                    page=0, x=50, y=80, width=80, height=20
-                ),
+                "name": DetectedTextFieldPixel(page=0, x=50, y=80, width=80, height=20),
             },
         )
         overlay, meta = normalize_detected_overlay(detected, [render])
@@ -320,9 +312,7 @@ class TestNormalizeSnapsToNativeInk:
         detected = DetectedOverlayConfig(
             page_count=1,
             fields={
-                "sig": DetectedTextFieldPixel(
-                    page=0, x=50, y=80, width=80, height=20
-                ),
+                "sig": DetectedTextFieldPixel(page=0, x=50, y=80, width=80, height=20),
             },
         )
         overlay, meta = normalize_detected_overlay(detected, [render])
@@ -355,9 +345,7 @@ class TestNormalizeSnapsToNativeInk:
         detected = DetectedOverlayConfig(
             page_count=1,
             fields={
-                "name": DetectedTextFieldPixel(
-                    page=0, x=50, y=80, width=80, height=20
-                ),
+                "name": DetectedTextFieldPixel(page=0, x=50, y=80, width=80, height=20),
             },
         )
         overlay, meta = normalize_detected_overlay(detected, [render])
@@ -394,9 +382,7 @@ class TestNormalizeSnapsToNativeInk:
         detected = DetectedOverlayConfig(
             page_count=1,
             fields={
-                "name": DetectedTextFieldPixel(
-                    page=0, x=50, y=80, width=80, height=20
-                ),
+                "name": DetectedTextFieldPixel(page=0, x=50, y=80, width=80, height=20),
             },
         )
         overlay, _meta = normalize_detected_overlay(detected, [render])

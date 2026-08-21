@@ -157,11 +157,7 @@ def validate_s3_key(
     tenant_prefixes: tuple[str, ...] | None = None,
 ) -> None:
     """Reject path traversal, unknown prefixes, and cross-tenant keys."""
-    if (
-        not s3_key
-        or ".." in s3_key
-        or not s3_key.startswith(ALLOWED_S3_PREFIXES)
-    ):
+    if not s3_key or ".." in s3_key or not s3_key.startswith(ALLOWED_S3_PREFIXES):
         raise OverlayAiJobError(400, "Invalid PDF reference.")
     if tenant_prefixes and not any(s3_key.startswith(p) for p in tenant_prefixes):
         raise OverlayAiJobError(
@@ -189,7 +185,8 @@ async def apply_progress(redis: Redis, job_id: str, event: dict[str, Any]) -> No
     page_indexes = [int(idx) for idx in (event.get("page_indexes") or [])]
     page_status = event.get("page_status")
     field_counts = {
-        int(page): int(count) for page, count in (event.get("field_counts") or {}).items()
+        int(page): int(count)
+        for page, count in (event.get("field_counts") or {}).items()
     }
 
     if page_status:
@@ -330,12 +327,15 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
         async def on_progress(event: dict[str, Any]) -> None:
             await apply_progress(redis, job_id, event)
 
-        overlay_config, input_tokens, output_tokens, detect_meta = (
-            await detect_overlay_fields(
-                pdf_bytes=pdf_bytes,
-                fields_definition=job.get("fields_definition"),
-                on_progress=on_progress,
-            )
+        (
+            overlay_config,
+            input_tokens,
+            output_tokens,
+            detect_meta,
+        ) = await detect_overlay_fields(
+            pdf_bytes=pdf_bytes,
+            fields_definition=job.get("fields_definition"),
+            on_progress=on_progress,
         )
         result = _overlay_result(overlay_config, detect_meta)
         await update_job(
@@ -430,9 +430,7 @@ async def _check_usage_limits(db: AsyncSession, client_id: int) -> None:
     except ImportError:
         return
 
-    credit_allowed, _, _ = await check_credit_limit(
-        db, client_id, CATEGORY_DOCUMENT_AI
-    )
+    credit_allowed, _, _ = await check_credit_limit(db, client_id, CATEGORY_DOCUMENT_AI)
     if not credit_allowed:
         raise OverlayAiJobError(429, "Monthly Document AI credit limit reached.")
     count_allowed, _, _ = await check_count_limit(db, client_id, SOURCE_DOC_EXTRACTION)
@@ -482,7 +480,9 @@ async def submit_overlay_ai_detect_job(
         page_count = 1
     max_pages = get_max_ai_detect_pages()
     if page_count > max_pages:
-        raise OverlayAiJobError(413, str(OverlayAiPageLimitExceeded(page_count, max_pages)))
+        raise OverlayAiJobError(
+            413, str(OverlayAiPageLimitExceeded(page_count, max_pages))
+        )
 
     redis = make_redis()
     try:
