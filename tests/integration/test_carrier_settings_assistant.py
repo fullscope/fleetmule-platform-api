@@ -175,3 +175,98 @@ class TestProactiveFollowupToggle:
         task = await _get_followup_task(db, carrier.id)
         assert task is not None
         assert task.status == ScheduledTaskStatus.paused
+
+
+class TestOneAssistantToggleDoesNotClobberTheOther:
+    """The ``assistant`` block merges; every sibling block replaces wholesale.
+
+    ``telegram_bot``, ``hiring_pipeline``, ``insurance_notification`` and the
+    rest each overwrite their whole sub-object, so the UI sends the complete
+    one. ``assistant`` is the exception — it merges field by field, which is
+    what lets each switch send only itself.
+
+    Nothing about the payload tells a caller which kind it is dealing with,
+    and the cost of the endpoint quietly changing sides is a user turning one
+    switch off and silently resetting the other. So both halves are pinned
+    here: the merge, and the fact that it is a real exception rather than an
+    accident of which fields happen to be set.
+    """
+
+    @pytest.mark.asyncio
+    async def test_toggling_followups_leaves_the_heads_up_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="8891020")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        await _patch_assistant(
+            client, admin_token, carrier.id, {"alert_nudge_enabled": False}
+        )
+        resp = await _patch_assistant(
+            client, admin_token, carrier.id, {"proactive_followups_enabled": True}
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()["assistant"]
+        assert body["proactive_followups_enabled"] is True
+        assert body["alert_nudge_enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_toggling_the_heads_up_leaves_followups_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The mirror case — a defence on one direction only is half a defence."""
+        carrier = await _make_carrier(db, usdot="8891021")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        await _patch_assistant(
+            client, admin_token, carrier.id, {"proactive_followups_enabled": True}
+        )
+        resp = await _patch_assistant(
+            client, admin_token, carrier.id, {"alert_nudge_enabled": False}
+        )
+
+        assert resp.status_code == 200
+        body = resp.json()["assistant"]
+        assert body["alert_nudge_enabled"] is False
+        assert body["proactive_followups_enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_sibling_block_still_replaces_wholesale(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Pins the contrast, so "assistant merges" stays a stated exception.
+
+        If a later refactor made every block merge, the two tests above would
+        still pass while the reason the UI sends whole sub-objects everywhere
+        else quietly stopped being true.
+        """
+        carrier = await _make_carrier(db, usdot="8891022")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"telegram_bot": {"read_all_messages": True}},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            json={"telegram_bot": {}},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        await db.refresh(carrier)
+        assert (carrier.settings or {}).get("telegram_bot") == {}
