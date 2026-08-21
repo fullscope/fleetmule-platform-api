@@ -242,6 +242,37 @@ class TestRenderPdfPagesToPng:
             )[1]
         )
 
+    def test_nonzero_mediabox_origin_is_not_an_extra_crop(self) -> None:
+        """Lease-style pages have MediaBox == CropBox with bottom ≈ 8pt, not 0.
+
+        pypdfium2 already rasterizes that CropBox. Treating crop.bottom as a
+        render margin would shift every overlay by a constant ~8pt.
+        """
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import RectangleObject
+
+        pdf = _make_blank_pdf(1)
+        reader = PdfReader(BytesIO(pdf))
+        writer = PdfWriter()
+        page = reader.pages[0]
+        page.mediabox = RectangleObject([0, 7.92, 612, 799.92])
+        page.cropbox = RectangleObject([0, 7.92, 612, 799.92])
+        writer.add_page(page)
+        buf = BytesIO()
+        writer.write(buf)
+        shifted_pdf = buf.getvalue()
+
+        geoms = extract_pdf_page_geometries(shifted_pdf)
+        assert geoms[0]["width"] == pytest.approx(612.0)
+        assert geoms[0]["height"] == pytest.approx(792.0, abs=0.02)
+        assert geoms[0]["origin_x"] == pytest.approx(0.0)
+        assert geoms[0]["origin_y"] == pytest.approx(0.0, abs=0.02)
+
+        render = render_pdf_pages_to_png(shifted_pdf, dpi=OVERLAY_AI_RENDER_DPI)[0]
+        assert render.height_pt == pytest.approx(792.0, abs=0.02)
+        assert render.origin_y_pt == pytest.approx(0.0, abs=0.02)
+        assert render.native_height_px == round(render.height_pt * OVERLAY_AI_RENDER_DPI / 72)
+
 
 class TestYRulerOnAiImage:
     def test_paints_red_ticks_without_changing_size(self) -> None:

@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw
 
 from src.services.overlay_ai_geometry import (
     detect_ink_marks,
+    find_underline_y_in_span,
     scale_pixel_bbox,
     sit_bbox_on_ink_top,
     snap_text_bbox_to_line,
@@ -174,6 +175,234 @@ class TestNormalizeSnapsToNativeInk:
         bottom_of_stroke_pdf_y = 459.0 - ((ink_top + thickness - 1) / native_h) * 459.0
         assert field["y"] == pytest.approx(top_pdf_y, abs=2.0)
         assert field["y"] != pytest.approx(bottom_of_stroke_pdf_y, abs=1.0)
+
+    def test_centered_claude_box_sits_on_underline(self) -> None:
+        native_w, native_h = 400, 300
+        line_y = 180
+        native_png = _png_with_underline(
+            width=native_w, height=native_h, x0=80, x1=320, y=line_y
+        )
+        render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG\r\n\x1a\n",
+            width_px=200,
+            height_px=150,
+            width_pt=612.0,
+            height_pt=459.0,
+            dpi=150,
+            native_width_px=native_w,
+            native_height_px=native_h,
+            native_png=native_png,
+        )
+        # AI box centered on the line (native y=160, h=40 → center=180).
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0, x=50, y=80, width=80, height=20
+                ),
+            },
+        )
+        overlay, meta = normalize_detected_overlay(detected, [render])
+        assert meta["geometry_snap"]["fields_snapped"] == 1
+        field = overlay["fields"]["name"]
+        underline_pdf_y = 459.0 - (line_y / native_h) * 459.0
+        assert field["y"] == pytest.approx(underline_pdf_y, abs=2.0)
+        # Must not remain centered on the line.
+        assert field["y"] + field["bbox_height"] / 2 != pytest.approx(
+            underline_pdf_y, abs=2.0
+        )
+
+    def test_gray_hairline_still_sets_box_bottom(self) -> None:
+        native_w, native_h = 400, 300
+        line_y = 180
+        image = Image.new("RGB", (native_w, native_h), "white")
+        draw = ImageDraw.Draw(image)
+        draw.line([(80, line_y), (320, line_y)], fill=(180, 180, 180), width=1)
+        out = BytesIO()
+        image.save(out, format="PNG")
+        native_png = out.getvalue()
+        assert detect_ink_marks(native_png)[0] == []
+        assert find_underline_y_in_span(
+            native_png, x0=80, x1=320, y0=160, y1=200
+        ) == pytest.approx(line_y, abs=1.0)
+
+        render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG\r\n\x1a\n",
+            width_px=200,
+            height_px=150,
+            width_pt=612.0,
+            height_pt=459.0,
+            dpi=150,
+            native_width_px=native_w,
+            native_height_px=native_h,
+            native_png=native_png,
+        )
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0, x=50, y=80, width=80, height=20
+                ),
+            },
+        )
+        overlay, meta = normalize_detected_overlay(detected, [render])
+        assert meta["geometry_snap"]["fields_snapped"] == 1
+        field = overlay["fields"]["name"]
+        underline_pdf_y = 459.0 - (line_y / native_h) * 459.0
+        assert field["y"] == pytest.approx(underline_pdf_y, abs=2.5)
+
+    def test_very_light_hairline_still_sets_box_bottom(self) -> None:
+        native_w, native_h = 400, 300
+        line_y = 180
+        image = Image.new("RGB", (native_w, native_h), "white")
+        draw = ImageDraw.Draw(image)
+        draw.line([(80, line_y), (320, line_y)], fill=(220, 220, 220), width=1)
+        out = BytesIO()
+        image.save(out, format="PNG")
+        native_png = out.getvalue()
+        assert detect_ink_marks(native_png)[0] == []
+        assert find_underline_y_in_span(
+            native_png, x0=80, x1=320, y0=160, y1=200
+        ) == pytest.approx(line_y, abs=1.0)
+
+        render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG\r\n\x1a\n",
+            width_px=200,
+            height_px=150,
+            width_pt=612.0,
+            height_pt=459.0,
+            dpi=150,
+            native_width_px=native_w,
+            native_height_px=native_h,
+            native_png=native_png,
+        )
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0, x=50, y=80, width=80, height=20
+                ),
+            },
+        )
+        overlay, meta = normalize_detected_overlay(detected, [render])
+        assert meta["geometry_snap"]["fields_snapped"] == 1
+        field = overlay["fields"]["name"]
+        underline_pdf_y = 459.0 - (line_y / native_h) * 459.0
+        assert field["y"] == pytest.approx(underline_pdf_y, abs=2.5)
+
+    def test_dashed_hairline_still_sets_box_bottom(self) -> None:
+        native_w, native_h = 400, 300
+        line_y = 180
+        image = Image.new("RGB", (native_w, native_h), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(80, 320, 10):
+            draw.line([(x, line_y), (x + 5, line_y)], fill=(190, 190, 190), width=1)
+        out = BytesIO()
+        image.save(out, format="PNG")
+        native_png = out.getvalue()
+        assert detect_ink_marks(native_png)[0] == []
+
+        render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG\r\n\x1a\n",
+            width_px=200,
+            height_px=150,
+            width_pt=612.0,
+            height_pt=459.0,
+            dpi=150,
+            native_width_px=native_w,
+            native_height_px=native_h,
+            native_png=native_png,
+        )
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "sig": DetectedTextFieldPixel(
+                    page=0, x=50, y=80, width=80, height=20
+                ),
+            },
+        )
+        overlay, meta = normalize_detected_overlay(detected, [render])
+        field = overlay["fields"]["sig"]
+        underline_pdf_y = 459.0 - (line_y / native_h) * 459.0
+        assert field["y"] == pytest.approx(underline_pdf_y, abs=3.0)
+        assert meta["geometry_snap"]["fields_snapped"] == 1
+
+    def test_no_ink_sits_on_claude_box_center(self) -> None:
+        """When the raster has no rule, assume Claude centered on the underline."""
+        native_w, native_h = 400, 300
+        image = Image.new("RGB", (native_w, native_h), "white")
+        out = BytesIO()
+        image.save(out, format="PNG")
+        native_png = out.getvalue()
+
+        render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG\r\n\x1a\n",
+            width_px=200,
+            height_px=150,
+            width_pt=612.0,
+            height_pt=459.0,
+            dpi=150,
+            native_width_px=native_w,
+            native_height_px=native_h,
+            native_png=native_png,
+        )
+        # Native box y=160, h=40 → center row 180.
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0, x=50, y=80, width=80, height=20
+                ),
+            },
+        )
+        overlay, meta = normalize_detected_overlay(detected, [render])
+        assert meta["geometry_snap"]["y_center_fallback"] == 1
+        field = overlay["fields"]["name"]
+        center_pdf_y = 459.0 - (180 / native_h) * 459.0
+        assert field["y"] == pytest.approx(center_pdf_y, abs=2.5)
+        unsnapped_bottom_pdf_y = 459.0 - (200 / native_h) * 459.0
+        assert field["y"] != pytest.approx(unsnapped_bottom_pdf_y, abs=2.0)
+
+    def test_global_line_y_not_overridden_by_text_above(self) -> None:
+        native_w, native_h = 400, 300
+        line_y = 180
+        image = Image.new("RGB", (native_w, native_h), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle([(100, 150), (220, 166)], fill="black")
+        draw.line([(80, line_y), (320, line_y)], fill="black", width=2)
+        out = BytesIO()
+        image.save(out, format="PNG")
+        native_png = out.getvalue()
+
+        render = PageRender(
+            page_index=0,
+            image_png=b"\x89PNG\r\n\x1a\n",
+            width_px=200,
+            height_px=150,
+            width_pt=612.0,
+            height_pt=459.0,
+            dpi=150,
+            native_width_px=native_w,
+            native_height_px=native_h,
+            native_png=native_png,
+        )
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0, x=50, y=80, width=80, height=20
+                ),
+            },
+        )
+        overlay, _meta = normalize_detected_overlay(detected, [render])
+        field = overlay["fields"]["name"]
+        underline_pdf_y = 459.0 - (line_y / native_h) * 459.0
+        assert field["y"] == pytest.approx(underline_pdf_y, abs=2.5)
 
 
 class TestScalePixelBBox:

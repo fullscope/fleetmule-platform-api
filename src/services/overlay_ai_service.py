@@ -44,8 +44,11 @@ _PROMPT_VERSION = (
     19  # Y ruler on page PNG; underline_y / y_ratio from ticks
 )
 
-MIN_TEXT_BBOX_HEIGHT_PX = 22.0
+MIN_TEXT_BBOX_HEIGHT_PX = 20.0
 MIN_SIGNATURE_BBOX_HEIGHT_PX = 36.0
+# Typing-line height relative to detected/min bbox and font size.
+_TEXT_LINE_HEIGHT_RATIO = 1.2
+_MIN_TEXT_FONT_SIZE_PT = 10.0
 FIELD_META_KEYS = ("label", "placeholder", "description", "auto_fill", "signer_role")
 
 OverlayAiProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -604,13 +607,14 @@ def extract_pdf_page_geometries(pdf_bytes: bytes) -> list[dict[str, float]]:
         reader = PdfReader(BytesIO(pdf_bytes))
         geoms: list[dict[str, float]] = []
         for page in reader.pages:
-            box = page.cropbox
+            crop = page.cropbox
+            media = page.mediabox
             geoms.append(
                 {
-                    "width": float(box.width),
-                    "height": float(box.height),
-                    "origin_x": float(box.left),
-                    "origin_y": float(box.bottom),
+                    "width": float(crop.width),
+                    "height": float(crop.height),
+                    "origin_x": float(crop.left) - float(media.left),
+                    "origin_y": float(crop.bottom) - float(media.bottom),
                 }
             )
         if geoms:
@@ -627,13 +631,6 @@ def extract_pdf_page_geometries(pdf_bytes: bytes) -> list[dict[str, float]]:
     ]
 
 
-def _pdfium_crop_margins(page: Any) -> tuple[float, float, float, float]:
-    """Return pypdfium2 crop margins (left, bottom, right, top) in PDF points."""
-    media_w, media_h = page.get_size()
-    left, bottom, right, top = page.get_cropbox()
-    return (left, bottom, media_w - right, media_h - top)
-
-
 def _rasterize_page_to_ai_png(
     page: Any,
     *,
@@ -648,10 +645,14 @@ def _rasterize_page_to_ai_png(
     Native pixels are used to snap AI boxes onto printed underlines. The
     downscaled PNG (with a red Y ruler) is what Claude sees, so returned
     boxes stay 1:1 with ``ai_width_px`` × ``ai_height_px``.
+
+    pypdfium2 ``page.render()`` already paints the CropBox (``get_size()`` is
+    the visible page). Passing CropBox coordinates as extra ``crop`` margins
+    double-cuts pages whose MediaBox origin is not (0, 0) and shifts every
+    overlay by a constant (the lease form's 7.92pt offset).
     """
-    crop_margins = _pdfium_crop_margins(page)
     native_scale = dpi / 72 if dpi > 0 else 1.0
-    bitmap = page.render(scale=native_scale, crop=crop_margins)
+    bitmap = page.render(scale=native_scale)
     try:
         from PIL import Image
 
@@ -906,6 +907,9 @@ def _merge_snap_stats(into: dict[str, Any], page_stats: dict[str, Any]) -> None:
     )
     into["max_dx"] = max(float(into.get("max_dx") or 0), float(page_stats.get("max_dx") or 0))
     into["max_dy"] = max(float(into.get("max_dy") or 0), float(page_stats.get("max_dy") or 0))
+    into["y_center_fallback"] = int(into.get("y_center_fallback") or 0) + int(
+        page_stats.get("y_center_fallback") or 0
+    )
 
 
 def _geometry_snap_detected(
@@ -974,6 +978,7 @@ def _geometry_snap_detected(
         "checkboxes_total": 0,
         "max_dx": 0.0,
         "max_dy": 0.0,
+        "y_center_fallback": 0,
     }
     out_fields: dict[str, dict] = {}
     out_chk: dict[str, dict] = {}
@@ -1110,8 +1115,12 @@ def normalize_detected_overlay(
             image_height_px=space_h,
         )
         max_lines = max(1, int(cfg.get("max_lines") or 1))
-        line_height = _round_pt(height_pt / max_lines)
-        font_size = round(max(6.0, line_height / 1.4), 1)
+        # Snug typing line so designer boxes stay compact on underlines;
+        # keep the full detected height as bbox_height for anchor.
+        font_size = round(max(_MIN_TEXT_FONT_SIZE_PT, height_pt / _TEXT_LINE_HEIGHT_RATIO), 1)
+        line_height = _round_pt(
+            min(height_pt / max_lines, font_size * _TEXT_LINE_HEIGHT_RATIO)
+        )
         max_width = max(8.0, width_pt)
         pdf_x, pdf_y, max_width, bbox_height = _clamp_pdf_rect(
             pdf_x, pdf_y, max_width, height_pt, render.width_pt, render.height_pt

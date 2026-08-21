@@ -25,6 +25,10 @@ from PIL import Image
 logger = structlog.get_logger(__name__)
 
 INK_MAX_GRAY = 140
+# Hairlines / antialiased PDF rules are often 160–240. Local span scan uses this.
+INK_ROW_MAX_GRAY = 248
+MIN_ROW_CONTRAST = 6.0
+MIN_DASH_COVERAGE = 0.16
 # 24px at 150 DPI ≈ 11.5pt — short date / state blanks still snap.
 MIN_LINE_LENGTH_PX = 24
 MAX_LINE_THICKNESS_PX = 8
@@ -155,6 +159,76 @@ def detect_ink_marks(png_bytes: bytes) -> tuple[list[InkLine], list[InkSquare]]:
 
     squares = _detect_checkbox_squares(pixels, width, height)
     return lines, squares
+
+
+def find_underline_y_in_span(
+    png_bytes: bytes,
+    *,
+    x0: float,
+    x1: float,
+    y0: float,
+    y1: float,
+) -> float | None:
+    """Return the printed underline row in a field's x-span.
+
+    Used when Claude centers a box on the underline and the global run-length
+    detector misses a hairline or dashed rule. Searches only this field's
+    column. Prefers a uniform (or dashed) rule over darker text above it,
+    and among similar hits picks the lowest row — the writing line.
+    """
+    gray = _load_gray(png_bytes)
+    if gray is None:
+        return None
+    width, height = gray.size
+    pixels = gray.tobytes()
+    ix0 = max(0, int(x0))
+    ix1 = min(width, max(ix0 + 1, int(round(x1))))
+    iy0 = max(0, int(y0))
+    iy1 = min(height, max(iy0 + 1, int(round(y1))))
+    span = ix1 - ix0
+    band = iy1 - iy0
+    if span < 8 or band < 1:
+        return None
+
+    rows: list[tuple[int, float, float, float]] = []
+    for y in range(iy0, iy1):
+        base = y * width
+        total = 0.0
+        sq = 0.0
+        dark = 0
+        for x in range(ix0, ix1):
+            value = pixels[base + x]
+            total += value
+            sq += value * value
+            if value <= INK_ROW_MAX_GRAY:
+                dark += 1
+        mean = total / span
+        variance = max(0.0, sq / span - mean * mean)
+        std = variance**0.5
+        coverage = dark / span
+        rows.append((y, mean, std, coverage))
+
+    ordered_means = sorted(mean for _, mean, _, _ in rows)
+    paper = ordered_means[len(ordered_means) // 2]
+
+    scored: list[tuple[float, int]] = []
+    for y, mean, std, coverage in rows:
+        contrast = paper - mean
+        dashed = MIN_DASH_COVERAGE <= coverage <= 0.75 and contrast >= 3.0
+        solid = contrast >= MIN_ROW_CONTRAST and mean <= INK_ROW_MAX_GRAY
+        if not (solid or dashed):
+            continue
+        # Text glyphs are darker but noisy; rules are uniform or regularly dashed.
+        uniformity = 1.0 / (1.0 + std / 18.0)
+        rel = (y - iy0) / max(1, band - 1)
+        score = contrast * uniformity + coverage * 10.0 + rel * 4.0
+        scored.append((score, y))
+
+    if not scored:
+        return None
+    best_score = max(score for score, _ in scored)
+    strong_y = [y for score, y in scored if score >= best_score * 0.7]
+    return float(max(strong_y))
 
 
 def _overlapping_run(
@@ -360,6 +434,8 @@ def _apply_text_line_snap(
     lines: list[InkLine],
     stats: dict[str, Any],
     section: str,
+    *,
+    png_bytes: bytes,
 ) -> dict[str, Any]:
     x, y, w, h = (
         float(cfg["x"]),
@@ -368,14 +444,45 @@ def _apply_text_line_snap(
         float(cfg["height"]),
     )
     (nx, ny, nw, nh, ok), ink_top = _snap_text_to_line(x, y, w, h, lines)
-    if not ok:
-        return cfg
-    stats[f"{section}_snapped"] = int(stats.get(f"{section}_snapped") or 0) + 1
-    stats["max_dx"] = max(float(stats["max_dx"]), abs(nx - x))
-    stats["max_dy"] = max(float(stats["max_dy"]), abs(ny - y))
+    if ok:
+        stats[f"{section}_snapped"] = int(stats.get(f"{section}_snapped") or 0) + 1
+        stats["max_dx"] = max(float(stats["max_dx"]), abs(nx - x))
+    else:
+        nx, ny, nw, nh = x, y, w, h
+
+    # Local scan only when the global detector missed (hairline / dashed).
+    # Do not override a matched InkLine.y with a darker text row in the span.
+    if ink_top is None:
+        local_top = find_underline_y_in_span(
+            png_bytes,
+            x0=nx,
+            x1=nx + nw,
+            y0=ny - 2,
+            y1=ny + nh + 8,
+        )
+        if local_top is not None:
+            ink_top = local_top
+            stats[f"{section}_snapped"] = int(stats.get(f"{section}_snapped") or 0) + 1
+
+    # Claude typically draws the box *around* the underline. If no ink row
+    # was found, sit on the box midline so the printed rule becomes the bottom.
+    if ink_top is None and h > 0:
+        ink_top = y + h / 2.0
+        stats["y_center_fallback"] = int(stats.get("y_center_fallback") or 0) + 1
+        stats[f"{section}_snapped"] = int(stats.get(f"{section}_snapped") or 0) + 1
+        logger.info(
+            "overlay_ai_y_center_fallback",
+            section=section,
+            x=round(x, 1),
+            y=round(y, 1),
+            height=round(h, 1),
+            ink_top=round(ink_top, 1),
+        )
+
     out = {**cfg, "x": nx, "y": ny, "width": nw, "height": nh}
     if ink_top is not None:
         out[INK_TOP_Y_KEY] = ink_top
+        stats["max_dy"] = max(float(stats["max_dy"]), abs(ink_top - (y + h)))
     return out
 
 
@@ -408,9 +515,8 @@ def snap_page_fields(
         "checkboxes_total": len(checkboxes),
         "max_dx": 0.0,
         "max_dy": 0.0,
+        "y_center_fallback": 0,
     }
-    if not lines and not squares:
-        return fields, checkboxes, signatures, stats
 
     def track(dx: float, dy: float) -> None:
         stats["max_dx"] = max(float(stats["max_dx"]), abs(dx))
@@ -418,12 +524,14 @@ def snap_page_fields(
 
     snapped_fields: dict[str, dict[str, Any]] = {}
     for field_id, cfg in fields.items():
-        snapped_fields[field_id] = _apply_text_line_snap(cfg, lines, stats, "fields")
+        snapped_fields[field_id] = _apply_text_line_snap(
+            cfg, lines, stats, "fields", png_bytes=png_bytes
+        )
 
     snapped_sigs: dict[str, dict[str, Any]] = {}
     for field_id, cfg in signatures.items():
         snapped_sigs[field_id] = _apply_text_line_snap(
-            cfg, lines, stats, "signatures"
+            cfg, lines, stats, "signatures", png_bytes=png_bytes
         )
 
     snapped_chk: dict[str, dict[str, Any]] = {}
