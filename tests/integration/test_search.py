@@ -377,6 +377,43 @@ class TestSearchBasic:
         ] == []
 
     @pytest.mark.asyncio
+    async def test_results_are_ordered_and_capped_deterministically(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The palette caps at ``limit``, so which matches survive the cap has
+        to be decided by the query and not by whatever order the table hands
+        back — otherwise two identical searches can show different people."""
+        carrier = await _make_carrier(db, usdot="9920103")
+        await _give_carrier_access(db, admin_user, carrier)
+        for last in ("Zulu", "Alpha", "Mike", "Bravo"):
+            await _make_driver(
+                db, carrier, first_name="Searchme", last_name=last, email=None
+            )
+
+        titles = []
+        for _ in range(2):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/search/",
+                params={"q": "Searchme", "limit": 2},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert response.status_code == 200
+            titles.append(
+                [
+                    r["title"]
+                    for r in response.json()["results"]
+                    if r["entity_type"] == "driver"
+                ]
+            )
+
+        assert titles[0] == ["Searchme Alpha", "Searchme Bravo"]
+        assert titles[0] == titles[1]
+
+    @pytest.mark.asyncio
     async def test_search_returns_matching_vehicle_by_unit_number(
         self,
         client: AsyncClient,

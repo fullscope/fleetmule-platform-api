@@ -101,6 +101,16 @@ def _vehicle_search_conditions(term: str) -> list[ColumnElement[bool]]:
     ]
 
 
+# Both palettes cap results at ``limit``, so with no ORDER BY "the first N
+# matches" is whatever Postgres hands back — which can differ between the
+# carrier-scoped and the global palette, and between two identical searches
+# once the table has been vacuumed. Alphabetical rather than by relevance:
+# it promises nothing the ranking cannot keep. The id tiebreak makes the
+# order total, so equal names cannot shuffle between requests.
+_DRIVER_SEARCH_ORDER = (Driver.last_name, Driver.first_name, Driver.id)
+_VEHICLE_SEARCH_ORDER = (Vehicle.unit_number, Vehicle.id)
+
+
 def _build_driver_result(
     driver: Driver, client_id: int, carrier_name: str | None = None
 ) -> SearchResultItem:
@@ -401,6 +411,7 @@ async def search_carrier(
             select(Driver)
             .where(Driver.client_id == client.id)
             .where(or_(*_driver_search_conditions(q)))
+            .order_by(*_DRIVER_SEARCH_ORDER)
             .limit(limit)
         )
         driver_rows = await db.exec(driver_stmt)
@@ -416,6 +427,7 @@ async def search_carrier(
             select(Vehicle)
             .where(Vehicle.client_id == client.id)
             .where(or_(*_vehicle_search_conditions(q)))
+            .order_by(*_VEHICLE_SEARCH_ORDER)
             .limit(limit)
         )
         vehicle_rows = await db.exec(vehicle_stmt)
@@ -509,6 +521,7 @@ async def search_global(
             select(Driver)
             .where(Driver.client_id.in_(carrier_ids))
             .where(or_(*_driver_search_conditions(q)))
+            .order_by(*_DRIVER_SEARCH_ORDER)
             .limit(limit)
         )
         driver_rows = await db.exec(driver_stmt)
@@ -527,6 +540,7 @@ async def search_global(
             select(Vehicle)
             .where(Vehicle.client_id.in_(carrier_ids))
             .where(or_(*_vehicle_search_conditions(q)))
+            .order_by(*_VEHICLE_SEARCH_ORDER)
             .limit(limit)
         )
         vehicle_rows = await db.exec(vehicle_stmt)
