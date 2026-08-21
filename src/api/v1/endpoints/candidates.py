@@ -22,6 +22,7 @@ from fleetmule_core.constants.required_documents import (
     PSP_REPORT_DOC_TYPE,
 )
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -451,7 +452,9 @@ async def list_candidates(
     sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
+    ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
 ) -> Any:

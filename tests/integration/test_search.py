@@ -5,6 +5,8 @@ Covers:
   GET /api/v1/search                       — global cross-carrier search
 """
 
+from datetime import date
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_role import CarrierRole
@@ -48,6 +50,7 @@ async def _make_driver(
     email: str | None = "john@test.com",
     phone: str | None = None,
     license_number: str | None = None,
+    date_of_birth: date | None = None,
     status: str = "active",
     lifecycle_stage: str = "active",
     archived: bool = False,
@@ -62,6 +65,7 @@ async def _make_driver(
         email=email,
         phone=phone,
         license_number=license_number,
+        date_of_birth=date_of_birth,
         status=status,
         lifecycle_stage=lifecycle_stage,
         archived_at=datetime.now(UTC) if archived else None,
@@ -299,6 +303,78 @@ class TestSearchBasic:
         data = response.json()
         driver_results = [r for r in data["results"] if r["entity_type"] == "driver"]
         assert len(driver_results) >= 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("term", ["02/01/1994", "1994-02-01", "02-01-1994"])
+    async def test_search_returns_matching_driver_by_date_of_birth(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        term: str,
+    ):
+        """A date term finds the person born that day, in any accepted format."""
+        carrier = await _make_carrier(db, usdot="9920101")
+        await _give_carrier_access(db, admin_user, carrier)
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+        )
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Joshara",
+            last_name="Harris",
+            email="joshara@test.com",
+            date_of_birth=date(1988, 7, 19),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": term},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        driver_results = [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ]
+        assert len(driver_results) == 1
+        assert "Ezekiel" in driver_results[0]["title"]
+
+    @pytest.mark.asyncio
+    async def test_search_by_unmatched_date_of_birth_returns_no_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Nobody born that day is a real empty, not an unsupported query."""
+        carrier = await _make_carrier(db, usdot="9920102")
+        await _give_carrier_access(db, admin_user, carrier)
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "03/17/1970"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ] == []
 
     @pytest.mark.asyncio
     async def test_search_returns_matching_vehicle_by_unit_number(

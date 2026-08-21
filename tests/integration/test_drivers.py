@@ -2,7 +2,7 @@
 Integration tests for Driver CRUD endpoints under clients.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -292,6 +292,103 @@ class TestDriversListEndpoint:
         assert matched[0]["current_vehicle_id"] == vehicle.id
         assert matched[0]["current_vehicle_unit_number"] == "LIST-CO-001"
         assert matched[0]["current_vehicle_role"] == "co_driver"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("term", ["02/01/1994", "1994-02-01", "02-01-1994"])
+    async def test_list_drivers_search_by_date_of_birth(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        term: str,
+    ):
+        """A date term finds the driver born that day, in any accepted format."""
+        test_client = Client(
+            name="DOB Search Test",
+            usdot_number="7654321",
+            driver_count=2,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        wanted = Driver(
+            client_id=test_client.id,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        other = Driver(
+            client_id=test_client.id,
+            first_name="Joshara",
+            last_name="Harris",
+            date_of_birth=date(1988, 7, 19),
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await wanted.save(db)
+        await other.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"search": term},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert [d["id"] for d in items] == [wanted.id]
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_search_by_unmatched_date_of_birth(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Nobody born that day is a real empty, not an unsupported query."""
+        test_client = Client(
+            name="DOB Search Miss Test",
+            usdot_number="7654322",
+            driver_count=1,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=admin_user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver = Driver(
+            client_id=test_client.id,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+            status="active",
+            driver_type="company",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"search": "03/17/1970"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["items"] == []
 
 
 class TestDriversCreateEndpoint:

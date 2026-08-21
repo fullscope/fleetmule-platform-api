@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
@@ -41,7 +42,9 @@ async def list_drivers(
     current_user: CurrentUser,
     client: ClientDep,
     sort: SortParams = Depends(),
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
+    ),
     lifecycle_stage: str | None = None,
     driver_status: str | None = None,
     include_archived: bool = False,

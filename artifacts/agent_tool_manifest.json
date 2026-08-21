@@ -14484,6 +14484,47 @@
     },
     {
       "agent_domains": [
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_vehicle_chains_summary",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/vehicles/chains-summary",
+      "summary": "Get Chains Summary"
+    },
+    {
+      "agent_domains": [
         "fleet"
       ],
       "method": "GET",
@@ -15397,6 +15438,7 @@
                 "type": "null"
               }
             ],
+            "description": "Free-text search over people. Matches first name, last name, full name in either order, and email. A term that parses as a calendar date also matches an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name, phone number and CDL number are not matched.",
             "title": "Search",
             "x-param-in": "query"
           },
@@ -16707,6 +16749,7 @@
                 "type": "null"
               }
             ],
+            "description": "Free-text search over people. Matches first name, last name, full name in either order, and email. A term that parses as a calendar date also matches an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name, phone number and CDL number are not matched.",
             "title": "Search",
             "x-param-in": "query"
           },
@@ -25309,6 +25352,7 @@
             "x-param-in": "query"
           },
           "q": {
+            "description": "Search term. For people, matches first name, last name, full name, email, phone number, CDL number, and — when the term parses as a calendar date — an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name is not matched. For vehicles, matches unit number, VIN, make, model, and license plate.",
             "maxLength": 200,
             "minLength": 2,
             "title": "Q",
@@ -26303,6 +26347,74 @@
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/chains",
       "summary": "Tag (or untag) a batch of units as carrying winter chains."
+    },
+    {
+      "agent_domains": [
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "set_vehicle_chains_tag",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "has_chains": {
+            "title": "Has Chains",
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "vehicle_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Vehicle Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "has_chains",
+          "vehicle_ids"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/vehicles/chains",
+      "summary": "Set Chains Tag"
     },
     {
       "agent_domains": [
