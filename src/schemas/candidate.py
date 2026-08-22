@@ -265,6 +265,72 @@ class QuestDrugOrderResponse(SQLModel):
     reference_test_id: str | None = None
 
 
+class I3ScreenDrugPrefillResponse(SQLModel):
+    """Fleetmule → i3screen admin order form defaults."""
+
+    first_name: str = ""
+    last_name: str = ""
+    dob: str | None = None
+    license_state: str = ""
+    license_number: str = ""
+    phone: str = ""
+    email: str = ""
+    address: str = ""
+    city: str = ""
+    region: str = ""
+    postal_code: str = ""
+    org_id: str = ""
+    location_code: str = ""
+    package_code: str = ""
+    order_reason: str = "PRE-EMPLOYMENT"
+    dot_agency: str = "FMCSA"
+    expiration_date_time: str | None = None
+    report_message: str = ""
+    lab_location_code: str = ""
+    observed_collection: bool = False
+    scheduling_mode: str = "participant"
+    credentials_configured: bool = False
+    environment: str = "dev"
+    api_base_url: str = ""
+    missing_required: list[str] = Field(default_factory=list)
+
+
+class I3ScreenDrugOrderBody(SQLModel):
+    """i3screen Create Order form payload. Backend normalizes to the API spec."""
+
+    org_id: str | None = None
+    location_code: str | None = None
+    package_code: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    license_state: str | None = None
+    license_number: str | None = None
+    dob: str | None = None  # YYYY-MM-DD
+    phone: str | None = None
+    email: str | None = None
+    address: str | None = None
+    city: str | None = None
+    region: str | None = None
+    postal_code: str | None = None
+    order_reason: str | None = None
+    expiration_date_time: str | None = None  # YYYY-MM-DD HH:MM[:SS] or ISO
+    dot_agency: str | None = None
+    report_message: str | None = None
+    lab_location_code: str | None = None
+    observed_collection: bool | None = None
+    scheduling_mode: str | None = None  # participant | client_api
+    save_to_fleetmule: bool = False
+
+
+class I3ScreenDrugOrderResponse(SQLModel):
+    candidate: DriverRead
+    case_number: str | None = None
+    cases: list[str] = Field(default_factory=list)
+    scheduling_url: str | None = None
+    expiration: str | None = None
+    order_reference_number: str | None = None
+
+
 class QuestUiUrlResponse(SQLModel):
     """Short-lived Quest DisplayURL from GetOrderDetails (open immediately)."""
 

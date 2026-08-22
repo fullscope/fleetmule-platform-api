@@ -137,7 +137,9 @@ class DefaultProvidersSettings(SQLModel):
     """
 
     mvr: Literal["tazworks", "quest", "accusource", "disabled"] = "tazworks"
-    drug_test: Literal["medstop", "quest", "accusource", "disabled"] = "medstop"
+    drug_test: Literal["medstop", "quest", "accusource", "i3screen", "disabled"] = (
+        "medstop"
+    )
 
 
 class DefaultProvidersUpdate(SQLModel):
@@ -145,7 +147,9 @@ class DefaultProvidersUpdate(SQLModel):
 
     model_config = ConfigDict(extra="ignore")
     mvr: Literal["tazworks", "quest", "accusource", "disabled"] | None = None
-    drug_test: Literal["medstop", "quest", "accusource", "disabled"] | None = None
+    drug_test: (
+        Literal["medstop", "quest", "accusource", "i3screen", "disabled"] | None
+    ) = None
 
 
 class HiringPipelineSettings(SQLModel):

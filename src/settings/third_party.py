@@ -253,6 +253,32 @@ class AccuSourceConfig(BaseModel):
 
 # QuestEspConfig is defined once in fleetmule_core.settings and reused here.
 
+# i3screen Ordering API credentials. Mirrored from fleetmule_core.settings
+# so this process can boot against a core pin that does not yet export
+# I3ScreenConfig. Field names match APP_I3SCREEN__* env vars.
+
+
+class I3ScreenConfig(BaseModel):
+    """i3screen Ordering API credentials (platform-wide).
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_I3SCREEN__ENVIRONMENT     — ``dev`` (default) or ``prod``
+        APP_I3SCREEN__USERNAME
+        APP_I3SCREEN__PASSWORD
+        APP_I3SCREEN__ORG_ID
+        APP_I3SCREEN__LOCATION_CODE
+        APP_I3SCREEN__PACKAGE_CODE
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    environment: str = ""
+    username: str = ""
+    password: SecretStr = SecretStr("")
+    org_id: str = ""
+    location_code: str = ""
+    package_code: str = ""
+
 
 # ------------------------------------------------------------------
 # Clearinghouse config (nested model)
@@ -487,6 +513,7 @@ class ThirdPartySettings(BaseSettings):
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
     accusource: AccuSourceConfig = Field(default_factory=AccuSourceConfig)
     quest_esp: QuestEspConfig = Field(default_factory=QuestEspConfig)
+    i3screen: I3ScreenConfig = Field(default_factory=I3ScreenConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"

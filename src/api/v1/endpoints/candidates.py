@@ -137,6 +137,9 @@ from src.schemas.candidate import (
     QuestDrugOrderResponse,
     QuestDrugPrefillResponse,
     QuestUiUrlResponse,
+    I3ScreenDrugOrderBody,
+    I3ScreenDrugOrderResponse,
+    I3ScreenDrugPrefillResponse,
     RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
@@ -3917,6 +3920,117 @@ async def order_quest_drug_test(
         candidate=result,
         quest_order_id=notes.get("quest_order_id"),
         reference_test_id=notes.get("reference_test_id"),
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/i3screen/prefill",
+    response_model=I3ScreenDrugPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_i3screen_drug_prefill",
+)
+async def get_i3screen_drug_prefill(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return i3screen admin order form defaults for a candidate."""
+    from dataclasses import asdict
+
+    from fleetmule_core.services.i3screen_drug_service import build_i3screen_drug_prefill
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="i3screen",
+        )
+        prefill = await build_i3screen_drug_prefill(db, candidate)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    return I3ScreenDrugPrefillResponse(**asdict(prefill))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/order",
+    response_model=I3ScreenDrugOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_i3screen_drug_test",
+)
+async def order_i3screen_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenDrugOrderBody | None = Body(default=None),
+) -> Any:
+    """Create an i3screen drug order. Values are normalized to the Ordering API spec."""
+    from datetime import date as date_cls
+    from datetime import datetime as datetime_cls
+
+    from fleetmule_core.services.i3screen_drug_service import I3ScreenDrugOrderOptions
+
+    options = I3ScreenDrugOrderOptions()
+    save_to_fleetmule = False
+    if body is not None:
+        save_to_fleetmule = bool(body.save_to_fleetmule)
+        dob = None
+        if body.dob:
+            try:
+                dob = date_cls.fromisoformat(body.dob.strip()[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dob must be YYYY-MM-DD",
+                ) from exc
+        end_dt: datetime_cls | str | None = None
+        if body.expiration_date_time:
+            end_dt = body.expiration_date_time.strip()
+        options = I3ScreenDrugOrderOptions(
+            org_id=body.org_id,
+            location_code=body.location_code,
+            package_code=body.package_code,
+            first_name=body.first_name,
+            last_name=body.last_name,
+            license_state=body.license_state,
+            license_number=body.license_number,
+            dob=dob,
+            phone=body.phone,
+            email=body.email,
+            address=body.address,
+            city=body.city,
+            region=body.region,
+            postal_code=body.postal_code,
+            order_reason=body.order_reason,
+            expiration=end_dt,
+            dot_agency=body.dot_agency,
+            report_message=body.report_message,
+            lab_location_code=body.lab_location_code,
+            observed_collection=body.observed_collection,
+            scheduling_mode=(body.scheduling_mode or "participant").strip(),
+        )
+    try:
+        result = await hiring_service.order_i3screen_drug_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            options=options,
+            save_to_fleetmule=save_to_fleetmule,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = result.drug_test_notes or {}
+    cases = notes.get("cases") if isinstance(notes.get("cases"), list) else []
+    return I3ScreenDrugOrderResponse(
+        candidate=result,
+        case_number=notes.get("case_number"),
+        cases=[str(c) for c in cases],
+        scheduling_url=notes.get("scheduling_url"),
+        expiration=notes.get("expiration"),
+        order_reference_number=notes.get("order_reference_number"),
     )
 
 
