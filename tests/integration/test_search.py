@@ -1277,6 +1277,146 @@ def _action_by_id(actions: list, action_id: str):
     return next((a for a in actions if a.id == action_id), None)
 
 
+class TestGlobalSearchByDateOfBirth:
+    """The cross-carrier path, which shares the predicate but not the scoping.
+
+    ``search_carrier`` covers the predicate itself; what is only reachable
+    here is a date term crossing the carrier boundary, where a scoping
+    regression is worst — it would return a person the caller may not see.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_date_term_finds_the_person_across_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        user, token = await _make_user_with_role(db, email="globaldob@example.com")
+        carrier_a = await _make_carrier(db, usdot="9970301", name="Alpha DOB")
+        carrier_b = await _make_carrier(db, usdot="9970302", name="Beta DOB")
+        await _assign_carrier_role(db, user, carrier_a)
+        await _assign_carrier_role(db, user, carrier_b)
+
+        await _make_driver(
+            db,
+            carrier_b,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+        )
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "02/01/1994"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        driver_results = [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ]
+        assert len(driver_results) == 1
+        assert driver_results[0]["carrier_id"] == carrier_b.id
+
+    @pytest.mark.asyncio
+    async def test_a_date_term_does_not_cross_into_an_inaccessible_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The scoping regression this path exists to catch."""
+        user, token = await _make_user_with_role(db, email="globaldob2@example.com")
+        mine = await _make_carrier(db, usdot="9970303", name="Mine DOB")
+        theirs = await _make_carrier(db, usdot="9970304", name="Theirs DOB")
+        await _assign_carrier_role(db, user, mine)
+
+        await _make_driver(
+            db,
+            theirs,
+            first_name="Unreachable",
+            last_name="Person",
+            date_of_birth=date(1994, 2, 1),
+        )
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "02/01/1994"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        assert [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ] == []
+
+
+class TestTheSearchTermStaysOutOfTheLogs:
+    """A date of birth must not be written to a log sink.
+
+    This endpoint is what makes a date of birth a documented way to find a
+    person, so the steady state without this is ``name`` + ``date_of_birth``
+    pairs accumulating in one cross-tenant stream, readable by anyone with
+    log access and effectively impossible to unpublish.
+    """
+
+    def test_a_date_term_is_replaced(self):
+        from src.api.v1.endpoints.search import _loggable_query
+
+        for term in ("02/01/1994", "1994-02-01", "02-01-1994"):
+            assert _loggable_query(term) == "<date>"
+
+    def test_an_ordinary_term_is_kept(self):
+        """The term is also how an operator answers "why did this find
+        nothing" — only the date is dropped."""
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query("Nkezabera") == "Nkezabera"
+
+    def test_the_response_still_echoes_what_the_caller_typed(self):
+        """Redaction belongs in the log sink, not the API contract: the
+        caller typed the term and gets it back to render."""
+        import inspect
+
+        from src.api.v1.endpoints import search as search_mod
+
+        source = inspect.getsource(search_mod)
+        assert "actions=actions, query=q, count=0" in source
+        assert source.count("        query=q,\n") == 2
+
+    def test_no_endpoint_logs_the_raw_search_term(self):
+        """Structural guard: a fourth logging call must not reopen this.
+
+        Sources of one value multiply while the sink stays put, and the next
+        one is written by someone who never read this PR.
+        """
+        import ast
+        import inspect
+
+        from src.api.v1.endpoints import search as search_mod
+
+        tree = ast.parse(inspect.getsource(search_mod))
+        offenders: list[int] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr in {"info", "warning", "error", "debug", "exception"}
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "logger"
+            ):
+                continue
+            for kw in node.keywords:
+                if isinstance(kw.value, ast.Name) and kw.value.id == "q":
+                    offenders.append(node.lineno)
+
+        assert not offenders, (
+            f"raw search term logged at search.py {offenders} — a date of "
+            "birth reaches the log sink; pass it through _loggable_query"
+        )
+
+
 class TestGetMatchingActionsMatching:
     """Keyword/title substring matching and empty-query handling."""
 

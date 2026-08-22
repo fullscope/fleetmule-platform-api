@@ -54,6 +54,30 @@ PALETTE_SEARCH_DESCRIPTION = (
 )
 
 
+def _loggable_query(q: str) -> str:
+    """The search term in a form that is safe to keep in a log sink.
+
+    A term that parses as a date is replaced rather than recorded. This
+    endpoint is what makes a date of birth a *documented* way to find a
+    person — it is in the parameter description, the tool manifest, and the
+    sub-agent's instructions — so the predictable steady state is
+    ``name`` and ``date_of_birth`` arriving as a pair and sitting in one
+    cross-tenant log stream indefinitely, readable by anyone with log access.
+    On an FCRA / PSP / Clearinghouse platform that is the wrong place for it,
+    and a log sink is the hardest place to unpublish from.
+
+    Only the date is dropped: the term is also how an operator answers "why
+    did this search return nothing", and a name in a log is the pre-existing,
+    far weaker exposure. It is the *pairing* this removes.
+
+    One function rather than a redaction at each logging call: three call
+    sites already log this term, sources of the same value multiply, and a
+    fourth added later would be written by someone who never read this.
+    ``test_no_endpoint_logs_the_raw_search_term`` fails on that bypass.
+    """
+    return "<date>" if parse_date_search_term(q) is not None else q
+
+
 def _ilike_pattern(term: str) -> str:
     """Wrap a raw search term as a substring ILIKE pattern.
 
@@ -442,7 +466,7 @@ async def search_carrier(
     logger.info(
         "carrier_search",
         client_id=client.id,
-        query=q,
+        query=_loggable_query(q),
         entity_type=entity_type,
         result_count=len(results),
         action_count=len(actions),
@@ -503,7 +527,7 @@ async def search_global(
         logger.info(
             "global_search_no_carriers",
             user_id=current_user.id,
-            query=q,
+            query=_loggable_query(q),
             action_count=len(actions),
         )
         return SearchResponse(results=[], actions=actions, query=q, count=0)
@@ -559,7 +583,7 @@ async def search_global(
         "global_search",
         user_id=current_user.id,
         carrier_count=len(carrier_ids),
-        query=q,
+        query=_loggable_query(q),
         entity_type=entity_type,
         result_count=len(results),
         action_count=len(actions),
