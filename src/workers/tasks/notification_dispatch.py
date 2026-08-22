@@ -127,6 +127,7 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
             carrier_name=carrier_name,
             frontend_base_url=settings.FRONTEND_BASE_URL,
             ai_summary=payload.get("ai_summary"),
+            entity_name=payload.get("entity_name"),
         )
 
         entity_id = payload.get("entity_id", "na")
