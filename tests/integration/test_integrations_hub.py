@@ -20,13 +20,36 @@ from fleetmule_core.models.permit import PermitType
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.schemas.integration import HUB_CONNECTOR_KEYS
 from tests.conftest import give_carrier_access
 
 
-async def _make_carrier(db: AsyncSession, user: User, *, usdot: str = "9000001") -> Client:
+@pytest.fixture(autouse=True)
+def _platform_creds_unset(test_settings, monkeypatch):
+    """Pin platform-managed credentials to *unset* for every test in this
+    module, regardless of the host `.env` (APP_TAZWORKS__*,
+    APP_FMCSA_PSP__API_KEY, APP_FMCSA_CLEARINGHOUSE__* leak through
+    `test_settings` and would flip mvrcheck/psp/clearinghouse to
+    `auto_connected` on developer machines).
+
+    Tests that exercise the auto-connected path re-set these explicitly in
+    their bodies (their monkeypatch runs after this autouse fixture).
+    """
+    monkeypatch.setattr(test_settings.tazworks, "api_token", SecretStr(""))
+    monkeypatch.setattr(test_settings.tazworks, "client_guid", "")
+    monkeypatch.setattr(test_settings.tazworks, "client_product_guid", "")
+    monkeypatch.setattr(test_settings.fmcsa_psp, "api_key", SecretStr(""))
+    monkeypatch.setattr(test_settings.fmcsa_clearinghouse, "email", "")
+    monkeypatch.setattr(test_settings.fmcsa_clearinghouse, "password", SecretStr(""))
+    monkeypatch.setattr(test_settings.fmcsa_clearinghouse, "totp_secret", SecretStr(""))
+
+
+async def _make_carrier(
+    db: AsyncSession, user: User, *, usdot: str = "9000001"
+) -> Client:
     carrier = Client(
         name="Hub Test Carrier",
         usdot_number=usdot,
@@ -47,7 +70,9 @@ class TestIntegrationsHubEndpointAuth:
     ):
         carrier = await _make_carrier(db, admin_user, usdot="9100001")
 
-        response = await client.get(f"/api/v1/carriers/{carrier.id}/integrations/hub-status")
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/hub-status"
+        )
 
         assert response.status_code == 401
 
