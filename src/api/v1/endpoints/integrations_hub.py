@@ -21,6 +21,7 @@ router = APIRouter()
 @router.get(
     "/hub-status",
     response_model=HubStatusRead,
+    tags=["agent:safety"],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
     operation_id="get_integrations_hub_status",
 )

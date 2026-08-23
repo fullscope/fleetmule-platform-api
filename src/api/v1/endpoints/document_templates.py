@@ -206,7 +206,9 @@ async def get_template_placeholders(
     "/generate",
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
+    tags=["agent:docs_esign"],
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="generate_document_from_template",
 )
 async def generate_document(
     db: AsyncSessionDep,

@@ -255,7 +255,9 @@ async def list_alerts(
 @alerts_router.get(
     "/alerts/categories",
     response_model=list[str],
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="list_alert_categories",
 )
 async def list_alert_categories(
     db: AsyncSessionDep,
@@ -295,7 +297,9 @@ async def trigger_alert_generation(
 @alerts_router.get(
     "/alerts/summary",
     response_model=AlertSummary,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_alerts_summary",
 )
 async def alerts_summary(
     db: AsyncSessionDep,
@@ -392,6 +396,7 @@ async def acknowledge_alert(
 @alerts_router.post(
     "/alerts/{alert_id}/reopen",
     response_model=AlertRead,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="reopen_alert",
 )
@@ -420,6 +425,7 @@ async def reopen_alert(
 @alerts_router.post(
     "/alerts/acknowledge-bulk",
     response_model=AlertBulkAcknowledgeResponse,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="acknowledge_alerts_bulk",
 )
@@ -466,6 +472,7 @@ async def acknowledge_alerts_bulk(
 @alerts_router.get(
     "/alerts/{alert_id}/acknowledgments",
     response_model=list[AlertAcknowledgmentRead],
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_alert_acknowledgments",
 )
@@ -484,6 +491,7 @@ async def get_alert_acknowledgments(
     "/alerts/{alert_id}/comments",
     response_model=AlertAcknowledgmentRead,
     status_code=status.HTTP_201_CREATED,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="add_alert_comment",
 )

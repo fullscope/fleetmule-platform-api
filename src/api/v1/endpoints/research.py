@@ -27,6 +27,8 @@ def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
 @router.get(
     "/carrier",
     response_model=CarrierDossier,
+    tags=["agent:compliance"],
+    operation_id="research_carrier_by_dot",
 )
 async def get_carrier(
     current_user: CurrentUser, dot: str | None = None, mc: str | None = None
@@ -55,6 +57,8 @@ async def get_carrier(
 @router.get(
     "/carriers/name/{name}",
     response_model=list[CarrierDossier],
+    tags=["agent:compliance"],
+    operation_id="research_carriers_by_name",
 )
 async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
@@ -74,6 +78,8 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
 @router.get(
     "/carrier/{dot}/inspections",
     response_model=list[Any],
+    tags=["agent:compliance"],
+    operation_id="research_carrier_inspections",
 )
 async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
     """
@@ -85,6 +91,8 @@ async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
 @router.get(
     "/carrier/{dot}/crashes",
     response_model=list[Any],
+    tags=["agent:compliance"],
+    operation_id="research_carrier_crashes",
 )
 async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     """
@@ -96,6 +104,8 @@ async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
 @router.get(
     "/carrier/{dot}/basics",
     response_model=Any,
+    tags=["agent:compliance"],
+    operation_id="research_carrier_basics",
 )
 async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """

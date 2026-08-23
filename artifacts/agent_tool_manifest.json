@@ -1,8 +1,118 @@
 {
-  "entry_count": 418,
+  "entry_count": 430,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "POST",
+      "operation_id": "acknowledge_alerts_bulk",
+      "parameters_json_schema": {
+        "properties": {
+          "alert_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Alert Ids",
+            "type": "array"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "note": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alert_ids",
+          "client_id",
+          "note"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/alerts/acknowledge-bulk",
+      "summary": "Acknowledge many alerts at once with a shared, required note."
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "POST",
+      "operation_id": "add_alert_comment",
+      "parameters_json_schema": {
+        "properties": {
+          "alert_id": {
+            "title": "Alert Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "note": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Note",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alert_id",
+          "client_id",
+          "note"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/alerts/{alert_id}/comments",
+      "summary": "Add a comment to an alert's history without changing its status."
+    },
     {
       "agent_domains": [
         "settings"
@@ -594,7 +704,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",
@@ -714,11 +823,10 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay",
-      "summary": "Queue AI overlay field detection for a PDF template."
+      "summary": "Use AI to detect form fields in a PDF and generate an overlay config."
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",
@@ -10427,6 +10535,97 @@
     },
     {
       "agent_domains": [
+        "docs_esign"
+      ],
+      "method": "POST",
+      "operation_id": "generate_document_from_template",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "custom_fields": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Fields"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "financial_fields": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Financial Fields"
+          },
+          "template_id": {
+            "title": "Template Id",
+            "type": "integer"
+          },
+          "vehicle_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Id"
+          }
+        },
+        "required": [
+          "client_id",
+          "template_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/documents/generate",
+      "summary": "Generate a filled PDF document from a template and save it as an EntityDocument."
+    },
+    {
+      "agent_domains": [
         "hiring"
       ],
       "method": "POST",
@@ -10714,6 +10913,92 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/prefill",
       "summary": "Return AccuSource MVR order form defaults for a candidate."
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_alert_acknowledgments",
+      "parameters_json_schema": {
+        "properties": {
+          "alert_id": {
+            "title": "Alert Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "alert_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/alerts/{alert_id}/acknowledgments",
+      "summary": "Full acknowledge / reopen / comment history for an alert, oldest first."
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "get_alerts_summary",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/alerts/summary",
+      "summary": "Get alert counts by severity and type for the dashboard widget and tabs."
     },
     {
       "agent_domains": [
@@ -11264,7 +11549,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "GET",
@@ -11971,53 +12255,6 @@
     },
     {
       "agent_domains": [
-        "docs_esign",
-        "esign"
-      ],
-      "method": "GET",
-      "operation_id": "get_esign_overlay_ai_job",
-      "parameters_json_schema": {
-        "properties": {
-          "client_id": {
-            "title": "Client Id",
-            "type": "integer",
-            "x-param-in": "path"
-          },
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "job_id": {
-            "title": "Job Id",
-            "type": "string",
-            "x-param-in": "path"
-          }
-        },
-        "required": [
-          "client_id",
-          "job_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay/{job_id}",
-      "summary": "Poll an overlay AI detection job started by the current user."
-    },
-    {
-      "agent_domains": [
         "docs_esign"
       ],
       "method": "GET",
@@ -12687,6 +12924,46 @@
     },
     {
       "agent_domains": [
+        "safety"
+      ],
+      "method": "GET",
+      "operation_id": "get_integrations_hub_status",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/integrations/hub-status",
+      "summary": "Return a status card for every connector in the hub, in one call."
+    },
+    {
+      "agent_domains": [
         "fleet"
       ],
       "method": "GET",
@@ -13152,6 +13429,46 @@
       },
       "path": "/api/v1/unifiedchat/conversations/{conversation_id}/messages/",
       "summary": "List messages for a conversation, newest first (paginated)."
+    },
+    {
+      "agent_domains": [
+        "safety"
+      ],
+      "method": "GET",
+      "operation_id": "get_motive_status",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/integrations/motive/status",
+      "summary": "Report Motive setup progress for this carrier."
     },
     {
       "agent_domains": [
@@ -14737,7 +15054,7 @@
         "type": "object"
       },
       "path": "/api/v1/esign/ai-detect-overlay",
-      "summary": "Queue AI overlay field detection for a PDF (global/admin route)."
+      "summary": "Use AI to detect form fields in a PDF (global/admin route)."
     },
     {
       "agent_domains": [
@@ -14770,46 +15087,6 @@
       },
       "path": "/api/v1/esign/overlay-ai-config",
       "summary": "Return overlay AI limits for the template editor (global/admin route)."
-    },
-    {
-      "agent_domains": [
-        "esign"
-      ],
-      "method": "GET",
-      "operation_id": "global_get_esign_overlay_ai_job",
-      "parameters_json_schema": {
-        "properties": {
-          "env": {
-            "anyOf": [
-              {
-                "enum": [
-                  "dev",
-                  "test",
-                  "staging",
-                  "prod"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Env",
-            "x-param-in": "query"
-          },
-          "job_id": {
-            "title": "Job Id",
-            "type": "string",
-            "x-param-in": "path"
-          }
-        },
-        "required": [
-          "job_id"
-        ],
-        "type": "object"
-      },
-      "path": "/api/v1/esign/ai-detect-overlay/{job_id}",
-      "summary": "Poll a global overlay AI detection job started by the current admin."
     },
     {
       "agent_domains": [
@@ -15299,6 +15576,66 @@
     },
     {
       "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "list_alert_categories",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "status_filter": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "resolved",
+                  "dismissed",
+                  "acknowledged"
+                ],
+                "title": "AlertStatus",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "active",
+            "title": "Status Filter",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/alerts/categories",
+      "summary": "Distinct alert categories currently in use by this carrier."
+    },
+    {
+      "agent_domains": [
         "tasks"
       ],
       "method": "GET",
@@ -15484,7 +15821,6 @@
                 "type": "null"
               }
             ],
-            "description": "Free-text search over people. Matches first name, last name, full name in either order, and email. A term that parses as a calendar date also matches an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name, phone number and CDL number are not matched.",
             "title": "Search",
             "x-param-in": "query"
           },
@@ -16795,7 +17131,6 @@
                 "type": "null"
               }
             ],
-            "description": "Free-text search over people. Matches first name, last name, full name in either order, and email. A term that parses as a calendar date also matches an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name, phone number and CDL number are not matched.",
             "title": "Search",
             "x-param-in": "query"
           },
@@ -22475,7 +22810,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",
@@ -23812,7 +24146,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",
@@ -24143,6 +24476,64 @@
     },
     {
       "agent_domains": [
+        "compliance"
+      ],
+      "method": "POST",
+      "operation_id": "reopen_alert",
+      "parameters_json_schema": {
+        "properties": {
+          "alert_id": {
+            "title": "Alert Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "alert_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/compliance/alerts/{alert_id}/reopen",
+      "summary": "Undo an acknowledgment, returning the alert to the active list."
+    },
+    {
+      "agent_domains": [
         "tasks"
       ],
       "method": "POST",
@@ -24250,6 +24641,222 @@
       },
       "path": "/api/v1/carriers/{client_id}/documents/request",
       "summary": "Request specific document types from a driver via a personalized upload link."
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "research_carrier_basics",
+      "parameters_json_schema": {
+        "properties": {
+          "dot": {
+            "title": "Dot",
+            "type": "string",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "dot"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/research/carrier/{dot}/basics",
+      "summary": "Get SMS BASIC scores for a carrier."
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "research_carrier_by_dot",
+      "parameters_json_schema": {
+        "properties": {
+          "dot": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dot",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "mc": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mc",
+            "x-param-in": "query"
+          }
+        },
+        "type": "object"
+      },
+      "path": "/api/v1/research/carrier",
+      "summary": "Look up a motor carrier by DOT number or MC number. Returns carrier dossier with aggregated stats."
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "research_carrier_crashes",
+      "parameters_json_schema": {
+        "properties": {
+          "dot": {
+            "title": "Dot",
+            "type": "string",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "dot"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/research/carrier/{dot}/crashes",
+      "summary": "Get carrier crash records. (Not supported directly by FMCSA public QCMobile API)"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "research_carrier_inspections",
+      "parameters_json_schema": {
+        "properties": {
+          "dot": {
+            "title": "Dot",
+            "type": "string",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "dot"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/research/carrier/{dot}/inspections",
+      "summary": "Get carrier inspection history. (Not supported directly by FMCSA public QCMobile API)"
+    },
+    {
+      "agent_domains": [
+        "compliance"
+      ],
+      "method": "GET",
+      "operation_id": "research_carriers_by_name",
+      "parameters_json_schema": {
+        "properties": {
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/research/carriers/name/{name}",
+      "summary": "Search for carriers by name."
     },
     {
       "agent_domains": [
@@ -25398,7 +26005,6 @@
             "x-param-in": "query"
           },
           "q": {
-            "description": "Search term. For people, matches first name, last name, full name, email, phone number, CDL number, and — when the term parses as a calendar date — an exact date of birth. Dates are read as YYYY-MM-DD, MM/DD/YYYY, MM-DD-YYYY — where two numbers could each be a month or a day the month comes first, and the year must be four digits. Middle name is not matched. For vehicles, matches unit number, VIN, make, model, and license plate.",
             "maxLength": 200,
             "minLength": 2,
             "title": "Q",
@@ -25917,7 +26523,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",
@@ -35685,7 +36290,6 @@
     },
     {
       "agent_domains": [
-        "docs_esign",
         "docs_esign"
       ],
       "method": "POST",
@@ -36137,7 +36741,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",
@@ -36230,7 +36833,6 @@
     },
     {
       "agent_domains": [
-        "hiring",
         "hiring"
       ],
       "method": "POST",

@@ -125,6 +125,7 @@ def _webhook_url(token: str) -> str:
 @router.get(
     "/status",
     response_model=MotiveStatus,
+    tags=["agent:safety"],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
     operation_id="get_motive_status",
 )
