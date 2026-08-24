@@ -2457,6 +2457,27 @@ class TestClientMinBalance:
         )
         assert res.status_code == 422
 
+    async def test_only_a_super_admin_can_set_the_floor(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        test_token: str,
+        admin_token: str,
+    ):
+        """The floor is the credit a client is trusted with — nobody self-serves it."""
+        body = {**self._BASE, "min_balance_cents": -100_000}
+        for token in (test_token, admin_token):
+            res = await client.put(
+                f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+                headers={"Authorization": f"Bearer {token}"},
+                json=body,
+            )
+            assert res.status_code == 403
+        assert (
+            await subscription_service.get_min_balance_cents(db, test_user.id) is None
+        )
+
     async def test_setting_a_floor_reevaluates_delinquency(
         self,
         client: AsyncClient,

@@ -291,7 +291,21 @@ class ClientConfigUpdate(BaseModel):
     free_use_end_at: datetime | None = None
     # How far below $0 this client's prepaid balance may run before their
     # screenings are blocked.  ``null``/0 clears the limit (global flow applies).
-    min_balance_cents: int | None = Field(default=None, le=0)
+    min_balance_cents: int | None = Field(
+        default=None,
+        le=0,
+        description=(
+            "Credit limit: how far below $0 this client's prepaid balance may "
+            "run before screenings are blocked, in negative cents (e.g. -50000 "
+            "for $500). Send null or 0 to clear it and put the client back on "
+            "the global delinquency thresholds. This is a SOFT limit — it moves "
+            "where the charge block sits, it does not reject the charge that "
+            "breaches it: the block reads the account's stored delinquency step, "
+            "which only refreshes after a debit or on the daily sweep, so the "
+            "breaching screening always completes and concurrent screenings can "
+            "overshoot the floor together."
+        ),
+    )
     note: str | None = Field(default=None, max_length=512)
 
 

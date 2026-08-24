@@ -544,6 +544,11 @@ async def set_client_config(
     re-prices the subscription in place (prorated on the next invoice).  Returns
     ``canceled_subscription``/``refunded_cents``/``repriced_subscription`` so the
     UI can report what happened.
+
+    This is a **full replace**, not a patch: every field the body omits is reset
+    to its default, so an omitted ``min_balance_cents`` clears a negotiated credit
+    limit just as an omitted ``free_use_*`` clears a free-use grant.  The drawer
+    always sends the client's complete config; a partial body will drop terms.
     """
     user = await User.find(db, user_id)
     if user is None:
@@ -651,7 +656,16 @@ async def set_client_config(
         try:
             await delinquency_service.evaluate_for_owner(db, user_id)
         except Exception:  # noqa: BLE001
-            log.warning("config_min_balance_reevaluate_failed", target_user_id=user_id)
+            # evaluate_account commits as it goes, so a failure can leave the
+            # session in a failed transaction — roll it back or the audit write
+            # below 500s on a re-evaluation this endpoint treats as optional.
+            # (The pricing writes above are already committed by their setters.)
+            await db.rollback()
+            log.warning(
+                "config_min_balance_reevaluate_failed",
+                target_user_id=user_id,
+                exc_info=True,
+            )
 
     # A non-zero custom-price *change* on an active custom subscription is applied
     # to the live Stripe subscription in place (prorated), not just offered at the
