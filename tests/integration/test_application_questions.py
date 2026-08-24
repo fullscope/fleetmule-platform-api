@@ -13,7 +13,10 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_application_question import (
     HEARD_ABOUT_US_KEY,
+    MAX_OPTION_CHARS,
+    MAX_OPTIONS_PER_QUESTION,
     MAX_QUESTIONS_PER_CARRIER,
+    DriverQuestionAnswer,
 )
 from fleetmule_core.models.driver import Driver, HiringSource, LifecycleStage
 from fleetmule_core.models.driver_profile import DriverAccount
@@ -25,6 +28,7 @@ from fleetmule_core.rbac.carrier_role_service import (
 from fleetmule_core.services import application_question_service as questions_service
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from src.core.security import create_access_token, get_password_hash
 
@@ -246,6 +250,86 @@ class TestManageApplicationQuestions:
         assert question_id not in [q["id"] for q in remaining["questions"]]
 
     @pytest.mark.asyncio
+    async def test_delete_takes_the_answers_with_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A deleted question leaves no answer rows behind.
+
+        Asserted through HTTP rather than against the service, because the
+        cascade is what makes the endpoint's docstring true: an answer whose
+        question no longer exists cannot be rendered on a candidate profile,
+        so it must not survive the delete.
+        """
+        carrier = await _make_carrier(db, usdot="AQ100013")
+        await _give_owner_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        account = DriverAccount(email="answers-aq@example.com", email_verified=True)
+        await account.save(db)
+
+        seeded = await questions_service.ensure_seeded(db, carrier.id)
+        doomed, survivor = seeded[0], seeded[1]
+        await questions_service.record_answers(
+            db,
+            carrier_id=carrier.id,
+            driver_account_id=account.id,
+            answers=[
+                {"question_id": doomed.id, "selected_options": [doomed.options[0]]},
+                {"question_id": survivor.id, "skipped": True},
+            ],
+        )
+
+        resp = await client.delete(_url(carrier.id, f"/{doomed.id}"), headers=headers)
+        assert resp.status_code == 204
+
+        result = await db.exec(
+            select(DriverQuestionAnswer).where(
+                DriverQuestionAnswer.driver_account_id == account.id
+            )
+        )
+        remaining = result.all()
+        assert [a.question_id for a in remaining] == [survivor.id]
+
+    @pytest.mark.asyncio
+    async def test_reorder_ignores_another_carriers_question_id(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A foreign id in `ordered_ids` is a no-op, not a cross-tenant write.
+
+        The reorder body is the one place a caller names ids it did not have
+        to fetch through a tenant-scoped read, so the guard is worth pinning:
+        the other carrier's positions must be untouched afterwards.
+        """
+        mine = await _make_carrier(db, usdot="AQ100014")
+        theirs = await _make_carrier(db, usdot="AQ100015")
+        await _give_owner_access(db, admin_user, mine)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        my_questions = await questions_service.ensure_seeded(db, mine.id)
+        their_questions = await questions_service.ensure_seeded(db, theirs.id)
+        their_positions_before = {q.id: q.position for q in their_questions}
+        foreign_id = their_questions[-1].id
+
+        resp = await client.post(
+            _url(mine.id, "/reorder"),
+            json={"ordered_ids": [foreign_id, my_questions[-1].id]},
+            headers=headers,
+        )
+
+        assert resp.status_code == 200
+        returned = resp.json()
+        # The foreign id contributed nothing: only this carrier's rows come
+        # back, and the one that was named leads.
+        assert [q["id"] for q in returned] == [
+            my_questions[-1].id,
+            *[q.id for q in my_questions[:-1]],
+        ]
+        assert foreign_id not in [q["id"] for q in returned]
+
+        after = await questions_service.list_questions(db, theirs.id)
+        assert {q.id: q.position for q in after} == their_positions_before
+
+    @pytest.mark.asyncio
     async def test_eleventh_question_is_a_409(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -286,6 +370,45 @@ class TestManageApplicationQuestions:
                 "prompt": "Pick one",
                 "question_type": "single_select",
                 "options": ["Only one"],
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("options", "usdot"),
+        [
+            (["opt"] * (MAX_OPTIONS_PER_QUESTION + 1), "AQ100016"),
+            (["x" * (MAX_OPTION_CHARS + 1), "fine"], "AQ100017"),
+        ],
+        ids=["too_many_options", "over_length_option"],
+    )
+    async def test_option_list_is_bounded_at_the_schema(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        options: list[str],
+        usdot: str,
+    ):
+        """Both ceilings 422 before the service is reached.
+
+        The service enforces the same two, but a body is parsed before it gets
+        there — so an unbounded list is built in memory either way unless the
+        schema says how long it may be.
+        """
+        carrier = await _make_carrier(db, usdot=usdot)
+        await _give_owner_access(db, admin_user, carrier)
+
+        resp = await client.post(
+            _url(carrier.id),
+            json={
+                "prompt": "Pick one",
+                "question_type": "single_select",
+                "options": options,
             },
             headers={"Authorization": f"Bearer {admin_token}"},
         )
@@ -369,7 +492,10 @@ class TestCandidateAnswersAndReferral:
         assert answers[1]["answer"] is None
 
         assert data["referral"]["utm_source"] == "driver_referral"
-        assert data["referral"]["referrer_name"] == "ramirez-aq@example.com"
+        # Masked, not the address itself: the ``ref`` tag that named this
+        # account came off a link, so a recruiter must not be handed a
+        # stranger's email by anyone who guesses a uuid.
+        assert data["referral"]["referrer_name"] == "ra\u2022\u2022\u2022@example.com"
 
     @pytest.mark.asyncio
     async def test_referral_is_null_for_an_untagged_candidate(
