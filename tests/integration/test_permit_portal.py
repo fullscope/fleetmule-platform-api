@@ -19,7 +19,9 @@ from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
     PermitPortalVehicle,
+    PermitStatus,
     PermitType,
+    VehiclePermit,
 )
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
@@ -1154,6 +1156,49 @@ class TestRemoveVehicleFromPortalEndpoint:
     """POST /api/v1/carriers/{client_id}/permits/portal/remove-vehicle"""
 
     @pytest.mark.asyncio
+    async def test_permit_type_is_required(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Omitting the state must be refused, not defaulted.
+
+        This route reaches an irreversible, non-refundable cancellation, and a
+        carrier can hold permits in several states. A default would answer
+        "which state" for a caller that never said — cancelling a real permit
+        somewhere nobody named. A 422 is recoverable; the cancellation is not.
+        The agent manifest reads ``required`` from this signature, so the
+        assertion also pins what the model is allowed to omit.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800040")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "should-not-be-reached"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "1HGCM82633A123456", "portal_vehicle_guid": "abc-123-guid"},
+        )
+
+        assert response.status_code == 422
+        assert dispatched == []
+
+    @pytest.mark.asyncio
     async def test_remove_vehicle_kentucky_dispatches_task(
         self,
         client: AsyncClient,
@@ -1264,6 +1309,181 @@ class TestRemoveVehicleFromPortalEndpoint:
         assert dispatched[0]["args"][3] == "0002"
 
     @pytest.mark.asyncio
+    async def test_remove_vehicle_new_york_returns_503_and_dispatches_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """OSCAR's automation only runs headed, and the worker image has no display.
+
+        Dispatching anyway burns a worker slot until the soft time limit and
+        then reports a failure that reads like the portal's fault — the one
+        message that must not be sent about a cancellation whose outcome
+        nobody knows. 503 says the portal supports this and we cannot run it,
+        which is the true statement.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800004")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-ny-remove-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_york",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "1FUJGLDR5CLBP8834"},
+        )
+        assert response.status_code == 503
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_a_second_cancellation_for_the_same_vehicle_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A double-click must not put two cancellations on the same vehicle.
+
+        The second job may reach the portal after the first has cancelled —
+        or after the carrier has bought the permit again.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800020")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-dupe-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        claimed: set[str] = set()
+
+        async def fake_claim(client_id, permit_type, vin):
+            key = f"{client_id}:{permit_type.value}:{vin}"
+            if key in claimed:
+                return False
+            claimed.add(key)
+            return True
+
+        import src.api.v1.endpoints.permit_portal as endpoint_mod
+
+        monkeypatch.setattr(endpoint_mod, "_claim_cancellation", fake_claim)
+
+        url = (
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle"
+            "?permit_type=new_mexico"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        body = {"vin": "3AKJHHDR4NSMX8204", "portal_vehicle_guid": "0002"}
+
+        first = await client.post(url, headers=headers, json=body)
+        second = await client.post(url, headers=headers, json=body)
+
+        assert first.status_code == 202
+        assert second.status_code == 409
+        assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_cancellation_for_a_different_vehicle_is_not_blocked(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The claim is per vehicle and state, not per carrier."""
+        carrier = await _create_carrier(db, admin_user, "9800021")
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-other-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        claimed: set[str] = set()
+
+        async def fake_claim(client_id, permit_type, vin):
+            key = f"{client_id}:{permit_type.value}:{vin}"
+            if key in claimed:
+                return False
+            claimed.add(key)
+            return True
+
+        import src.api.v1.endpoints.permit_portal as endpoint_mod
+
+        monkeypatch.setattr(endpoint_mod, "_claim_cancellation", fake_claim)
+
+        url = (
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle"
+            "?permit_type=new_mexico"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        first = await client.post(
+            url, headers=headers, json={"vin": "3AKJHHDR4NSMX8204"}
+        )
+        second = await client.post(
+            url, headers=headers, json={"vin": "1FUJGLDR5CLBP8834"}
+        )
+
+        assert first.status_code == 202
+        assert second.status_code == 202
+        assert len(dispatched) == 2
+
+    @pytest.mark.asyncio
+    async def test_the_claim_grants_when_redis_is_unavailable(self, monkeypatch):
+        """A Redis outage must not take permit cancellation down with it."""
+        from src.api.v1.endpoints.permit_portal import _claim_cancellation
+
+        class _Boom:
+            @staticmethod
+            def from_url(url):
+                raise ConnectionError("redis unreachable")
+
+        import redis.asyncio as redis_asyncio
+
+        monkeypatch.setattr(redis_asyncio, "Redis", _Boom)
+
+        from src.settings.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "REDIS_URL", "redis://unreachable:6379/0")
+
+        assert await _claim_cancellation(1, PermitType.new_mexico, "VIN") is True
+
+    @pytest.mark.asyncio
     async def test_remove_vehicle_unsupported_portal_returns_404(
         self,
         client: AsyncClient,
@@ -1271,14 +1491,357 @@ class TestRemoveVehicleFromPortalEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """New York has no REMOVE_VEHICLE capability → 404."""
-        carrier = await _create_carrier(db, admin_user, "9800004")
+        """A permit type with no portal automation at all → 404."""
+        carrier = await _create_carrier(db, admin_user, "9800014")
         response = await client.post(
-            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_york",
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=lease_agreement",
             headers={"Authorization": f"Bearer {admin_token}"},
             json={"vin": "1HGCM82633A123456", "portal_vehicle_guid": "guid-1"},
         )
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_california_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """CTC has no cancel implementation, so it must not accept the job."""
+        carrier = await _create_carrier(db, admin_user, "9800020")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=california_ctc",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": "1HGCM82633A123456"},
+        )
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_kentucky_reuses_the_synced_portal_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The inventory sync already stored KYU's id — don't ask for it again.
+
+        Making the caller re-fetch inventory to hand back a value we hold is
+        the same avoidable round-trip the VIN resolution removes.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800022")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="6623",
+            vin="3AKJHHDR4NSMX8204",
+            vehicle_type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
+        permit = VehiclePermit(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            permit_type=PermitType.kentucky,
+            status=PermitStatus.synced,
+            portal_vehicle_guid="ky-guid-9f2c",
+        )
+        await permit.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-ky-remove-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 202
+        assert dispatched[0]["args"][3] == "ky-guid-9f2c"
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_kentucky_skips_a_blank_stored_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A blank id must not outrank the sibling row holding the real one."""
+        carrier = await _create_carrier(db, admin_user, "9800025")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="6623",
+            vin="3AKJHHDR4NSMX8204",
+            vehicle_type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
+        # The blank row syncs later, so ordering alone would pick it.
+        real = VehiclePermit(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            permit_type=PermitType.kentucky,
+            status=PermitStatus.synced,
+            portal_vehicle_guid="ky-guid-real",
+            last_synced_at=datetime(2026, 8, 1, tzinfo=UTC),
+        )
+        await real.save(db)
+        blank = VehiclePermit(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            permit_type=PermitType.kentucky,
+            status=PermitStatus.synced,
+            portal_vehicle_guid="",
+            last_synced_at=datetime(2026, 8, 10, tzinfo=UTC),
+        )
+        await blank.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-ky-blank-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 202
+        assert dispatched[0]["args"][3] == "ky-guid-real"
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_kentucky_does_not_borrow_another_carriers_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A VIN can repeat across tenants; the stored id must not cross over."""
+        carrier = await _create_carrier(db, admin_user, "9800023")
+        other = await _create_carrier(db, admin_user, "9800024")
+        shared_vin = "3AKJHHDR4NSMX8204"
+
+        other_vehicle = Vehicle(
+            client_id=other.id,
+            unit_number="1111",
+            vin=shared_vin,
+            vehicle_type=VehicleType.tractor,
+        )
+        await other_vehicle.save(db)
+        other_permit = VehiclePermit(
+            client_id=other.id,
+            vehicle_id=other_vehicle.id,
+            permit_type=PermitType.kentucky,
+            status=PermitStatus.synced,
+            portal_vehicle_guid="other-carrier-guid",
+        )
+        await other_permit.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vin": shared_vin},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_kentucky_without_portal_guid_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """KYU matches on its own id, so a VIN alone cannot select a vehicle.
+
+        Refused up front rather than dispatched — the job would otherwise run
+        for minutes and fail with nothing for the user to act on.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800021")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="6623",
+            vin="3AKJHHDR4NSMX8204",
+            vehicle_type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "should-not-happen"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 422
+        assert "inventory" in response.json()["detail"].lower()
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_accepts_a_vehicle_id_and_resolves_the_vin(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """vehicle_id alone is enough — the VIN comes off the fleet record.
+
+        Requiring the portal GUID would force the caller through an inventory
+        scan first, which is what made cancellation unreachable for Molly.
+        """
+        carrier = await _create_carrier(db, admin_user, "9800015")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="6623",
+            vin="3AKJHHDR4NSMX8204",
+            vehicle_type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "fake-vid-remove-task"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 202
+        assert dispatched[0]["args"][2] == "3AKJHHDR4NSMX8204"
+        assert dispatched[0]["args"][3] == ""
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_rejects_a_vehicle_from_another_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A vehicle_id from another tenant must 404 before anything dispatches."""
+        carrier = await _create_carrier(db, admin_user, "9800016")
+        other = await _create_carrier(db, admin_user, "9800017")
+        foreign = Vehicle(
+            client_id=other.id,
+            unit_number="9999",
+            vin="1HGCM82633A123456",
+            vehicle_type=VehicleType.tractor,
+        )
+        await foreign.save(db)
+
+        dispatched: list = []
+
+        def fake_send_task(name, args=None, **kwargs):
+            dispatched.append({"name": name, "args": args})
+
+            class FakeTask:
+                id = "should-not-happen"
+
+            return FakeTask()
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": foreign.id},
+        )
+        assert response.status_code == 404
+        # Cancellation is irreversible — it must not reach the queue at all.
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_without_any_identifier_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Neither vehicle_id nor vin → 422, not a job against an empty VIN."""
+        carrier = await _create_carrier(db, admin_user, "9800018")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"portal_vehicle_guid": "0002"},
+        )
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_remove_vehicle_for_a_vehicle_with_no_vin_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A vehicle without a VIN cannot be matched on any portal."""
+        carrier = await _create_carrier(db, admin_user, "9800019")
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="0001",
+            vin=None,
+            vehicle_type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/remove-vehicle?permit_type=new_mexico",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 422
 
     @pytest.mark.asyncio
     async def test_remove_vehicle_requires_manage_permission(
@@ -3873,3 +4436,51 @@ class TestCancelPermitRetryEndpoint:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
+
+
+class TestOpaqueFailurePayloadNamesItsUncertainty:
+    """A task that died unclassified recorded nothing about what the portal did.
+
+    Both the web UI and Molly read this payload and act on it, so anything it
+    asserts is acted on as fact. Telling the reader "nothing was changed, try
+    again" after a cancellation that may already have landed is how a
+    re-bought permit gets cancelled a second time.
+    """
+
+    CANCEL = "src.workers.tasks.permit_sync.remove_vehicle_from_portal"
+    ACQUIRE = "src.workers.tasks.permit_sync.get_permit_document_browser"
+
+    def test_a_dead_cancellation_says_the_outcome_is_unknown(self):
+        from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+
+        payload = _opaque_task_failure(self.CANCEL)
+
+        assert "unknown" in payload["message"].lower()
+        assert "state portal" in payload["failure"]["suggested_action"].lower()
+        assert payload["failure"]["retry_eligible"] is False
+
+    def test_an_unnamed_task_gets_the_cautious_branch(self):
+        """A payload that cannot tell which task it describes promises nothing."""
+        from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+
+        assert "unknown" in _opaque_task_failure(None)["message"].lower()
+
+    def test_no_branch_claims_nothing_was_charged(self):
+        """The claim is unbacked on both: an unclassified death recorded nothing.
+
+        The retry endpoint next door already refuses post-checkout retries
+        because a payment may have been submitted — this payload cannot
+        promise the opposite.
+        """
+        from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+
+        for name in (self.CANCEL, self.ACQUIRE, None):
+            text = " ".join(
+                [
+                    _opaque_task_failure(name)["message"],
+                    _opaque_task_failure(name)["failure"]["detail"],
+                    _opaque_task_failure(name)["failure"]["suggested_action"],
+                ]
+            ).lower()
+            assert "nothing was charged" not in text
+            assert "no changes were made" not in text

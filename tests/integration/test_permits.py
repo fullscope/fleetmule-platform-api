@@ -515,6 +515,19 @@ class TestRetryPermit:
 class TestPermitsSummary:
     """GET /api/v1/carriers/{client_id}/permits/summary"""
 
+    def test_summary_has_a_field_for_every_status(self):
+        """A status with no field is counted by the query, then dropped.
+
+        The totals then silently disagree with the permit list, which is how
+        `synced` went unreported. Adding a PermitStatus member means adding a
+        field here.
+        """
+        from fleetmule_core.models.permit import PermitStatus
+
+        from src.schemas.permit import PermitsSummary
+
+        assert {s.value for s in PermitStatus} == set(PermitsSummary.model_fields)
+
     @pytest.mark.asyncio
     async def test_permits_summary_empty(
         self,

@@ -32,10 +32,13 @@ class TestLinkAndDispatchScreeningReview:
         ):
             await link_and_dispatch_screening_review(db, document)
 
+        # ENG-444 regression: document (re-)analysis is not a screening
+        # order, so this call site must never trigger a "PSP/MVR Complete"
+        # notification — only real orders/webhooks may.
         mock_task.delay.assert_called_once_with(
             driver_id=7,
             screening_type="mvr",
-            send_notification=True,
+            send_notification=False,
             document_id=42,
         )
 
