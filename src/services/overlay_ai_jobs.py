@@ -154,7 +154,9 @@ async def count_active_jobs_in_index(redis: Redis, index_key: str) -> int:
 
 
 async def count_active_jobs(redis: Redis, user_id: int) -> int:
-    return await count_active_jobs_in_index(redis, USER_JOBS_KEY.format(user_id=user_id))
+    return await count_active_jobs_in_index(
+        redis, USER_JOBS_KEY.format(user_id=user_id)
+    )
 
 
 async def count_active_carrier_jobs(redis: Redis, client_id: int) -> int:
