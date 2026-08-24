@@ -11,6 +11,10 @@ recruiting's job rather than an administrative one.
 
 The read side of the answers lives on the candidate detail endpoint, not here:
 a recruiter reads answers per candidate, never per question.
+
+None of these routes is tagged ``agent:*``, so none is reachable as a Tier-2
+agent tool — see the comment on the ``include_router`` call in
+``src/api/v1/api.py`` for why.
 """
 
 from typing import Any
@@ -80,7 +84,6 @@ def _to_set(client, questions) -> ApplicationQuestionSet:
 )
 async def get_application_questions(
     db: AsyncSessionDep,
-    current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
     """The carrier's question set plus its on/off switch.
@@ -146,6 +149,12 @@ async def create_application_question(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
+    logger.info(
+        "application_questions.created",
+        client_id=client.id,
+        question_id=question.id,
+        user_id=current_user.id,
+    )
     return question
 
 
@@ -164,7 +173,7 @@ async def update_application_question(
     """Edit one question's wording, type, options, or active flag."""
     question = await _load_question(db, client.id, question_id)
     try:
-        return await questions_service.update_question(
+        updated = await questions_service.update_question(
             db,
             question,
             prompt=body.prompt,
@@ -176,6 +185,13 @@ async def update_application_question(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
         ) from exc
+    logger.info(
+        "application_questions.updated",
+        client_id=client.id,
+        question_id=question_id,
+        user_id=current_user.id,
+    )
+    return updated
 
 
 @router.post(
@@ -189,8 +205,22 @@ async def reorder_application_questions(
     client: ClientDep,
     body: ApplicationQuestionReorder,
 ) -> Any:
-    """Apply a drag-and-drop reorder of the carrier's questions."""
-    return await questions_service.reorder_questions(db, client.id, body.ordered_ids)
+    """Apply a drag-and-drop reorder of the carrier's questions.
+
+    Ids belonging to another carrier are ignored rather than rejected: the
+    service reorders only rows it loaded for ``client.id``, so a foreign id is
+    a no-op on both carriers.
+    """
+    questions = await questions_service.reorder_questions(
+        db, client.id, body.ordered_ids
+    )
+    logger.info(
+        "application_questions.reordered",
+        client_id=client.id,
+        count=len(questions),
+        user_id=current_user.id,
+    )
+    return questions
 
 
 @router.delete(
