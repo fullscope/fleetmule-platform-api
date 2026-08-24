@@ -4506,6 +4506,7 @@ async def scan_application_document(
         )
 
     from fleetmule_core.services.docs.documents import (
+        coerce_html_to_pdf,
         detect_document_type,
         extract_cdl_data,
         extract_medical_card_data,
@@ -4524,10 +4525,15 @@ async def scan_application_document(
             detail="File too large (max 10 MB)",
         )
     content_type = resolve_content_type(
-        front_bytes, file.content_type or "application/octet-stream"
+        front_bytes, file.content_type or "application/octet-stream", file.filename
     )
 
-    processed_front = preprocess_image(front_bytes)
+    # Vision extraction reads PDFs and images only, so an HTML upload (a state
+    # portal print-out saved as ``.html``) is sanitized and rendered to PDF
+    # first — otherwise ``preprocess_image`` raises and the request 500s.
+    processed_front = preprocess_image(
+        await coerce_html_to_pdf(front_bytes, content_type)
+    )
     doc_validation = await detect_document_type(processed_front)
     quality_issues = list(doc_validation.quality_issues)
 
@@ -4550,9 +4556,13 @@ async def scan_application_document(
             if raw_back:
                 back_bytes = raw_back
                 back_content_type = resolve_content_type(
-                    raw_back, back.content_type or "application/octet-stream"
+                    raw_back,
+                    back.content_type or "application/octet-stream",
+                    back.filename,
                 )
-                processed_back = preprocess_image(raw_back)
+                processed_back = preprocess_image(
+                    await coerce_html_to_pdf(raw_back, back_content_type)
+                )
                 back_validation = await detect_document_type(processed_back)
                 quality_issues.extend(back_validation.quality_issues)
                 try:

@@ -43,7 +43,12 @@ from src.schemas.task import (
     TaskRead,
     TaskUpdate,
 )
-from src.utils.filenames import is_inline_unsafe, sanitize_filename
+from src.utils.filenames import (
+    is_inline_unsafe,
+    resolve_content_type,
+    sanitize_filename,
+    storage_headers,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -707,7 +712,23 @@ async def upload_task_attachment(
             detail="File too large (max 25MB)",
         )
 
-    content_type = file.content_type or "application/octet-stream"
+    content = await file.read()
+
+    # Size check using actual content (file.size may be absent)
+    if len(content) > 25 * 1024 * 1024:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File too large (max 25MB)",
+        )
+
+    # Type the upload from its bytes rather than the client's header, the same
+    # way dispute documents do.  Trusting the header let an .html attachment in
+    # under a ``text/plain`` label — inert, but recorded under a MIME that
+    # lied about what the object held.  Markup has no place on a task
+    # attachment (see ``_ALLOWED_CONTENT_TYPES``), so it is rejected outright.
+    content_type = resolve_content_type(
+        content, file.content_type or "application/octet-stream", file.filename
+    )
     if content_type not in _ALLOWED_CONTENT_TYPES:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -718,17 +739,14 @@ async def upload_task_attachment(
     uid = uuid.uuid4().hex[:12]
     s3_key = f"clients/{client.id}/tasks/{task.id}/attachments/{uid}/{safe_name}"
 
-    content = await file.read()
-
-    # Size check using actual content (file.size may be absent)
-    if len(content) > 25 * 1024 * 1024:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="File too large (max 25MB)",
-        )
+    # A no-op for the allowed types, kept so the "inert at rest" rule holds
+    # here too if the allowlist ever grows a renderable type.
+    storage_type, storage_disposition = storage_headers(content_type)
 
     s3 = get_s3_service()
-    success = s3.upload_file(content, s3_key, content_type)
+    success = s3.upload_file(
+        content, s3_key, storage_type, content_disposition=storage_disposition
+    )
     if not success:
         logger.error(
             "task_attachment_upload_failed",

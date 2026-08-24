@@ -1800,3 +1800,134 @@ class TestOverdueFilterAndBulkStatus:
         refreshed = await db.get(Task, task.id)
         await db.refresh(refreshed)
         assert refreshed.status != TaskStatus.done
+
+
+class TestAttachmentUploadTyping:
+    """Task attachments are typed from their bytes, not the client's header.
+
+    ``_ALLOWED_CONTENT_TYPES`` deliberately excludes markup — HTML is accepted
+    on entity *documents* only, where the download path is built to never hand
+    it out inline.  Checking the header alone let an .html file in under a
+    ``text/plain`` label: inert on the way out, but recorded under a MIME that
+    lied about what the object held, and one allowlist edit away from being a
+    real hole.
+    """
+
+    @pytest.mark.asyncio
+    async def test_html_declared_as_text_plain_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "8886001")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Upload typing task")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={
+                "file": (
+                    "notes.txt",
+                    b"<html><body><script>alert(1)</script></body></html>",
+                    "text/plain",
+                )
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Unsupported file type"
+
+    @pytest.mark.asyncio
+    async def test_html_fragment_named_html_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A saved fragment has no document tag — the extension types it."""
+        carrier = await _make_carrier(db, "8886002")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Fragment task")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={
+                "file": (
+                    "mvr.html",
+                    b"<table><tr><td>x</td></tr></table>",
+                    "application/octet-stream",
+                )
+            },
+        )
+
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_upload_records_the_sniffed_type_not_the_declared_one(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A PNG posted as application/pdf is stored and recorded as a PNG."""
+        from unittest.mock import MagicMock, patch
+
+        carrier = await _make_carrier(db, "8886003")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Honest mime task")
+
+        s3 = MagicMock()
+        s3.upload_file.return_value = True
+
+        with patch("src.api.v1.endpoints.tasks.get_s3_service", return_value=s3):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={
+                    "file": (
+                        "scan.pdf",
+                        b"\x89PNG\r\n\x1a\nfake",
+                        "application/pdf",
+                    )
+                },
+            )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["mime_type"] == "image/png"
+        # Non-markup keeps its own headers — no forced disposition.
+        content, _key, stored_type = s3.upload_file.call_args[0]
+        assert stored_type == "image/png"
+        assert s3.upload_file.call_args.kwargs["content_disposition"] is None
+
+    @pytest.mark.asyncio
+    async def test_pdf_upload_is_unaffected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from unittest.mock import MagicMock, patch
+
+        carrier = await _make_carrier(db, "8886004")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Pdf task")
+
+        s3 = MagicMock()
+        s3.upload_file.return_value = True
+
+        with patch("src.api.v1.endpoints.tasks.get_s3_service", return_value=s3):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("doc.pdf", b"%PDF-1.7 fake", "application/pdf")},
+            )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["mime_type"] == "application/pdf"

@@ -135,6 +135,70 @@ class TestOutboundAttachmentPersistence:
         assert content_arg == b"hello"
         assert type_arg == "image/png"
 
+    def test_markup_attachment_is_typed_from_bytes_and_stored_inert(self):
+        """A lying header must not get markup stored as a renderable object.
+
+        This is the one UC upload path whose declared type comes straight from
+        the API caller, so ``image/png`` on a file of HTML is a header the
+        sender chose. The bytes decide the recorded MIME, and markup is stored
+        as inert text carrying an attachment disposition.
+        """
+        upload = MagicMock(return_value=True)
+        s3 = MagicMock(upload_file=upload)
+        att = {
+            "content": base64.b64encode(b"<html><body>hi</body></html>").decode(),
+            "filename": "receipt.png",
+            "content_type": "image/png",
+        }
+        with patch.object(send_module, "get_s3_service", return_value=s3):
+            out = send_module._persist_outbound_attachments(
+                [att], carrier_id=5, inbox_id=10
+            )
+
+        # The DB row records what the file actually is, not what was claimed.
+        assert out[0]["content_type"] == "text/html"
+        # …and the object itself is unrenderable, whoever mints a URL for it.
+        content_arg, _key, type_arg = upload.call_args[0]
+        assert content_arg == b"<html><body>hi</body></html>"
+        assert type_arg == "text/plain; charset=utf-8"
+        assert upload.call_args.kwargs["content_disposition"] == "attachment"
+
+    def test_html_fragment_is_typed_from_its_extension(self):
+        """A saved fragment opens with ``<table>``, so the name is the only clue."""
+        upload = MagicMock(return_value=True)
+        s3 = MagicMock(upload_file=upload)
+        att = {
+            "content": base64.b64encode(b"<table><tr><td>x</td></tr></table>").decode(),
+            "filename": "mvr.html",
+            "content_type": "application/octet-stream",
+        }
+        with patch.object(send_module, "get_s3_service", return_value=s3):
+            out = send_module._persist_outbound_attachments(
+                [att], carrier_id=5, inbox_id=10
+            )
+
+        assert out[0]["content_type"] == "text/html"
+        assert upload.call_args[0][2] == "text/plain; charset=utf-8"
+        assert upload.call_args.kwargs["content_disposition"] == "attachment"
+
+    def test_non_markup_attachment_keeps_its_own_headers(self):
+        """PDFs and images are untouched — no forced disposition."""
+        upload = MagicMock(return_value=True)
+        s3 = MagicMock(upload_file=upload)
+        att = {
+            "content": base64.b64encode(b"%PDF-1.7 fake").decode(),
+            "filename": "doc.pdf",
+            "content_type": "application/pdf",
+        }
+        with patch.object(send_module, "get_s3_service", return_value=s3):
+            out = send_module._persist_outbound_attachments(
+                [att], carrier_id=5, inbox_id=10
+            )
+
+        assert out[0]["content_type"] == "application/pdf"
+        assert upload.call_args[0][2] == "application/pdf"
+        assert upload.call_args.kwargs["content_disposition"] is None
+
     def test_persist_s3_failure_is_non_fatal(self):
         s3 = MagicMock(upload_file=MagicMock(return_value=False))
         att = {
