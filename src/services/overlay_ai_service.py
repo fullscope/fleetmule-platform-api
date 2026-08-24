@@ -30,7 +30,17 @@ DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 AI_DETECT_BATCH_TIMEOUT_SECONDS = 90.0
 # Vision-loop + normalize budget after page rasters exist. Must stay under
 # overlay_ai_detect's Celery soft limit with headroom for S3 + Redis writes.
-AI_DETECT_DEADLINE_SECONDS = 2100.0
+#
+# Also bounded by two things outside this module:
+#   * this task has no `task_routes` entry, so it runs on the default `celery`
+#     queue that prod serves at --concurrency=2. Occupying both slots stalls
+#     every other background job, including the 60s scheduled-task heartbeat.
+#   * the web client gives up polling at 15 min (AI_DETECT_POLL_MAX_MS) and
+#     discards the job id, so anything past that is spend the user never sees.
+# 13 min keeps us inside both. Over-long PDFs now return *partial* results via
+# the per-batch timeout rather than dying at the soft limit, so this is a
+# smaller regression than it looks. Raising it needs a dedicated queue + worker.
+AI_DETECT_DEADLINE_SECONDS = 780.0
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
 OVERLAY_AI_RENDER_DPI = 150
