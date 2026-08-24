@@ -12,10 +12,36 @@ both sit on `fleetmule_core.services.application_question_service`.
 from datetime import datetime
 
 from fleetmule_core.models.carrier_application_question import (
+    MAX_OPTION_CHARS,
+    MAX_OPTIONS_PER_QUESTION,
     MAX_QUESTIONS_PER_CARRIER,
     ApplicationQuestionType,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _bounded_options(v: list[str] | None) -> list[str] | None:
+    """Trim each answer option and reject one that is over-long.
+
+    The list length is capped by ``Field(max_length=...)`` on each field that
+    uses this; the per-item ceiling has to be a validator because Pydantic's
+    ``max_length`` on a ``list[str]`` bounds the list, not its items. Both are
+    edge guards for a body that arrives before the service sees it — the
+    product rules (at least two options, unique, none on a text question) stay
+    in ``application_question_service._validate``, which is the copy the driver
+    API is held to as well.
+
+    Rejects rather than truncates: a silently shortened option is a label every
+    applicant then reads, and the recruiter who typed it is never told.
+    """
+    if v is None:
+        return None
+    cleaned = [(o or "").strip() for o in v]
+    if any(len(o) > MAX_OPTION_CHARS for o in cleaned):
+        raise ValueError(
+            f"An answer option can be at most {MAX_OPTION_CHARS} characters."
+        )
+    return cleaned
 
 
 class ApplicationQuestionRead(BaseModel):
@@ -41,7 +67,7 @@ class ApplicationQuestionCreate(BaseModel):
 
     prompt: str = Field(min_length=1, max_length=300)
     question_type: ApplicationQuestionType = ApplicationQuestionType.single_select
-    options: list[str] | None = None
+    options: list[str] | None = Field(default=None, max_length=MAX_OPTIONS_PER_QUESTION)
 
     @field_validator("prompt")
     @classmethod
@@ -51,6 +77,11 @@ class ApplicationQuestionCreate(BaseModel):
             raise ValueError("Enter the question you want to ask.")
         return cleaned
 
+    @field_validator("options")
+    @classmethod
+    def _clean_options(cls, v: list[str] | None) -> list[str] | None:
+        return _bounded_options(v)
+
 
 class ApplicationQuestionUpdate(BaseModel):
     """Body for PATCH .../application-questions/{id}. All fields optional."""
@@ -59,7 +90,7 @@ class ApplicationQuestionUpdate(BaseModel):
 
     prompt: str | None = Field(default=None, max_length=300)
     question_type: ApplicationQuestionType | None = None
-    options: list[str] | None = None
+    options: list[str] | None = Field(default=None, max_length=MAX_OPTIONS_PER_QUESTION)
     active: bool | None = None
 
     @field_validator("prompt")
@@ -71,6 +102,11 @@ class ApplicationQuestionUpdate(BaseModel):
         if not cleaned:
             raise ValueError("Enter the question you want to ask.")
         return cleaned
+
+    @field_validator("options")
+    @classmethod
+    def _clean_options(cls, v: list[str] | None) -> list[str] | None:
+        return _bounded_options(v)
 
 
 class ApplicationQuestionReorder(BaseModel):

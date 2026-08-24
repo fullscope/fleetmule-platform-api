@@ -602,7 +602,13 @@ def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     else:
         base = settings.FRONTEND_BASE_URL.rstrip("/")
         url = f"{base}/apply/start/{carrier.public_application_token}"
-    saved_sources = (carrier.settings or {}).get(APPLICATION_LINK_SOURCES_KEY) or []
+    # ``settings`` is a free-form JSON column, so the saved value is only a
+    # list because the writer here made it one. A dict or a bare string under
+    # this key — written by an older shape, a fixture, or a hand-edited row —
+    # would otherwise iterate into characters or keys, or 500 outright.
+    saved_sources = (carrier.settings or {}).get(APPLICATION_LINK_SOURCES_KEY)
+    if not isinstance(saved_sources, list):
+        saved_sources = []
     return ApplicationLinkRead(
         enabled=carrier.public_application_enabled,
         token=carrier.public_application_token,
