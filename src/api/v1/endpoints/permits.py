@@ -186,7 +186,12 @@ async def delete_permit(
     current_user: CurrentUser,
     permit: PermitDep,
 ) -> None:
-    """Delete a permit record.
+    """Delete our record of a permit. Does NOT cancel it on the state portal.
+
+    Removes the bookkeeping row only — the state still holds the registration
+    and the carrier still owes any tax on it. To actually end a permit with
+    the state, use ``remove_vehicle_from_portal`` instead; reach for this one
+    only to clean up a record that was created in error.
 
     The permit must belong to the requesting carrier — tenant isolation is
     enforced by PermitDep (raises 404 if not found or belongs to another
@@ -374,6 +379,8 @@ async def get_permits_summary(
         completed=counts.get(PermitStatus.completed, 0),
         failed=counts.get(PermitStatus.failed, 0),
         expired=counts.get(PermitStatus.expired, 0),
+        synced=counts.get(PermitStatus.synced, 0),
+        cancelled=counts.get(PermitStatus.cancelled, 0),
     )
 
 

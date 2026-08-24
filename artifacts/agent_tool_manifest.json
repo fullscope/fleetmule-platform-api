@@ -1,5 +1,5 @@
 {
-  "entry_count": 415,
+  "entry_count": 416,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -57,7 +57,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/",
-      "summary": "Add Bot Dm"
+      "summary": "Add a Telegram DM user to the whitelist for this client."
     },
     {
       "agent_domains": [
@@ -102,7 +102,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/from-member",
-      "summary": "Add Bot Dm From Member"
+      "summary": "Add a carrier team member to the Telegram DM whitelist."
     },
     {
       "agent_domains": [
@@ -158,7 +158,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-groups/",
-      "summary": "Add Bot Group"
+      "summary": "Add a Telegram group to the whitelist for this client."
     },
     {
       "agent_domains": [
@@ -243,7 +243,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application/{collection}",
-      "summary": "Add Application Entry"
+      "summary": "Add a collection entry to the application."
     },
     {
       "agent_domains": [
@@ -311,7 +311,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/labels",
-      "summary": "Add Document Label"
+      "summary": "Add a manual label to a document."
     },
     {
       "agent_domains": [
@@ -390,7 +390,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/psp-pev-comparison/add-employer",
-      "summary": "Add Psp Pev Employer"
+      "summary": "Add a missing PSP carrier to employment history and create a PEV request."
     },
     {
       "agent_domains": [
@@ -494,7 +494,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/add-vehicle",
-      "summary": "Add Vehicle To Portal"
+      "summary": "Add a vehicle to the portal inventory."
     },
     {
       "agent_domains": [
@@ -590,7 +590,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/advance",
-      "summary": "Advance Stage"
+      "summary": "Advance candidate to next stage (with gating checks)."
     },
     {
       "agent_domains": [
@@ -656,7 +656,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/ai-cdl-review",
-      "summary": "Ai Cdl Review"
+      "summary": "Run AI review of candidate's CDL documents. Returns structured review."
     },
     {
       "agent_domains": [
@@ -714,7 +714,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay",
-      "summary": "Ai Detect Overlay Fields"
+      "summary": "Use AI to detect form fields in a PDF and generate an overlay config."
     },
     {
       "agent_domains": [
@@ -786,7 +786,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/ai-review/{step_id}",
-      "summary": "Ai Review Step"
+      "summary": "Trigger async AI review for a screening step (MVR, PSP, Clearinghouse)."
     },
     {
       "agent_domains": [
@@ -840,7 +840,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}/analyze",
-      "summary": "Analyze Claim Pipeline"
+      "summary": "Run Molly over the claim's full activity timeline and return a summary plus suggested next steps."
     },
     {
       "agent_domains": [
@@ -958,7 +958,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/review",
-      "summary": "Annual Review Driver"
+      "summary": "Perform annual review of driving record (49 CFR 391.25)."
     },
     {
       "agent_domains": [
@@ -1023,7 +1023,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}",
-      "summary": "Archive Candidate"
+      "summary": "Soft-delete: sets ``archived_at = utcnow()``."
     },
     {
       "agent_domains": [
@@ -1089,7 +1089,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}",
-      "summary": "Archive Driver"
+      "summary": "Soft-delete via DELETE: sets ``archived_at = utcnow()``."
     },
     {
       "agent_domains": [
@@ -1155,7 +1155,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/archive",
-      "summary": "Archive Driver Post"
+      "summary": "Soft-delete via POST: sets ``archived_at = utcnow()``."
     },
     {
       "agent_domains": [
@@ -1201,7 +1201,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/archive",
-      "summary": "Archive Agreement"
+      "summary": "Archive an agreement."
     },
     {
       "agent_domains": [
@@ -1247,7 +1247,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/archive",
-      "summary": "Archive Package"
+      "summary": "Archive a package and all its child agreements."
     },
     {
       "agent_domains": [
@@ -1293,7 +1293,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages/{template_package_id}",
-      "summary": "Archive Template Package"
+      "summary": "Archive a template package (soft delete)."
     },
     {
       "agent_domains": [
@@ -1351,7 +1351,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/archive",
-      "summary": "Archive Vehicle"
+      "summary": "Archive a vehicle (soft delete)."
     },
     {
       "agent_domains": [
@@ -1412,7 +1412,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/assign",
-      "summary": "Assign Driver"
+      "summary": "Assign a driver to a vehicle."
     },
     {
       "agent_domains": [
@@ -1458,7 +1458,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/driver-mappings/auto-match",
-      "summary": "Auto Match Drivers"
+      "summary": "Auto-match telematics drivers to FleetMule drivers by license/name."
     },
     {
       "agent_domains": [
@@ -1523,7 +1523,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/backfill-drug-pdf",
-      "summary": "Backfill Drug Pdf"
+      "summary": "Backfill drug-report PDF explicitly per provider (AccuSource only today)."
     },
     {
       "agent_domains": [
@@ -1588,7 +1588,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/backfill-mvr-pdf",
-      "summary": "Backfill Mvr Pdf"
+      "summary": "Backfill the MVR PDF for a previously-completed order (per stored provider)."
     },
     {
       "agent_domains": [
@@ -1639,7 +1639,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/bulk-intake",
-      "summary": "Bulk Document Intake"
+      "summary": "Bulk document intake with AI auto-creation."
     },
     {
       "agent_domains": [
@@ -1700,7 +1700,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/bulk-status",
-      "summary": "Bulk Update Task Status"
+      "summary": "Move several tasks to a single status in one call."
     },
     {
       "agent_domains": [
@@ -1800,7 +1800,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-cancel",
-      "summary": "Cancel Clearinghouse Check"
+      "summary": "Cancel an in-flight Clearinghouse check."
     },
     {
       "agent_domains": [
@@ -1846,7 +1846,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch/{fetch_id}/cancel",
-      "summary": "Cancel Inventory Fetch"
+      "summary": "Cancel a fetch run and return the portal to normal immediately."
     },
     {
       "agent_domains": [
@@ -1916,7 +1916,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/cancel-test-request",
-      "summary": "Cancel Medstop Test Request"
+      "summary": "Cancel a scheduled MedStop drug-test request via ``POST /request/status/wiz``."
     },
     {
       "agent_domains": [
@@ -1962,7 +1962,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/retries/{job_id}/cancel",
-      "summary": "Cancel Permit Retry"
+      "summary": "Withdraw a pending retry. A retry already running is left to finish."
     },
     {
       "agent_domains": [
@@ -2020,7 +2020,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/schedules/{schedule_id}",
-      "summary": "Cancel Pev Schedule"
+      "summary": "Cancel a pending one-off PEV email schedule."
     },
     {
       "agent_domains": [
@@ -2085,7 +2085,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/cancel",
-      "summary": "Cancel Quest Drug Test"
+      "summary": "Cancel a Quest order while Ordered/Scheduled (CancelOrder SOAP)."
     },
     {
       "agent_domains": [
@@ -2170,7 +2170,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/cdl-review",
-      "summary": "Cdl Review"
+      "summary": "Record CDL review result."
     },
     {
       "agent_domains": [
@@ -2331,7 +2331,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/complete-step",
-      "summary": "Complete Step Manually"
+      "summary": "Manually mark any hiring pipeline step as complete."
     },
     {
       "agent_domains": [
@@ -2377,7 +2377,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/complete",
-      "summary": "Complete Task"
+      "summary": "Mark a task as complete."
     },
     {
       "agent_domains": [
@@ -2491,7 +2491,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}/copy",
-      "summary": "Copy Template"
+      "summary": "Deep-copy a client-scoped template (including fields/schema JSON)."
     },
     {
       "agent_domains": [
@@ -2857,7 +2857,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/",
-      "summary": "Create Candidate"
+      "summary": "Create a new candidate."
     },
     {
       "agent_domains": [
@@ -3412,7 +3412,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/",
-      "summary": "Create Document"
+      "summary": "Record a document upload in the database."
     },
     {
       "agent_domains": [
@@ -3495,7 +3495,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/files",
-      "summary": "Create Document File"
+      "summary": "Record a file uploaded to S3 for a document."
     },
     {
       "agent_domains": [
@@ -3862,7 +3862,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/",
-      "summary": "Create Driver"
+      "summary": "Create a new driver under this client."
     },
     {
       "agent_domains": [
@@ -3929,7 +3929,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/driver-mappings/",
-      "summary": "Create Driver Mapping"
+      "summary": "Create a manual driver mapping."
     },
     {
       "agent_domains": [
@@ -4245,7 +4245,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements",
-      "summary": "Create Agreement"
+      "summary": "Create and send an agreement for signing."
     },
     {
       "agent_domains": [
@@ -4372,7 +4372,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages",
-      "summary": "Create Package"
+      "summary": "Create and send an eSign package (multiple documents in one signing session)."
     },
     {
       "agent_domains": [
@@ -4573,7 +4573,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates",
-      "summary": "Create Template"
+      "summary": "Create a new eSign template."
     },
     {
       "agent_domains": [
@@ -4637,7 +4637,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages",
-      "summary": "Create Template Package"
+      "summary": "Create a reusable template package."
     },
     {
       "agent_domains": [
@@ -4722,7 +4722,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/flags",
-      "summary": "Create Flag"
+      "summary": "Flag a candidate with a reason."
     },
     {
       "agent_domains": [
@@ -5578,7 +5578,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims",
-      "summary": "Create Incident Claim"
+      "summary": "Create a single claim under an existing incident."
     },
     {
       "agent_domains": [
@@ -5760,7 +5760,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/",
-      "summary": "Create Insurance Contact"
+      "summary": "Create a new insurance contact for this client."
     },
     {
       "agent_domains": [
@@ -6214,7 +6214,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections",
-      "summary": "Create Manual Inspection"
+      "summary": "Create a manually-entered (non-FMCSA-synced) inspection record."
     },
     {
       "agent_domains": [
@@ -6367,7 +6367,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/create-test-request",
-      "summary": "Create Medstop Test Request"
+      "summary": "Create a MedStop DOT drug-test request (legacy alias)."
     },
     {
       "agent_domains": [
@@ -6460,7 +6460,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/",
-      "summary": "Create Notification Automation"
+      "summary": "Create a new notification automation rule for this carrier."
     },
     {
       "agent_domains": [
@@ -6541,7 +6541,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}",
-      "summary": "Create Permit"
+      "summary": "Create a new permit for a specific vehicle."
     },
     {
       "agent_domains": [
@@ -6627,7 +6627,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/config",
-      "summary": "Create Permit Config"
+      "summary": "Create a new carrier permit config."
     },
     {
       "agent_domains": [
@@ -6710,7 +6710,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/call-logs",
-      "summary": "Create Pev Call Log"
+      "summary": "Add a manual one-line PEV phone call log to pev_attempts."
     },
     {
       "agent_domains": [
@@ -6775,7 +6775,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/",
-      "summary": "Create Pev Request"
+      "summary": "Create a standalone PEV request not linked to an employment history entry."
     },
     {
       "agent_domains": [
@@ -6833,7 +6833,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/schedules",
-      "summary": "Create Pev Schedule"
+      "summary": "Add a one-off future PEV email send schedule."
     },
     {
       "agent_domains": [
@@ -7049,7 +7049,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/roles",
-      "summary": "Create Role"
+      "summary": "Create a new custom role scoped to the carrier."
     },
     {
       "agent_domains": [
@@ -7264,7 +7264,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/",
-      "summary": "Create a scheduled task (automation) for a carrier"
+      "summary": "Creates a new scheduled task. See the task_type field description (or call list_task_types) for the full list of valid types. The schedule is set by schedule_type: 'interval' (every interval_minutes), 'daily' (at run_at_time each day), 'weekly' (at run_at_time on the weekdays in days_of_week, 0=Monday … 6=Sunday) or 'once' (a single run at run_once_at). run_at_time is interpreted in the task's ..."
     },
     {
       "agent_domains": [
@@ -7400,7 +7400,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks",
-      "summary": "Create Subtask"
+      "summary": "Create a new subtask under a task."
     },
     {
       "agent_domains": [
@@ -7578,7 +7578,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/",
-      "summary": "Create Task"
+      "summary": "Create a new task under this client."
     },
     {
       "agent_domains": [
@@ -7599,6 +7599,18 @@
               }
             ],
             "title": "Body Class"
+          },
+          "chains_note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chains Note"
           },
           "client_id": {
             "title": "Client Id",
@@ -7666,6 +7678,11 @@
               }
             ],
             "title": "Gvwr"
+          },
+          "has_chains": {
+            "default": false,
+            "title": "Has Chains",
+            "type": "boolean"
           },
           "inspection_expiry": {
             "anyOf": [
@@ -7867,7 +7884,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/",
-      "summary": "Create Vehicle"
+      "summary": "Create a new vehicle."
     },
     {
       "agent_domains": [
@@ -8108,7 +8125,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/{dm_id}",
-      "summary": "Delete Bot Dm"
+      "summary": "Remove a Telegram DM user from the whitelist."
     },
     {
       "agent_domains": [
@@ -8154,7 +8171,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-groups/{group_id}",
-      "summary": "Delete Bot Group"
+      "summary": "Remove a Telegram group from the whitelist."
     },
     {
       "agent_domains": [
@@ -8239,7 +8256,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application/{collection}/{entry_id}",
-      "summary": "Delete Application Entry"
+      "summary": "Delete a collection entry from the application."
     },
     {
       "agent_domains": [
@@ -8466,7 +8483,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}",
-      "summary": "Delete Document"
+      "summary": "Hard delete the document record and its associated EntityDocumentFile rows."
     },
     {
       "agent_domains": [
@@ -8519,7 +8536,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/labels/{label_index}",
-      "summary": "Delete Document Label"
+      "summary": "Remove a label from the document by its position index (0-based)."
     },
     {
       "agent_domains": [
@@ -8571,7 +8588,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/driver-mappings/{mapping_id}",
-      "summary": "Delete Driver Mapping"
+      "summary": "Delete a driver mapping."
     },
     {
       "agent_domains": [
@@ -8617,7 +8634,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}",
-      "summary": "Delete Agreement"
+      "summary": "Delete an agreement permanently."
     },
     {
       "agent_domains": [
@@ -8663,7 +8680,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}",
-      "summary": "Delete Package"
+      "summary": "Delete a package permanently."
     },
     {
       "agent_domains": [
@@ -8709,7 +8726,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}",
-      "summary": "Delete Template"
+      "summary": "Soft-delete (archive) a template."
     },
     {
       "agent_domains": [
@@ -8966,7 +8983,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/{contact_id}",
-      "summary": "Delete Insurance Contact"
+      "summary": "Delete an insurance contact."
     },
     {
       "agent_domains": [
@@ -9012,7 +9029,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}",
-      "summary": "Delete Integration"
+      "summary": "Delete an integration."
     },
     {
       "agent_domains": [
@@ -9098,7 +9115,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/{notification_id}",
-      "summary": "Delete Notification"
+      "summary": "Delete a notification."
     },
     {
       "agent_domains": [
@@ -9144,7 +9161,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/{automation_id}",
-      "summary": "Delete Notification Automation"
+      "summary": "Delete a notification automation rule."
     },
     {
       "agent_domains": [
@@ -9190,7 +9207,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/{permit_id}",
-      "summary": "Delete Permit"
+      "summary": "Delete our record of a permit. Does NOT cancel it on the state portal."
     },
     {
       "agent_domains": [
@@ -9242,7 +9259,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}",
-      "summary": "Delete Pev Request"
+      "summary": "Manually delete a PEV request regardless of its current status."
     },
     {
       "agent_domains": [
@@ -9334,7 +9351,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/roles/{role_id}",
-      "summary": "Delete Role"
+      "summary": "Delete a custom carrier role."
     },
     {
       "agent_domains": [
@@ -9380,7 +9397,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
-      "summary": "Delete a scheduled task"
+      "summary": "Permanently deletes a scheduled task. System-managed tasks (is_system=true) cannot be deleted — returns 403."
     },
     {
       "agent_domains": [
@@ -9432,7 +9449,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/{subtask_id}",
-      "summary": "Delete Subtask"
+      "summary": "Delete a subtask."
     },
     {
       "agent_domains": [
@@ -9478,7 +9495,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}",
-      "summary": "Delete Task"
+      "summary": "Delete a task."
     },
     {
       "agent_domains": [
@@ -9530,7 +9547,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments/{attachment_id}",
-      "summary": "Delete Task Attachment"
+      "summary": "Delete a task attachment (DB record only; S3 object retained)."
     },
     {
       "agent_domains": [
@@ -9622,7 +9639,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/webhook",
-      "summary": "Deregister Webhook"
+      "summary": "Remove the Samsara webhook + alert configuration for this integration."
     },
     {
       "agent_domains": [
@@ -9739,7 +9756,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/files/{file_id}/download",
-      "summary": "Download Document File"
+      "summary": "Get a presigned S3 download URL for the file."
     },
     {
       "agent_domains": [
@@ -9785,7 +9802,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/download",
-      "summary": "Download Agreement"
+      "summary": "Download completed agreement PDF."
     },
     {
       "agent_domains": [
@@ -9831,7 +9848,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}/download",
-      "summary": "Download Template"
+      "summary": "Download template PDF via presigned URL."
     },
     {
       "agent_domains": [
@@ -9883,7 +9900,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/download",
-      "summary": "Download Pev Pdf"
+      "summary": "Download the completed PEV PDF for the given PEV request."
     },
     {
       "agent_domains": [
@@ -9941,7 +9958,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments/{attachment_id}/download",
-      "summary": "Download Task Attachment"
+      "summary": "Get a presigned download URL for a task attachment."
     },
     {
       "agent_domains": [
@@ -10080,7 +10097,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/export-pdf",
-      "summary": "Export Candidate Application Pdf"
+      "summary": "Generate and return a PDF of the candidate's application."
     },
     {
       "agent_domains": [
@@ -10165,7 +10182,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/consents/export-pdf",
-      "summary": "Export Candidate Consent Pdf"
+      "summary": "Generate and return a PDF of the candidate's signed consent form(s)."
     },
     {
       "agent_domains": [
@@ -10294,7 +10311,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/export",
-      "summary": "Export Incidents"
+      "summary": "Download incidents & claims as CSV or PDF."
     },
     {
       "agent_domains": [
@@ -10341,7 +10358,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/extract",
-      "summary": "Extract Document Data Endpoint"
+      "summary": "Run AI extraction on an existing document and save results to extracted_data."
     },
     {
       "agent_domains": [
@@ -10406,7 +10423,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/find-applicant",
-      "summary": "Find Medstop Applicant"
+      "summary": "Login to MedStop, search by last name, and resolve the applicant match."
     },
     {
       "agent_domains": [
@@ -10452,7 +10469,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/report",
-      "summary": "Generate Pev Report"
+      "summary": "Generate a PDF log report of all PEV attempts for a candidate."
     },
     {
       "agent_domains": [
@@ -10526,7 +10543,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/presign",
-      "summary": "Generate Presigned Url"
+      "summary": "Generate a presigned S3 URL for upload."
     },
     {
       "agent_domains": [
@@ -10566,7 +10583,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/credentials/accusource-status",
-      "summary": "Get Accusource Credentials Status"
+      "summary": "Return platform AccuSource OAuth status and resolved service/accounting ids."
     },
     {
       "agent_domains": [
@@ -10631,7 +10648,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/accusource/prefill",
-      "summary": "Get Accusource Drug Prefill"
+      "summary": "Return AccuSource full-profile drug order form defaults for a candidate."
     },
     {
       "agent_domains": [
@@ -10696,7 +10713,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/prefill",
-      "summary": "Get Accusource Mvr Prefill"
+      "summary": "Return AccuSource MVR order form defaults for a candidate."
     },
     {
       "agent_domains": [
@@ -10736,7 +10753,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/application-link",
-      "summary": "Get Application Link"
+      "summary": "Get the carrier's universal application link."
     },
     {
       "agent_domains": [
@@ -10776,7 +10793,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/assigned-card",
-      "summary": "Get Assigned Permit Card"
+      "summary": "The permit card this carrier will be charged with (masked summary)."
     },
     {
       "agent_domains": [
@@ -10841,7 +10858,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/background-check",
-      "summary": "Get Background Check Status"
+      "summary": "Get current background check verification status."
     },
     {
       "agent_domains": [
@@ -10881,7 +10898,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/basics/percentiles",
-      "summary": "Get Basic Percentiles"
+      "summary": "SearchMule SMS BASIC percentiles + intervention thresholds."
     },
     {
       "agent_domains": [
@@ -10921,7 +10938,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/basics",
-      "summary": "Get Basic Scores"
+      "summary": "Get BASIC scores for this client from FMCSA SMS."
     },
     {
       "agent_domains": [
@@ -10961,7 +10978,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/basics/by-vin",
-      "summary": "Get Basics By Vin"
+      "summary": "CAB-style per-VIN BASIC impact (weighted severity contribution)."
     },
     {
       "agent_domains": [
@@ -11026,7 +11043,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}",
-      "summary": "Get Candidate"
+      "summary": "Get candidate detail."
     },
     {
       "agent_domains": [
@@ -11091,7 +11108,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application",
-      "summary": "Get Candidate Application"
+      "summary": "Get full driver application data for a candidate."
     },
     {
       "agent_domains": [
@@ -11131,7 +11148,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}",
-      "summary": "Get Carrier"
+      "summary": "Get carrier detail. Verifies access (membership or admin)."
     },
     {
       "agent_domains": [
@@ -11171,7 +11188,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/carrier-profile",
-      "summary": "Get Carrier Profile"
+      "summary": "Get the FMCSA carrier profile for this client from the cached database."
     },
     {
       "agent_domains": [
@@ -11211,7 +11228,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/settings",
-      "summary": "Get Carrier Settings"
+      "summary": "Get carrier settings."
     },
     {
       "agent_domains": [
@@ -11243,7 +11260,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/category-counts",
-      "summary": "Get Category Counts"
+      "summary": "Return total and unread notification counts per category."
     },
     {
       "agent_domains": [
@@ -11309,7 +11326,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/cdl-documents",
-      "summary": "Get Cdl Documents"
+      "summary": "Return CDL Front/Back document presigned view URLs for the candidate."
     },
     {
       "agent_domains": [
@@ -11434,7 +11451,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-clearinghouse-check/{task_id}/status",
-      "summary": "Get Clearinghouse Check Status"
+      "summary": "Poll the status of a dispatched Clearinghouse browser check task."
     },
     {
       "agent_domains": [
@@ -11499,7 +11516,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse",
-      "summary": "Get Clearinghouse Status"
+      "summary": "Get current FMCSA Clearinghouse query status."
     },
     {
       "agent_domains": [
@@ -11539,7 +11556,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/usage/counts-mom",
-      "summary": "Get Counts Mom"
+      "summary": "Return active driver and active tractor-unit counts with MoM delta."
     },
     {
       "agent_domains": [
@@ -11594,7 +11611,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/crashes",
-      "summary": "Get Crashes"
+      "summary": "Get crash records for this client, newest first."
     },
     {
       "agent_domains": [
@@ -11634,7 +11651,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/csa-trend",
-      "summary": "Get Csa Trend"
+      "summary": "Per-BASIC time-weighted CSA trend across 6/9/12-month windows."
     },
     {
       "agent_domains": [
@@ -11727,7 +11744,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}",
-      "summary": "Get Document"
+      "summary": "Get document details."
     },
     {
       "agent_domains": [
@@ -11793,7 +11810,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}",
-      "summary": "Get Driver"
+      "summary": "Get driver detail."
     },
     {
       "agent_domains": [
@@ -11917,7 +11934,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}",
-      "summary": "Get Agreement"
+      "summary": "Get agreement details."
     },
     {
       "agent_domains": [
@@ -11950,7 +11967,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/overlay-ai-config",
-      "summary": "Get Overlay Ai Config Endpoint"
+      "summary": "Return overlay AI limits for the template editor."
     },
     {
       "agent_domains": [
@@ -11996,7 +12013,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}",
-      "summary": "Get Package"
+      "summary": "Get a single eSign package with its agreements."
     },
     {
       "agent_domains": [
@@ -12042,7 +12059,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/signing-link",
-      "summary": "Get Package Signing Link"
+      "summary": "Return the signing link components for an existing package."
     },
     {
       "agent_domains": [
@@ -12088,7 +12105,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}",
-      "summary": "Get Template"
+      "summary": "Get a single eSign template with full content (including content_html)."
     },
     {
       "agent_domains": [
@@ -12134,7 +12151,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages/{template_package_id}",
-      "summary": "Get Template Package"
+      "summary": "Get a template package with its templates."
     },
     {
       "agent_domains": [
@@ -12180,7 +12197,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/safety-events/{event_id}/media-urls",
-      "summary": "Get Event Media Urls"
+      "summary": "Return fresh video URLs for a safety event, re-fetching from Samsara if stale."
     },
     {
       "agent_domains": [
@@ -12274,7 +12291,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}",
-      "summary": "Get Inspection Detail"
+      "summary": "Get a single inspection record with driver/vehicle denormalization."
     },
     {
       "agent_domains": [
@@ -12346,7 +12363,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/stats",
-      "summary": "Get Inspection Kpi Stats"
+      "summary": "Trailing-window inspection KPIs (count, clean rate, OOS count)."
     },
     {
       "agent_domains": [
@@ -12407,7 +12424,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/violations",
-      "summary": "Get Inspection Violations"
+      "summary": "Get violations for a specific inspection belonging to this client."
     },
     {
       "agent_domains": [
@@ -12486,7 +12503,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections",
-      "summary": "Get Inspections"
+      "summary": "Get inspection records for this client, newest first."
     },
     {
       "agent_domains": [
@@ -12533,7 +12550,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/{contact_id}",
-      "summary": "Get Insurance Contact"
+      "summary": "Get a single insurance contact."
     },
     {
       "agent_domains": [
@@ -12573,7 +12590,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/insurance",
-      "summary": "Get Insurance Records"
+      "summary": "Get FMCSA insurance records for this client from the cached database."
     },
     {
       "agent_domains": [
@@ -12619,7 +12636,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}",
-      "summary": "Get Integration"
+      "summary": "Get a single integration by id."
     },
     {
       "agent_domains": [
@@ -12665,7 +12682,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch/{fetch_id}",
-      "summary": "Get Inventory Fetch"
+      "summary": "Poll a specific fetch run's status/progress."
     },
     {
       "agent_domains": [
@@ -12720,7 +12737,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/vehicles",
-      "summary": "Get Inventory Snapshot"
+      "summary": "Return the saved portal inventory snapshot + latest run status."
     },
     {
       "agent_domains": [
@@ -12775,7 +12792,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch/latest",
-      "summary": "Get Latest Inventory Fetch"
+      "summary": "Return the most recent fetch run for this portal (for page-load status)."
     },
     {
       "agent_domains": [
@@ -12815,7 +12832,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/credentials/medstop-status",
-      "summary": "Get Medstop Credentials Status"
+      "summary": "Return whether this carrier has MedStop login credentials in the vault."
     },
     {
       "agent_domains": [
@@ -12886,7 +12903,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/locations/{location_id}",
-      "summary": "Get Medstop Location Detail"
+      "summary": "Location detail + work hours for date/time selection."
     },
     {
       "agent_domains": [
@@ -12951,7 +12968,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/registration-prefill",
-      "summary": "Get Medstop Registration Prefill"
+      "summary": "Return FleetMule defaults for the MedStop New Applicant registration form."
     },
     {
       "agent_domains": [
@@ -13032,7 +13049,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/schedule-prefill",
-      "summary": "Get Medstop Schedule Prefill"
+      "summary": "Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."
     },
     {
       "agent_domains": [
@@ -13087,7 +13104,7 @@
         "type": "object"
       },
       "path": "/api/v1/unifiedchat/conversations/{conversation_id}/messages/",
-      "summary": "List Messages"
+      "summary": "List messages for a conversation, newest first (paginated)."
     },
     {
       "agent_domains": [
@@ -13152,7 +13169,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr",
-      "summary": "Get Mvr Status"
+      "summary": "Get current MVR verification status."
     },
     {
       "agent_domains": [
@@ -13194,7 +13211,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/calendar",
-      "summary": "Get Notification Calendar"
+      "summary": "Aggregate notifications by day for a given month."
     },
     {
       "agent_domains": [
@@ -13254,7 +13271,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/get-document",
-      "summary": "Get Permit Document"
+      "summary": "Obtain a permit: enrolls the vehicle and pays if it is not registered yet."
     },
     {
       "agent_domains": [
@@ -13300,7 +13317,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/task/{task_id}",
-      "summary": "Get Permit Task Status"
+      "summary": "Get the status of an async permit portal task."
     },
     {
       "agent_domains": [
@@ -13340,7 +13357,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/summary",
-      "summary": "Get Permits Summary"
+      "summary": "Get permit counts grouped by status for this carrier."
     },
     {
       "agent_domains": [
@@ -13392,7 +13409,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}",
-      "summary": "Get Pev Request"
+      "summary": "Get a single PEV request with full employment context."
     },
     {
       "agent_domains": [
@@ -13424,7 +13441,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/hiring/pipeline-defaults",
-      "summary": "Get Pipeline Defaults"
+      "summary": "Return the platform default hiring pipeline step configuration."
     },
     {
       "agent_domains": [
@@ -13473,7 +13490,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portals/{permit_type}/capabilities",
-      "summary": "Get Portal Capabilities"
+      "summary": "Get capabilities for a specific portal."
     },
     {
       "agent_domains": [
@@ -13528,7 +13545,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory",
-      "summary": "Get Portal Inventory"
+      "summary": "Fetch the live vehicle list from the portal."
     },
     {
       "agent_domains": [
@@ -13593,7 +13610,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/psp-pev-comparison",
-      "summary": "Get Psp Pev Comparison"
+      "summary": "Compare PSP inspection carriers (last 3 years) to PEV employment history."
     },
     {
       "agent_domains": [
@@ -13658,7 +13675,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/psp",
-      "summary": "Get Psp Status"
+      "summary": "Get current PSP verification status and aggregate stats."
     },
     {
       "agent_domains": [
@@ -13729,7 +13746,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/documents/{doc_type}",
-      "summary": "Get Quest Drug Document"
+      "summary": "Stream a Quest document (e.g. QPassport) via GetDocument."
     },
     {
       "agent_domains": [
@@ -13794,7 +13811,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/prefill",
-      "summary": "Get Quest Drug Prefill"
+      "summary": "Return Quest ESP admin order form defaults for a candidate."
     },
     {
       "agent_domains": [
@@ -13859,7 +13876,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/ui-url",
-      "summary": "Get Quest Drug Ui Url"
+      "summary": "Return a short-lived Quest DisplayURL (open immediately in the browser)."
     },
     {
       "agent_domains": [
@@ -13899,7 +13916,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/credentials/quest-status",
-      "summary": "Get Quest Esp Credentials Status"
+      "summary": "Return whether TPA env login and this carrier's LabAccount/unit codes are set."
     },
     {
       "agent_domains": [
@@ -13940,7 +13957,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/required-types",
-      "summary": "Get Required Document Types"
+      "summary": "Return the required document types for each entity type."
     },
     {
       "agent_domains": [
@@ -13992,7 +14009,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/safety-events/summary",
-      "summary": "Get Safety Event Summary"
+      "summary": "Return aggregate safety-event stats for the carrier (or a specific driver)."
     },
     {
       "agent_domains": [
@@ -14038,7 +14055,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
-      "summary": "Get a single scheduled task by ID"
+      "summary": "Returns full details for one scheduled task, or 404 if it does not belong to this carrier."
     },
     {
       "agent_domains": [
@@ -14078,7 +14095,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/sync-status",
-      "summary": "Get Sync Status"
+      "summary": "Get the FMCSA data sync status for this client."
     },
     {
       "agent_domains": [
@@ -14124,7 +14141,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}",
-      "summary": "Get Task"
+      "summary": "Get task detail with attachments."
     },
     {
       "agent_domains": [
@@ -14170,7 +14187,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/history",
-      "summary": "Get Task History"
+      "summary": "Get audit trail for a task."
     },
     {
       "agent_domains": [
@@ -14202,7 +14219,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/unread-count",
-      "summary": "Get Unread Count"
+      "summary": "Get unread notification count for the current user."
     },
     {
       "agent_domains": [
@@ -14262,7 +14279,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/usage/daily",
-      "summary": "Get Usage Daily"
+      "summary": "Return day-by-day credit and count totals for a usage category."
     },
     {
       "agent_domains": [
@@ -14322,7 +14339,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/usage/members",
-      "summary": "Get Usage Members"
+      "summary": "Return per-member usage breakdown for a usage category."
     },
     {
       "agent_domains": [
@@ -14375,7 +14392,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/usage/summary",
-      "summary": "Get Usage Summary"
+      "summary": "Return a per-category usage summary for the carrier's current billing month."
     },
     {
       "agent_domains": [
@@ -14422,7 +14439,48 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}",
-      "summary": "Get Vehicle Detail"
+      "summary": "Get detailed information for a specific vehicle."
+    },
+    {
+      "agent_domains": [
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_vehicle_chains_summary",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/vehicles/chains-summary",
+      "summary": "Chain-tag coverage plus where today sits in the carrier's chain season."
     },
     {
       "agent_domains": [
@@ -14468,7 +14526,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}/irp",
-      "summary": "Get Vehicle Irp Data"
+      "summary": "Get the extracted IRP registration data for a specific vehicle."
     },
     {
       "agent_domains": [
@@ -14535,7 +14593,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/violations",
-      "summary": "Get Violations"
+      "summary": "Get violation records for this client, optionally filtered by inspection."
     },
     {
       "agent_domains": [
@@ -14632,7 +14690,7 @@
         "type": "object"
       },
       "path": "/api/v1/esign/ai-detect-overlay",
-      "summary": "Global Ai Detect Overlay Fields"
+      "summary": "Use AI to detect form fields in a PDF (global/admin route)."
     },
     {
       "agent_domains": [
@@ -14664,7 +14722,7 @@
         "type": "object"
       },
       "path": "/api/v1/esign/overlay-ai-config",
-      "summary": "Global Get Overlay Ai Config"
+      "summary": "Return overlay AI limits for the template editor (global/admin route)."
     },
     {
       "agent_domains": [
@@ -14710,7 +14768,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/import/{global_template_id}",
-      "summary": "Import Global Template"
+      "summary": "Import a global template into this client's scope."
     },
     {
       "agent_domains": [
@@ -14816,7 +14874,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/link",
-      "summary": "Link Document"
+      "summary": "Link an unlinked document to a specific entity (driver, vehicle, candidate, carrier)."
     },
     {
       "agent_domains": [
@@ -14867,7 +14925,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/link-driver",
-      "summary": "Link Driver To Inspection"
+      "summary": "Manually assign a driver to an inspection."
     },
     {
       "agent_domains": [
@@ -14935,7 +14993,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/link-to-entity",
-      "summary": "Link Agreement To Entity"
+      "summary": "Link a completed agreement's signed PDF to an entity's documents."
     },
     {
       "agent_domains": [
@@ -15003,7 +15061,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/link-to-entity",
-      "summary": "Link Package To Entity"
+      "summary": "Bulk-link all completed agreements in a package to an entity's documents."
     },
     {
       "agent_domains": [
@@ -15054,7 +15112,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/link-vehicle",
-      "summary": "Link Vehicle To Inspection"
+      "summary": "Manually assign a vehicle to an inspection."
     },
     {
       "agent_domains": [
@@ -15190,7 +15248,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/available-tools",
-      "summary": "[Deprecated] List available cron_agent tools (always empty)"
+      "summary": "Deprecated — cron_agent tasks no longer use a per-task tool registry; they run the full Molly orchestrator instead. Always returns an empty list. Do not call this before create_scheduled_task — it is not required and provides no useful data."
     },
     {
       "agent_domains": [
@@ -15230,7 +15288,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/",
-      "summary": "List Bot Dms"
+      "summary": "List allowed Telegram DM users for this client, enriched with linked user info."
     },
     {
       "agent_domains": [
@@ -15270,7 +15328,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-groups/",
-      "summary": "List Bot Groups"
+      "summary": "List allowed Telegram groups for this client."
     },
     {
       "agent_domains": [
@@ -15405,7 +15463,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/",
-      "summary": "List Candidates"
+      "summary": "List candidates for a client with pagination and sorting."
     },
     {
       "agent_domains": [
@@ -15491,7 +15549,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/users/",
-      "summary": "List Client Users"
+      "summary": "List users who are members of this client."
     },
     {
       "agent_domains": [
@@ -15577,7 +15635,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/",
-      "summary": "List Carriers"
+      "summary": "List carriers visible to the current user."
     },
     {
       "agent_domains": [
@@ -15723,7 +15781,7 @@
         "type": "object"
       },
       "path": "/api/v1/unifiedchat/conversations/",
-      "summary": "List Conversations"
+      "summary": "List conversations scoped by the user's role."
     },
     {
       "agent_domains": [
@@ -15873,7 +15931,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/claims/matter-types",
-      "summary": "List Claim Matter Types"
+      "summary": "The predefined case matter types and the workflow each one suggests."
     },
     {
       "agent_domains": [
@@ -16026,7 +16084,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/credentials/",
-      "summary": "List Credentials"
+      "summary": "List all credentials for this client. Sensitive fields are excluded."
     },
     {
       "agent_domains": [
@@ -16303,7 +16361,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/",
-      "summary": "List Documents"
+      "summary": "List documents for a specific entity or all client documents."
     },
     {
       "agent_domains": [
@@ -16349,7 +16407,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/driver-mappings/",
-      "summary": "List Driver Mappings"
+      "summary": "List all driver mappings for this integration."
     },
     {
       "agent_domains": [
@@ -16471,7 +16529,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/safety-events/driver/{driver_id}",
-      "summary": "List Driver Safety Events"
+      "summary": "List safety events for a specific driver."
     },
     {
       "agent_domains": [
@@ -16537,7 +16595,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/vehicle-assignments",
-      "summary": "List Driver Vehicle Assignments"
+      "summary": "List all vehicle assignments for a driver."
     },
     {
       "agent_domains": [
@@ -16691,7 +16749,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/",
-      "summary": "List Drivers"
+      "summary": "List drivers for this client with pagination and sorting."
     },
     {
       "agent_domains": [
@@ -17088,7 +17146,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements",
-      "summary": "List Agreements"
+      "summary": "List eSign agreements for the client."
     },
     {
       "agent_domains": [
@@ -17187,7 +17245,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages",
-      "summary": "List Packages"
+      "summary": "List eSign packages for the client."
     },
     {
       "agent_domains": [
@@ -17280,7 +17338,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages",
-      "summary": "List Template Packages"
+      "summary": "List template packages for the client."
     },
     {
       "agent_domains": [
@@ -17360,7 +17418,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates",
-      "summary": "List Templates"
+      "summary": "List eSign templates (excludes content_html for performance)."
     },
     {
       "agent_domains": [
@@ -17440,7 +17498,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/failed",
-      "summary": "List Failed Permits"
+      "summary": "List all failed permits for this carrier."
     },
     {
       "agent_domains": [
@@ -17480,7 +17538,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/library",
-      "summary": "List Importable Templates"
+      "summary": "List global templates available for import into this carrier."
     },
     {
       "agent_domains": [
@@ -17819,7 +17877,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/",
-      "summary": "List Insurance Contacts"
+      "summary": "List all insurance contacts for this client."
     },
     {
       "agent_domains": [
@@ -17859,7 +17917,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/",
-      "summary": "List Integrations"
+      "summary": "List all integrations for this carrier."
     },
     {
       "agent_domains": [
@@ -18152,7 +18210,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/billing-addresses",
-      "summary": "List Medstop Billing Addresses"
+      "summary": "List MedStop saved billing addresses for the employer (ADDRESSBILLING)."
     },
     {
       "agent_domains": [
@@ -18192,7 +18250,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/members",
-      "summary": "List Members"
+      "summary": "List all members of the carrier with their carrier roles."
     },
     {
       "agent_domains": [
@@ -18232,7 +18290,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/events",
-      "summary": "List Notification Automation Events"
+      "summary": "List selectable notification events for the automations UI."
     },
     {
       "agent_domains": [
@@ -18272,7 +18330,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/",
-      "summary": "List Notification Automations"
+      "summary": "List notification automation rules for this carrier."
     },
     {
       "agent_domains": [
@@ -18397,7 +18455,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/",
-      "summary": "List Notifications"
+      "summary": "List notifications for the current user."
     },
     {
       "agent_domains": [
@@ -18483,7 +18541,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/permissions-catalog",
-      "summary": "List Permissions Catalog"
+      "summary": "Return all available carrier permissions for the role editor."
     },
     {
       "agent_domains": [
@@ -18523,7 +18581,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/config",
-      "summary": "List Permit Configs"
+      "summary": "List all permit configs for this carrier."
     },
     {
       "agent_domains": [
@@ -18575,7 +18633,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/retries",
-      "summary": "List Permit Retries"
+      "summary": "Retries still pending, plus any dispatched in the last couple of hours."
     },
     {
       "agent_domains": [
@@ -18673,6 +18731,7 @@
           "status": {
             "anyOf": [
               {
+                "description": "Lifecycle of one vehicle's permit on one state portal.\n\n``cancelled`` is distinct from ``expired``: expiry is the portal letting a\nterm lapse on its own, cancellation is the carrier ending it early and\ndeliberately. The two must not be conflated — a cancelled permit has to\nstay out of the renewal sweep, and states differ on what a cancellation\nrefunds (New Mexico issues no credit for the remaining year).",
                 "enum": [
                   "pending",
                   "triggered",
@@ -18680,7 +18739,8 @@
                   "completed",
                   "failed",
                   "expired",
-                  "synced"
+                  "synced",
+                  "cancelled"
                 ],
                 "title": "PermitStatus",
                 "type": "string"
@@ -18699,7 +18759,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/",
-      "summary": "List Permits"
+      "summary": "List all permits for this carrier with optional filters."
     },
     {
       "agent_domains": [
@@ -18785,7 +18845,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}",
-      "summary": "List Permits By Vehicle"
+      "summary": "List all permits for a specific vehicle belonging to this carrier."
     },
     {
       "agent_domains": [
@@ -18831,7 +18891,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/",
-      "summary": "List Pev Requests"
+      "summary": "List all PEV requests for a candidate."
     },
     {
       "agent_domains": [
@@ -18909,7 +18969,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portals",
-      "summary": "List Portals"
+      "summary": "List all portals with their capabilities from the registry."
     },
     {
       "agent_domains": [
@@ -19022,7 +19082,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/collection-sites",
-      "summary": "List Quest Collection Sites"
+      "summary": "List cached Quest collection sites for the admin site picker."
     },
     {
       "agent_domains": [
@@ -19062,7 +19122,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/roles",
-      "summary": "List Roles"
+      "summary": "List all roles visible to the carrier (built-in + custom)."
     },
     {
       "agent_domains": [
@@ -19190,7 +19250,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/safety-events/",
-      "summary": "List Safety Events"
+      "summary": "List safety events for this carrier with optional filters."
     },
     {
       "agent_domains": [
@@ -19236,7 +19296,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/runs",
-      "summary": "List recent execution runs for a scheduled task"
+      "summary": "Returns up to the 10 most recent runs (scheduled and manually triggered) for a task, newest first."
     },
     {
       "agent_domains": [
@@ -19316,7 +19376,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/",
-      "summary": "List scheduled tasks (automations) for a carrier"
+      "summary": "Returns a paginated list of scheduled tasks configured for this carrier, including both user-created automations and system-managed ones (is_system=true). Sortable by created_at."
     },
     {
       "agent_domains": [
@@ -19402,7 +19462,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks",
-      "summary": "List Subtasks"
+      "summary": "List subtasks for a task, ordered by sort_order."
     },
     {
       "agent_domains": [
@@ -19442,7 +19502,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/task-types",
-      "summary": "List available scheduled task types and their config schemas"
+      "summary": "Returns the authoritative, live list of valid task_type values accepted by create_scheduled_task, each with a human-readable name, description, and (where applicable) a config_schema describing the shape of the optional `config` field for that type. Call this before create_scheduled_task if unsure which task_type or config keys to use."
     },
     {
       "agent_domains": [
@@ -19620,7 +19680,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/",
-      "summary": "List Tasks"
+      "summary": "List tasks for this client with optional filters."
     },
     {
       "agent_domains": [
@@ -19701,7 +19761,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/unlinked",
-      "summary": "List Unlinked Documents"
+      "summary": "List all documents with no linked entity (entity_id IS NULL) for this client."
     },
     {
       "agent_domains": [
@@ -19747,7 +19807,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/upcoming-renewals",
-      "summary": "List Upcoming Renewals"
+      "summary": "List permits due for renewal within the next N days for this carrier."
     },
     {
       "agent_domains": [
@@ -19794,7 +19854,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/assignments",
-      "summary": "List Assignments"
+      "summary": "List driver assignments for a vehicle."
     },
     {
       "agent_domains": [
@@ -19997,6 +20057,19 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "has_chains": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Filter by winter-chain tag (true = tagged).",
+            "title": "Has Chains",
+            "x-param-in": "query"
+          },
           "page": {
             "default": 1,
             "description": "Page number",
@@ -20093,7 +20166,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/",
-      "summary": "List Vehicles"
+      "summary": "List all vehicles for a carrier."
     },
     {
       "agent_domains": [
@@ -20328,7 +20401,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}/lock",
-      "summary": "Lock Template"
+      "summary": "Lock a template to prevent further edits or deletion."
     },
     {
       "agent_domains": [
@@ -20360,7 +20433,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/read-all",
-      "summary": "Mark All As Read"
+      "summary": "Mark all notifications as read for the current user."
     },
     {
       "agent_domains": [
@@ -20400,7 +20473,7 @@
         "type": "object"
       },
       "path": "/api/v1/notifications/{notification_id}/read",
-      "summary": "Mark As Read"
+      "summary": "Mark a single notification as read."
     },
     {
       "agent_domains": [
@@ -20446,7 +20519,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/notify",
-      "summary": "Notify Esign Agreement"
+      "summary": "Re-send the signing email to the pending signer(s) of an agreement."
     },
     {
       "agent_domains": [
@@ -20492,7 +20565,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/notify",
-      "summary": "Notify Esign Package"
+      "summary": "Re-send the signing email(s) for a pending/in-progress package."
     },
     {
       "agent_domains": [
@@ -20978,7 +21051,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/accusource/order",
-      "summary": "Order Accusource Drug Test"
+      "summary": "Order an AccuSource SourceDirect V2 drug screen for a candidate."
     },
     {
       "agent_domains": [
@@ -21294,7 +21367,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/order",
-      "summary": "Order Accusource Mvr"
+      "summary": "Order an MVR through AccuSource SourceDirect V2."
     },
     {
       "agent_domains": [
@@ -21447,7 +21520,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/order",
-      "summary": "Order Medstop Drug Test"
+      "summary": "Order a MedStop DOT drug test (canonical provider-specific route)."
     },
     {
       "agent_domains": [
@@ -21703,7 +21776,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/quest/order",
-      "summary": "Order Quest Drug Test"
+      "summary": "Create a Quest ESP drug order (collection site selected on the order form)."
     },
     {
       "agent_domains": [
@@ -21768,7 +21841,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/tazworks/order",
-      "summary": "Order Tazworks Mvr"
+      "summary": "Order an MVR through TazWorks."
     },
     {
       "agent_domains": [
@@ -21828,7 +21901,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/pay-past-due-fee",
-      "summary": "Pay Past Due Fee"
+      "summary": "Pay a vehicle's past-due California CTC compliance fee."
     },
     {
       "agent_domains": [
@@ -21874,7 +21947,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/basics/predict",
-      "summary": "Predict Basic Scores"
+      "summary": "Project local SMS BASIC measures for the next N months."
     },
     {
       "agent_domains": [
@@ -22007,7 +22080,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments/presign",
-      "summary": "Presign Task Attachment"
+      "summary": "Generate a presigned S3 URL for browser-direct upload."
     },
     {
       "agent_domains": [
@@ -22082,7 +22155,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}/preview",
-      "summary": "Preview Template"
+      "summary": "Preview a template's compiled HTML with sample data."
     },
     {
       "agent_domains": [
@@ -22182,7 +22255,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-clearinghouse-check",
-      "summary": "Query Clearinghouse Check"
+      "summary": "Run an FMCSA Clearinghouse check through the browser automation flow."
     },
     {
       "agent_domains": [
@@ -22309,7 +22382,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/result",
-      "summary": "Record Drug Test Result"
+      "summary": "Record drug test result (passed/failed/cancelled)."
     },
     {
       "agent_domains": [
@@ -22395,7 +22468,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/record-insurance-response",
-      "summary": "Record Insurance Response"
+      "summary": "Record insurance company's response for a candidate."
     },
     {
       "agent_domains": [
@@ -22830,7 +22903,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/result",
-      "summary": "Record Orientation Result"
+      "summary": "Record orientation result (completed or no_show)."
     },
     {
       "agent_domains": [
@@ -23154,7 +23227,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/result",
-      "summary": "Record Road Test Result"
+      "summary": "Record road test result (passed or failed)."
     },
     {
       "agent_domains": [
@@ -23220,7 +23293,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments",
-      "summary": "Record Task Attachment"
+      "summary": "Record an attachment after a presigned upload completes."
     },
     {
       "agent_domains": [
@@ -23285,7 +23358,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/refresh-mvr",
-      "summary": "Refresh Mvr Status"
+      "summary": "Poll the MVR provider for the latest order status and update the DB."
     },
     {
       "agent_domains": [
@@ -23350,7 +23423,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/refresh-psp",
-      "summary": "Refresh Psp"
+      "summary": "Return the cached PSP result without issuing a new FMCSA order."
     },
     {
       "agent_domains": [
@@ -23415,7 +23488,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/regenerate-psp-pdf",
-      "summary": "Regenerate Psp Pdf"
+      "summary": "Regenerate the PSP PDF report."
     },
     {
       "agent_domains": [
@@ -23461,7 +23534,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/webhook",
-      "summary": "Register Webhook"
+      "summary": "Register a Samsara webhook + alert configuration for this integration."
     },
     {
       "agent_domains": [
@@ -23646,7 +23719,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/register-applicant",
-      "summary": "Register Medstop Applicant"
+      "summary": "Register a new MedStop applicant via the New Applicant wizard (Phase 3)."
     },
     {
       "agent_domains": [
@@ -23739,7 +23812,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/reject-application",
-      "summary": "Reject Application"
+      "summary": "Reject a submitted application."
     },
     {
       "agent_domains": [
@@ -23785,7 +23858,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/relink",
-      "summary": "Relink Inspection"
+      "summary": "Trigger auto-relinking for a specific inspection."
     },
     {
       "agent_domains": [
@@ -23819,7 +23892,6 @@
             "x-param-in": "query"
           },
           "permit_type": {
-            "default": "kentucky",
             "enum": [
               "oregon",
               "new_mexico",
@@ -23834,23 +23906,47 @@
             "x-param-in": "query"
           },
           "portal_vehicle_guid": {
-            "title": "Portal Vehicle Guid",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Portal Vehicle Guid"
+          },
+          "vehicle_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vehicle Id"
           },
           "vin": {
-            "title": "Vin",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Vin"
           }
         },
         "required": [
           "client_id",
-          "portal_vehicle_guid",
-          "vin"
+          "permit_type"
         ],
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/remove-vehicle",
-      "summary": "Remove Vehicle From Portal"
+      "summary": "Cancel a vehicle's permit on the state portal."
     },
     {
       "agent_domains": [
@@ -23908,7 +24004,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/files/{file_id}",
-      "summary": "Rename Document File"
+      "summary": "Rename a document file."
     },
     {
       "agent_domains": [
@@ -23954,7 +24050,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/{permit_id}/renew",
-      "summary": "Renew Permit"
+      "summary": "Manually trigger renewal for a permit."
     },
     {
       "agent_domains": [
@@ -24008,7 +24104,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/reorder",
-      "summary": "Reorder Subtasks"
+      "summary": "Reorder subtasks for a task."
     },
     {
       "agent_domains": [
@@ -24064,7 +24160,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/request",
-      "summary": "Request Documents From Driver"
+      "summary": "Request specific document types from a driver via a personalized upload link."
     },
     {
       "agent_domains": [
@@ -24104,7 +24200,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/settings/required-documents",
-      "summary": "Reset Required Documents"
+      "summary": "Reset required documents to global defaults."
     },
     {
       "agent_domains": [
@@ -24218,7 +24314,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/restore",
-      "summary": "Restore Candidate"
+      "summary": "Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."
     },
     {
       "agent_domains": [
@@ -24265,7 +24361,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/restore",
-      "summary": "Restore Driver"
+      "summary": "Restore an archived driver by clearing ``archived_at`` and ``archived_reason``."
     },
     {
       "agent_domains": [
@@ -24311,7 +24407,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/restore",
-      "summary": "Restore Agreement"
+      "summary": "Restore an archived agreement."
     },
     {
       "agent_domains": [
@@ -24357,7 +24453,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/restore",
-      "summary": "Restore Package"
+      "summary": "Restore an archived package and all its child agreements."
     },
     {
       "agent_domains": [
@@ -24404,7 +24500,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/restore",
-      "summary": "Restore Vehicle"
+      "summary": "Restore an archived vehicle."
     },
     {
       "agent_domains": [
@@ -24504,7 +24600,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/clearinghouse-retry",
-      "summary": "Retry Clearinghouse Check"
+      "summary": "Retry a failed or stale Clearinghouse check. Returns 202 Accepted."
     },
     {
       "agent_domains": [
@@ -24550,7 +24646,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/{permit_id}/retry",
-      "summary": "Retry Permit"
+      "summary": "Manually retry a failed permit by re-dispatching the automation task."
     },
     {
       "agent_domains": [
@@ -24615,7 +24711,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-background-check",
-      "summary": "Run Background Check"
+      "summary": "Initiate a background check."
     },
     {
       "agent_domains": [
@@ -24680,7 +24776,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-mvr",
-      "summary": "Run Mvr"
+      "summary": "Initiate an MVR check using the carrier's configured default provider."
     },
     {
       "agent_domains": [
@@ -24745,7 +24841,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-psp",
-      "summary": "Run Psp"
+      "summary": "Initiate a PSP (Pre-Employment Screening Program) check."
     },
     {
       "agent_domains": [
@@ -24805,7 +24901,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/scan-cdl",
-      "summary": "Scan Cdl"
+      "summary": "Scan CDL front (and optional back) to extract candidate data. No DB writes."
     },
     {
       "agent_domains": [
@@ -24866,7 +24962,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/scan-cdl",
-      "summary": "Scan Cdl"
+      "summary": "Scan CDL front (and optional back) to extract driver data. No DB writes."
     },
     {
       "agent_domains": [
@@ -24915,7 +25011,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/scan",
-      "summary": "Scan Incident Document"
+      "summary": "Extract incident fields from an uploaded document for auto-fill."
     },
     {
       "agent_domains": [
@@ -25007,7 +25103,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/schedule",
-      "summary": "Schedule Drug Test"
+      "summary": "Send scheduling link and update drug test status to scheduled."
     },
     {
       "agent_domains": [
@@ -25088,7 +25184,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/orientation/schedule",
-      "summary": "Schedule Orientation"
+      "summary": "Schedule orientation for a candidate."
     },
     {
       "agent_domains": [
@@ -25169,7 +25265,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/road-test/schedule",
-      "summary": "Schedule Road Test"
+      "summary": "Schedule road test for a candidate."
     },
     {
       "agent_domains": [
@@ -25243,7 +25339,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/search/",
-      "summary": "Search Carrier"
+      "summary": "Search across drivers and vehicles for a carrier."
     },
     {
       "agent_domains": [
@@ -25331,7 +25427,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/search-locations",
-      "summary": "Search Medstop Locations"
+      "summary": "Geocode ZIP and return nearby MedStop/FormFox testing locations."
     },
     {
       "agent_domains": [
@@ -25377,7 +25473,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/send-all",
-      "summary": "Send All Pev Requests"
+      "summary": "Bulk send all pending/unsent PEV requests for a candidate."
     },
     {
       "agent_domains": [
@@ -25467,7 +25563,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/send-application",
-      "summary": "Send Application"
+      "summary": "Send application link to candidate via email and/or SMS."
     },
     {
       "agent_domains": [
@@ -25557,7 +25653,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/send-consents",
-      "summary": "Send Consents"
+      "summary": "Send consent request to candidate via email and/or SMS."
     },
     {
       "agent_domains": [
@@ -25598,7 +25694,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/send-telegram",
-      "summary": "Send Documents To Telegram"
+      "summary": "Send all carrier-level documents to the current user's Telegram chat."
     },
     {
       "agent_domains": [
@@ -25664,7 +25760,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/drivers/{driver_id}/send-telegram",
-      "summary": "Send Driver Documents To Telegram"
+      "summary": "Send all documents for a specific driver to the current user's Telegram chat."
     },
     {
       "agent_domains": [
@@ -25727,7 +25823,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}/send-preview",
-      "summary": "Send Preview"
+      "summary": "Return a send-preview for a template, enriched with auto-fill values."
     },
     {
       "agent_domains": [
@@ -25793,7 +25889,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/send-insurance-notification",
-      "summary": "Send Insurance Notification"
+      "summary": "Send insurance notification emails for a candidate."
     },
     {
       "agent_domains": [
@@ -25931,7 +26027,7 @@
         "type": "object"
       },
       "path": "/api/v1/unifiedchat/conversations/{conversation_id}/messages/",
-      "summary": "Create Message"
+      "summary": "Create a new outgoing message in a conversation."
     },
     {
       "agent_domains": [
@@ -26010,7 +26106,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}/send",
-      "summary": "Send Pev Request"
+      "summary": "Manually send or resend a PEV request to the employer."
     },
     {
       "agent_domains": [
@@ -26091,7 +26187,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/send-sms",
-      "summary": "Send Sms"
+      "summary": "Send an SMS to the candidate using a hiring template."
     },
     {
       "agent_domains": [
@@ -26138,7 +26234,75 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/vehicles/{vehicle_id}/send-telegram",
-      "summary": "Send Vehicle Documents To Telegram"
+      "summary": "Send all documents for a specific vehicle to the current user's Telegram chat."
+    },
+    {
+      "agent_domains": [
+        "driver_ops",
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "set_vehicle_chains_tag",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "has_chains": {
+            "title": "Has Chains",
+            "type": "boolean"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "vehicle_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Vehicle Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "client_id",
+          "has_chains",
+          "vehicle_ids"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/vehicles/chains",
+      "summary": "Tag (or untag) a batch of units as carrying winter chains."
     },
     {
       "agent_domains": [
@@ -26198,7 +26362,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/inventory/fetch",
-      "summary": "Start Inventory Fetch"
+      "summary": "Start a full portal inventory fetch (all units + permit documents)."
     },
     {
       "agent_domains": [
@@ -26244,7 +26408,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/sync",
-      "summary": "Sync Compliance Data"
+      "summary": "Trigger a full sync of FMCSA compliance data (inspections, violations, crashes)."
     },
     {
       "agent_domains": [
@@ -26337,7 +26501,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}/terminate",
-      "summary": "Terminate Driver"
+      "summary": "Terminate a driver: update status/lifecycle, end active vehicle assignments, optionally send insurance emails and/or a driver-facing termination email, and log activity."
     },
     {
       "agent_domains": [
@@ -26402,7 +26566,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/login",
-      "summary": "Test Medstop Login"
+      "summary": "Probe MedStop login using carrier credentials."
     },
     {
       "agent_domains": [
@@ -26454,7 +26618,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/{subtask_id}/toggle",
-      "summary": "Toggle Subtask"
+      "summary": "Toggle subtask completion."
     },
     {
       "agent_domains": [
@@ -26524,7 +26688,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/transfer",
-      "summary": "Transfer Candidate"
+      "summary": "Copy a candidate to another carrier and archive it here."
     },
     {
       "agent_domains": [
@@ -26570,7 +26734,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/integrations/{integration_id}/sync",
-      "summary": "Trigger Sync"
+      "summary": "Manually trigger a sync for this integration. Dispatches per provider: Samsara → safety events; Datatruck → trucks/trailers/drivers."
     },
     {
       "agent_domains": [
@@ -26628,7 +26792,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}/irp/extract",
-      "summary": "Trigger Irp Extraction"
+      "summary": "Trigger re-extraction of IRP data from an existing document."
     },
     {
       "agent_domains": [
@@ -26674,7 +26838,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/trigger",
-      "summary": "Manually trigger an immediate run of a scheduled task"
+      "summary": "Creates a new run record and dispatches it to the Celery worker immediately, outside its normal interval schedule. Returns the created run (initially status=pending); poll list_scheduled_task_runs or get_scheduled_task to see final status/output."
     },
     {
       "agent_domains": [
@@ -26729,7 +26893,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/sync",
-      "summary": "Trigger Sync"
+      "summary": "Trigger a full inventory sync between the portal and local DB."
     },
     {
       "agent_domains": [
@@ -26792,7 +26956,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/unassign",
-      "summary": "Unassign Driver"
+      "summary": "End a driver's assignment to a vehicle."
     },
     {
       "agent_domains": [
@@ -26885,7 +27049,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/undo-step",
-      "summary": "Undo Step Completion"
+      "summary": "Clear a hiring pipeline step's completion marker."
     },
     {
       "agent_domains": [
@@ -26931,7 +27095,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/link-driver",
-      "summary": "Unlink Driver From Inspection"
+      "summary": "Unlink a driver from an inspection."
     },
     {
       "agent_domains": [
@@ -26977,7 +27141,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}/link-vehicle",
-      "summary": "Unlink Vehicle From Inspection"
+      "summary": "Unlink a vehicle from an inspection."
     },
     {
       "agent_domains": [
@@ -27039,7 +27203,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/application-link",
-      "summary": "Update Application Link"
+      "summary": "Update the carrier's universal application link settings."
     },
     {
       "agent_domains": [
@@ -27107,7 +27271,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-dms/{dm_id}",
-      "summary": "Update Bot Dm"
+      "summary": "Update a whitelisted Telegram DM user."
     },
     {
       "agent_domains": [
@@ -27175,7 +27339,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/bot-groups/{group_id}",
-      "summary": "Update Bot Group"
+      "summary": "Update a whitelisted Telegram group."
     },
     {
       "agent_domains": [
@@ -27682,7 +27846,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}",
-      "summary": "Update Candidate"
+      "summary": "Update a candidate."
     },
     {
       "agent_domains": [
@@ -29097,7 +29261,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application",
-      "summary": "Update Candidate Application"
+      "summary": "Update driver application fields (manager edit)."
     },
     {
       "agent_domains": [
@@ -29188,7 +29352,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/application/{collection}/{entry_id}",
-      "summary": "Update Application Entry"
+      "summary": "Update a collection entry in the application."
     },
     {
       "agent_domains": [
@@ -29355,7 +29519,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}",
-      "summary": "Update Carrier"
+      "summary": "Update a carrier."
     },
     {
       "agent_domains": [
@@ -29807,6 +29971,182 @@
                 "type": "null"
               }
             ]
+          },
+          "winter_chains": {
+            "anyOf": [
+              {
+                "description": "Per-carrier winter-chains configuration. Disabled unless opted in.",
+                "properties": {
+                  "applies_to": {
+                    "items": {
+                      "enum": [
+                        "tractor",
+                        "trailer"
+                      ],
+                      "type": "string"
+                    },
+                    "title": "Applies To",
+                    "type": "array"
+                  },
+                  "enabled": {
+                    "default": false,
+                    "title": "Enabled",
+                    "type": "boolean"
+                  },
+                  "notify_drivers": {
+                    "description": "Whether — and how persistently — drivers are chased about their unit.",
+                    "properties": {
+                      "channels": {
+                        "items": {
+                          "enum": [
+                            "sms",
+                            "email"
+                          ],
+                          "type": "string"
+                        },
+                        "title": "Channels",
+                        "type": "array"
+                      },
+                      "custom_message": {
+                        "anyOf": [
+                          {
+                            "maxLength": 500,
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "title": "Custom Message"
+                      },
+                      "enabled": {
+                        "default": false,
+                        "title": "Enabled",
+                        "type": "boolean"
+                      },
+                      "interval_days": {
+                        "default": 7,
+                        "maximum": 30.0,
+                        "minimum": 1.0,
+                        "title": "Interval Days",
+                        "type": "integer"
+                      },
+                      "max_reminders": {
+                        "default": 3,
+                        "maximum": 10.0,
+                        "minimum": 0.0,
+                        "title": "Max Reminders",
+                        "type": "integer"
+                      }
+                    },
+                    "title": "ChainsDriverNotify",
+                    "type": "object"
+                  },
+                  "notify_staff": {
+                    "description": "Who on the carrier's team hears about units missing chains, and how often.",
+                    "properties": {
+                      "day_of_week": {
+                        "default": 0,
+                        "maximum": 6.0,
+                        "minimum": 0.0,
+                        "title": "Day Of Week",
+                        "type": "integer"
+                      },
+                      "enabled": {
+                        "default": false,
+                        "title": "Enabled",
+                        "type": "boolean"
+                      },
+                      "frequency": {
+                        "default": "weekly",
+                        "enum": [
+                          "daily",
+                          "weekly"
+                        ],
+                        "title": "Frequency",
+                        "type": "string"
+                      },
+                      "min_untagged": {
+                        "default": 1,
+                        "maximum": 1000.0,
+                        "minimum": 1.0,
+                        "title": "Min Untagged",
+                        "type": "integer"
+                      },
+                      "roles": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "title": "Roles",
+                        "type": "array"
+                      }
+                    },
+                    "title": "ChainsStaffNotify",
+                    "type": "object"
+                  },
+                  "pre_season_lead_days": {
+                    "default": 45,
+                    "maximum": 120.0,
+                    "minimum": 0.0,
+                    "title": "Pre Season Lead Days",
+                    "type": "integer"
+                  },
+                  "states": {
+                    "items": {
+                      "description": "One state's chain-law window, as month/day pairs (year-agnostic).\n\n``end`` before ``start`` means the window wraps the new year — the common\ncase (Nov 1 → Mar 31).",
+                      "properties": {
+                        "end_day": {
+                          "default": 31,
+                          "maximum": 31.0,
+                          "minimum": 1.0,
+                          "title": "End Day",
+                          "type": "integer"
+                        },
+                        "end_month": {
+                          "maximum": 12.0,
+                          "minimum": 1.0,
+                          "title": "End Month",
+                          "type": "integer"
+                        },
+                        "start_day": {
+                          "default": 1,
+                          "maximum": 31.0,
+                          "minimum": 1.0,
+                          "title": "Start Day",
+                          "type": "integer"
+                        },
+                        "start_month": {
+                          "maximum": 12.0,
+                          "minimum": 1.0,
+                          "title": "Start Month",
+                          "type": "integer"
+                        },
+                        "state": {
+                          "maxLength": 2,
+                          "minLength": 2,
+                          "title": "State",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "state",
+                        "start_month",
+                        "end_month"
+                      ],
+                      "title": "ChainStateSeason",
+                      "type": "object"
+                    },
+                    "title": "States",
+                    "type": "array"
+                  }
+                },
+                "title": "WinterChainsSettings",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -29815,7 +30155,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/settings",
-      "summary": "Update Carrier Settings"
+      "summary": "Update carrier settings (partial merge)."
     },
     {
       "agent_domains": [
@@ -30329,7 +30669,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/incidents/{incident_id}/claims/{claim_id}",
-      "summary": "Update Claim Pipeline"
+      "summary": "Update a case matter's pipeline state."
     },
     {
       "agent_domains": [
@@ -30771,7 +31111,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}",
-      "summary": "Update Document"
+      "summary": "Update document metadata (type, status, dates, notes)."
     },
     {
       "agent_domains": [
@@ -30845,7 +31185,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/{document_id}/labels/{label_index}",
-      "summary": "Update Document Label"
+      "summary": "Update an existing label by its position index (0-based)."
     },
     {
       "agent_domains": [
@@ -31353,7 +31693,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/drivers/{driver_id}",
-      "summary": "Update Driver"
+      "summary": "Update a driver."
     },
     {
       "agent_domains": [
@@ -31569,7 +31909,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}",
-      "summary": "Update Agreement"
+      "summary": "Update an agreement's mutable fields (e.g. name)."
     },
     {
       "agent_domains": [
@@ -31821,7 +32161,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/{template_id}",
-      "summary": "Update Template"
+      "summary": "Update an eSign template."
     },
     {
       "agent_domains": [
@@ -31903,7 +32243,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/template-packages/{template_package_id}",
-      "summary": "Update Template Package"
+      "summary": "Update a template package (name, description, and/or templates)."
     },
     {
       "agent_domains": [
@@ -32915,7 +33255,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/inspections/{inspection_id}",
-      "summary": "Update Inspection"
+      "summary": "Update inspection notes."
     },
     {
       "agent_domains": [
@@ -33046,7 +33386,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/insurance-contacts/{contact_id}",
-      "summary": "Update Insurance Contact"
+      "summary": "Partially update an insurance contact."
     },
     {
       "agent_domains": [
@@ -33350,7 +33690,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/notification-automations/{automation_id}",
-      "summary": "Update Notification Automation"
+      "summary": "Update a notification automation rule."
     },
     {
       "agent_domains": [
@@ -33493,6 +33833,7 @@
           "status": {
             "anyOf": [
               {
+                "description": "Lifecycle of one vehicle's permit on one state portal.\n\n``cancelled`` is distinct from ``expired``: expiry is the portal letting a\nterm lapse on its own, cancellation is the carrier ending it early and\ndeliberately. The two must not be conflated — a cancelled permit has to\nstay out of the renewal sweep, and states differ on what a cancellation\nrefunds (New Mexico issues no credit for the remaining year).",
                 "enum": [
                   "pending",
                   "triggered",
@@ -33500,7 +33841,8 @@
                   "completed",
                   "failed",
                   "expired",
-                  "synced"
+                  "synced",
+                  "cancelled"
                 ],
                 "title": "PermitStatus",
                 "type": "string"
@@ -33518,7 +33860,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/{permit_id}",
-      "summary": "Update Permit"
+      "summary": "Partially update a permit."
     },
     {
       "agent_domains": [
@@ -33620,7 +33962,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/config/{config_id}",
-      "summary": "Update Permit Config"
+      "summary": "Partially update a carrier permit config."
     },
     {
       "agent_domains": [
@@ -33695,7 +34037,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{driver_id}/pev/{pev_id}",
-      "summary": "Update Pev Request"
+      "summary": "Update employer email and/or retry interval on a PEV request."
     },
     {
       "agent_domains": [
@@ -33923,7 +34265,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{carrier_id}/roles/{role_id}",
-      "summary": "Update Role"
+      "summary": "Update the description and/or permission set of a custom role."
     },
     {
       "agent_domains": [
@@ -34164,7 +34506,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}",
-      "summary": "Update a scheduled task (partial update)"
+      "summary": "Partial update — only send the fields you want to change; task_type cannot be changed after creation (delete and recreate instead). Touching any schedule field (schedule_type, interval_minutes, run_at_time, days_of_week, timezone, run_once_at) re-validates the whole schedule and recomputes next_run_at from now; sending schedule_type also clears the fields the new type does not use. Setting stat..."
     },
     {
       "agent_domains": [
@@ -34249,7 +34591,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/subtasks/{subtask_id}",
-      "summary": "Update Subtask"
+      "summary": "Update a subtask."
     },
     {
       "agent_domains": [
@@ -34421,7 +34763,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}",
-      "summary": "Update Task"
+      "summary": "Update a task."
     },
     {
       "agent_domains": [
@@ -34442,6 +34784,18 @@
               }
             ],
             "title": "Body Class"
+          },
+          "chains_note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chains Note"
           },
           "client_id": {
             "title": "Client Id",
@@ -34509,6 +34863,17 @@
               }
             ],
             "title": "Gvwr"
+          },
+          "has_chains": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Chains"
           },
           "inspection_expiry": {
             "anyOf": [
@@ -34744,7 +35109,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}",
-      "summary": "Update Vehicle"
+      "summary": "Update vehicle details."
     },
     {
       "agent_domains": [
@@ -34883,7 +35248,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/vehicles/{vehicle_id}/irp",
-      "summary": "Update Vehicle Irp Data"
+      "summary": "Manually correct extracted IRP registration data for a vehicle."
     },
     {
       "agent_domains": [
@@ -34935,7 +35300,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/odometer",
-      "summary": "Update Odometer"
+      "summary": "Update the current odometer reading for a vehicle."
     },
     {
       "agent_domains": [
@@ -35143,7 +35508,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/disputes/{dispute_id}/documents/upload",
-      "summary": "Upload Dispute Document"
+      "summary": "Upload a dispute document file directly through the backend."
     },
     {
       "agent_domains": [
@@ -35211,7 +35576,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/upload",
-      "summary": "Upload Document"
+      "summary": "Upload a document file directly to the backend."
     },
     {
       "agent_domains": [
@@ -35258,7 +35623,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/attachments/upload",
-      "summary": "Upload Esign Attachment"
+      "summary": "Upload a file to be used as an eSign template or agreement attachment."
     },
     {
       "agent_domains": [
@@ -35398,7 +35763,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/tasks/{task_id}/attachments/upload",
-      "summary": "Upload Task Attachment"
+      "summary": "Upload a file attachment to a task (server-side, max 25MB)."
     },
     {
       "agent_domains": [
@@ -35476,7 +35841,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/medstop/validate-zip",
-      "summary": "Validate Medstop Zip"
+      "summary": "Look up city/state for a ZIP via MedStop ``GET /location/zip/{zip}/{country}``."
     },
     {
       "agent_domains": [
@@ -35531,7 +35896,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/credentials/verify",
-      "summary": "Verify Portal Credentials"
+      "summary": "Test portal credentials."
     },
     {
       "agent_domains": [
@@ -35571,7 +35936,7 @@
         "type": "object"
       },
       "path": "/api/v1/vehicles/vehicles/vin-decode",
-      "summary": "Vin Decode"
+      "summary": "Decode a VIN using the NHTSA vPIC API. Results are cached for 24 h."
     },
     {
       "agent_domains": [
@@ -35617,7 +35982,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/agreements/{agreement_id}/void",
-      "summary": "Void Agreement"
+      "summary": "Void/cancel an agreement."
     },
     {
       "agent_domains": [
@@ -35663,7 +36028,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/packages/{package_id}/void",
-      "summary": "Void Package"
+      "summary": "Void a package and all its non-completed child agreements."
     },
     {
       "agent_domains": [
@@ -35756,7 +36121,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/withdraw-application",
-      "summary": "Withdraw Application"
+      "summary": "Withdraw/cancel the application link for a candidate."
     },
     {
       "agent_domains": [
@@ -35849,7 +36214,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/withdraw-consents",
-      "summary": "Withdraw Consents"
+      "summary": "Withdraw/cancel the consent link for a candidate."
     }
   ]
 }
