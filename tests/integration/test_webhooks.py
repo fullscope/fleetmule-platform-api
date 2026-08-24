@@ -2232,3 +2232,168 @@ class TestAccusourceWebhook:
 
         # Platform AccuSource client used once for the hinted driver only.
         mock_build_client.assert_called_once_with()
+
+
+# ---------------------------------------------------------------------------
+# i3screen outbound webhooks
+# ---------------------------------------------------------------------------
+
+_I3SCREEN_STATUS_URL = "/api/v1/webhooks/i3screen/status"
+_I3SCREEN_RESULT_URL = "/api/v1/webhooks/i3screen/result"
+
+
+class TestI3ScreenWebhook:
+    """POST /api/v1/webhooks/i3screen/status|result"""
+
+    @staticmethod
+    def _settings(*, username: str = "hook-user", password: str = "hook-pass", env: str = "dev"):
+        mock_settings = MagicMock()
+        mock_settings.i3screen.webhook_username = username
+        mock_settings.i3screen.webhook_password.get_secret_value.return_value = password
+        mock_settings.ENV = env
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+        return mock_settings
+
+    @staticmethod
+    def _auth(username: str = "hook-user", password: str = "hook-pass") -> dict[str, str]:
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {token}"}
+
+    @pytest.mark.asyncio
+    async def test_401_wrong_basic_auth(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                headers=self._auth("wrong", "creds"),
+                json={"caseNumber": "1", "status": "Scheduled"},
+            )
+        assert resp.status_code == 401
+        body = resp.json()
+        assert body["success"] is False
+        assert "errorMessage" in body
+
+    @pytest.mark.asyncio
+    async def test_400_invalid_json_with_auth(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(),
+        ):
+            resp = await client.post(
+                _I3SCREEN_RESULT_URL,
+                headers={**self._auth(), "Content-Type": "application/json"},
+                content=b"{not json",
+            )
+        assert resp.status_code == 400
+        assert resp.json()["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_400_missing_case_number(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                headers=self._auth(),
+                json={"status": "Scheduled"},
+            )
+        assert resp.status_code == 400
+        assert resp.json()["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_200_acks_before_processing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Ivy",
+            last_name="Screen",
+            email="ivy@i3screen.test",
+            drug_test_status="pending",
+            drug_test_notes={
+                "provider": "i3screen",
+                "order_reference_number": f"{test_carrier.id}-ref",
+            },
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+        assert driver.id is not None
+        ref = f"{test_carrier.id}-{driver.id}-aabbccdd"
+        driver.drug_test_notes = {
+            **(driver.drug_test_notes or {}),
+            "order_reference_number": ref,
+        }
+        await driver.save(db)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                headers=self._auth(),
+                json={
+                    "caseNumber": "1234567890123",
+                    "customerReferenceId": ref,
+                    "status": "Scheduled",
+                    "statusDatetime": "2026-08-01 10:00:00",
+                },
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+        await db.refresh(driver)
+        assert driver.drug_test_status == "scheduled"
+
+    @pytest.mark.asyncio
+    async def test_orphan_still_returns_200(self, client: AsyncClient, db: AsyncSession):
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+        ):
+            resp = await client.post(
+                _I3SCREEN_RESULT_URL,
+                headers=self._auth(),
+                json={
+                    "caseNumber": "999",
+                    "customerReferenceId": None,
+                    "result": "POSITIVE",
+                },
+            )
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+
+    @pytest.mark.asyncio
+    async def test_503_when_auth_missing_in_prod(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(username="", password="", env="prod"),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                json={"caseNumber": "1", "status": "Scheduled"},
+            )
+        assert resp.status_code == 503
+        assert resp.json()["success"] is False

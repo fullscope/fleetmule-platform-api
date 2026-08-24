@@ -268,6 +268,8 @@ class I3ScreenConfig(BaseModel):
         APP_I3SCREEN__ORG_ID
         APP_I3SCREEN__LOCATION_CODE
         APP_I3SCREEN__PACKAGE_CODE
+        APP_I3SCREEN__WEBHOOK_USERNAME
+        APP_I3SCREEN__WEBHOOK_PASSWORD
     """
 
     model_config = ConfigDict(extra="ignore")
@@ -278,6 +280,14 @@ class I3ScreenConfig(BaseModel):
     org_id: str = ""
     location_code: str = ""
     package_code: str = ""
+    webhook_username: str = ""
+    webhook_password: SecretStr = SecretStr("")
+
+    def has_webhook_auth(self) -> bool:
+        """True when inbound webhook Basic Auth is configured."""
+        return bool(
+            self.webhook_username.strip() and self.webhook_password.get_secret_value()
+        )
 
 
 # ------------------------------------------------------------------
