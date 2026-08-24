@@ -1,5 +1,5 @@
 {
-  "entry_count": 416,
+  "entry_count": 418,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -714,7 +714,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay",
-      "summary": "Use AI to detect form fields in a PDF and generate an overlay config."
+      "summary": "Queue AI overlay field detection for a PDF template."
     },
     {
       "agent_domains": [
@@ -11971,6 +11971,53 @@
     },
     {
       "agent_domains": [
+        "docs_esign",
+        "esign"
+      ],
+      "method": "GET",
+      "operation_id": "get_esign_overlay_ai_job",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay/{job_id}",
+      "summary": "Poll an overlay AI detection job started by the current user."
+    },
+    {
+      "agent_domains": [
         "docs_esign"
       ],
       "method": "GET",
@@ -14690,7 +14737,7 @@
         "type": "object"
       },
       "path": "/api/v1/esign/ai-detect-overlay",
-      "summary": "Use AI to detect form fields in a PDF (global/admin route)."
+      "summary": "Queue AI overlay field detection for a PDF (global/admin route)."
     },
     {
       "agent_domains": [
@@ -14723,6 +14770,46 @@
       },
       "path": "/api/v1/esign/overlay-ai-config",
       "summary": "Return overlay AI limits for the template editor (global/admin route)."
+    },
+    {
+      "agent_domains": [
+        "esign"
+      ],
+      "method": "GET",
+      "operation_id": "global_get_esign_overlay_ai_job",
+      "parameters_json_schema": {
+        "properties": {
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/esign/ai-detect-overlay/{job_id}",
+      "summary": "Poll a global overlay AI detection job started by the current admin."
     },
     {
       "agent_domains": [

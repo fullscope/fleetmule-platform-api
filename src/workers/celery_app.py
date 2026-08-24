@@ -209,6 +209,7 @@ app.conf.include = [
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
     "src.workers.tasks.clearinghouse_browser",
