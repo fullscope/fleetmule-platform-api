@@ -75,11 +75,16 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
         ) from e
 
 
+# No agent:* tag on the two routes below, unlike their siblings: QCMobile
+# serves neither dataset, so both are stubs that answer with an empty list for
+# every carrier. A tag would give an agent a tool named for inspection or
+# crash history that reports "none on record" about carriers that have both,
+# and an empty list carries nothing to mark it as a stub — the caller cannot
+# tell a clean record from an unimplemented one. Tag them when a real source
+# is wired up, not before.
 @router.get(
     "/carrier/{dot}/inspections",
     response_model=list[Any],
-    tags=["agent:compliance"],
-    operation_id="research_carrier_inspections",
 )
 async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
     """
@@ -91,8 +96,6 @@ async def get_carrier_inspections(current_user: CurrentUser, dot: str) -> Any:
 @router.get(
     "/carrier/{dot}/crashes",
     response_model=list[Any],
-    tags=["agent:compliance"],
-    operation_id="research_carrier_crashes",
 )
 async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
     """
