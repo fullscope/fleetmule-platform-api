@@ -36,7 +36,7 @@ VALID_FAILURE = {
 @pytest.fixture
 def enabled(monkeypatch):
     """Pretend Linear is configured so the reporter runs its full path."""
-    monkeypatch.setattr(permit_linear_service, "_linear_enabled", lambda: True)
+    monkeypatch.setattr(permit_linear_service, "linear_filing_enabled", lambda: True)
     monkeypatch.setattr(
         permit_linear_service, "_engineering_team", lambda: "Engineering"
     )
@@ -159,7 +159,7 @@ class TestReporterNeverRaises:
         def boom():
             raise RuntimeError("settings blew up")
 
-        monkeypatch.setattr(permit_linear_service, "_linear_enabled", boom)
+        monkeypatch.setattr(permit_linear_service, "linear_filing_enabled", boom)
 
         assert await _report() is None
 

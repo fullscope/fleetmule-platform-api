@@ -73,6 +73,9 @@ _LONG_EVIDENCE_KEYS = ("raw_error", "portal_message", "body_text")
 _STRUCTURED_EVIDENCE_KEYS = frozenset(
     {
         "screenshot_url",
+        # Read by the reporter to caption the screenshot; the caption says it
+        # in words, so repeating the raw boolean here would be noise.
+        "screenshot_at_failure",
         "action_log",
         "action_log_url",
         "http_trace",
@@ -102,7 +105,13 @@ _DESCRIPTION_MAX_CHARS = 60000
 _REPORT_TIMEOUT_SECONDS = 12.0
 
 
-def _linear_enabled() -> bool:
+def linear_filing_enabled() -> bool:
+    """Whether a filed issue would actually reach Linear.
+
+    Public because the reporter asks *before* collecting the evidence a
+    ticket would carry: uploading a portal screenshot and a whole worker log
+    is only justified by something reading them, and this flag ships false.
+    """
     from fleetmule_core.settings import get_settings
 
     settings = get_settings()
@@ -134,12 +143,14 @@ async def _load_context(
     * ``vehicle_id`` — the direct lookup, and what most call sites carry;
     * ``vin`` — what the inventory-fetch and portal-side paths carry instead,
       because they are iterating units the *portal* listed, not rows we
-      selected. Matched within the carrier, and the row it finds also
-      back-fills ``vehicle_id``.
+      selected. Matched **within the carrier and only within the carrier**,
+      and the row it finds also back-fills ``vehicle_id``.
 
     A VIN that matches no row is still reported: a permit failing for a
     vehicle we have no record of is a real (and interesting) case, not a
-    reason to print "—".
+    reason to print "—". The same goes for a VIN whose carrier is unknown:
+    an unattributable failure is reported unattributed, never resolved
+    against the whole fleet table.
 
     Opens its own short-lived session: callers are worker paths that have
     deliberately closed theirs before doing long browser work.
@@ -155,6 +166,7 @@ async def _load_context(
         from fleetmule_core.models.driver import Vehicle
         from sqlalchemy import select
 
+        from src.services.permit_vin_match import vin_matches
         from src.workers.async_bridge import get_async_db
 
         async with get_async_db() as db:
@@ -166,11 +178,41 @@ async def _load_context(
             vehicle = None
             if vehicle_id is not None:
                 vehicle = await db.get(Vehicle, vehicle_id)
-            elif vin:
-                stmt = select(Vehicle).where(Vehicle.vin == vin)
-                if carrier_id:
-                    stmt = stmt.where(Vehicle.client_id == carrier_id)
+            elif vin and carrier_id:
+                # Carrier-scoped, and skipped outright without a carrier: a
+                # VIN-only search across every tenant would answer with
+                # *someone else's* vehicle and print their unit number into
+                # this ticket's body and its title. The failure is worth
+                # reporting either way, so the cost of not looking is a "—",
+                # which is the correct answer when we cannot say whose unit
+                # this is. A global VIN search must not be reachable from
+                # here at all — hence the guard rather than a filter that a
+                # falsy `carrier_id` slips past.
+                #
+                # `vin_matches` rather than `==` because nothing normalizes
+                # `vehicles.vin` on write, so a hand-entered unit is stored
+                # with whatever padding and case it was typed with. Its cost
+                # (a sequential filter, no index) is bounded by the
+                # carrier-scoped predicate above, which is the pairing that
+                # helper documents.
+                stmt = (
+                    select(Vehicle)
+                    .where(Vehicle.client_id == carrier_id)
+                    .where(vin_matches(Vehicle.vin, vin))
+                )
                 vehicle = (await db.execute(stmt.limit(1))).scalars().first()
+
+            if vehicle is not None and carrier_id and vehicle.client_id != carrier_id:
+                # Same rule for the id path. Reaching here means a caller
+                # paired a vehicle with the wrong carrier, which is a bug
+                # worth seeing in the log — but never worth answering by
+                # naming the other carrier's unit.
+                logger.warning(
+                    "permit_linear_context_vehicle_carrier_mismatch",
+                    vehicle_id=vehicle.id,
+                    carrier_id=carrier_id,
+                )
+                vehicle = None
 
             if vehicle is not None:
                 context["unit_number"] = vehicle.unit_number
@@ -182,6 +224,40 @@ async def _load_context(
     except Exception as exc:  # noqa: BLE001 — diagnostics must not break the flow
         logger.warning("permit_linear_context_load_failed", error=str(exc))
     return context
+
+
+def _safe(text: str) -> str:
+    """Scrub one rendered value on its way into the issue body. Never raises.
+
+    The log and the request trace arrive already scrubbed: core redacts them
+    on the way *into* the capture buffer, because the buffer itself is what
+    gets uploaded to S3, and re-doing that work here would put a second copy
+    of the deny-list in a second repo.
+
+    ``failure["evidence"]`` is the exception, and the reason this helper
+    exists. Portal clients build those dicts by hand and return them, so they
+    reach this body without ever passing a recorder — a raw ``page.url``
+    mid-SSO, a dumped response envelope under ``raw_error``. Same deny-list,
+    applied at the only point those values are visible.
+    """
+    try:
+        from fleetmule_core.integrations.permits.failure_capture import scrub_text
+
+        return scrub_text(text)
+    except Exception as exc:  # noqa: BLE001 — an unscrubbable value is dropped
+        logger.warning("permit_linear_scrub_failed", error=str(exc))
+        return "[redacted]"
+
+
+def _safe_url(url: str) -> str:
+    """:func:`_safe` for a URL, keeping the shape a triager navigates by."""
+    try:
+        from fleetmule_core.integrations.permits.failure_capture import scrub_url
+
+        return scrub_url(url)
+    except Exception as exc:  # noqa: BLE001 — an unscrubbable URL is dropped
+        logger.warning("permit_linear_scrub_failed", error=str(exc))
+        return "[redacted]"
 
 
 def _fence(body: str, *, language: str = "") -> list[str]:
@@ -273,6 +349,12 @@ def _screenshot_section(
     presigned and expires; the same artifact is attached to the vehicle's
     documents permanently.
 
+    "Within 24h" rather than "in 24h": the presign is signed with the worker's
+    task-role credentials, and on ECS that STS session expires on its own
+    schedule, taking every URL it signed with it. 24h is the ceiling, not the
+    promise — and a dead link a ticket promised would be live is how a triager
+    concludes the evidence was never captured.
+
     ``at_failure=False`` means no failure path managed to photograph anything
     and this is simply the last page the run happened to capture. Still worth
     showing, and captioned differently so nobody reads a mid-run confirmation
@@ -289,7 +371,7 @@ def _screenshot_section(
         lines += [
             f"![{alt}]({screenshot_url})",
             "",
-            f"[Open screenshot]({screenshot_url}) (presigned link, expires in 24h)",
+            f"[Open screenshot]({screenshot_url}) (presigned link, expires within 24h)",
             "",
         ]
         if not at_failure:
@@ -322,7 +404,7 @@ def _log_section(action_log: str | None, action_log_url: str | None) -> list[str
     if action_log_url:
         lines += [
             f"[Download the full log]({action_log_url}) "
-            "(presigned link, expires in 24h)",
+            "(presigned link, expires within 24h)",
             "",
         ]
     if action_log:
@@ -435,14 +517,19 @@ def _format_description(
     if short_evidence:
         lines += ["## Evidence", ""]
         lines += _fence(
-            json.dumps(short_evidence, indent=2, default=str)[:4000], language="json"
+            _safe(json.dumps(short_evidence, indent=2, default=str))[:4000],
+            language="json",
         )
 
     for key in _LONG_EVIDENCE_KEYS:
         value = evidence.get(key)
         if value:
+            # `raw_error` and `body_text` are whole portal responses. Scrubbed
+            # before the truncation, not after, so a secret cannot survive by
+            # sitting in the part that gets cut and re-appear when a longer
+            # response moves it back into frame.
             lines += [f"## {key}", ""]
-            lines += _fence(str(value)[:4000])
+            lines += _fence(_safe(str(value))[:4000])
 
     lines += [
         "---",
@@ -489,12 +576,12 @@ def _occurrence_detail(
     if screenshot_url:
         lines.append(
             f"- [Screenshot from this occurrence]({screenshot_url}) "
-            "(presigned link, expires in 24h)"
+            "(presigned link, expires within 24h)"
         )
     if action_log_url:
         lines.append(
             f"- [Worker log from this occurrence]({action_log_url}) "
-            "(presigned link, expires in 24h)"
+            "(presigned link, expires within 24h)"
         )
     return "\n".join(lines)
 
@@ -663,8 +750,15 @@ async def _file_issue(
     auto_retry: bool,
 ) -> LinearFiling | None:
     """Build and file the issue. May raise — the caller is the safety net."""
-    if not _linear_enabled():
+    if not linear_filing_enabled():
         return None
+
+    # The reporter falls back to `evidence["page_url"]` when the capture scope
+    # holds none, and that value is a raw `page.url` a portal client stashed —
+    # for an SSO hop, the continuation URL whose query *is* the session. The
+    # scope's own copy is already scrubbed; scrubbing again here is cheap and
+    # idempotent, and means neither source can reach the body unscrubbed.
+    page_url = _safe_url(page_url) if page_url else None
 
     portal_label = portal_display_name(permit_type)
     context = await _load_context(carrier_id, vehicle_id, vin=vin)

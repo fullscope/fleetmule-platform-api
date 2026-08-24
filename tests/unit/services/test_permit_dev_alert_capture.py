@@ -36,6 +36,11 @@ def linear(monkeypatch) -> AsyncMock:
     )
     # The Slack/Telegram half is tested elsewhere; keep it out of the way.
     monkeypatch.setattr(svc, "get_dev_alerts_enabled", lambda: False)
+    # Pinned rather than inherited: the reporter now collects evidence only
+    # when a consumer will read it, so leaving this to the host's own
+    # `LINEAR_PERMIT_FAILURE_ISSUES` would make every assertion below pass or
+    # fail on whose machine it ran.
+    monkeypatch.setattr(svc, "_linear_filing_enabled", lambda: True)
     return mock
 
 
@@ -411,3 +416,203 @@ class TestThePermitResultOutranksAllOfIt:
             elapsed = time.monotonic() - started
 
         assert elapsed < 2.0, f"reporting blocked the permit task for {elapsed:.1f}s"
+
+
+class TestNothingIsWrittenForAReaderThatIsSwitchedOff:
+    """Collecting evidence is not free, so it waits to be wanted.
+
+    The screenshot is a photograph of an authenticated portal session and the
+    log is the whole run, both written into the documents bucket. Their only
+    two readers — the Linear issue and the Slack/Telegram message — are each
+    behind a flag, and both flags ship false. A dark launch that still writes
+    a permanent artifact per production failure is not a dark launch.
+    """
+
+    async def test_both_consumers_off_writes_nothing_to_s3(
+        self, linear, uploads, monkeypatch
+    ):
+        monkeypatch.setattr(svc, "_linear_filing_enabled", lambda: False)
+        monkeypatch.setattr(svc, "get_dev_alerts_enabled", lambda: False)
+
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES", page_url="https://oregon.example/checkout")
+            record_http("POST", "https://oregon.example/cart", 503)
+            import logging
+
+            logging.getLogger("portal").warning("or_wmt_timeout")
+
+            await report_permit_failure(
+                None,
+                source="inventory_fetch",
+                portal="oregon",
+                carrier_id=7,
+                error_message="The portal did not respond.",
+            )
+
+        assert uploads == []
+
+    async def test_both_consumers_off_still_reports(self, linear, uploads, monkeypatch):
+        """The report itself is never what gets dropped — only its baggage."""
+        monkeypatch.setattr(svc, "_linear_filing_enabled", lambda: False)
+        monkeypatch.setattr(svc, "get_dev_alerts_enabled", lambda: False)
+
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES")
+            await report_permit_failure(
+                None,
+                source="inventory_fetch",
+                portal="oregon",
+                carrier_id=7,
+                error_message="The portal did not respond.",
+            )
+
+        assert linear.await_count == 1
+        assert linear.await_args.kwargs["action_log"] is None
+        assert linear.await_args.kwargs["screenshot_url"] is None
+
+    async def test_the_fan_out_alone_still_gets_its_picture(
+        self, linear, uploads, monkeypatch
+    ):
+        """Slack links the screenshot, so that flag alone justifies the upload.
+
+        The log and the trace are rendered into the issue body and nowhere
+        else, so they stay unwritten.
+        """
+        monkeypatch.setattr(svc, "_linear_filing_enabled", lambda: False)
+        monkeypatch.setattr(svc, "get_dev_alerts_enabled", lambda: True)
+        monkeypatch.setattr(svc, "_send_slack", AsyncMock())
+        monkeypatch.setattr(svc, "_send_telegram", AsyncMock())
+
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES")
+            import logging
+
+            logging.getLogger("portal").warning("or_wmt_timeout")
+
+            await report_permit_failure(
+                None,
+                source="inventory_fetch",
+                portal="oregon",
+                carrier_id=7,
+                error_message="The portal did not respond.",
+            )
+
+        assert [call["filename"] for call in uploads] == ["portal_failure.png"]
+
+    def test_an_unreadable_linear_flag_reads_as_off(self, monkeypatch):
+        """The flag decides whether to write to S3, so it fails closed.
+
+        Every other read in this module fails *open* — a broken step costs an
+        attachment, never the report. This one is the exception: guessing "on"
+        here would start writing the artifacts the flag exists to withhold.
+        """
+
+        def _boom() -> bool:
+            raise RuntimeError("settings unavailable")
+
+        monkeypatch.setattr(
+            "src.services.permit_linear_service.linear_filing_enabled", _boom
+        )
+
+        assert svc._linear_filing_enabled() is False
+
+
+class TestTheScreenshotCaptionIsHonest:
+    """A mid-run page must never be captioned as the point of failure.
+
+    The scope keeps the last page it was given, so what the automation path
+    recovers from it when its own failure branch dropped the image may be a
+    confirmation screen from the middle of a successful step. Captioning that
+    as the failure sends a triager hunting for a bug on a page that worked.
+    """
+
+    async def test_a_mid_run_capture_is_reported_as_mid_run(self, linear, uploads):
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES", at_failure=False)
+            await report_permit_failure(
+                None,
+                source="inventory_fetch",
+                portal="oregon",
+                carrier_id=7,
+                error_message="The portal did not respond.",
+            )
+
+        assert linear.await_args.kwargs["screenshot_at_failure"] is False
+
+    async def test_a_callers_own_answer_outranks_the_assumption(self, linear, uploads):
+        """`_save_failure_proof` says so when it took its image off the scope."""
+        summary = {
+            "category": "portal_error",
+            "evidence": {
+                "screenshot_url": "https://s3.example/vehicle_copy.png",
+                "screenshot_at_failure": False,
+            },
+        }
+
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES", at_failure=False)
+            await report_permit_failure(
+                None,
+                source="automation",
+                portal="oregon",
+                carrier_id=7,
+                error_message="The portal did not respond.",
+                summary=summary,
+            )
+
+        assert linear.await_args.kwargs["screenshot_at_failure"] is False
+
+    async def test_a_caller_that_says_nothing_is_still_assumed_to_have_failed(
+        self, linear, uploads
+    ):
+        """The legacy sites thread an image only from a failure branch."""
+        summary = {
+            "category": "portal_error",
+            "evidence": {"screenshot_url": "https://s3.example/vehicle_copy.png"},
+        }
+
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES", at_failure=False)
+            await report_permit_failure(
+                None,
+                source="automation",
+                portal="oregon",
+                carrier_id=7,
+                error_message="The portal did not respond.",
+                summary=summary,
+            )
+
+        assert linear.await_args.kwargs["screenshot_at_failure"] is True
+
+
+class TestTheInlineDisposition:
+    async def test_a_png_is_served_inline(self, linear, uploads):
+        with capture_permit_run():
+            record_screenshot(b"PNGBYTES", content_type="image/png")
+            await report_permit_failure(
+                None,
+                source="inventory_fetch",
+                portal="oregon",
+                carrier_id=7,
+                error_message="Failed.",
+            )
+
+        assert uploads[0]["disposition"] == "inline"
+
+    async def test_an_unexpected_type_is_served_as_an_attachment(self, linear, uploads):
+        """The type comes from whichever portal client took the shot.
+
+        Nothing validates it on the way in, and a bucket domain serving a
+        caller-chosen type inline is a delivery mechanism, not a diagnostic.
+        """
+        with capture_permit_run():
+            record_screenshot(b"<svg/>", content_type="image/svg+xml")
+            await report_permit_failure(
+                None,
+                source="inventory_fetch",
+                portal="oregon",
+                carrier_id=7,
+                error_message="Failed.",
+            )
+
+        assert uploads[0]["disposition"] == "attachment"

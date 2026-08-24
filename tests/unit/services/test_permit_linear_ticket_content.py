@@ -11,6 +11,8 @@ and the worker's own log for the run.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fleetmule_core.integrations.linear import issue_filer
 
@@ -39,7 +41,7 @@ def filed(monkeypatch):
     Returns a callable: ``await filed(**kwargs)`` reports one failure and
     hands back the ``(title, description)`` the reporter would have created.
     """
-    monkeypatch.setattr(permit_linear_service, "_linear_enabled", lambda: True)
+    monkeypatch.setattr(permit_linear_service, "linear_filing_enabled", lambda: True)
     monkeypatch.setattr(
         permit_linear_service, "_engineering_team", lambda: "Engineering"
     )
@@ -303,6 +305,82 @@ class TestEvidenceIsNotDuplicated:
         assert "TimeoutError: Timeout 15000ms exceeded" in body
 
 
+class TestTheEvidenceDictIsRedacted:
+    """The one channel core's capture scope never sees.
+
+    The log and the request trace are scrubbed on the way *into* the capture
+    buffer, because the buffer itself is what gets uploaded. A portal client's
+    ``failure["evidence"]`` dict takes neither route: it is built by hand and
+    returned, and it lands in this body unaltered. A Linear issue is readable
+    by the whole workspace and outlives the session it describes, so a live
+    portal token pasted into one is a credential leak with a permalink.
+    """
+
+    async def test_a_dumped_signin_envelope_loses_its_tokens(self, filed, monkeypatch):
+        _stub_context(monkeypatch, carrier_name="Acme")
+        failure = dict(FAILURE)
+        failure["evidence"] = {
+            "ky_kyu_login_sih_response_body": json.dumps(
+                {"authId": "AQIC5wM2LY4Sfcx", "tokenId": "SSOTOKEN-abc123"}
+            )
+        }
+
+        _title, body = await filed(failure=failure)
+
+        assert "AQIC5wM2LY4Sfcx" not in body
+        assert "SSOTOKEN-abc123" not in body
+        # The field name survives — knowing *which* call answered is the half
+        # of this that makes the ticket useful.
+        assert "ky_kyu_login_sih_response_body" in body
+
+    async def test_a_long_technical_value_is_scrubbed_before_it_is_truncated(
+        self, filed, monkeypatch
+    ):
+        """Order matters: a secret must not survive by sitting past the cut.
+
+        Truncating first would leave the tail unexamined, so a longer response
+        that pushed the same token into frame would print it.
+        """
+        _stub_context(monkeypatch, carrier_name="Acme")
+        failure = dict(FAILURE)
+        failure["evidence"] = {
+            "raw_error": "x" * 3900 + ' access_token="AQIC5wM2LY4Sfcx"'
+        }
+
+        _title, body = await filed(failure=failure)
+
+        assert "AQIC5wM2LY4Sfcx" not in body
+
+    async def test_a_raw_page_url_keeps_its_shape_not_its_token(
+        self, filed, monkeypatch
+    ):
+        """Portal clients stash a bare `page.url`; mid-SSO that is the session."""
+        _stub_context(monkeypatch, carrier_name="Acme")
+
+        _title, body = await filed(
+            page_url=(
+                "https://kyid.ky.gov/sso/SAML2/POST"
+                "?SAMLRequest=fZJRb4IwFIX%2FCul7oQVFbNTEzSwzcVvi3B72UqBVEqB1bXHu"
+                "&RelayState=9c1f2b7e4a8d0c3f5e6b1a2d"
+            )
+        )
+
+        assert "9c1f2b7e4a8d0c3f5e6b1a2d" not in body
+        assert "fZJRb4IwFIX" not in body
+        # Still navigable: the host and path are what a triager reads it for.
+        assert "https://kyid.ky.gov/sso/SAML2/POST" in body
+
+    async def test_an_ordinary_evidence_value_is_left_alone(self, filed, monkeypatch):
+        _stub_context(monkeypatch, carrier_name="Acme")
+        failure = dict(FAILURE)
+        failure["evidence"] = {"vin": "1FUJGLDR4CLBP8834", "permit_id": 91}
+
+        _title, body = await filed(failure=failure)
+
+        assert "1FUJGLDR4CLBP8834" in body
+        assert '"permit_id": 91' in body
+
+
 class TestBodyIsBounded:
     async def test_runaway_inputs_are_capped_section_by_section(
         self, filed, monkeypatch
@@ -363,7 +441,9 @@ class TestRepeatOccurrences:
         self, monkeypatch
     ):
         """A fresher screenshot often shows a portal that has since moved on."""
-        monkeypatch.setattr(permit_linear_service, "_linear_enabled", lambda: True)
+        monkeypatch.setattr(
+            permit_linear_service, "linear_filing_enabled", lambda: True
+        )
         monkeypatch.setattr(
             permit_linear_service, "_engineering_team", lambda: "Engineering"
         )

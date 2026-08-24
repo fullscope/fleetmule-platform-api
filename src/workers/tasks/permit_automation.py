@@ -2734,12 +2734,21 @@ async def _pay_ctc_past_due_fee(
     }
 
 
-def _captured_proof(default_content_type: str) -> tuple[bytes | None, str]:
+def _captured_proof(default_content_type: str) -> tuple[bytes | None, str, bool]:
     """The screenshot core's capture scope holds for this run, if any.
 
-    Returns ``(None, default_content_type)`` outside a scope, or when nothing
-    visual was captured — a pure-HTTP failure with no browser page open, for
-    instance, which legitimately has no picture to show.
+    Returns ``(None, default_content_type, True)`` outside a scope, or when
+    nothing visual was captured — a pure-HTTP failure with no browser page
+    open, for instance, which legitimately has no picture to show.
+
+    The third element says whether the image is a *failure* capture. The scope
+    keeps the last page it was given and only marks it ``at_failure`` when a
+    failure path took it, so what comes back here may be a mid-run
+    confirmation page — the last thing photographed before the run ended, not
+    the thing that broke. The caller has to carry that answer through, because
+    the ticket captions the image on it and a mid-run page captioned
+    "Screenshot at point of failure" sends a triager looking for a bug on a
+    page that was working.
     """
     try:
         from fleetmule_core.integrations.permits.failure_capture import current_run
@@ -2747,11 +2756,19 @@ def _captured_proof(default_content_type: str) -> tuple[bytes | None, str]:
         run = current_run()
     except Exception as exc:  # noqa: BLE001 — evidence must not break the failure path
         logger.warning("permit_failure_capture_unavailable", error=str(exc))
-        return None, default_content_type
+        return None, default_content_type, True
     if run is None or not run.screenshot:
-        return None, default_content_type
-    logger.info("permit_failure_proof_recovered_from_capture", page_url=run.page_url)
-    return run.screenshot, run.screenshot_content_type or default_content_type
+        return None, default_content_type, True
+    logger.info(
+        "permit_failure_proof_recovered_from_capture",
+        page_url=run.page_url,
+        at_failure=run.screenshot_at_failure,
+    )
+    return (
+        run.screenshot,
+        run.screenshot_content_type or default_content_type,
+        run.screenshot_at_failure,
+    )
 
 
 async def _save_failure_proof(
@@ -2800,6 +2817,10 @@ async def _save_failure_proof(
     timed out on the RDS side.
     """
     base = {"success": False, "error": error, "message": message}
+    # True for a caller-threaded image: the branches that pass `proof_bytes`
+    # took the shot on the failure itself. Only the capture-scope fallback
+    # below can hand back something older, and it says so.
+    proof_at_failure = True
     if proof_bytes is None:
         # Most failure branches never thread `screenshot_bytes` back out —
         # they return a classified summary and drop the image on the floor,
@@ -2807,7 +2828,7 @@ async def _save_failure_proof(
         # for runs that had captured several. The capture scope opened by the
         # task still holds the last page the portal client saw, so take it
         # from there rather than making every branch remember.
-        proof_bytes, content_type = _captured_proof(content_type)
+        proof_bytes, content_type, proof_at_failure = _captured_proof(content_type)
     if failure is None:
         # Every failure reaching the operator gets a structured summary, even
         # when the portal client did not build one: the modal must never fall
@@ -2935,6 +2956,10 @@ async def _save_failure_proof(
         evidence = failure.setdefault("evidence", {})
         if isinstance(evidence, dict) and screenshot_url:
             evidence.setdefault("screenshot_url", screenshot_url)
+            # Travels with the URL, because the reporter cannot tell from the
+            # URL alone whether it is looking at the page that broke or the
+            # last page this run happened to photograph.
+            evidence.setdefault("screenshot_at_failure", proof_at_failure)
 
         # `db=None`: this function does not otherwise touch the database, so
         # opening a session here would exist solely to satisfy an unused

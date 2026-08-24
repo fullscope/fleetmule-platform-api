@@ -34,6 +34,13 @@ turn it off by shipping dark. So when the master flag is false, this function
 still files/bumps the Linear issue (and still writes the URL into
 ``evidence["linear_issue_url"]``) but skips the two network sends.
 
+What the *evidence collection* is behind is both flags together: a screenshot
+of an authenticated portal session and a full worker log are written to S3
+only when one of the two consumers will actually read them. Neither is free to
+keep — see :func:`_collect_captured_evidence` — and with both readers off a
+dark launch would otherwise still leave a permanent artifact behind every
+production permit failure.
+
 This also skips *both* Linear and the fan-out entirely for failures that are
 clearly the operator's own fault (wrong portal password, being the dominant
 case) rather than the portal's — see :func:`_looks_like_operator_error`. A
@@ -82,6 +89,11 @@ _TOTAL_BUDGET_SECONDS = 25.0
 # artifacts for a Linear ticket, and a carrier browsing their vehicle should
 # not find a worker log filed against it.
 _DIAGNOSTICS_PREFIX = "permit-diagnostics"
+
+# Content types served with an inline disposition. An allow-list rather than an
+# ``image/`` prefix test, because ``image/svg+xml`` is script-bearing and this
+# value is chosen by the portal client that took the screenshot, not here.
+_INLINE_CONTENT_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 # Telegram hard-caps a message body at 4096 UTF-16 code units — a send over
 # that limit is rejected outright rather than truncated, which would turn a
@@ -319,8 +331,11 @@ async def _upload_captured_screenshot(
         filename=filename,
         # Inline so the presigned link opens the image in a browser tab rather
         # than downloading it — a triager following it from Linear wants to
-        # look, not to save a file.
-        disposition="inline",
+        # look, not to save a file. Only for a type a browser renders as an
+        # image, though: this content type is whatever the capturing portal
+        # client set, and serving an arbitrary caller-chosen type inline off a
+        # bucket domain is how a diagnostic link becomes a delivery mechanism.
+        disposition="inline" if content_type in _INLINE_CONTENT_TYPES else "attachment",
     )
 
 
@@ -342,11 +357,30 @@ async def _upload_action_log(
     )
 
 
+def _linear_filing_enabled() -> bool:
+    """Whether the Linear half of this report will run. Never raises.
+
+    Its answer only decides how much evidence is worth collecting, so an
+    unreadable setting must not cost the report — but it must not silently
+    turn *on* the S3 writes it gates either, so the safe answer is "no".
+    """
+    try:
+        from src.services.permit_linear_service import linear_filing_enabled
+
+        return linear_filing_enabled()
+    except Exception as exc:  # noqa: BLE001 — a flag read must not break alerting
+        logger.warning("permit_dev_alert_linear_flag_unreadable", error=str(exc))
+        return False
+
+
 async def _collect_captured_evidence(
     *,
     portal: str,
     carrier_id: int | None,
     have_screenshot: bool,
+    screenshot_at_failure: bool | None = None,
+    want_screenshot: bool = True,
+    want_log: bool = True,
 ) -> dict:
     """Read core's failure-capture scope and turn it into ticket material.
 
@@ -360,22 +394,39 @@ async def _collect_captured_evidence(
     concurrently, and if the pair overruns the budget the ticket is filed
     without them. Losing the attachments beats delaying the report.
 
+    ``want_screenshot``/``want_log`` say whether anything downstream will
+    actually read each artifact, and gate the S3 writes on the same flags its
+    only two consumers are behind. Nothing here is free to collect: the
+    screenshot is a photograph of an authenticated portal session and the log
+    is the whole run. Writing either into the documents bucket for a reader
+    that is switched off would be a permanent cost for no benefit — which is
+    exactly what happens on merge, with both flags shipping dark.
+
     Nothing in here can raise. The precedence is the same all the way down —
     the permit result outranks the ticket, and the ticket outranks its
     attachments — so a broken evidence object costs the log, a broken S3
     costs the links, and neither costs the report.
     """
+    # A caller-supplied screenshot normally comes from a failure path, so True
+    # is the fallback. It is only a *fallback*: `_save_failure_proof` now sources
+    # its image from the capture scope when its own branch dropped one, and that
+    # image may be a mid-run page. When it is, the caller says so explicitly
+    # through `screenshot_at_failure` and that answer wins over the assumption.
+    caller_at_failure = (
+        True if screenshot_at_failure is None else bool(screenshot_at_failure)
+    )
     blank = {
         "screenshot_url": None,
-        # A caller-supplied screenshot always comes from a failure path — the
-        # only ones that upload their own are `_save_failure_proof` and the
-        # legacy `screenshot_s3_key` sites, both of which run on failure.
-        "screenshot_at_failure": True,
+        "screenshot_at_failure": caller_at_failure,
         "action_log": None,
         "action_log_url": None,
         "http_trace": None,
         "page_url": None,
     }
+    if not want_screenshot and not want_log:
+        # Both consumers switched off. Reading the scope would be harmless, but
+        # the uploads below are not, and there is nothing left to report to.
+        return blank
     try:
         from fleetmule_core.integrations.permits.failure_capture import current_run
 
@@ -387,13 +438,17 @@ async def _collect_captured_evidence(
         return blank
 
     try:
-        log_text = run.log_text()
+        log_text = run.log_text() if want_log else ""
         result = {
             **blank,
             "action_log": log_text or None,
-            "http_trace": run.http_text() or None,
+            "http_trace": (run.http_text() or None) if want_log else None,
             "page_url": run.page_url,
-            "screenshot_at_failure": have_screenshot or run.screenshot_at_failure,
+            # Only the scope's own screenshot is described by the scope's own
+            # flag; a caller-supplied one is described by what the caller said.
+            "screenshot_at_failure": (
+                caller_at_failure if have_screenshot else run.screenshot_at_failure
+            ),
         }
     except Exception as exc:  # noqa: BLE001 — a bad buffer costs the log, not the report
         logger.warning("permit_dev_alert_capture_read_failed", error=str(exc))
@@ -403,7 +458,7 @@ async def _collect_captured_evidence(
     # automation path uploads its own against the vehicle, and a second copy
     # under the diagnostics prefix would be the same image at a worse URL.
     async def screenshot() -> str | None:
-        if have_screenshot:
+        if have_screenshot or not want_screenshot:
             return None
         return await _upload_captured_screenshot(
             run, portal=portal, carrier_id=carrier_id
@@ -664,10 +719,25 @@ async def _report_permit_failure_impl(
     error_message = (error_message or "")[:_ERROR_MESSAGE_MAX_CHARS]
 
     screenshot_url = await _resolve_screenshot_url(evidence, screenshot_s3_key)
+
+    # Asked before any evidence is collected, because collecting it writes an
+    # authenticated-portal screenshot and the full worker log into S3. Both of
+    # this module's consumers are flagged and both currently ship dark, so
+    # without this the "dark" launch would still leave a permanent trail of
+    # diagnostics behind every production permit failure.
+    file_to_linear = _linear_filing_enabled()
+    fan_out = get_dev_alerts_enabled()
     captured = await _collect_captured_evidence(
         portal=portal,
         carrier_id=carrier_id,
         have_screenshot=bool(screenshot_url),
+        screenshot_at_failure=(
+            evidence.get("screenshot_at_failure") if evidence else None
+        ),
+        # The log and the trace are rendered into the issue body and nowhere
+        # else; the screenshot is also linked from the Slack/Telegram message.
+        want_log=file_to_linear,
+        want_screenshot=file_to_linear or fan_out,
     )
     screenshot_url = screenshot_url or captured["screenshot_url"]
     if evidence is not None and screenshot_url:
@@ -707,7 +777,7 @@ async def _report_permit_failure_impl(
             logger.warning("permit_dev_alert_linear_filing_failed", error=str(exc))
             filing = None
 
-        if not get_dev_alerts_enabled():
+        if not fan_out:
             logger.info(
                 "permit_dev_alert_skipped",
                 reason="disabled",
