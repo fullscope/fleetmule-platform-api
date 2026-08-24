@@ -2,6 +2,7 @@
 Unit tests for src/services/overlay_ai_service.py.
 """
 
+import asyncio
 import os
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1019,6 +1020,122 @@ class TestDetectOverlayFieldsIntegration:
         assert [e["page_indexes"] for e in detecting] == [[0, 1], [2, 3], [4]]
         assert done[-1]["field_counts"][4] == 1
         assert any(e.get("stage") == "done" for e in events)
+
+    @pytest.mark.asyncio
+    async def test_batch_timeout_fails_those_pages_and_continues(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 50
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 1
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(2)
+        events: list[dict] = []
+
+        async def _on_progress(event: dict) -> None:
+            events.append(event)
+
+        call_count = {"n": 0}
+
+        async def _run(_parts: list) -> MagicMock:
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                await asyncio.sleep(1)
+            result = MagicMock()
+            result.output = DetectedOverlayConfig(
+                page_count=2,
+                fields={
+                    "kept": DetectedTextFieldPixel(
+                        page=1, x=10, y=20, width=100, height=20
+                    ),
+                },
+            )
+            result.usage = MagicMock(
+                return_value=MagicMock(input_tokens=10, output_tokens=5)
+            )
+            return result
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(side_effect=_run)
+
+        pdf = _make_blank_pdf(2)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+            patch.object(svc_module, "AI_DETECT_BATCH_TIMEOUT_SECONDS", 0.05),
+            patch.object(svc_module, "AI_DETECT_DEADLINE_SECONDS", 30.0),
+        ):
+            overlay, in_tok, out_tok, meta = await detect_overlay_fields(
+                pdf_bytes=pdf,
+                on_progress=_on_progress,
+            )
+
+        assert meta["timed_out_pages"] == [0]
+        assert "kept" in overlay["fields"]
+        assert overlay["fields"]["kept"]["page"] == 1
+        assert in_tok == 10
+        assert out_tok == 5
+        failed = [e for e in events if e.get("page_status") == "failed"]
+        assert failed
+        assert failed[0]["page_indexes"] == [0]
+
+    @pytest.mark.asyncio
+    async def test_deadline_skips_remaining_pages_instead_of_killing_job(
+        self,
+    ) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 1
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(3)
+        events: list[dict] = []
+
+        async def _on_progress(event: dict) -> None:
+            events.append(event)
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock()
+
+        pdf = _make_blank_pdf(3)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+            patch.object(svc_module, "AI_DETECT_DEADLINE_SECONDS", 0.0),
+        ):
+            overlay, in_tok, out_tok, meta = await detect_overlay_fields(
+                pdf_bytes=pdf,
+                on_progress=_on_progress,
+            )
+
+        mock_agent.run.assert_not_awaited()
+        assert meta["skipped_pages"] == [0, 1, 2]
+        assert meta["timed_out_pages"] == []
+        assert overlay["fields"] == {}
+        assert in_tok == 0
+        assert out_tok == 0
+        failed = [e for e in events if e.get("page_status") == "failed"]
+        assert failed
+        assert failed[0]["page_indexes"] == [0, 1, 2]
 
     @pytest.mark.asyncio
     async def test_detect_overlay_fields_returns_metadata(self) -> None:

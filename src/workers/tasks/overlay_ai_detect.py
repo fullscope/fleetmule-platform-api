@@ -14,10 +14,11 @@ from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
 
-# 50 pages at 2/batch can take ~15 minutes; stay under the 1h Redis
-# unacked-message redelivery window used by background_agent.
-_SOFT_TIME_LIMIT_SECONDS = 1140  # 19 min
-_HARD_TIME_LIMIT_SECONDS = 1260  # 21 min
+# 50 pages at 2/batch: healthy runs ~15 min; a hung batch is cut at 90s and
+# remaining pages are skipped rather than killing the job. Stay under the 1h
+# Redis unacked-message redelivery window used by background_agent.
+_SOFT_TIME_LIMIT_SECONDS = 2460  # 41 min
+_HARD_TIME_LIMIT_SECONDS = 2640  # 44 min
 
 
 @app.task(

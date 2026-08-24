@@ -2,6 +2,7 @@
 
 import json
 import math
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
@@ -25,6 +26,11 @@ MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 DEFAULT_MAX_AI_DETECT_PAGES = 50
 DEFAULT_AI_DETECT_PAGES_PER_BATCH = 2
 DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+# Hung Claude call: fail those pages and keep going (do not kill the job).
+AI_DETECT_BATCH_TIMEOUT_SECONDS = 90.0
+# Vision-loop + normalize budget after page rasters exist. Must stay under
+# overlay_ai_detect's Celery soft limit with headroom for S3 + Redis writes.
+AI_DETECT_DEADLINE_SECONDS = 2100.0
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
 OVERLAY_AI_RENDER_DPI = 150
@@ -1374,6 +1380,25 @@ def _build_detect_user_parts(
     return user_parts
 
 
+async def _fail_detect_pages(
+    on_progress: OverlayAiProgressCallback | None,
+    page_indexes: list[int],
+    message: str,
+) -> None:
+    if not page_indexes:
+        return
+    await _emit_progress(
+        on_progress,
+        {
+            "stage": "detecting",
+            "message": message,
+            "page_indexes": page_indexes,
+            "page_status": "failed",
+            "current_page_index": page_indexes[-1],
+        },
+    )
+
+
 async def detect_overlay_fields(
     pdf_bytes: bytes,
     fields_definition: dict | None = None,
@@ -1462,6 +1487,9 @@ async def detect_overlay_fields(
     batch_results: list[DetectedOverlayConfig] = []
     input_tokens = 0
     output_tokens = 0
+    timed_out_pages: list[int] = []
+    skipped_pages: list[int] = []
+    deadline = time.monotonic() + AI_DETECT_DEADLINE_SECONDS
 
     def _publish_usage() -> None:
         if usage is not None:
@@ -1494,6 +1522,21 @@ async def detect_overlay_fields(
     for batch_index, batch_renders in enumerate(batches):
         page_indexes = [r.page_index for r in batch_renders]
         page_range = _format_page_range(page_indexes)
+        remaining = deadline - time.monotonic()
+        if remaining < 8:
+            leftover = [
+                r.page_index
+                for later_index, later in enumerate(batches)
+                if later_index >= batch_index
+                for r in later
+            ]
+            skipped_pages.extend(leftover)
+            await _fail_detect_pages(
+                on_progress,
+                leftover,
+                "Stopped to stay within the detection time limit",
+            )
+            break
         await _emit_progress(
             on_progress,
             {
@@ -1517,7 +1560,24 @@ async def detect_overlay_fields(
             batch_count=len(batches),
             page_indexes=page_indexes,
         )
-        result = await agent.run(user_parts)
+        timeout = min(AI_DETECT_BATCH_TIMEOUT_SECONDS, max(5.0, remaining - 5.0))
+        try:
+            async with asyncio.timeout(timeout):
+                result = await agent.run(user_parts)
+        except TimeoutError:
+            timed_out_pages.extend(page_indexes)
+            logger.warning(
+                "overlay_ai_detect_batch_timeout",
+                batch_index=batch_index,
+                page_indexes=page_indexes,
+                timeout_seconds=timeout,
+            )
+            await _fail_detect_pages(
+                on_progress,
+                page_indexes,
+                f"Timed out on {page_range}",
+            )
+            continue
         batch_detected: DetectedOverlayConfig = result.output
         batch_results.append(batch_detected)
         batch_in, batch_out = _usage_tokens(result)
@@ -1577,6 +1637,8 @@ async def detect_overlay_fields(
     )
     meta["pages_per_batch"] = pages_per_batch
     meta["batch_count"] = len(batches)
+    meta["timed_out_pages"] = timed_out_pages
+    meta["skipped_pages"] = skipped_pages
 
     overlay_config["page_count"] = max(
         pdf_page_count,

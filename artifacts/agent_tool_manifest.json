@@ -1,5 +1,5 @@
 {
-  "entry_count": 416,
+  "entry_count": 418,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -714,7 +714,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay",
-      "summary": "Use AI to detect form fields in a PDF and generate an overlay config."
+      "summary": "Queue AI overlay field detection for a PDF template."
     },
     {
       "agent_domains": [
@@ -12014,7 +12014,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay/{job_id}",
-      "summary": "Get Ai Detect Overlay Job"
+      "summary": "Poll an overlay AI detection job started by the current user."
     },
     {
       "agent_domains": [
@@ -14737,7 +14737,7 @@
         "type": "object"
       },
       "path": "/api/v1/esign/ai-detect-overlay",
-      "summary": "Use AI to detect form fields in a PDF (global/admin route)."
+      "summary": "Queue AI overlay field detection for a PDF (global/admin route)."
     },
     {
       "agent_domains": [
@@ -14809,7 +14809,7 @@
         "type": "object"
       },
       "path": "/api/v1/esign/ai-detect-overlay/{job_id}",
-      "summary": "Global Get Ai Detect Overlay Job"
+      "summary": "Poll a global overlay AI detection job started by the current admin."
     },
     {
       "agent_domains": [

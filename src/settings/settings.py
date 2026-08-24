@@ -30,10 +30,12 @@ class Settings(
     LOG_LEVEL: LogLevelType = "DEBUG"
 
     # Max PDF pages sent to Claude vision for overlay field detection (cost guard).
+    # Prod should set APP_MAX_AI_DETECT_PAGES on the worker task def; unset uses 50.
     MAX_AI_DETECT_PAGES: int = Field(default=50, ge=1, le=500)
     # Pages per Claude vision call inside detect_overlay_fields (batched under MAX).
-    # Default 2 fits a 50-page PDF under the ~19 min worker soft limit. Set 1
-    # locally (APP_AI_DETECT_PAGES_PER_BATCH=1) for cheaper / tighter iteration.
+    # Default 2. A hung batch times out (~90s) and those pages fail instead of
+    # killing the job. Prod should set APP_AI_DETECT_PAGES_PER_BATCH on the
+    # worker; local .env can use 1 for cheaper / tighter iteration.
     AI_DETECT_PAGES_PER_BATCH: int = Field(default=2, ge=1, le=50)
     # Output token budget per batch (dense checkbox pages need headroom).
     AI_DETECT_MAX_OUTPUT_TOKENS: int = Field(default=16384, ge=4096, le=64000)

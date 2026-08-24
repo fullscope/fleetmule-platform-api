@@ -493,7 +493,7 @@ async def submit_overlay_ai_detect_job(
         )
 
     try:
-        page_count = count_pdf_pages(pdf_bytes)
+        page_count = await asyncio.to_thread(count_pdf_pages, pdf_bytes)
     except Exception as exc:
         logger.warning("overlay_ai_page_count_failed", error=str(exc))
         page_count = 1
