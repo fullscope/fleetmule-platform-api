@@ -498,6 +498,24 @@ class TestNormalizePageIndex:
         assert normalize_page_index(None, 2) == 0
 
 
+class TestClampPdfRect:
+    def test_finite_values_are_clamped_to_page(self) -> None:
+        x, y, w, h = svc_module._clamp_pdf_rect(700, -10, 80, 20, 612.0, 792.0)
+        assert x == 532.0
+        assert y == 0.0
+        assert w == 80.0
+        assert h == 20.0
+
+    def test_non_finite_values_fall_back(self) -> None:
+        x, y, w, h = svc_module._clamp_pdf_rect(
+            float("nan"), float("inf"), float("-inf"), float("nan"), 612.0, 792.0
+        )
+        assert x == 0.0
+        assert y == 0.0
+        assert w == 1.0
+        assert h == 1.0
+
+
 class TestNormalizeDetectedOverlay:
     def test_converts_pixel_bbox_to_pdf_overlay_config(self) -> None:
         renders = _letter_page_renders(1)
@@ -539,6 +557,7 @@ class TestNormalizeDetectedOverlay:
         )
 
         overlay, meta = normalize_detected_overlay(detected, renders)
+        assert overlay["geometry_version"] == 2
 
         expected_pdf_x, expected_pdf_y, width_pt, height_pt = (
             pixel_bbox_to_pdf_bottom_left(

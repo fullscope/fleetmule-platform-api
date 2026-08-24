@@ -97,9 +97,11 @@ def _merge_runs(
     return merged
 
 
-def detect_ink_marks(png_bytes: bytes) -> tuple[list[InkLine], list[InkSquare]]:
+def detect_ink_marks(
+    png_bytes: bytes, *, gray: Image.Image | None = None
+) -> tuple[list[InkLine], list[InkSquare]]:
     """Return horizontal underlines and small squares from a page raster."""
-    gray = _load_gray(png_bytes)
+    gray = gray if gray is not None else _load_gray(png_bytes)
     if gray is None:
         return [], []
     width, height = gray.size
@@ -168,6 +170,7 @@ def find_underline_y_in_span(
     x1: float,
     y0: float,
     y1: float,
+    gray: Image.Image | None = None,
 ) -> float | None:
     """Return the printed underline row in a field's x-span.
 
@@ -176,7 +179,7 @@ def find_underline_y_in_span(
     column. Prefers a uniform (or dashed) rule over darker text above it,
     and among similar hits picks the lowest row — the writing line.
     """
-    gray = _load_gray(png_bytes)
+    gray = gray if gray is not None else _load_gray(png_bytes)
     if gray is None:
         return None
     width, height = gray.size
@@ -436,6 +439,7 @@ def _apply_text_line_snap(
     section: str,
     *,
     png_bytes: bytes,
+    gray: Image.Image | None = None,
 ) -> dict[str, Any]:
     x, y, w, h = (
         float(cfg["x"]),
@@ -459,6 +463,7 @@ def _apply_text_line_snap(
             x1=nx + nw,
             y0=ny - 2,
             y1=ny + nh + 8,
+            gray=gray,
         )
         if local_top is not None:
             ink_top = local_top
@@ -501,7 +506,10 @@ def snap_page_fields(
     dict[str, Any],
 ]:
     """Snap pixel-space field dicts in place copies; return stats."""
-    lines, squares = detect_ink_marks(png_bytes)
+    gray = _load_gray(png_bytes)
+    lines, squares = (
+        detect_ink_marks(png_bytes, gray=gray) if gray is not None else ([], [])
+    )
     stats = {
         "applied": bool(lines or squares),
         "reason": "ink_raster" if (lines or squares) else "no_ink_marks",
@@ -525,13 +533,13 @@ def snap_page_fields(
     snapped_fields: dict[str, dict[str, Any]] = {}
     for field_id, cfg in fields.items():
         snapped_fields[field_id] = _apply_text_line_snap(
-            cfg, lines, stats, "fields", png_bytes=png_bytes
+            cfg, lines, stats, "fields", png_bytes=png_bytes, gray=gray
         )
 
     snapped_sigs: dict[str, dict[str, Any]] = {}
     for field_id, cfg in signatures.items():
         snapped_sigs[field_id] = _apply_text_line_snap(
-            cfg, lines, stats, "signatures", png_bytes=png_bytes
+            cfg, lines, stats, "signatures", png_bytes=png_bytes, gray=gray
         )
 
     snapped_chk: dict[str, dict[str, Any]] = {}

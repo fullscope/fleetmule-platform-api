@@ -23,7 +23,7 @@ logger = structlog.get_logger(__name__)
 
 MAX_AI_DETECT_PDF_BYTES = 20 * 1024 * 1024  # 20 MB
 DEFAULT_MAX_AI_DETECT_PAGES = 50
-DEFAULT_AI_DETECT_PAGES_PER_BATCH = 1
+DEFAULT_AI_DETECT_PAGES_PER_BATCH = 2
 DEFAULT_AI_DETECT_MAX_OUTPUT_TOKENS = 16384
 OVERLAY_AI_MODEL = "claude-sonnet-4-5"
 OVERLAY_AI_MODEL_SPEC = f"anthropic:{OVERLAY_AI_MODEL}"
@@ -844,6 +844,12 @@ def _clamp_pdf_rect(
     page_h: float,
 ) -> tuple[float, float, float, float]:
     """Clamp a bottom-left PDF rectangle to page bounds (deterministic)."""
+    x = x if math.isfinite(x) else 0.0
+    y = y if math.isfinite(y) else 0.0
+    width = width if math.isfinite(width) else 1.0
+    height = height if math.isfinite(height) else 1.0
+    page_w = page_w if math.isfinite(page_w) else PDF_LETTER_WIDTH
+    page_h = page_h if math.isfinite(page_h) else PDF_LETTER_HEIGHT
     width = max(1.0, min(width, page_w))
     height = max(1.0, min(height, page_h))
     x = max(0.0, min(x, max(0.0, page_w - width)))
@@ -1226,6 +1232,7 @@ def normalize_detected_overlay(
 
     overlay_config = {
         "page_count": page_count,
+        "geometry_version": 2,
         "fields": fields_out,
         "checkboxes": checkboxes_out,
         "signatures": signatures_out,
@@ -1372,6 +1379,7 @@ async def detect_overlay_fields(
     fields_definition: dict | None = None,
     *,
     on_progress: OverlayAiProgressCallback | None = None,
+    usage: dict[str, int] | None = None,
 ) -> tuple[dict, int, int, dict]:
     """Analyze a PDF and detect form fields using vision-grounded AI.
 
@@ -1382,6 +1390,9 @@ async def detect_overlay_fields(
         pdf_bytes: Raw PDF file bytes
         fields_definition: Optional fields_definition with field IDs/labels as context
         on_progress: Optional callback for per-batch UI progress updates
+        usage: Optional dict updated with running ``input_tokens`` /
+            ``output_tokens`` after each batch (so failed jobs still record
+            partial usage)
 
     Returns:
         A 4-tuple of overlay_config, input_tokens, output_tokens, metadata
@@ -1452,6 +1463,11 @@ async def detect_overlay_fields(
     input_tokens = 0
     output_tokens = 0
 
+    def _publish_usage() -> None:
+        if usage is not None:
+            usage["input_tokens"] = input_tokens
+            usage["output_tokens"] = output_tokens
+
     logger.info(
         "overlay_ai_detect_start",
         pdf_size_bytes=len(pdf_bytes),
@@ -1507,6 +1523,7 @@ async def detect_overlay_fields(
         batch_in, batch_out = _usage_tokens(result)
         input_tokens += batch_in
         output_tokens += batch_out
+        _publish_usage()
         counts = field_counts_by_page(batch_detected)
         batch_counts = {idx: counts.get(idx, 0) for idx in page_indexes}
         logger.info(
@@ -1546,7 +1563,8 @@ async def detect_overlay_fields(
     raw_sample = _raw_ai_sample(detected)
     logger.info("overlay_ai_raw_sample", raw_sample=raw_sample)
 
-    overlay_config, meta = normalize_detected_overlay(
+    overlay_config, meta = await asyncio.to_thread(
+        normalize_detected_overlay,
         detected,
         page_renders,
         page_geometries=page_geometries,
@@ -1584,6 +1602,7 @@ async def detect_overlay_fields(
         {"stage": "done", "message": "Detection complete"},
     )
 
+    _publish_usage()
     return overlay_config, input_tokens, output_tokens, meta
 
 

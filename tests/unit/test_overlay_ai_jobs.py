@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import patch
 
 import pytest
 
 from src.services.overlay_ai_jobs import (
+    CARRIER_JOBS_KEY,
     JOB_KEY,
     OverlayAiJobError,
     apply_progress,
+    count_active_carrier_jobs,
+    enqueue_overlay_ai_detect,
     pending_pages,
     public_job,
+    save_job,
     validate_s3_key,
 )
 from tests.fakes import FakeRedis
@@ -112,3 +117,41 @@ class TestApplyProgress:
         assert updated["pages"][2]["status"] == "pending"
         assert updated["current_page_index"] == 1
         assert updated["message"] == "Finished pages 1–2"
+
+
+class TestJobIndexes:
+    @pytest.mark.asyncio
+    async def test_counts_active_jobs_per_carrier(self) -> None:
+        redis = FakeRedis()
+        for i in range(3):
+            job_id = f"job{i}"
+            await save_job(
+                redis,  # type: ignore[arg-type]
+                {
+                    "job_id": job_id,
+                    "status": "running" if i < 2 else "succeeded",
+                    "client_id": 5,
+                },
+            )
+            redis.sets.setdefault(CARRIER_JOBS_KEY.format(client_id=5), set()).add(
+                job_id
+            )
+
+        assert await count_active_carrier_jobs(redis, 5) == 2  # type: ignore[arg-type]
+        assert await count_active_carrier_jobs(redis, 9) == 0  # type: ignore[arg-type]
+
+
+class TestEnqueueOverlayAiDetect:
+    @pytest.mark.asyncio
+    async def test_prod_broker_failure_raises_503(self, monkeypatch) -> None:
+        from src.services import overlay_ai_jobs as jobs
+
+        monkeypatch.setattr(jobs, "run_overlay_ai_detect_inline", lambda: False)
+
+        with pytest.raises(OverlayAiJobError) as exc:
+            with patch(
+                "src.workers.tasks.overlay_ai_detect.run_overlay_ai_detect.delay",
+                side_effect=RuntimeError("broker down"),
+            ):
+                await enqueue_overlay_ai_detect("job1")
+        assert exc.value.status_code == 503

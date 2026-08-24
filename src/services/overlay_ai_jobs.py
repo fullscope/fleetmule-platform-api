@@ -6,8 +6,9 @@ POST /ai-detect-overlay validates the PDF and returns immediately with a
 GET /ai-detect-overlay/{job_id} for per-page progress.
 
 Keys:
-    overlay_ai:job:{job_id}     — JSON job state, 2-hour TTL
-    overlay_ai:user:{user_id}   — set of the user's recent job ids
+    overlay_ai:job:{job_id}         — JSON job state, 2-hour TTL
+    overlay_ai:user:{user_id}       — set of the user's recent job ids
+    overlay_ai:carrier:{client_id}  — set of the carrier's recent job ids
 """
 
 from __future__ import annotations
@@ -29,10 +30,12 @@ logger = structlog.get_logger(__name__)
 
 JOB_KEY = "overlay_ai:job:{job_id}"
 USER_JOBS_KEY = "overlay_ai:user:{user_id}"
+CARRIER_JOBS_KEY = "overlay_ai:carrier:{client_id}"
 
 JOB_TTL_SECONDS = 2 * 3600
 USER_INDEX_TTL_SECONDS = 2 * 3600
 MAX_ACTIVE_PER_USER = 3
+MAX_ACTIVE_PER_CARRIER = 8
 
 STATUS_QUEUED = "queued"
 STATUS_RUNNING = "running"
@@ -125,8 +128,7 @@ async def update_job(redis: Redis, job_id: str, **fields: Any) -> dict[str, Any]
     return job
 
 
-async def count_active_jobs(redis: Redis, user_id: int) -> int:
-    index_key = USER_JOBS_KEY.format(user_id=user_id)
+async def count_active_jobs_in_index(redis: Redis, index_key: str) -> int:
     job_ids = sorted(await redis.smembers(index_key))
     if not job_ids:
         return 0
@@ -149,6 +151,18 @@ async def count_active_jobs(redis: Redis, user_id: int) -> int:
     if stale:
         await redis.srem(index_key, *stale)
     return active
+
+
+async def count_active_jobs(redis: Redis, user_id: int) -> int:
+    return await count_active_jobs_in_index(redis, USER_JOBS_KEY.format(user_id=user_id))
+
+
+async def count_active_carrier_jobs(redis: Redis, client_id: int) -> int:
+    if client_id <= 0:
+        return 0
+    return await count_active_jobs_in_index(
+        redis, CARRIER_JOBS_KEY.format(client_id=client_id)
+    )
 
 
 def validate_s3_key(
@@ -245,6 +259,8 @@ async def _record_usage(
 ) -> None:
     if client_id <= 0:
         return
+    if input_tokens <= 0 and output_tokens <= 0:
+        return
     try:
         from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
             CATEGORY_DOCUMENT_AI,
@@ -283,6 +299,9 @@ async def _record_usage(
 async def run_overlay_ai_detect_job(job_id: str) -> None:
     """Execute a queued overlay AI job and persist progress/result to Redis."""
     redis = make_redis()
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    client_id = 0
+    user_id = 0
     try:
         job = await load_job(redis, job_id)
         if job is None:
@@ -296,6 +315,8 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             )
             return
 
+        client_id = int(job.get("client_id") or 0)
+        user_id = int(job.get("user_id") or 0)
         await update_job(
             redis,
             job_id,
@@ -327,15 +348,11 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
         async def on_progress(event: dict[str, Any]) -> None:
             await apply_progress(redis, job_id, event)
 
-        (
-            overlay_config,
-            input_tokens,
-            output_tokens,
-            detect_meta,
-        ) = await detect_overlay_fields(
+        overlay_config, _in_tok, _out_tok, detect_meta = await detect_overlay_fields(
             pdf_bytes=pdf_bytes,
             fields_definition=job.get("fields_definition"),
             on_progress=on_progress,
+            usage=usage,
         )
         result = _overlay_result(overlay_config, detect_meta)
         await update_job(
@@ -347,12 +364,6 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             result=result,
             error=None,
             finished_at=datetime.now(UTC).isoformat(),
-        )
-        await _record_usage(
-            client_id=int(job.get("client_id") or 0),
-            user_id=int(job.get("user_id") or 0),
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
         )
         logger.info(
             "overlay_ai_job_succeeded",
@@ -372,6 +383,12 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             "AI overlay detection is temporarily unavailable",
         )
     finally:
+        await _record_usage(
+            client_id=client_id,
+            user_id=user_id,
+            input_tokens=int(usage.get("input_tokens") or 0),
+            output_tokens=int(usage.get("output_tokens") or 0),
+        )
         await redis.aclose()
 
 
@@ -409,12 +426,12 @@ async def enqueue_overlay_ai_detect(
         )
 
         await asyncio.to_thread(run_overlay_ai_detect.delay, job_id)
-    except Exception:
+    except Exception as exc:
         logger.exception("overlay_ai_celery_enqueue_failed", job_id=job_id)
-        if background_tasks is not None:
-            background_tasks.add_task(run_overlay_ai_detect_job, job_id)
-        else:
-            asyncio.create_task(run_overlay_ai_detect_job(job_id))
+        raise OverlayAiJobError(
+            503,
+            "AI overlay detection is temporarily unavailable",
+        ) from exc
 
 
 async def _check_usage_limits(db: AsyncSession, client_id: int) -> None:
@@ -493,6 +510,13 @@ async def submit_overlay_ai_detect_job(
                 "Another field detection is already running. Wait for it to "
                 "finish before starting a new one.",
             )
+        carrier_active = await count_active_carrier_jobs(redis, client_id)
+        if carrier_active >= MAX_ACTIVE_PER_CARRIER:
+            raise OverlayAiJobError(
+                429,
+                "This carrier already has too many field detections running. "
+                "Wait for one to finish before starting a new one.",
+            )
 
         job_id = uuid.uuid4().hex
         job = {
@@ -517,11 +541,18 @@ async def submit_overlay_ai_detect_job(
         index_key = USER_JOBS_KEY.format(user_id=user_id)
         await redis.sadd(index_key, job_id)
         await redis.expire(index_key, USER_INDEX_TTL_SECONDS)
+        carrier_key = None
+        if client_id > 0:
+            carrier_key = CARRIER_JOBS_KEY.format(client_id=client_id)
+            await redis.sadd(carrier_key, job_id)
+            await redis.expire(carrier_key, USER_INDEX_TTL_SECONDS)
         try:
             await enqueue_overlay_ai_detect(job_id, background_tasks=background_tasks)
         except Exception:
             await redis.delete(JOB_KEY.format(job_id=job_id))
             await redis.srem(index_key, job_id)
+            if carrier_key is not None:
+                await redis.srem(carrier_key, job_id)
             raise
         logger.info(
             "overlay_ai_job_submitted",

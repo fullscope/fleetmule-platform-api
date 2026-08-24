@@ -6,15 +6,19 @@ GET  /api/v1/carriers/{client_id}/esign/templates/ai-detect-overlay/{job_id}
 """
 
 import asyncio
+import json
+from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.security import create_access_token
+from src.services.overlay_ai_jobs import JOB_KEY
 from tests.conftest import give_carrier_access
 from tests.fakes import FakeRedis
 
@@ -653,6 +657,113 @@ class TestAIDetectOverlayEndpoint:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_get_ai_detect_job_hides_other_users_on_same_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        overlay_ai_redis: FakeRedis,
+    ) -> None:
+        carrier = Client(
+            name="CarrierSharedJob",
+            usdot_number="9990016",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        job_id = "sharedcarrierjob"
+        overlay_ai_redis.kv[JOB_KEY.format(job_id=job_id)] = json.dumps(
+            {
+                "job_id": job_id,
+                "status": "succeeded",
+                "user_id": admin_user.id,
+                "client_id": carrier.id,
+                "page_count": 1,
+                "pages": [{"page_index": 0, "status": "done", "field_count": 1}],
+                "result": None,
+            }
+        )
+
+        other = User(
+            email="overlay-ai-other@example.com",
+            first_name="Other",
+            last_name="User",
+            role=SystemRoleEnum.user,
+            is_active=True,
+        )
+        await other.save(db)
+        await give_carrier_access(db, other, carrier)
+        other_token = create_access_token(
+            subject=other.id, expires_delta=timedelta(hours=1)
+        )
+
+        response = await client.get(
+            _detect_url(carrier.id, job_id),
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        assert response.status_code == 404
+
+        own = await client.get(
+            _detect_url(carrier.id, job_id),
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert own.status_code == 200
+
+    @pytest.mark.asyncio
+    async def test_get_ai_detect_job_hides_same_user_on_other_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        overlay_ai_redis: FakeRedis,
+    ) -> None:
+        carrier_a = Client(
+            name="CarrierJobA",
+            usdot_number="9990017",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        carrier_b = Client(
+            name="CarrierJobB",
+            usdot_number="9990018",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier_a.save(db)
+        await carrier_b.save(db)
+        await give_carrier_access(db, admin_user, carrier_a)
+        await give_carrier_access(db, admin_user, carrier_b)
+
+        job_id = "othercarrierjob"
+        overlay_ai_redis.kv[JOB_KEY.format(job_id=job_id)] = json.dumps(
+            {
+                "job_id": job_id,
+                "status": "succeeded",
+                "user_id": admin_user.id,
+                "client_id": carrier_a.id,
+                "page_count": 1,
+                "pages": [{"page_index": 0, "status": "done", "field_count": 1}],
+                "result": None,
+            }
+        )
+
+        response = await client.get(
+            _detect_url(carrier_b.id, job_id),
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+
+        own = await client.get(
+            _detect_url(carrier_a.id, job_id),
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert own.status_code == 200
 
     @pytest.mark.asyncio
     async def test_get_overlay_ai_config_returns_page_limit(
