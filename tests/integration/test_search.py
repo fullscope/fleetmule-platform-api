@@ -1372,6 +1372,41 @@ class TestTheSearchTermStaysOutOfTheLogs:
 
         assert _loggable_query("Nkezabera") == "Nkezabera"
 
+    def test_a_date_beside_a_name_is_replaced(self):
+        """The pairing is the shape the exposure actually arrives in.
+
+        Typing a name and a date together is how anyone separates two people
+        with the same name, and it is the one input where redaction matters
+        most — a lone date discloses far less than a date with a name next to
+        it. A whole-term test passes on this input while leaving it intact.
+        """
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query("Nkezabera 02/01/1994") == "Nkezabera <date>"
+        assert _loggable_query("02/01/1994 Nkezabera") == "<date> Nkezabera"
+
+    def test_a_date_carrying_punctuation_is_replaced(self):
+        """A term pasted out of a sentence brings the sentence's punctuation."""
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query("Ana (1994-02-01)") == "Ana <date>"
+        assert _loggable_query("dob: 02-01-1994,") == "dob: <date>"
+
+    @pytest.mark.parametrize(
+        "term",
+        ["1FUJGLDR7CSBF1234", "unit 4021", "100%", "(555) 123-4567", "02/01/94"],
+    )
+    def test_a_term_that_is_not_a_date_is_kept_whole(self, term: str):
+        """Redacting by digit would cost the operator VINs, units and plates.
+
+        The parser is the authority in both directions: what it will match is
+        what gets dropped, and a two-digit year it refuses is not a date the
+        search can find either, so keeping it discloses nothing the query did.
+        """
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query(term) == " ".join(term.split())
+
     def test_the_response_still_echoes_what_the_caller_typed(self):
         """Redaction belongs in the log sink, not the API contract: the
         caller typed the term and gets it back to render."""

@@ -54,6 +54,12 @@ PALETTE_SEARCH_DESCRIPTION = (
 )
 
 
+# Stripped before a word is tested as a date: a term typed into a palette
+# carries the punctuation of the sentence it came from, and ``(02/01/1994)``
+# is the same disclosure as the bare date.
+_DATE_ADJACENT_PUNCT = "(),.;:'\"[]"
+
+
 def _loggable_query(q: str) -> str:
     """The search term in a form that is safe to keep in a log sink.
 
@@ -74,8 +80,21 @@ def _loggable_query(q: str) -> str:
     sites already log this term, sources of the same value multiply, and a
     fourth added later would be written by someone who never read this.
     ``test_no_endpoint_logs_the_raw_search_term`` fails on that bypass.
+
+    Applied per word rather than to the whole term, because the whole term is
+    not the shape the exposure arrives in. Typing a name and a date together
+    is ordinary palette behaviour — it is how anyone disambiguates two people
+    with the same name — and ``"Nkezabera 02/01/1994"`` parses as no date at
+    all, so a whole-term test leaves precisely the pairing untouched while
+    redacting the lone date that carries no name with it. Splitting on
+    whitespace and testing each word through the same parser keeps the
+    redacted set equal to the matchable set by construction, which is what
+    stops this drifting into a second date regex.
     """
-    return "<date>" if parse_date_search_term(q) is not None else q
+    return " ".join(
+        "<date>" if parse_date_search_term(word.strip(_DATE_ADJACENT_PUNCT)) else word
+        for word in q.split()
+    )
 
 
 def _ilike_pattern(term: str) -> str:
