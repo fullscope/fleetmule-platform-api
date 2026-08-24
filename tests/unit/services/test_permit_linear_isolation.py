@@ -41,8 +41,13 @@ def enabled(monkeypatch):
         permit_linear_service, "_engineering_team", lambda: "Engineering"
     )
 
-    async def _no_db_context(carrier_id, vehicle_id):
-        return {"carrier_name": "Acme Trucking", "unit_number": "104", "vin": "1FUJ"}
+    async def _no_db_context(carrier_id, vehicle_id, *, vin=None):
+        return {
+            "carrier_name": "Acme Trucking",
+            "unit_number": "104",
+            "vin": vin or "1FUJ",
+            "vehicle_id": vehicle_id,
+        }
 
     monkeypatch.setattr(permit_linear_service, "_load_context", _no_db_context)
 

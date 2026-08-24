@@ -14,6 +14,7 @@ import re
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
 from fleetmule_core.integrations.permits.http_base import (
     PermitFailureSummary,
     PermitOperationError,
@@ -48,6 +49,72 @@ def _summary_result(summary: PermitFailureSummary) -> dict:
         "message": summary.headline() if summary.portal_issue else summary.detail,
         "failure": summary.to_dict(),
     }
+
+
+def _op_result_payload(op_result) -> dict:
+    """Task result dict for a completed portal operation, success or not."""
+    return {
+        "success": op_result.success,
+        "message": op_result.message,
+        "error": op_result.error,
+        "failure": op_result.failure.to_dict() if op_result.failure else None,
+    }
+
+
+def _failure_reporter(
+    *,
+    source: str,
+    operation: str,
+    permit_type: str,
+    carrier_id: int,
+    vehicle_id: int | None = None,
+    vin: str | None = None,
+    user_id: int | None = None,
+):
+    """Bind one action's context, and return a coroutine to call on failure.
+
+    The per-vehicle portal actions — add, remove, list, sync — each have three
+    or four places a portal failure can leave the function, and every one of
+    them needs the same six arguments passed to the same reporter. Binding
+    them once at the top of the action means a new failure branch is one
+    ``await report(summary)`` rather than six arguments a future edit can get
+    subtly wrong (the carrier id of the wrong carrier, an operation label that
+    silently merges this action's tickets with another's).
+
+    ``operation`` is part of the Linear de-duplication fingerprint, so giving
+    each action its own label is what keeps a failed *removal* from being
+    recorded as another occurrence of a failed *get permit* on the same
+    vehicle — two genuinely different bugs that would otherwise share a
+    ticket.
+
+    Setup problems (no config, no credential, no client for this portal) do
+    **not** go through here. They are the carrier's own configuration to fix,
+    and paging engineering for them is the noise this reporting exists to
+    avoid — the same policy ``_looks_like_operator_error`` applies to wrong
+    passwords.
+    """
+
+    async def report(summary, message: str = "") -> None:
+        try:
+            from src.services.permit_dev_alert_service import report_permit_failure
+
+            detail = message or (getattr(summary, "detail", None) if summary else "")
+            await report_permit_failure(
+                None,
+                source=source,
+                operation=operation,
+                portal=permit_type,
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+                vin=vin,
+                user_id=user_id,
+                error_message=detail or "",
+                summary=summary,
+            )
+        except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+            logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
+    return report
 
 
 # ── Inventory-fetch failure summaries ─────────────────────────────────────────
@@ -164,23 +231,28 @@ def sync_permit_inventory(
     client, lists vehicles, then upserts VehiclePermit records for any vehicle
     that already exists locally (matched by VIN).
     """
-    try:
-        return run_async(_sync_inventory(carrier_id, permit_type, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_sync_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            run_async(
-                _update_config_sync_status(carrier_id, permit_type, "failed", str(exc))
+            return run_async(_sync_inventory(carrier_id, permit_type, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_sync_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
             )
-            raise
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                run_async(
+                    _update_config_sync_status(
+                        carrier_id, permit_type, "failed", str(exc)
+                    )
+                )
+                raise
 
 
 async def _sync_inventory(
@@ -232,6 +304,13 @@ async def _sync_inventory(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="sync_inventory",
+            operation="Sync permit inventory",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+        )
+
         # 4. Establish session (use Redis cookie cache when available)
         cache = await _get_cookie_cache()
         await _release_db(db)
@@ -251,6 +330,7 @@ async def _sync_inventory(
             await _update_config_sync_status(
                 carrier_id, permit_type, "failed", exc.summary.headline()
             )
+            await report(exc.summary)
             return _failure_result(exc)
         finally:
             if cache:
@@ -270,6 +350,7 @@ async def _sync_inventory(
             await _update_config_sync_status(
                 carrier_id, permit_type, "failed", exc.summary.headline()
             )
+            await report(exc.summary)
             return _failure_result(exc)
 
         # 6. Batch-load local vehicles and existing permits (avoids N+1 queries)
@@ -373,22 +454,28 @@ def fetch_full_inventory(
     updates the job's status/progress. Cancellation is cooperative — the loop
     polls ``PermitInventoryFetch.cancel_requested`` between units.
     """
-    try:
-        return run_async(
-            _fetch_full_inventory(fetch_id, carrier_id, permit_type, user_id)
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_fetch_full_inventory_failed",
-            fetch_id=fetch_id,
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
-        # No retries: mark the job failed so the UI stops showing "in progress".
-        run_async(_mark_fetch_failed(fetch_id, carrier_id, permit_type, exc))
-        raise
+    # Opened in the synchronous task body so both `run_async` calls below share
+    # one evidence object — the failure is reported from the second, and the
+    # screenshot/log that explain it were collected in the first. See
+    # `capture_permit_run`.
+    with capture_permit_run():
+        try:
+            return run_async(
+                _fetch_full_inventory(fetch_id, carrier_id, permit_type, user_id)
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_fetch_full_inventory_failed",
+                fetch_id=fetch_id,
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
+            )
+            # No retries: mark the job failed so the UI stops showing
+            # "in progress".
+            run_async(_mark_fetch_failed(fetch_id, carrier_id, permit_type, exc))
+            raise
 
 
 async def _fetch_full_inventory(
@@ -774,18 +861,21 @@ def request_hut_vehicle_list(
     (:func:`ingest_hut_vehicle_list`) completes the job when the CSV arrives, or
     the beat sweeper fails it after the timeout.
     """
-    try:
-        return run_async(_request_hut_vehicle_list(fetch_id, carrier_id))
-    except Exception as exc:
-        logger.error(
-            "permit_hut_request_failed",
-            fetch_id=fetch_id,
-            carrier_id=carrier_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", exc))
-        raise
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
+        try:
+            return run_async(_request_hut_vehicle_list(fetch_id, carrier_id))
+        except Exception as exc:
+            logger.error(
+                "permit_hut_request_failed",
+                fetch_id=fetch_id,
+                carrier_id=carrier_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", exc))
+            raise
 
 
 async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
@@ -1263,20 +1353,23 @@ def list_vehicles_browser(
     Runs in the browser-worker where Playwright + Chromium are installed.
     Returns ``{"success": True, "vehicles": [...]}`` on success.
     """
-    try:
-        return run_async(_list_vehicles_browser(carrier_id, permit_type, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_list_vehicles_browser_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(_list_vehicles_browser(carrier_id, permit_type, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_list_vehicles_browser_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
 
 
 async def _list_vehicles_browser(
@@ -1318,6 +1411,14 @@ async def _list_vehicles_browser(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="list_vehicles",
+            operation="List portal vehicles",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+            user_id=user_id,
+        )
+
         # Kentucky (and any future HTTP-based portal) requires an explicit
         # session login before data operations — the httpx client reads
         # cookies from self._cookies which is empty until ensure_session()
@@ -1344,6 +1445,7 @@ async def _list_vehicles_browser(
                     permit_type=permit_type,
                     category=exc.summary.category,
                 )
+                await report(exc.summary)
                 return _failure_result(exc)
             except Exception as login_exc:
                 logger.warning(
@@ -1352,6 +1454,10 @@ async def _list_vehicles_browser(
                     permit_type=permit_type,
                     error=str(login_exc),
                 )
+                # Unclassified, so `_looks_like_operator_error` cannot suppress
+                # it — which is what we want: an unexpected login crash is
+                # exactly the case engineering has to see.
+                await report(None, f"Portal login failed: {str(login_exc)[:200]}")
                 return {
                     "success": False,
                     "error": "login_failed",
@@ -1371,6 +1477,7 @@ async def _list_vehicles_browser(
                 permit_type=permit_type,
                 category=exc.summary.category,
             )
+            await report(exc.summary)
             return _failure_result(exc)
 
         # Normalise to snake_case so the frontend PortalVehicleRead type
@@ -1423,23 +1530,28 @@ def add_vehicle_to_portal(
     overrides: dict | None = None,
 ) -> dict:
     """Add a vehicle to the portal inventory."""
-    try:
-        return run_async(
-            _add_vehicle(carrier_id, permit_type, vehicle_id, user_id, overrides or {})
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_add_vehicle_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vehicle_id=vehicle_id,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(
+                _add_vehicle(
+                    carrier_id, permit_type, vehicle_id, user_id, overrides or {}
+                )
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_add_vehicle_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
 
 
 async def _add_vehicle(
@@ -1490,6 +1602,16 @@ async def _add_vehicle(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="add_vehicle",
+            operation="Add vehicle to portal",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            vin=vehicle.vin,
+            user_id=user_id,
+        )
+
         cache = await _get_cookie_cache()
         await _release_db(db)
         try:
@@ -1506,6 +1628,7 @@ async def _add_vehicle(
                 vehicle_id=vehicle_id,
                 category=exc.summary.category,
             )
+            await report(exc.summary)
             return _failure_result(exc)
         finally:
             if cache:
@@ -1537,12 +1660,9 @@ async def _add_vehicle(
             success=op_result.success,
             message=op_result.message,
         )
-        return {
-            "success": op_result.success,
-            "message": op_result.message,
-            "error": op_result.error,
-            "failure": op_result.failure.to_dict() if op_result.failure else None,
-        }
+        if not op_result.success:
+            await report(op_result.failure, op_result.message)
+        return _op_result_payload(op_result)
 
 
 # ── remove_vehicle_from_portal ─────────────────────────────────────────────────
@@ -1566,23 +1686,28 @@ def remove_vehicle_from_portal(
     user_id: int | None = None,
 ) -> dict:
     """Remove a vehicle from the portal inventory."""
-    try:
-        return run_async(
-            _remove_vehicle(carrier_id, permit_type, vin, portal_vehicle_guid, user_id)
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_remove_vehicle_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vin=vin,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(
+                _remove_vehicle(
+                    carrier_id, permit_type, vin, portal_vehicle_guid, user_id
+                )
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_remove_vehicle_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vin,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
 
 
 async def _remove_vehicle(
@@ -1631,6 +1756,15 @@ async def _remove_vehicle(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="remove_vehicle",
+            operation="Remove vehicle from portal",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+            vin=vin,
+            user_id=user_id,
+        )
+
         # Browser automations open and log into their own browser per operation
         # and have no cookie-backed session to establish.
         if isinstance(portal_client, BaseHTTPPermitClient):
@@ -1650,6 +1784,7 @@ async def _remove_vehicle(
                     vin=vin,
                     category=exc.summary.category,
                 )
+                await report(exc.summary)
                 return _failure_result(exc)
             finally:
                 if cache:
@@ -1671,6 +1806,7 @@ async def _remove_vehicle(
                 vin=vin,
                 category=exc.summary.category,
             )
+            await report(exc.summary)
             return _failure_result(exc)
 
         logger.info(
@@ -1707,12 +1843,9 @@ async def _remove_vehicle(
             )
             await db.commit()
 
-        return {
-            "success": op_result.success,
-            "message": op_result.message,
-            "error": op_result.error,
-            "failure": op_result.failure.to_dict() if op_result.failure else None,
-        }
+        if not op_result.success:
+            await report(op_result.failure, op_result.message)
+        return _op_result_payload(op_result)
 
 
 # ── verify_portal_credentials ──────────────────────────────────────────────────
@@ -1733,20 +1866,21 @@ def verify_portal_credentials(
     user_id: int | None = None,
 ) -> dict:
     """Verify portal credentials by attempting a login session."""
-    try:
-        return run_async(_verify_credentials(carrier_id, permit_type, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_credential_verify_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(_verify_credentials(carrier_id, permit_type, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_credential_verify_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
 
 
 async def _alert_credential_verify_failure(
@@ -2390,7 +2524,7 @@ async def _finalize_failed(
         return await _finalize_cancelled(db, fetch, portal_label)
 
     # Terminal status FIRST, alerting SECOND. `report_permit_failure` can run
-    # up to ~20s of network I/O (Linear + Slack + Telegram), and this
+    # up to ~25s of network I/O (Linear + Slack + Telegram), and this
     # function's caller holds a NullPool connection open the whole time it
     # runs. Doing the network call before the write risked: a dropped
     # connection during that wait leaving the fetch stuck showing "running"
@@ -2488,7 +2622,7 @@ async def _mark_fetch_failed(
             return
         # Terminal status FIRST, alerting SECOND — see `_finalize_failed` for
         # why the ordering matters (dropped-connection / cancel-clobber
-        # hazard while up to ~20s of network I/O runs on this same session).
+        # hazard while up to ~25s of network I/O runs on this same session).
         headline = failure.headline()
         fetch.status = PermitFetchStatus.failed
         fetch.error_message = headline[:2000]
