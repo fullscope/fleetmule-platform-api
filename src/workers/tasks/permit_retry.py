@@ -20,6 +20,7 @@ Two tasks, deliberately split:
 from __future__ import annotations
 
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -107,9 +108,15 @@ async def _process_permit_retries() -> int:
 )
 def run_permit_retry(self, job_id: int) -> dict:
     """Re-run a permit request that failed on the portal's side."""
-    return run_async(
-        _run_permit_retry(job_id, task_id=getattr(self.request, "id", None))
-    )
+    # This drives `_get_document_browser` + `_finalize_permit_result` directly
+    # rather than dispatching `get_permit_document_browser`, so it does not
+    # inherit that task's capture scope and needs its own — otherwise the
+    # ticket for a *retry* failure, which is the one engineering most wants to
+    # see, would be the only one filed without a screenshot or a log.
+    with capture_permit_run():
+        return run_async(
+            _run_permit_retry(job_id, task_id=getattr(self.request, "id", None))
+        )
 
 
 async def _run_permit_retry(job_id: int, *, task_id: str | None) -> dict:

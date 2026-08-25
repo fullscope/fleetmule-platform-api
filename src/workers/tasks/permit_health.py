@@ -38,6 +38,7 @@ from typing import Any
 
 import httpx
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
 from fleetmule_core.integrations.permits.registry import (
     PORTAL_REGISTRY,
     PortalCapability,
@@ -288,17 +289,21 @@ def check_portal_health(self, portal: str, carrier_id: int) -> dict:
 
     Never adds, removes, syncs, enrolls, or pays. See the module docstring.
     """
-    try:
-        return run_async(_check_portal_health(portal, carrier_id))
-    except Exception as exc:  # noqa: BLE001 — a health check must never crash the worker
-        logger.error(
-            "permit_health_check_task_error",
-            portal=portal,
-            carrier_id=carrier_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        return {"status": "error", "error": str(exc)}
+    # Opened in the synchronous task body so the screenshot, request trace and
+    # worker log collected inside reach `_alert_health_failure`'s Linear
+    # filing — see `capture_permit_run` for why the placement matters.
+    with capture_permit_run():
+        try:
+            return run_async(_check_portal_health(portal, carrier_id))
+        except Exception as exc:  # noqa: BLE001 — a health check must never crash the worker
+            logger.error(
+                "permit_health_check_task_error",
+                portal=portal,
+                carrier_id=carrier_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            return {"status": "error", "error": str(exc)}
 
 
 async def _check_portal_health(portal: str, carrier_id: int) -> dict:
