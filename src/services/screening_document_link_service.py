@@ -12,6 +12,20 @@ This module is the single call site every document-extraction path (direct
 upload with ``use_ai``, the manual "Extract" endpoint, and the daily
 ``document_ai_backfill`` automation) invokes right after a successful
 extraction to close that gap.
+
+IMPORTANT — ``send_notification`` must stay ``False`` here (regression:
+ENG-444, fixed 2026-08). This function runs for *any* document extraction,
+including re-analysis of documents that were never ordered as a screening
+(e.g. old PDFs the daily ``document_ai_backfill`` job reprocesses). There is
+no guarantee a real screening order (a ``candidate_activities`` row /
+``drivers.psp_ordered_at``/``mvr_ordered_at``) exists for the driver at this
+call site. Passing ``send_notification=True`` here previously caused
+"PSP/MVR Complete" Telegram+email notifications to fire for screenings
+nobody ordered. Only the genuine order/webhook dispatch sites
+(``candidates.run_psp``, ``webhooks.py`` provider callbacks,
+``clearinghouse_consent_poll.py``) know a real order/consent exists and are
+allowed to pass ``send_notification=True``. Do not "fix" this back without
+re-reading ENG-444.
 """
 
 from __future__ import annotations
@@ -46,7 +60,10 @@ async def link_and_dispatch_screening_review(
         run_screening_ai_review.delay(
             driver_id=document.entity_id,
             screening_type=step_id,
-            send_notification=True,
+            # Do NOT flip to True: this path runs for any document
+            # extraction/re-analysis, not just genuine screening orders. See
+            # module docstring (ENG-444) for why.
+            send_notification=False,
             document_id=document.id,
         )
     except Exception:

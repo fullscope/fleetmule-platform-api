@@ -24,9 +24,9 @@ from fastapi.responses import RedirectResponse
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.announcement import Announcement
 from fleetmule_core.models.announcement_view import AnnouncementView
-from fleetmule_core.models.user import SystemRoleEnum
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.services import audit_service
-from sqlalchemy import func, literal
+from sqlalchemy import func, literal, or_
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
@@ -73,17 +73,36 @@ _ANNOUNCEMENT_IMAGE_FILENAME_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 
-def _is_viewed_subquery(user_id: int) -> Any:
-    """Return a correlated EXISTS subquery for whether the current user viewed an announcement."""
+def _published_before_account(user: User) -> Any:
+    """SQL expression: announcement predates the user's account.
+
+    Announcements published (or, if never published, created) before the
+    user's account existed are treated as already viewed — a brand-new user
+    must not be greeted with the entire historical back catalog in the
+    "What's new" auto-popup / unread badge. They stay browsable in the list.
+    """
     return (
+        func.coalesce(Announcement.published_at, Announcement.created_at)
+        < user.created_at
+    )
+
+
+def _is_viewed_expr(user: User) -> Any:
+    """Boolean SQL expression: the user has viewed the announcement.
+
+    True when an ``announcement_views`` row exists OR the announcement
+    predates the user's account (see ``_published_before_account``).
+    """
+    has_view_row = (
         select(literal(True))
         .where(
             AnnouncementView.announcement_id == Announcement.id,
-            AnnouncementView.user_id == user_id,
+            AnnouncementView.user_id == user.id,
         )
         .correlate(Announcement)
         .exists()
     )
+    return or_(has_view_row, _published_before_account(user))
 
 
 async def _get_announcement_or_404(
@@ -102,7 +121,7 @@ async def _get_announcement_or_404(
 async def _build_announcement_read(
     db: AsyncSessionDep,
     announcement: Announcement,
-    user_id: int,
+    user: User,
 ) -> AnnouncementRead:
     """Construct an AnnouncementRead with the is_viewed flag resolved.
 
@@ -113,10 +132,16 @@ async def _build_announcement_read(
     view_result = await db.execute(
         select(func.count(AnnouncementView.id)).where(
             AnnouncementView.announcement_id == announcement.id,
-            AnnouncementView.user_id == user_id,
+            AnnouncementView.user_id == user.id,
         )
     )
-    is_viewed = view_result.scalar_one() > 0
+    published_ts = announcement.published_at or announcement.created_at
+    predates_account = (
+        published_ts is not None
+        and user.created_at is not None
+        and published_ts < user.created_at
+    )
+    is_viewed = view_result.scalar_one() > 0 or predates_account
     return AnnouncementRead(
         id=announcement.id,
         title=announcement.title,
@@ -152,8 +177,8 @@ async def list_announcements(
         SystemRoleEnum.admin,
     )
 
-    viewed_subq = _is_viewed_subquery(current_user.id)
-    stmt = select(Announcement, viewed_subq.label("is_viewed"))
+    viewed_expr = _is_viewed_expr(current_user)
+    stmt = select(Announcement, viewed_expr.label("is_viewed"))
 
     if not (can_manage and include_drafts):
         stmt = stmt.where(Announcement.is_published == True)  # noqa: E712
@@ -196,6 +221,8 @@ async def get_unread_count(
         select(func.count(Announcement.id)).where(
             Announcement.is_published == True,  # noqa: E712
             Announcement.id.not_in(viewed_ids_subq),
+            # Announcements that predate the account are never "unread".
+            ~_published_before_account(current_user),
         )
     )
     count = result.scalar_one()
@@ -221,7 +248,7 @@ async def get_announcement(
             detail="Announcement not found",
         )
 
-    return await _build_announcement_read(db, announcement, current_user.id)
+    return await _build_announcement_read(db, announcement, current_user)
 
 
 @router.post(
@@ -308,7 +335,7 @@ async def update_announcement(
         },
     )
 
-    return await _build_announcement_read(db, announcement, current_user.id)
+    return await _build_announcement_read(db, announcement, current_user)
 
 
 @router.delete(

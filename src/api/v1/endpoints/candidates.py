@@ -22,6 +22,7 @@ from fleetmule_core.constants.required_documents import (
     PSP_REPORT_DOC_TYPE,
 )
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -133,7 +134,6 @@ from src.schemas.candidate import (
     OrientationScheduleRequest,
     QuestCollectionSiteItem,
     QuestCollectionSiteListResponse,
-    QuestCollectionSiteSyncResponse,
     QuestDrugOrderBody,
     QuestDrugOrderResponse,
     QuestDrugPrefillResponse,
@@ -452,7 +452,9 @@ async def list_candidates(
     sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
+    ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
 ) -> Any:
@@ -4285,117 +4287,6 @@ async def list_quest_collection_sites(
 
 
 @router.post(
-    "/{candidate_id}/drug-test/quest/collection-sites/sync",
-    response_model=QuestCollectionSiteSyncResponse,
-    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
-    operation_id="sync_quest_collection_sites",
-)
-async def sync_quest_collection_sites(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-    candidate: DriverDep,
-    full: bool = Query(
-        False,
-        description=(
-            "True = FullRetrieve (off-hours; queued to Celery when possible). "
-            "False = UpdateRetrieve incremental (default for Sync sites UI)."
-        ),
-    ),
-) -> Any:
-    """Pull Quest collection sites using platform TPA Quest ESP credentials.
-
-    ESP / sites URLs follow ``APP_ENV``. LabAccount is per-carrier and not
-    required for the site dump.
-
-    Quest documents FullRetrieve as resource-intensive and off-hours only;
-    during business hours their gateway often returns HTTP 504. Interactive
-    sync defaults to UpdateRetrieve.
-    """
-    from fleetmule_core.integrations.quest_esp import QuestEspError
-    from fleetmule_core.integrations.quest_esp.credentials import (
-        QuestEspCredentialsError,
-    )
-    from fleetmule_core.services.provider_defaults import require_drug_test_provider
-    from fleetmule_core.services.quest_sites_sync import (
-        sync_quest_collection_sites_for_carrier,
-    )
-
-    try:
-        require_drug_test_provider(
-            getattr(client, "settings", None),
-            expected="quest",
-        )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-
-    # Empty cache must FullRetrieve (Guide §2.1); UpdateRetrieve is incremental
-    # only. Prefer Celery for non-empty full pulls so HTTP doesn't sit on Quest.
-    from fleetmule_core.models.quest import QuestCollectionSite
-    from sqlmodel import func, select
-
-    site_count = (
-        await db.execute(select(func.count()).select_from(QuestCollectionSite))
-    ).scalar_one()
-    empty_cache = int(site_count or 0) == 0
-    if empty_cache:
-        full = True
-
-    if full and not empty_cache:
-        try:
-            from src.workers.tasks.quest_sites import sync_quest_sites_for_carrier
-
-            async_result = sync_quest_sites_for_carrier.delay(client.id, True)
-            return QuestCollectionSiteSyncResponse(
-                client_id=client.id,
-                full=True,
-                mode="full_queued",
-                queued=True,
-                task_id=str(async_result.id),
-                message=(
-                    "Full site sync queued. Quest asks that FullRetrieve run "
-                    "outside business hours — check Celery worker logs."
-                ),
-            )
-        except Exception as exc:
-            logger.warning(
-                "quest_sites_full_enqueue_failed_running_inline client_id=%s err=%s",
-                client.id,
-                exc,
-            )
-
-    try:
-        result = await sync_quest_collection_sites_for_carrier(db, client.id, full=full)
-    except QuestEspCredentialsError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "message": exc.message,
-                "suggested_action": exc.suggested_action,
-            },
-        ) from exc
-    except QuestEspError as exc:
-        detail = str(exc)
-        if (
-            "504" in detail
-            or "Gateway Timeout" in detail
-            or "Transmission Processing" in detail
-        ):
-            detail = (
-                "Quest collection-site dump failed "
-                "(timeout or Transmission Processing Failure). "
-                "Their FullRetrieve is meant for off-hours — retry later, "
-                "or place the order without a collection site (donor picks via Quest)."
-            )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=detail,
-        ) from exc
-
-    return QuestCollectionSiteSyncResponse(**result)
-
-
-@router.post(
     "/{candidate_id}/drug-test/medstop/cancel-test-request",
     response_model=MedStopCancelTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
@@ -4862,8 +4753,10 @@ async def backfill_mvr_pdf(
     provider = (candidate.mvr_provider or "").strip().lower()
     if provider == "tazworks":
         mvr_service = get_tazworks_mvr_service()
-        unavailable_detail = "TazWorks report not available yet — try again shortly."
-        service_label = "TazWorks"
+        unavailable_detail = (
+            "MVRCheck.com report not available yet — try again shortly."
+        )
+        service_label = "MVRCheck.com"
     elif provider == "accusource":
         try:
             mvr_service = AccuSourceMVRService(client=build_accusource_client())

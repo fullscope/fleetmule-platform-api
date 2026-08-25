@@ -292,21 +292,6 @@ class QuestCollectionSiteListResponse(SQLModel):
     sites: list[QuestCollectionSiteItem] = Field(default_factory=list)
 
 
-class QuestCollectionSiteSyncResponse(SQLModel):
-    """Result of pulling Quest collection sites with platform credentials."""
-
-    client_id: int | None = None
-    full: bool = False
-    mode: str = "update"  # full | update | update_fallback | full_queued
-    since: str | None = None
-    parsed: int = 0
-    upserted: int = 0
-    credential_source: str = "env"
-    message: str | None = None
-    queued: bool = False
-    task_id: str | None = None
-
-
 class AccuSourceMvrOrderResponse(SQLModel):
     """AccuSource MVR order response (mirrors drug order shape).
 

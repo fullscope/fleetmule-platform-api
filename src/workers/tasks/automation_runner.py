@@ -187,6 +187,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
         db.add(run)
         await db.commit()
 
+        skip_delivery = False
         try:
             handler = AUTOMATION_HANDLERS.get(task.task_type)
             if not handler:
@@ -197,6 +198,10 @@ async def _execute_automation_async(task_id: int, run_id: int):
             run.status = RunStatus.success
             run.output_text = result.get("output_text", "")
             run.output_data = result.get("output_data")
+            # A handler that decided nothing should reach the user this run
+            # (e.g. no follow-up signal fired) still records its reasoning on
+            # the run, but the run's output must not be sent anywhere.
+            skip_delivery = bool(result.get("skip_delivery"))
 
         except SoftTimeLimitExceeded:
             # Let the Celery soft-timeout propagate to the sync wrapper
@@ -267,11 +272,16 @@ async def _execute_automation_async(task_id: int, run_id: int):
             raise
 
         # Deliver output if successful
-        if run.status == RunStatus.success:
+        if run.status == RunStatus.success and not skip_delivery:
             try:
                 from fleetmule_core.services.tasks_service import deliver_output
 
                 await deliver_output(db, task, run)
+                # deliver_output only flushes, and the session close at the
+                # end of this task rolls back anything uncommitted — without
+                # this commit the delivery ledger (run.delivered_channels)
+                # and the in-app notification rows never persist.
+                await db.commit()
             except Exception:
                 logger.error(
                     "automation_delivery_error",
@@ -279,6 +289,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
                     run_id=run_id,
                     exc_info=True,
                 )
+                await db.rollback()
 
 
 @app.task(
@@ -1444,6 +1455,339 @@ async def _handle_document_ai_backfill(db, task, _run):
     }
 
 
+# --- Proactive follow-up nudges -------------------------------------------
+
+# Evaluation order is also the priority order: a fresh inspection with
+# violations is the most compelling reason to reach out, a generic quiet
+# spell the least. At most one nudge is sent per run.
+#
+# Every nudge must name the exact words that act on its offer. These
+# messages are delivered straight to Telegram, so they never enter the
+# assistant's own conversation history: a bare "yes please" arrives with
+# nothing attached to it, while "check my permits" carries its own meaning.
+_NUDGE_INSPECTIONS = "inspections"
+_NUDGE_RECRUITING = "recruiting"
+_NUDGE_QUIET = "quiet_carrier"
+
+_NUDGE_DEFAULTS = {
+    "inspection_lookback_days": 30,
+    "inspection_cooldown_days": 30,
+    "recruiting_lookback_days": 14,
+    "recruiting_cooldown_days": 14,
+    "quiet_after_days": 14,
+    "quiet_cooldown_days": 14,
+    "min_days_between_nudges": 7,
+}
+
+# Ceiling for every day-valued config knob. The cooldown ledger is derived
+# from run history, so the largest configurable window must always fit in
+# one bounded fetch of the task's ~daily runs.
+_NUDGE_MAX_DAYS = 365
+
+
+def _skip(reason: str, text: str) -> dict:
+    return {
+        "output_text": text,
+        "output_data": {"nudge_type": None, "reason": reason},
+        "skip_delivery": True,
+    }
+
+
+def _nudge_config(raw: dict | None) -> dict:
+    """Overlay task.config onto the defaults, ignoring malformed values.
+
+    The config JSON is hand-editable; a wrong-typed value must degrade to
+    the default rather than fail the run daily and silence the feature,
+    and an oversized value is clamped rather than allowed to outgrow the
+    ledger window.
+    """
+    config = dict(_NUDGE_DEFAULTS)
+    for key in _NUDGE_DEFAULTS:
+        value = (raw or {}).get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            config[key] = min(value, _NUDGE_MAX_DAYS)
+    return config
+
+
+async def _nudge_history(db, task, now: datetime, window_days: int) -> list:
+    """Successful runs of this task inside the cooldown window, newest first.
+
+    The task is scheduled daily, so the window holds about one run per day;
+    toggling the feature off and on adds the odd extra run. With every
+    day-valued knob clamped to ``_NUDGE_MAX_DAYS``, a limit of the window
+    plus that headroom always covers the window in one bounded fetch.
+    """
+    from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun
+    from sqlmodel import select
+
+    cutoff = now - timedelta(days=window_days)
+    stmt = (
+        select(ScheduledTaskRun)
+        .where(
+            ScheduledTaskRun.scheduled_task_id == task.id,
+            ScheduledTaskRun.status == RunStatus.success,
+            ScheduledTaskRun.created_at >= cutoff,
+        )
+        .order_by(ScheduledTaskRun.created_at.desc())
+        .limit(window_days + 60)
+    )
+    result = await db.exec(stmt)
+    return list(result.all())
+
+
+def _carrier_older_than(client, now: datetime, days: int) -> bool:
+    """Whether the carrier has existed for the whole lookback window.
+
+    A younger carrier has no meaningful "nothing happened for N days" to
+    talk about yet, so absence-based signals must not fire for it.
+    """
+    if client.created_at is None:
+        return False
+    return now - _ensure_utc(client.created_at) >= timedelta(days=days)
+
+
+async def _eval_inspection_nudge(db, client, config: dict, now: datetime):
+    """Recent roadside inspections with violations → offer ELD tracking."""
+    from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
+    from sqlmodel import func, select
+
+    lookback = config["inspection_lookback_days"]
+    date_cutoff = (now - timedelta(days=lookback)).date()
+    insp_where = (
+        FmcsaInspection.client_id == client.id,
+        FmcsaInspection.inspection_date >= date_cutoff,
+    )
+    with_violations = (
+        await db.exec(
+            select(func.count()).where(
+                *insp_where, FmcsaInspection.total_violations_count > 0
+            )
+        )
+    ).one()
+    if with_violations == 0:
+        return None
+
+    total = (await db.exec(select(func.count()).where(*insp_where))).one()
+    top_category = (
+        await db.exec(
+            select(FmcsaViolation.basic_category)
+            .join(FmcsaInspection, FmcsaInspection.id == FmcsaViolation.inspection_id)
+            .where(*insp_where, FmcsaViolation.basic_category.isnot(None))
+            .group_by(FmcsaViolation.basic_category)
+            .order_by(func.count().desc())
+            .limit(1)
+        )
+    ).first()
+    category_hint = f" (mostly {top_category})" if top_category else ""
+    plural = "s" if total != 1 else ""
+    return {
+        "nudge_type": _NUDGE_INSPECTIONS,
+        "message": (
+            f"🔔 Heads up — your carrier had {total} roadside "
+            f"inspection{plural} in the last {lookback} days, "
+            f"{with_violations} with violations{category_hint}. Connecting "
+            "your ELD lets me track these and warn you ahead of time. "
+            'Reply "connect my ELD" and I\'ll walk you through it.'
+        ),
+        "metrics": {"inspections": total, "with_violations": with_violations},
+    }
+
+
+async def _eval_recruiting_nudge(db, client, config: dict, now: datetime):
+    """No drivers added in the window → offer the application link for ads."""
+    from fleetmule_core.models.driver import Driver
+    from sqlmodel import select
+
+    lookback = config["recruiting_lookback_days"]
+    if not _carrier_older_than(client, now, lookback):
+        return None
+
+    # Existence probe, not a count — only "was anyone added" matters, and
+    # LIMIT 1 stops at the first matching row.
+    recently_added = (
+        await db.exec(
+            select(Driver.id)
+            .where(
+                Driver.client_id == client.id,
+                Driver.created_at >= now - timedelta(days=lookback),
+            )
+            .limit(1)
+        )
+    ).first()
+    if recently_added is not None:
+        return None
+
+    return {
+        "nudge_type": _NUDGE_RECRUITING,
+        "message": (
+            f"👋 I noticed no new drivers were added in the last "
+            f"{lookback} days. A Fleetmule application link in your ads "
+            "puts applicants straight into your pipeline and shows which "
+            "ads actually bring drivers. "
+            'Reply "send my application link" and it\'s yours.'
+        ),
+        "metrics": {"lookback_days": lookback},
+    }
+
+
+async def _eval_quiet_carrier_nudge(db, client, config: dict, now: datetime):
+    """Quiet activity feed → offer a permit check across the fleet.
+
+    Only offered when the carrier has active vehicles — the offer is a
+    unit-by-unit permit check, which is meaningless for an empty fleet.
+    """
+    from fleetmule_core.models.carrier import Activity
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
+    from sqlmodel import select
+
+    quiet_days = config["quiet_after_days"]
+    if not _carrier_older_than(client, now, quiet_days):
+        return None
+
+    recent_activity = (
+        await db.exec(
+            select(Activity.id)
+            .where(
+                Activity.client_id == client.id,
+                Activity.created_at >= now - timedelta(days=quiet_days),
+            )
+            .limit(1)
+        )
+    ).first()
+    if recent_activity is not None:
+        return None
+
+    has_vehicles = (
+        await db.exec(
+            select(Vehicle.id)
+            .where(
+                Vehicle.client_id == client.id,
+                Vehicle.archived_at.is_(None),
+                Vehicle.status == VehicleStatus.active,
+            )
+            .limit(1)
+        )
+    ).first()
+    if has_vehicles is None:
+        return None
+
+    return {
+        "nudge_type": _NUDGE_QUIET,
+        "message": (
+            f"👋 Your carrier profile has been quiet for about "
+            f"{quiet_days} days. I can go through your units and find who "
+            "is missing permits in which state. "
+            'Reply "check my permits" and I\'ll start.'
+        ),
+        "metrics": {"quiet_days": quiet_days},
+    }
+
+
+async def _handle_proactive_followup(db, task, _run):
+    """Send at most one proactive Molly follow-up when a retention signal fires.
+
+    Cooldowns are derived from run history rather than stored state: a nudge
+    counts as sent only if its run recorded a non-empty ``delivered_channels``,
+    so a run whose delivery failed entirely does not consume the cooldown and
+    the nudge is retried on the next daily run.
+    """
+    from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.services.assistant_settings import (
+        is_proactive_followups_enabled,
+    )
+    from sqlmodel import select
+
+    now = datetime.now(UTC)
+    config = _nudge_config(task.config)
+
+    client = await db.get(Client, task.client_id)
+    if client is None:
+        return _skip("carrier_missing", "Carrier no longer exists.")
+
+    # The settings toggle is re-checked at run time so a carrier that opted
+    # out stays silent even if this task was left active by a stale write.
+    if not is_proactive_followups_enabled(client.settings):
+        return _skip(
+            "disabled_for_carrier",
+            "Proactive follow-ups are turned off for this carrier.",
+        )
+
+    # The ledger must look back far enough for every rule that reads it —
+    # the min gap included, or a config with short cooldowns could re-send
+    # inside the gap because the earlier send fell outside the window.
+    max_window = max(
+        config["inspection_cooldown_days"],
+        config["recruiting_cooldown_days"],
+        config["quiet_cooldown_days"],
+        config["min_days_between_nudges"],
+    )
+    history = await _nudge_history(db, task, now, max_window + 1)
+
+    last_sent: dict[str, datetime] = {}
+    for past in history:
+        past_type = (past.output_data or {}).get("nudge_type")
+        if not past_type or not past.delivered_channels:
+            continue
+        if past_type not in last_sent:
+            last_sent[past_type] = _ensure_utc(past.started_at or past.created_at)
+
+    if last_sent:
+        gap = timedelta(days=config["min_days_between_nudges"])
+        if now - max(last_sent.values()) < gap:
+            return _skip(
+                "min_gap",
+                "A follow-up went out recently — holding off to avoid spam.",
+            )
+
+    def _under_cooldown(nudge_type: str, cooldown_days: int) -> bool:
+        sent_at = last_sent.get(nudge_type)
+        return sent_at is not None and now - sent_at < timedelta(days=cooldown_days)
+
+    evaluators = (
+        (_NUDGE_INSPECTIONS, "inspection_cooldown_days", _eval_inspection_nudge),
+        (_NUDGE_RECRUITING, "recruiting_cooldown_days", _eval_recruiting_nudge),
+        (_NUDGE_QUIET, "quiet_cooldown_days", _eval_quiet_carrier_nudge),
+    )
+    nudge = None
+    for nudge_type, cooldown_key, evaluate in evaluators:
+        if _under_cooldown(nudge_type, config[cooldown_key]):
+            continue
+        nudge = await evaluate(db, client, config, now)
+        if nudge is not None:
+            break
+
+    if nudge is None:
+        return _skip("no_signal", "No follow-up needed today — nothing to flag.")
+
+    # Delivery targets track the carrier's currently allow-listed Telegram
+    # groups: the stored list is refreshed on every send so groups linked
+    # after the toggle was flipped still receive nudges.
+    group_ids = (
+        await db.exec(
+            select(BotAllowedGroup.telegram_group_id).where(
+                BotAllowedGroup.client_id == task.client_id,
+                BotAllowedGroup.is_active.is_(True),
+            )
+        )
+    ).all()
+    task.telegram_chat_ids = list(group_ids) or None
+    db.add(task)
+
+    logger.info(
+        "proactive_followup_nudge_selected",
+        task_id=task.id,
+        client_id=task.client_id,
+        nudge_type=nudge["nudge_type"],
+        telegram_targets=len(group_ids),
+    )
+
+    return {
+        "output_text": nudge["message"],
+        "output_data": {"nudge_type": nudge["nudge_type"], **nudge["metrics"]},
+    }
+
+
 # Handler registry — maps ScheduledTaskType to async handler functions
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
@@ -1451,4 +1795,5 @@ AUTOMATION_HANDLERS = {
     ScheduledTaskType.inactive_candidate_followup: _handle_inactive_candidate_followup,
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
     ScheduledTaskType.document_ai_backfill: _handle_document_ai_backfill,
+    ScheduledTaskType.proactive_followup: _handle_proactive_followup,
 }

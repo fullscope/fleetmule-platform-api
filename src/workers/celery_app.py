@@ -58,6 +58,13 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_poll.poll_permit_sync",
         "schedule": 3600.0,  # every 60 minutes
     },
+    "process-permit-retries": {
+        # Dispatch permit requests operators asked us to retry after the state
+        # portal failed on them. 2 min so a retry fires close to the "in 30
+        # minutes" the failure modal promised, rather than up to 5 late.
+        "task": "src.workers.tasks.permit_retry.process_permit_retries",
+        "schedule": 120.0,
+    },
     "sweep-stale-hut-requests": {
         # Fail NY OSCAR fetches still waiting for the vehicle-list CSV email past
         # the timeout (OSCAR never emailed it). 30 min is well below the default
@@ -143,13 +150,29 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.subscription_chase.scan_subscription_chase",
         "schedule": crontab(hour=10, minute=0),
     },
-    "sync-quest-sites-incremental": {
-        "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
-        "schedule": crontab(hour=5, minute=15),  # Daily ~off-hours UTC
+    "sync-quest-sites-daily": {
+        # US off-hours (05:15 UTC ≈ late evening / early morning US). Quest
+        # FullRetrieve must not run in US business hours — do not "fix" this
+        # into daytime UTC. Empty cache → FullRetrieve, else UpdateRetrieve.
+        # Logs: quest_sites_daily_sync_succeeded / _failed / _skipped_*.
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_daily",
+        "schedule": crontab(hour=5, minute=15),
     },
-    "sync-quest-sites-full-weekly": {
-        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
-        "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
+    "sync-quest-sites-full-monthly": {
+        # Monthly FullRetrieve on the 1st at 04:00 UTC (US off-hours) for
+        # catalog drift. Shares a Redis lock with the daily task.
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full_monthly",
+        "schedule": crontab(hour=4, minute=0, day_of_month=1),
+    },
+    "scan-chains-chase-daily": {
+        # Winter-chain reminders. 15:00 UTC = 7:00 AM PST / 9:00 AM CST during
+        # chain season (Nov-Mar), so the driver SMS lands in the working day
+        # rather than overnight — and an hour later on either side of DST. Beat
+        # runs on UTC (see `timezone` above) — the per-carrier "weekly on
+        # Monday" choice is evaluated against this UTC weekday.
+        # No-op unless a carrier enabled Winter Chains in its settings.
+        "task": "src.workers.tasks.chains_chase.scan_chains_chase",
+        "schedule": crontab(hour=15, minute=0),
     },
     "prompt-evolution-daily-pass": {
         # Analyses Molly turn telemetry, files bug candidates, and drafts
@@ -178,11 +201,23 @@ if settings.CLEARINGHOUSE_CONSENT_POLL_ENABLED:
         "schedule": 480.0,  # every 8 minutes
     }
 
+# Permit portal synthetic health checks (R2) — exercises each live state
+# permit portal read-only using a real verified carrier credential. Gated
+# off by default so shipping this is a no-op: no beat entry, no checks, no
+# alerts. See `PERMIT_HEALTH_CHECK_ENABLED` in src/settings/third_party.py.
+if settings.PERMIT_HEALTH_CHECK_ENABLED:
+    app.conf.beat_schedule["run-permit-health-checks"] = {
+        "task": "src.workers.tasks.permit_health.run_permit_health_checks",
+        # Deliberately offset from the top-of-hour poll-permit-sync job.
+        "schedule": crontab(minute=20, hour="*/6"),
+    }
+
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
     "src.workers.tasks.clearinghouse_browser",
@@ -191,6 +226,8 @@ app.conf.include = [
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
+    "src.workers.tasks.permit_retry",
+    "src.workers.tasks.permit_health",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_conversations",
@@ -239,6 +276,8 @@ app.conf.include = [
     # Billing — daily chase of owners using the platform without a subscription
     "src.workers.tasks.subscription_chase",
     "src.workers.tasks.quest_sites",
+    # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
+    "src.workers.tasks.chains_chase",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
 ]
@@ -258,6 +297,12 @@ app.conf.task_routes = {
     "src.workers.tasks.permit_renewal.*": {"queue": "permits"},
     "src.workers.tasks.permit_sync.*": {"queue": "permits"},
     "src.workers.tasks.permit_poll.*": {"queue": "permits"},
+    # The health-check orchestrator is DB-only (it enqueues per-portal work,
+    # it never touches a portal itself) and must still run when the
+    # `permits` queue's solo-pool browser worker is wedged or dead — same
+    # reasoning as the two sweepers above. Exact name wins over the glob.
+    "src.workers.tasks.permit_health.run_permit_health_checks": {"queue": "celery"},
+    "src.workers.tasks.permit_health.*": {"queue": "permits"},
 }
 
 

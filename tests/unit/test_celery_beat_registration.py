@@ -53,3 +53,12 @@ def test_the_prompt_evolution_pass_is_schedulable(app):
     """The pass has no other trigger: if beat cannot reach it, it never runs."""
     entry = app.conf.beat_schedule["prompt-evolution-daily-pass"]
     assert entry["task"] in app.tasks
+
+
+def test_quest_sites_daily_and_monthly_are_schedulable(app):
+    daily = app.conf.beat_schedule["sync-quest-sites-daily"]
+    monthly = app.conf.beat_schedule["sync-quest-sites-full-monthly"]
+    assert daily["task"] in app.tasks
+    assert monthly["task"] in app.tasks
+    assert "sync-quest-sites-incremental" not in app.conf.beat_schedule
+    assert "sync-quest-sites-full-weekly" not in app.conf.beat_schedule

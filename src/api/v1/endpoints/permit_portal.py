@@ -28,6 +28,7 @@ from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
     PermitPortalVehicle,
+    PermitRetryJob,
     PermitType,
 )
 from sqlalchemy.exc import IntegrityError
@@ -50,10 +51,12 @@ from src.schemas.permit import (
     PermitInventoryFetchRead,
     PermitInventorySnapshotRead,
     PermitPortalVehicleRead,
+    PermitRetryJobRead,
     PermitTaskStatusResponse,
     PortalInfoRead,
     PortalVehicleRead,
     RemoveVehicleFromPortalRequest,
+    SchedulePermitRetryRequest,
     StartInventoryFetchRequest,
     SyncResultRead,
 )
@@ -90,6 +93,7 @@ _PORTAL_REQUIRED_FIELDS: dict[str, list[str]] = {
     response_model=list[PortalInfoRead],
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="list_portals",
+    tags=["agent:fleet"],
 )
 async def list_portals(current_user: CurrentUser) -> Any:
     """List all portals with their capabilities from the registry."""
@@ -112,6 +116,7 @@ async def list_portals(current_user: CurrentUser) -> Any:
     response_model=PortalInfoRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_portal_capabilities",
+    tags=["agent:fleet"],
 )
 async def get_portal_capabilities(
     permit_type: PermitType,
@@ -144,6 +149,7 @@ async def get_portal_capabilities(
     response_model=list[CarrierPermitConfigRead],
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="list_permit_configs",
+    tags=["agent:fleet"],
 )
 async def list_permit_configs(
     db: AsyncSessionDep,
@@ -161,6 +167,7 @@ async def list_permit_configs(
     response_model=AssignedPermitCardRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_assigned_permit_card",
+    tags=["agent:fleet"],
 )
 async def get_assigned_permit_card(
     db: AsyncSessionDep,
@@ -193,6 +200,7 @@ async def get_assigned_permit_card(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="create_permit_config",
+    tags=["agent:fleet"],
 )
 async def create_permit_config(
     db: AsyncSessionDep,
@@ -235,6 +243,7 @@ async def create_permit_config(
     response_model=CarrierPermitConfigRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="update_permit_config",
+    tags=["agent:fleet"],
 )
 async def update_permit_config(
     config_id: int,
@@ -286,6 +295,47 @@ async def update_permit_config(
     return config
 
 
+@router.delete(
+    "/config/{config_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_carrier_permission("permits.credentials"))],
+    operation_id="delete_permit_config",
+)
+async def delete_permit_config(
+    config_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> None:
+    """Remove a carrier's setup for one permit portal.
+
+    Disconnects the portal from the carrier: the stored credential link and
+    sync settings go away, and no further permits can be obtained for that
+    state until it is set up again. Permits already issued are untouched —
+    this does not cancel anything on the state portal, which is what
+    ``remove_vehicle_from_portal`` does.
+
+    Gated on ``permits.credentials`` to match its PATCH sibling, since both
+    govern the portal login binding.
+    """
+    config = await CarrierPermitConfig.find(db, config_id)
+    if not config or config.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Permit config not found",
+        )
+
+    permit_type = config.permit_type
+    await config.delete(db)
+    logger.info(
+        "carrier_permit_config_deleted",
+        config_id=config_id,
+        client_id=client.id,
+        permit_type=permit_type,
+        user_id=current_user.id,
+    )
+
+
 # ── Portal action endpoints (Celery dispatch) ──────────────────────────────────
 
 
@@ -295,6 +345,7 @@ async def update_permit_config(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_sync",
+    tags=["agent:fleet"],
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -342,6 +393,7 @@ async def trigger_sync(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_portal_inventory",
+    tags=["agent:fleet"],
 )
 async def get_portal_inventory(
     db: AsyncSessionDep,
@@ -438,6 +490,7 @@ async def get_portal_inventory(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="start_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def start_inventory_fetch(
     db: AsyncSessionDep,
@@ -614,6 +667,7 @@ async def start_inventory_fetch(
     response_model=PermitInventoryFetchRead | None,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_latest_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def get_latest_inventory_fetch(
     db: AsyncSessionDep,
@@ -639,6 +693,7 @@ async def get_latest_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def get_inventory_fetch(
     fetch_id: int,
@@ -660,6 +715,7 @@ async def get_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_inventory_fetch",
+    tags=["agent:fleet"],
 )
 async def cancel_inventory_fetch(
     fetch_id: int,
@@ -746,6 +802,7 @@ async def cancel_inventory_fetch(
     response_model=PermitInventorySnapshotRead,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_inventory_snapshot",
+    tags=["agent:fleet"],
 )
 async def get_inventory_snapshot(
     db: AsyncSessionDep,
@@ -828,6 +885,7 @@ async def get_inventory_snapshot(
     "/portal/add-vehicle",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="add_vehicle_to_portal",
+    tags=["agent:fleet"],
 )
 async def add_vehicle_to_portal(
     db: AsyncSessionDep,
@@ -945,58 +1003,276 @@ async def add_vehicle_to_portal(
     )
 
 
+# Long enough to outlast a cancellation that runs to its hard time limit, so a
+# job still working the portal keeps its claim; short enough that a worker that
+# died without releasing it does not strand the vehicle for long.
+_CANCEL_CLAIM_TTL_SECONDS = 480
+
+
+def _cancel_claim_key(client_id: int, permit_type: PermitType, vin: str) -> str:
+    """Key the claim by exactly what a duplicate would repeat."""
+    return f"permit:cancel:{client_id}:{permit_type.value}:{vin}"
+
+
+async def _claim_cancellation(
+    client_id: int, permit_type: PermitType, vin: str
+) -> bool:
+    """Take an exclusive claim on cancelling one vehicle's permit.
+
+    A second dispatch for the same vehicle and state is never something the
+    user meant — it is a double-click, an impatient refresh, or a model
+    re-issuing a call whose result it did not see. The first job may already
+    have cancelled by the time the second reaches the portal, and the second
+    then either fails confusingly or cancels a permit bought again since.
+
+    Best-effort by design: without Redis, or with Redis unreachable, this
+    grants the claim rather than refusing. The guard is a second line — the
+    surfaces track their own in-flight jobs — and a Redis outage must not take
+    permit cancellation down with it. The failure is logged so the degraded
+    state is visible rather than silent.
+
+    The claim expires on its own rather than being released when the job
+    finishes: the worker is the only party that knows the outcome, and a
+    cancellation whose outcome is unknown is precisely one that must not be
+    re-run. Waiting out the TTL is the correct behaviour for that case and an
+    acceptable cost for the rest.
+    """
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return True
+
+    from redis.asyncio import Redis as AsyncRedis
+
+    try:
+        r = AsyncRedis.from_url(settings.REDIS_URL)
+        try:
+            took = await r.set(
+                _cancel_claim_key(client_id, permit_type, vin),
+                "1",
+                nx=True,
+                ex=_CANCEL_CLAIM_TTL_SECONDS,
+            )
+        finally:
+            await r.aclose()
+    except Exception:
+        logger.warning("permit_cancel_claim_unavailable", exc_info=True)
+        return True
+    return bool(took)
+
+
+async def _release_cancellation_claim(
+    client_id: int, permit_type: PermitType, vin: str
+) -> None:
+    """Give a claim back after a dispatch that never produced a job."""
+    from src.settings.settings import get_settings
+
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return
+
+    from redis.asyncio import Redis as AsyncRedis
+
+    try:
+        r = AsyncRedis.from_url(settings.REDIS_URL)
+        try:
+            await r.delete(_cancel_claim_key(client_id, permit_type, vin))
+        finally:
+            await r.aclose()
+    except Exception:
+        logger.debug("permit_cancel_claim_release_failed", exc_info=True)
+
+
+# Portals whose automation only runs headed. Chromium cannot start headed
+# without a display and the browser-worker image ships none, so a job
+# dispatched for one of these cannot succeed — it burns a worker slot until
+# the soft time limit kills it and reports a failure that reads like the
+# portal's fault. Named here rather than in the portal registry because the
+# constraint belongs to how we run the worker, not to what the portal can do:
+# the same automation works on a desktop session today, and resolving the
+# image is what removes the entry.
+#
+# Acquisition and credential verification for these portals have the same
+# problem and are deliberately left alone — they are existing flows with
+# their own failure handling, and changing them is not this route's job.
+_PORTALS_NEEDING_A_DISPLAY: frozenset[PermitType] = frozenset({PermitType.new_york})
+
+
 @router.post(
     "/portal/remove-vehicle",
     response_model=SyncResultRead,
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="remove_vehicle_from_portal",
+    tags=["agent:fleet"],
 )
 async def remove_vehicle_from_portal(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
     request_body: RemoveVehicleFromPortalRequest,
-    permit_type: PermitType = PermitType.kentucky,
+    # Required, and deliberately without the default its read-only siblings
+    # carry. A default answers "which state" for a caller that never said,
+    # and here that answer cancels a real permit in a state nobody named —
+    # irreversibly, with no refund, and plausibly on a carrier that holds
+    # permits in several states. The wrong-state case is worse than the
+    # unspecified one: a caller that omits it gets a 422 it can correct,
+    # where a default gets a cancellation it cannot. The read-only siblings
+    # keep their default because a wrong guess there costs a re-read; the
+    # other route that ends something identifies its target outright too.
+    permit_type: PermitType,
 ) -> Any:
-    """Remove a vehicle from the portal inventory (async via Celery).
+    """Cancel a vehicle's permit on the state portal.
 
-    Returns HTTP 202 immediately; the remove operation runs asynchronously.
-    Returns HTTP 404 if the portal does not support REMOVE_VEHICLE.
+    Ends the carrier's registration for that vehicle with New Mexico, Oregon
+    or Kentucky — the portal-side counterpart to deleting the permit record.
+    Identify the vehicle by ``vehicle_id`` (the VIN is read from the fleet
+    record) or by ``vin`` directly; Kentucky additionally needs
+    ``portal_vehicle_guid`` because KYU matches on its own id. New York
+    supports cancellation but cannot be run from here yet and returns 503.
+
+    ``permit_type`` names the state and has no default: pass the state the
+    user actually asked about. Cancellation is irreversible and earns no
+    refund on most portals, so the caller is expected to have confirmed both
+    the vehicle and the state with the user first.
+
+    Returns HTTP 202 immediately; the cancellation runs asynchronously and its
+    outcome is read from the task status. Returns HTTP 404 if the portal does
+    not support cancellation, or if ``vehicle_id`` names no vehicle belonging
+    to this carrier; HTTP 503 for a portal we cannot drive right now; and
+    HTTP 409 when a cancellation for the same vehicle and state is already
+    running.
     """
+    portal_info = get_portal(permit_type)
     if not has_capability(permit_type, PortalCapability.REMOVE_VEHICLE):
-        info = get_portal(permit_type)
-        detail = f"{info.name} does not support removing vehicles"
-        if not info.investigated:
+        detail = f"{portal_info.name} does not support removing vehicles"
+        if not portal_info.investigated:
             detail += " (portal not yet investigated)"
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
+    if permit_type in _PORTALS_NEEDING_A_DISPLAY:
+        # 503 rather than 404: the portal does support cancellation, we
+        # cannot run it right now. Refusing here is the whole point — a
+        # dispatched job would sit for the soft time limit and then report a
+        # failure indistinguishable from the portal being down, which is the
+        # one message that must not be sent about a cancellation.
+        logger.warning(
+            "permit_remove_vehicle_rejected_no_display",
+            client_id=client.id,
+            permit_type=permit_type,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                f"Cancelling a {portal_info.name} permit is temporarily "
+                "unavailable. Cancel it directly in the portal for now — "
+                "nothing has been changed here."
+            ),
+        )
+
+    from fleetmule_core.models.driver import Vehicle
+
+    vin = (request_body.vin or "").strip().upper()
+    vehicle_id = request_body.vehicle_id
+
+    # Resolving identifiers here (rather than in the worker) keeps the tenant
+    # check on the request path: a vehicle_id belonging to another carrier must
+    # fail as a 404 now, not as a dispatched job that cancels someone else's
+    # permit.
+    if vehicle_id is not None:
+        vehicle = await db.get(Vehicle, vehicle_id)
+        if not vehicle or vehicle.client_id != client.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Vehicle not found",
+            )
+        if not vin:
+            vin = (vehicle.vin or "").strip().upper()
+
+    if not vin:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "This vehicle has no VIN on file, and the portals look a permit "
+                "up by VIN. Add the VIN to the vehicle record and retry."
+            ),
+        )
+
+    portal_guid = (request_body.portal_vehicle_guid or "").strip()
+    if portal_info.removal_requires_portal_guid and not portal_guid:
+        # Kentucky selects the row by its own id, so a VIN is not enough. The
+        # last inventory sync already stored that id on the permit, so read it
+        # rather than making the caller run a fresh scan to hand back a value
+        # we hold — the same reason the VIN is resolved above.
+        portal_guid = await _stored_portal_guid(
+            db, client.id, permit_type, vehicle_id=vehicle_id, vin=vin
+        )
+        if not portal_guid:
+            # Nothing stored either, so this portal has never been synced for
+            # the vehicle. Refusing now beats dispatching a job that cannot
+            # succeed.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"{portal_info.name} identifies vehicles by its own id, and "
+                    "none is on file for this vehicle. Fetch the portal "
+                    "inventory first, then retry the cancellation."
+                ),
+            )
+
+    if not await _claim_cancellation(client.id, permit_type, vin):
+        logger.info(
+            "permit_remove_vehicle_already_in_flight",
+            client_id=client.id,
+            permit_type=permit_type,
+            vin=vin,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "A cancellation is already running for this vehicle and "
+                "state. Wait for it to finish before starting another — "
+                "running two can cancel a permit twice."
+            ),
+        )
+
     from src.workers.celery_app import app as celery_app
 
-    task = celery_app.send_task(
-        "src.workers.tasks.permit_sync.remove_vehicle_from_portal",
-        args=[
-            client.id,
-            permit_type.value,
-            request_body.vin,
-            request_body.portal_vehicle_guid,
-            current_user.id,
-        ],
-        queue="permits",
-    )
+    try:
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_sync.remove_vehicle_from_portal",
+            args=[
+                client.id,
+                permit_type.value,
+                vin,
+                portal_guid,
+                current_user.id,
+            ],
+            queue="permits",
+        )
+    except Exception:
+        # A claim with no job behind it would lock the vehicle out for the
+        # full TTL for nothing.
+        await _release_cancellation_claim(client.id, permit_type, vin)
+        raise
     task_id = task.id if task is not None else "mock"
     logger.info(
         "permit_remove_vehicle_dispatched",
         client_id=client.id,
         permit_type=permit_type,
-        vin=request_body.vin,
+        vin=vin,
+        vehicle_id=vehicle_id,
+        portal_guid_resolved=bool(portal_guid),
         task_id=task_id,
         user_id=current_user.id,
     )
     return SyncResultRead(
         task_id=task_id,
         status="dispatched",
-        message="Remove vehicle task dispatched",
+        message="Permit cancellation dispatched",
     )
 
 
@@ -1006,6 +1282,7 @@ async def remove_vehicle_from_portal(
     response_model=EntityDocumentRead | None,
     responses={202: {"model": SyncResultRead}},
     operation_id="get_permit_document",
+    tags=["agent:fleet"],
 )
 async def get_permit_document(
     db: AsyncSessionDep,
@@ -1014,7 +1291,14 @@ async def get_permit_document(
     request_body: GetPermitDocumentRequest,
     permit_type: PermitType = PermitType.kentucky,
 ) -> Any:
-    """Fetch a permit document PDF from the portal and save it as a vehicle document.
+    """Obtain a permit: enrolls the vehicle and pays if it is not registered yet.
+
+    Despite the name this is the acquisition path, not a lookup — when the
+    vehicle is not already registered with the state it enrolls it and pays the
+    portal's fee (New Mexico $10/yr, New York $1.50 biennial, California
+    variable). Never call it to inspect or find an existing permit; use
+    ``list_permits_by_vehicle`` for that, and ``remove_vehicle_from_portal``
+    to cancel one. Calling it twice can double-enroll the vehicle.
 
     All portals with browser or hybrid access_mode (KY, OR, NM, NY) dispatch a
     Celery task to the browser-worker and return 202 immediately.
@@ -1218,6 +1502,7 @@ async def get_permit_document(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="verify_portal_credentials",
+    tags=["agent:fleet"],
 )
 async def verify_portal_credentials(
     db: AsyncSessionDep,
@@ -1323,6 +1608,7 @@ async def verify_portal_credentials(
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     responses={202: {"model": SyncResultRead}},
     operation_id="pay_past_due_fee",
+    tags=["agent:fleet"],
 )
 async def pay_past_due_fee(
     db: AsyncSessionDep,
@@ -1393,6 +1679,7 @@ async def pay_past_due_fee(
     response_model=PermitTaskStatusResponse,
     dependencies=[Depends(require_carrier_permission("permits.view"))],
     operation_id="get_permit_task_status",
+    tags=["agent:fleet"],
 )
 async def get_permit_task_status(
     task_id: str,
@@ -1407,23 +1694,12 @@ async def get_permit_task_status(
     The task must have been dispatched for this carrier — returns 404 if the
     task_id is unknown or belongs to a different carrier.
     """
-    from src.workers.celery_app import app as celery_app
-
-    result = celery_app.AsyncResult(task_id)
-
-    # Best-effort carrier ownership check: if Celery stored the task args
-    # (requires result_extended=True), verify args[0] matches the requesting
-    # carrier.  If args aren't available (task still queued, or dispatched
-    # before result_extended was enabled), fall through — task UUIDs are
-    # cryptographically random and not guessable.
-    task_args = result.args  # tuple or None (requires result_extended=True)
-    if task_args and len(task_args) >= 1:
-        task_carrier_id = task_args[0]
-        if task_carrier_id != client.id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Task not found",
-            )
+    result = _resolve_owned_task_result(task_id, client.id)
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Task not found",
+        )
 
     response = {
         "task_id": task_id,
@@ -1434,11 +1710,423 @@ async def get_permit_task_status(
         if result.successful():
             response["result"] = result.result
         else:
-            response["result"] = {"error": str(result.result)}
+            # The worker converts every failure it can into a structured
+            # result, so reaching here means something escaped it entirely.
+            # ``str(result.result)`` is the raw exception — a Playwright
+            # selector dump, a stack trace — and shipping it to the browser is
+            # what used to put "waiting for locator(\"#VIN\")" in a toast.
+            # Send a clean summary instead; the real text is in the worker
+            # logs and on the engineering ticket.
+            logger.warning(
+                "permit_task_failed_unstructured",
+                task_id=task_id,
+                client_id=client.id,
+                error=str(result.result)[:500],
+            )
+            response["result"] = _opaque_task_failure(result.name)
     return response
 
 
+# The task whose unclassified death is ambiguous rather than harmless: it ends
+# a state registration, so "it stopped, try again" is the one thing that must
+# never be said about it without knowing whether it landed.
+_CANCEL_TASK_NAME = "src.workers.tasks.permit_sync.remove_vehicle_from_portal"
+
+
+def _opaque_task_failure(task_name: str | None) -> dict:
+    """The result payload for a permit task that died without classifying itself.
+
+    An unclassified death is by definition a run whose outcome nobody
+    recorded, so nothing here may assert what did or did not happen at the
+    portal. What it can do is say which way the uncertainty cuts, and that
+    depends on what was being attempted.
+
+    A cancellation may already have ended the registration, and both the web
+    UI and Molly read this payload and act on it — so it says the outcome is
+    unknown and sends the reader to the portal. Anything else keeps the
+    original wording, minus the claim that nothing was charged: a request
+    that died after checkout cannot promise that either, and the retry
+    endpoint next door already refuses post-checkout retries for exactly
+    that reason.
+
+    *task_name* comes from the result backend and is ``None`` when the name
+    was not recorded. Unknown is treated as the cautious branch: a payload
+    that cannot tell which task it describes cannot promise anything about
+    it.
+    """
+    if task_name is None or task_name == _CANCEL_TASK_NAME:
+        return {
+            "success": False,
+            "error": "automation_error",
+            "message": (
+                "This request stopped partway through and its outcome is "
+                "unknown. Check the portal before trying again."
+            ),
+            "failure": {
+                "title": "This request did not finish",
+                "detail": (
+                    "The request stopped unexpectedly, and we have no record "
+                    "of what the portal did. If this was a cancellation, the "
+                    "permit may or may not have been cancelled."
+                ),
+                "category": "automation_error",
+                "suggested_action": (
+                    "Check the vehicle in the state portal before doing "
+                    "anything else. Do not run the same request again until "
+                    "you know whether the first one went through."
+                ),
+                "portal_issue": None,
+                "portal_name": None,
+                "retry_eligible": False,
+                "evidence": {},
+            },
+        }
+    return {
+        "success": False,
+        "error": "automation_error",
+        "message": (
+            "The permit request could not be completed. Our team has been "
+            "notified and is looking into it."
+        ),
+        "failure": {
+            "title": "This permit request could not be completed",
+            "detail": (
+                "The request stopped unexpectedly before the portal returned "
+                "a permit. We have no record of what the portal did."
+            ),
+            "category": "automation_error",
+            "suggested_action": (
+                "Check the portal before requesting this permit again, in "
+                "case the run got far enough to charge. Our engineering team "
+                "has the technical details from this attempt."
+            ),
+            "portal_issue": None,
+            "portal_name": None,
+            "retry_eligible": False,
+            "evidence": {},
+        },
+    }
+
+
+def _resolve_owned_task_result(task_id: str, client_id: int):
+    """Resolve a Celery ``AsyncResult`` for *task_id*, scoped to *client_id*.
+
+    Shared by ``get_permit_task_status`` and ``schedule_permit_retry`` — both
+    need the same "is this task even this carrier's" check before trusting
+    anything about it.
+
+    Best-effort carrier ownership check: if Celery stored the task args
+    (requires ``result_extended=True``), verify ``args[0]`` matches the
+    requesting carrier. If args aren't available (task still queued, or
+    dispatched before ``result_extended`` was enabled), fall through — task
+    UUIDs are cryptographically random and not guessable.
+
+    Returns the ``AsyncResult``, or ``None`` when the task is known to
+    belong to a different carrier (callers should treat that the same as
+    "not found" — a 404/422, never revealing the task exists at all).
+    """
+    from src.workers.celery_app import app as celery_app
+
+    result = celery_app.AsyncResult(task_id)
+    task_args = result.args  # tuple or None (requires result_extended=True)
+    if task_args and len(task_args) >= 1 and task_args[0] != client_id:
+        return None
+    return result
+
+
+# ── Scheduled retries ─────────────────────────────────────────────────────────
+
+
+@router.post(
+    "/portal/retries",
+    response_model=PermitRetryJobRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="schedule_permit_retry",
+)
+async def schedule_permit_retry(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    request_body: SchedulePermitRetryRequest,
+) -> Any:
+    """Ask us to run this permit request again later.
+
+    Offered by the failure modal only when the state portal was at fault —
+    but the modal's gate is a UI nicety, not a security boundary, so this
+    endpoint independently verifies eligibility itself before scheduling
+    anything. It does NOT trust a client-supplied category or boolean: it
+    re-fetches the Celery result for ``request_body.task_id`` (the run this
+    retry is for — same lookup ``get_permit_task_status`` does, including
+    the carrier-ownership check) and requires the *worker's own* verdict on
+    that specific run: ``failure.retry_eligible is True``. That verdict is
+    already operation-scoped — a payment task (e.g. the CTC past-due fee)
+    always computes it as False regardless of error code, which a
+    category-only check could never encode. ``is_retry_eligible_failure()``
+    is then applied as a second, defense-in-depth check against that same
+    run's own ``failure.category`` (not anything the client sent). The task
+    is also bound to the exact vehicle + permit_type this request targets
+    (its own ``args[1]``/``args[2]``) — an eligible task_id for vehicle A
+    cannot be presented alongside a request for vehicle B. All checks must
+    pass, or this returns 422 — including when the task result is missing,
+    unowned, for a different vehicle/portal, not finished, or has expired
+    from the result backend (its TTL means an old run simply cannot be
+    retried through this endpoint any more; the operator has to trigger the
+    request again).
+
+    In particular, every mid-checkout code and ``automation_interrupted``
+    are never eligible: a payment may already have been submitted, and an
+    unattended re-run risks charging the card twice. The job is picked up by
+    a beat sweep once its moment passes, so the promise survives the
+    operator closing the tab, and the result reaches them through a
+    notification (and the in-app modal, if they are still around).
+    """
+    from fleetmule_core.models.driver import Vehicle
+
+    from src.services.permit_retry_service import (
+        is_retry_eligible_failure,
+        schedule_retry,
+    )
+
+    vehicle = await db.get(Vehicle, request_body.vehicle_id)
+    if not vehicle or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vehicle not found",
+        )
+
+    ineligible_detail = (
+        "This failure is not eligible for an automatic retry. A scheduled "
+        "retry is only offered when the state portal itself was at fault, "
+        "never for a failure at or after cart/checkout or from a payment "
+        "run — a payment may already have been submitted."
+    )
+
+    task_result = _resolve_owned_task_result(request_body.task_id, client.id)
+    if task_result is None or not task_result.ready():
+        # Covers all three cases the caller cannot tell apart from a task_id
+        # alone: unknown id, a different carrier's task, and an expired
+        # result-backend entry (TTL) — Celery reports all of them as a
+        # not-ready/PENDING lookup, so they get the same conservative answer.
+        logger.warning(
+            "permit_retry_rejected_task_not_found",
+            client_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            task_id=request_body.task_id,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "Could not find the failed run this retry is for — it may "
+                "have expired, already completed, or belong to a different "
+                "carrier. Please try the request again and retry from that "
+                "fresh failure."
+            ),
+        )
+
+    # Bind the task to the exact vehicle/portal this request targets. Without
+    # this, a caller could present an eligible task_id for one vehicle while
+    # asking to retry a different vehicle whose own failure was NOT eligible
+    # (e.g. mid-checkout) — the eligibility check above would pass on the
+    # wrong run entirely, which is exactly the double-charge path this
+    # endpoint exists to close off. get_permit_document_browser tasks carry
+    # args=[client_id, permit_type_value, vehicle_id, user_id]; when args
+    # aren't available yet this falls through unchecked, same as the
+    # ownership check above (task UUIDs are cryptographically random).
+    task_args = task_result.args
+    if task_args and len(task_args) >= 3:
+        if (
+            task_args[1] != request_body.permit_type.value
+            or task_args[2] != request_body.vehicle_id
+        ):
+            logger.warning(
+                "permit_retry_rejected_target_mismatch",
+                client_id=client.id,
+                vehicle_id=request_body.vehicle_id,
+                permit_type=request_body.permit_type.value,
+                task_id=request_body.task_id,
+                task_permit_type=task_args[1],
+                task_vehicle_id=task_args[2],
+                user_id=current_user.id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=ineligible_detail,
+            )
+
+    if not task_result.successful():
+        # The task raised instead of returning a structured result (the same
+        # condition get_permit_task_status calls _opaque_task_failure() for)
+        # — there is no failure summary to trust, so no retry can be offered.
+        logger.warning(
+            "permit_retry_rejected_unstructured_result",
+            client_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            task_id=request_body.task_id,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ineligible_detail,
+        )
+
+    task_payload = task_result.result
+    failure = task_payload.get("failure") if isinstance(task_payload, dict) else None
+    task_retry_eligible = (
+        isinstance(failure, dict) and failure.get("retry_eligible") is True
+    )
+    category = failure.get("category") if isinstance(failure, dict) else None
+
+    if not task_retry_eligible or not is_retry_eligible_failure(category):
+        logger.warning(
+            "permit_retry_rejected_ineligible",
+            client_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            permit_type=request_body.permit_type.value,
+            task_id=request_body.task_id,
+            task_retry_eligible=task_retry_eligible,
+            failure_category=category,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=ineligible_detail,
+        )
+
+    job = await schedule_retry(
+        db,
+        carrier_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        permit_type=request_body.permit_type,
+        user_id=current_user.id,
+        delay_minutes=request_body.delay_minutes,
+        # Derived from the task's own (authoritative) failure summary, not
+        # the client-supplied legacy hint fields — see the schema docstring.
+        # `category` is always truthy here: is_retry_eligible_failure()
+        # above already rejects a falsy category with a 422, so the
+        # `or request_body.failure_category` fallback this used to have was
+        # dead code.
+        failure_category=category,
+        failure_title=(failure or {}).get("title") or request_body.failure_title,
+    )
+    logger.info(
+        "permit_retry_requested",
+        client_id=client.id,
+        vehicle_id=request_body.vehicle_id,
+        permit_type=request_body.permit_type.value,
+        task_id=request_body.task_id,
+        job_id=job.id,
+        user_id=current_user.id,
+    )
+    return job
+
+
+@router.get(
+    "/portal/retries",
+    response_model=list[PermitRetryJobRead],
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_permit_retries",
+    tags=["agent:fleet"],
+)
+async def list_permit_retries(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    vehicle_id: int | None = None,
+) -> Any:
+    """Retries still pending, plus any dispatched in the last couple of hours.
+
+    The web client polls this to learn the Celery task id of a retry the
+    worker has started, so it can deliver that run's outcome wherever the
+    operator is in the app.
+    """
+    from src.services.permit_retry_service import list_active_retry_jobs
+
+    return await list_active_retry_jobs(db, carrier_id=client.id, vehicle_id=vehicle_id)
+
+
+@router.post(
+    "/portal/retries/{job_id}/cancel",
+    response_model=PermitRetryJobRead,
+    dependencies=[Depends(require_carrier_permission("permits.manage"))],
+    operation_id="cancel_permit_retry",
+    tags=["agent:fleet"],
+)
+async def cancel_permit_retry(
+    job_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Withdraw a pending retry. A retry already running is left to finish."""
+    from src.services.permit_retry_service import cancel_retry_job
+
+    job = await db.get(PermitRetryJob, job_id)
+    if not job or job.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Retry not found",
+        )
+    return await cancel_retry_job(db, job)
+
+
 # ── Private helpers ────────────────────────────────────────────────────────────
+
+
+async def _stored_portal_guid(
+    db: AsyncSession,
+    client_id: int,
+    permit_type: PermitType,
+    *,
+    vehicle_id: int | None,
+    vin: str,
+) -> str:
+    """Return the portal's own vehicle id from the last inventory sync, or "".
+
+    Portals that select a vehicle by their own identifier (Kentucky) need a
+    value the caller usually does not hold. The inventory sync already writes
+    it to ``VehiclePermit.portal_vehicle_guid``, so it is read back here
+    instead of sending the caller off to run a fresh scan.
+
+    Matches on ``vehicle_id`` when the caller gave one, otherwise on the
+    vehicle's VIN — both scoped to the carrier, so a VIN that repeats across
+    tenants cannot select another carrier's permit. Newest sync wins when a
+    vehicle somehow carries more than one permit for the portal.
+
+    Blank ids are excluded alongside NULL. Nothing constrains the column to
+    non-empty, and with ``LIMIT 1`` a blank row would otherwise outrank a
+    sibling that holds the real id and be reported as "none on file".
+    """
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.permit import VehiclePermit
+
+    from src.services.permit_vin_match import vin_matches
+
+    stmt = (
+        select(VehiclePermit.portal_vehicle_guid)
+        .where(
+            VehiclePermit.client_id == client_id,
+            VehiclePermit.permit_type == permit_type,
+            VehiclePermit.portal_vehicle_guid.is_not(None),
+            VehiclePermit.portal_vehicle_guid != "",
+        )
+        .order_by(VehiclePermit.last_synced_at.desc().nullslast())
+        .limit(1)
+    )
+    if vehicle_id is not None:
+        stmt = stmt.where(VehiclePermit.vehicle_id == vehicle_id)
+    else:
+        stmt = stmt.where(
+            VehiclePermit.vehicle_id.in_(
+                select(Vehicle.id).where(
+                    Vehicle.client_id == client_id,
+                    vin_matches(Vehicle.vin, vin),
+                )
+            )
+        )
+
+    return (await db.scalar(stmt)) or ""
 
 
 async def _get_cookie_cache():
