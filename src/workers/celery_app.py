@@ -164,6 +164,16 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quest_sites.sync_quest_sites_full_monthly",
         "schedule": crontab(hour=4, minute=0, day_of_month=1),
     },
+    "scan-chains-chase-daily": {
+        # Winter-chain reminders. 15:00 UTC = 7:00 AM PST / 9:00 AM CST during
+        # chain season (Nov-Mar), so the driver SMS lands in the working day
+        # rather than overnight — and an hour later on either side of DST. Beat
+        # runs on UTC (see `timezone` above) — the per-carrier "weekly on
+        # Monday" choice is evaluated against this UTC weekday.
+        # No-op unless a carrier enabled Winter Chains in its settings.
+        "task": "src.workers.tasks.chains_chase.scan_chains_chase",
+        "schedule": crontab(hour=15, minute=0),
+    },
     "prompt-evolution-daily-pass": {
         # Analyses Molly turn telemetry, files bug candidates, and drafts
         # prompt-improvement PRs. No-ops unless the GitHub App credentials
@@ -199,6 +209,7 @@ app.conf.include = [
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
     "src.workers.tasks.clearinghouse_browser",
@@ -255,6 +266,8 @@ app.conf.include = [
     # Billing — daily chase of owners using the platform without a subscription
     "src.workers.tasks.subscription_chase",
     "src.workers.tasks.quest_sites",
+    # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
+    "src.workers.tasks.chains_chase",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
 ]

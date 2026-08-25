@@ -5,6 +5,7 @@ from fastapi.responses import Response
 from fleetmule_core.db.session import get_db
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from fleetmule_core.utils.html_documents import safe_browser_response_headers
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -166,20 +167,23 @@ async def proxy_telegram_file(
         content_type = stored_mime or tg_content_type
 
         # Serve inline so PDFs / images render in the browser instead of
-        # triggering a download.
+        # triggering a download — except markup, which is forced to an
+        # attachment download (rendering a sender-supplied .html here would be
+        # stored XSS against this API origin).
         from src.utils.filename import sanitize_filename
 
-        disposition = "inline"
-        if stored_name:
-            safe_name = sanitize_filename(stored_name)
-            disposition = f'inline; filename="{safe_name}"'
+        safe_name = sanitize_filename(stored_name) if stored_name else None
+        media_type, disposition = safe_browser_response_headers(content_type, safe_name)
 
         return Response(
             content=file_resp.content,
-            media_type=content_type,
+            media_type=media_type,
             headers={
                 "Cache-Control": "public, max-age=86400",
                 "Content-Disposition": disposition,
+                # Never let the browser second-guess the declared type — that
+                # is how a "harmless" attachment becomes an HTML page.
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -271,12 +275,16 @@ async def proxy_email_attachment(
             )
         content_type = att_meta.get("content_type") or "application/octet-stream"
         filename = sanitize_filename(att_meta.get("filename", "attachment"))
+        media_type, disposition = safe_browser_response_headers(content_type, filename)
         return Response(
             content=content,
-            media_type=content_type,
+            media_type=media_type,
             headers={
                 "Cache-Control": "public, max-age=86400",
-                "Content-Disposition": f'inline; filename="{filename}"',
+                "Content-Disposition": disposition,
+                # Never let the browser second-guess the declared type — that
+                # is how a "harmless" attachment becomes an HTML page.
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -405,14 +413,17 @@ async def proxy_email_attachment(
         from src.utils.filename import sanitize_filename
 
         filename = sanitize_filename(att_meta.get("filename", "attachment"))
-        disposition = f'inline; filename="{filename}"'
+        media_type, disposition = safe_browser_response_headers(content_type, filename)
 
         return Response(
             content=file_resp.content,
-            media_type=content_type,
+            media_type=media_type,
             headers={
                 "Cache-Control": "public, max-age=86400",
                 "Content-Disposition": disposition,
+                # Never let the browser second-guess the declared type — that
+                # is how a "harmless" attachment becomes an HTML page.
+                "X-Content-Type-Options": "nosniff",
             },
         )
 
@@ -507,12 +518,14 @@ async def proxy_sms_attachment(
         )
     content_type = att_meta.get("content_type") or "application/octet-stream"
     filename = sanitize_filename(att_meta.get("filename", "attachment"))
+    media_type, disposition = safe_browser_response_headers(content_type, filename)
     return Response(
         content=content,
-        media_type=content_type,
+        media_type=media_type,
         headers={
             "Cache-Control": "public, max-age=86400",
-            "Content-Disposition": f'inline; filename="{filename}"',
+            "Content-Disposition": disposition,
+            "X-Content-Type-Options": "nosniff",
         },
     )
 

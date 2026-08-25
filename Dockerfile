@@ -85,20 +85,10 @@ USER app
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health').read()" || exit 1
 
-# DO NOT raise --workers above 1 without first making MCP session state
-# process-independent (stateless_http=True, or a shared session store).
-#
-# MCP Streamable HTTP sessions live in StreamableHTTPSessionManager._server_instances,
-# a plain dict private to a single Python process. With >1 uvicorn worker there are
-# N disjoint session tables behind one socket and nothing routes a session back to
-# the worker that owns it. HTTP keep-alive normally pins a client connection to one
-# worker, so this stays invisible -- until the connection is re-dialed (ALB idle
-# timeout, deploy, client pool recycle), which lands on an arbitrary worker and
-# returns 404 "Session not found" for a session that is still very much alive in
-# the other worker. Clients cannot recover in-session and re-initialize, which is
-# also what drives the transport leak in docs/tasks/done/task-61 (1155 sessions
-# created / 0 closed).
-#
-# --workers 2 was added in 8a02fe0a for PERF-002; reverting to 1 here. If PERF-002
-# throughput pressure returns, fix the session store first, then scale workers.
+# Kept at one worker, but no longer because of MCP: the endpoint is served
+# statelessly (see src/main.py), so a request no longer has to reach the worker
+# that served the previous one. Two reasons remain before raising it — no audit
+# has been done of the other per-process state for multi-worker safety, and the
+# throughput pressure that originally motivated two workers has not been
+# re-measured since.
 CMD ["fastapi", "run", "src/main.py", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

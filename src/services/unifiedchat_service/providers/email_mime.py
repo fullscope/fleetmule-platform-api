@@ -29,6 +29,7 @@ from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_inbox import UcInbox
 
 from src.utils.filename import sanitize_filename
+from src.utils.filenames import storage_headers
 
 logger = structlog.get_logger(__name__)
 
@@ -104,7 +105,12 @@ def extract_attachments(
             f"clients/{carrier_id}/unifiedchat/inbox/{inbox_id}"
             f"/attachments/{attachment_id}/{filename}"
         )
-        if not get_s3_service().upload_file(content, s3_key, mime):
+        # Inbound email attachments are third-party content: markup is stored
+        # inert so no URL for it can render (see ``storage_headers``).
+        storage_type, storage_disposition = storage_headers(mime)
+        if not get_s3_service().upload_file(
+            content, s3_key, storage_type, content_disposition=storage_disposition
+        ):
             logger.error(
                 "email_attachment_upload_failed", inbox_id=inbox_id, s3_key=s3_key
             )

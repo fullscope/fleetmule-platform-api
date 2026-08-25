@@ -3,6 +3,29 @@
 Prevents lateral tenant movement by binding each MCP Mcp-Session-Id to a
 single ``client_id`` at session-init time.
 
+Scope — read before relying on this
+-----------------------------------
+Two conditions must both hold for this middleware to reject anything, and on
+the Streamable HTTP surface neither does:
+
+1. The request must carry an explicit ``client_id``.  A JSON-RPC tool call
+   carries the carrier in its *body*, which this middleware never parses, so
+   ``requested_client_id`` is ``None`` and every branch falls through to the
+   inner app — including in ``enforce`` mode against a bound session.  Neither
+   source can supply one here: no caller sends ``X-Fleetmule-Client-Id``, and
+   the request path is the MCP endpoint itself, never a ``/carriers/{id}/``
+   URL.
+2. The request must carry an ``Mcp-Session-Id``.  The MCP app is served
+   statelessly, so none is issued.
+
+Condition 1 held before stateless mode too, so this is not something the
+transport change took away, and reverting that change would not bring it
+back.  RBAC (``user_carrier_roles``, enforced per request downstream) is what
+actually separates tenants here.  Making this effective means moving the
+check in-band — a ``fastmcp`` ``Middleware`` on ``on_call_tool``, reading the
+carrier from the tool arguments and the identity from ``get_access_token()``
+— which is a different design, not a config change.
+
 How it works
 ------------
 On the very first request that carries both an ``Mcp-Session-Id`` header and a

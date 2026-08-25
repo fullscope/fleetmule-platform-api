@@ -277,8 +277,24 @@ def build_manifest(schema: dict[str, Any]) -> dict[str, Any]:
             # Parse domain names from agent:* tags
             agent_domains = sorted(t[len(_AGENT_TAG_PREFIX) :] for t in agent_tags)
 
-            # Build summary: prefer summary, fall back to description, then empty
-            summary = operation.get("summary") or operation.get("description") or ""
+            # Build the description the model reads when choosing a tool.
+            #
+            # Prefer the docstring (OpenAPI ``description``) over ``summary``:
+            # FastAPI synthesises ``summary`` from the function name, so it is
+            # the operation_id with spaces ("Remove Vehicle From Portal") and
+            # says nothing the tool name does not already say. Keyword search
+            # over those titles cannot match on intent — a search for "cancel
+            # permit" misses the tool that cancels permits — and a model
+            # choosing between tools gets no signal about which to pick.
+            #
+            # The first paragraph carries the intent; later paragraphs are
+            # implementation notes for humans reading the API docs, so only
+            # the lead is kept and the manifest stays compact. Routes with no
+            # docstring still fall back to the synthesised summary.
+            description = (operation.get("description") or "").strip()
+            lead = description.split("\n\n", 1)[0].strip() if description else ""
+            summary = lead or operation.get("summary") or ""
+            summary = " ".join(summary.split())
             # Truncate very long descriptions to keep the manifest compact
             if len(summary) > 400:
                 summary = summary[:397] + "..."

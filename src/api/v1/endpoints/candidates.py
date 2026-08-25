@@ -22,6 +22,7 @@ from fleetmule_core.constants.required_documents import (
     PSP_REPORT_DOC_TYPE,
 )
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -175,8 +176,10 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
+from src.services import attribution_read
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
 
 router = APIRouter()
@@ -454,7 +457,9 @@ async def list_candidates(
     sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
+    ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
 ) -> Any:
@@ -573,6 +578,12 @@ async def _load_insurance_notifications(
     return result
 
 
+#: ``Carrier.settings`` key holding the carrier's own ``utm_source`` names.
+#: Lives beside ``hiring_pipeline`` and ``application_questions`` rather than
+#: in its own table — it is a short list of strings edited from one dialog.
+APPLICATION_LINK_SOURCES_KEY = "application_link_sources"
+
+
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     """Build the ApplicationLinkRead response from a carrier.
 
@@ -598,10 +609,18 @@ def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     else:
         base = settings.FRONTEND_BASE_URL.rstrip("/")
         url = f"{base}/apply/start/{carrier.public_application_token}"
+    # ``settings`` is a free-form JSON column, so the saved value is only a
+    # list because the writer here made it one. A dict or a bare string under
+    # this key — written by an older shape, a fixture, or a hand-edited row —
+    # would otherwise iterate into characters or keys, or 500 outright.
+    saved_sources = (carrier.settings or {}).get(APPLICATION_LINK_SOURCES_KEY)
+    if not isinstance(saved_sources, list):
+        saved_sources = []
     return ApplicationLinkRead(
         enabled=carrier.public_application_enabled,
         token=carrier.public_application_token,
         url=url,
+        custom_sources=[str(x) for x in saved_sources],
     )
 
 
@@ -650,6 +669,13 @@ async def update_application_link(
     if body.regenerate:
         client.public_application_token = secrets.token_urlsafe(32)
 
+    if body.custom_sources is not None:
+        # Rewrite the whole settings dict rather than mutating in place: the
+        # column is plain JSON, so SQLAlchemy only notices a reassignment.
+        settings_blob = dict(client.settings or {})
+        settings_blob[APPLICATION_LINK_SOURCES_KEY] = body.custom_sources
+        client.settings = settings_blob
+
     # Lazily generate a token if one doesn't exist yet
     if client.public_application_token is None:
         client.public_application_token = secrets.token_urlsafe(32)
@@ -673,6 +699,10 @@ async def get_candidate(
     detail.insurance_notifications = await _load_insurance_notifications(
         db, candidate.id
     )
+    detail.question_answers = await attribution_read.load_question_answers(
+        db, candidate
+    )
+    detail.referral = await attribution_read.build_referral_read(db, candidate)
     return detail
 
 
@@ -4866,8 +4896,10 @@ async def backfill_mvr_pdf(
     provider = (candidate.mvr_provider or "").strip().lower()
     if provider == "tazworks":
         mvr_service = get_tazworks_mvr_service()
-        unavailable_detail = "TazWorks report not available yet — try again shortly."
-        service_label = "TazWorks"
+        unavailable_detail = (
+            "MVRCheck.com report not available yet — try again shortly."
+        )
+        service_label = "MVRCheck.com"
     elif provider == "accusource":
         try:
             mvr_service = AccuSourceMVRService(client=build_accusource_client())
@@ -5611,8 +5643,14 @@ async def get_cdl_documents(
     items = []
     for doc in docs:
         for f in doc.files:
+            # Markup is never previewed inline — an uploaded .html would
+            # otherwise render as a page from the storage origin (stored XSS).
             url = s3_service.get_presigned_download_url(
-                f.s3_key, expiration=900, disposition="inline"
+                f.s3_key,
+                expiration=900,
+                disposition=(
+                    "attachment" if is_inline_unsafe(f.mime_type) else "inline"
+                ),
             )
             items.append(
                 {

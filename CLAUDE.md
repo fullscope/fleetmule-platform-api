@@ -92,6 +92,8 @@ A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's
 
 Middleware stack (outermost → innermost): `MCPRateLimitMiddleware` → `MCPOriginMiddleware` → `AudBindingMiddleware` → `BotApiKeyAuthMiddleware` → `MCPSessionClientBindingMiddleware` → MCP app. Ordering is load-bearing — see the comment block in `src/main.py:~400`. `aud` is inspected *before* bot_auth replaces the Authorization header with a synthetic JWT. Origin/aud/rate-limit/session-binding all have `off | log_only | enforce` modes gated by settings. RFC 8414/9728 `/.well-known/*` routes are inserted at the root of the parent app.
 
+The endpoint is served with `stateless_http=True`: no `Mcp-Session-Id` is issued, so no state is pinned to the process that served a request and a deploy no longer strands live connectors. Two consequences. GET (the server-initiated SSE stream) and DELETE (session teardown) are answered `405`, which is what the transport spec allows a server without sessions to do — a tool needing progress updates, subscriptions or SSE resumability would require revisiting this. And `MCPSessionClientBindingMiddleware` cannot reject anything on this surface regardless of its mode, since it keys on a session ID and a `client_id` that no request here carries; tenant separation on MCP comes from RBAC. See the "Scope" section of `src/mcp/session_binding.py`.
+
 ## Code Conventions
 
 ### Models and Services (from fleetmule-core)

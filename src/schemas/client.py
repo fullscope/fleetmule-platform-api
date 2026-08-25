@@ -7,6 +7,7 @@ from fleetmule_core.schemas.pipeline import (
     AutoAdvanceConfig,
     HiringPipelineStepConfig,
 )
+from fleetmule_core.schemas.winter_chains import WinterChainsSettings  # noqa: F401
 from fleetmule_core.services.assistant_settings import (
     DEFAULT_ALERT_NUDGE_ENABLED,
     DEFAULT_PROACTIVE_FOLLOWUPS_ENABLED,
@@ -262,6 +263,7 @@ class ClientSettingsRead(SQLModel):
     driver_score_weights: DriverScoreWeights | None = None
     default_providers: DefaultProvidersSettings | None = None
     assistant: AssistantSettings | None = None
+    winter_chains: WinterChainsSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -276,6 +278,9 @@ class ClientSettingsUpdate(SQLModel):
     driver_score_weights: DriverScoreWeights | None = None
     default_providers: DefaultProvidersUpdate | None = None
     assistant: AssistantSettings | None = None
+    #: Whole-block replace (like ``insurance_notification``) — the UI always
+    #: sends the complete winter-chains config it just rendered.
+    winter_chains: WinterChainsSettings | None = None
 
     @field_validator("hiring_requirements")
     @classmethod

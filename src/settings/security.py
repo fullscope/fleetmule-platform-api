@@ -176,6 +176,10 @@ class SecuritySettings(BaseSettings):
     # Binds each MCP session to the carrier/client authenticated at session
     # creation and rejects requests that cross tenant boundaries.
     #
+    # No mode of this currently rejects anything on the MCP surface — read the
+    # "Scope" section of the ``src.mcp.session_binding`` module docstring before
+    # relying on it. Tenant separation there comes from RBAC.
+    #
     # Modes: off | log_only (default) | enforce
     MCP_SESSION_CLIENT_BINDING: Literal["off", "log_only", "enforce"] = "log_only"
 

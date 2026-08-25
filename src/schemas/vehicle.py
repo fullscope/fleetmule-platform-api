@@ -36,6 +36,9 @@ class VehicleListItem(SQLModel):
     status: VehicleStatus
     odometer_miles: int | None = None
     is_reviewed: bool = False
+    has_chains: bool = False
+    chains_tagged_at: datetime | None = None
+    chains_note: str | None = None
     moved_to_active_at: datetime | None = None
     archived_at: datetime | None = None
     created_at: datetime | None = None
@@ -87,5 +90,12 @@ class VehicleRead(SQLModel):
     is_reviewed: bool = False
     reviewed_at: datetime | None = None
     reviewed_by: str | None = None
+
+    has_chains: bool = False
+    chains_tagged_at: datetime | None = None
+    chains_tagged_by: str | None = None
+    chains_note: str | None = None
+    chains_last_chased_at: datetime | None = None
+    chains_chase_count: int = 0
 
     current_driver: DriverRead | None = None
