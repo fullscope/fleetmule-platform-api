@@ -15,6 +15,7 @@ from src.api.v1.endpoints import (
     admin_subscriptions,
     admin_usage,
     announcements,
+    application_questions,
     auth,
     billing,
     bot_dms,
@@ -256,6 +257,22 @@ api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# application questions: the carrier's own questions appended to the driver
+# application. Edited in Settings → Hiring Pipeline, answered in the driver
+# portal.
+#
+# Deliberately carries NO ``agent:*`` tag, so the whole set is invisible to the
+# tgbot sub-agents. Authoring the wording of what every applicant is asked is a
+# recruiter's editorial decision, not a step in any hiring workflow a model
+# drives — and ``delete_application_question`` hard-deletes the question along
+# with every answer already given to it. The answers themselves stay readable
+# to agents on the candidate/driver detail endpoints, which is the only part of
+# this feature an agent has a reason to see.
+api_router.include_router(
+    application_questions.router,
+    prefix="/carriers/{client_id}/application-questions",
+    tags=["candidates"],
 )
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(

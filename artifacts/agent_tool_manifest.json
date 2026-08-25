@@ -27246,6 +27246,21 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "custom_sources": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 20,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Custom Sources"
+          },
           "enabled": {
             "anyOf": [
               {

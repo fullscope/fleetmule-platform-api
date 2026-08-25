@@ -6,15 +6,18 @@ Covers:
 - RBAC enforcement (viewer gets 403, recruiter/carrier_admin get 200)
 - Duplicate detection
 - Interaction with the existing GET /apply/{token} gate
+- Attribution captured off the public intake body (utm_* / ref)
 """
 
 import secrets
+from uuid import uuid4
 
 import pytest
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, HiringSource, LifecycleStage
+from fleetmule_core.models.driver_profile import DriverAccount
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
@@ -709,3 +712,244 @@ class TestPublicStartUniversalApplication:
         )
         activity = result.one()
         assert activity.metadata_["sms_consent"] is True
+
+    # -- Attribution ----------------------------------------------------
+    #
+    # The tags ride in the POST body rather than the query string: this app's
+    # intake form reads them off its own URL and forwards them. That makes the
+    # body the one internet-facing write path where an unauthenticated caller
+    # chooses what lands in the attribution columns, so it is asserted here
+    # rather than only in the driver portal's own apply tests, which exercise
+    # a different handler.
+
+    @pytest.mark.asyncio
+    async def test_start_stamps_utm_tags_and_rebuckets_the_source(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A tagged link lands on the candidate and corrects `source`."""
+        carrier = await _make_carrier(db, usdot="PUB200008")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "utm-start-token"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/utm-start-token",
+            json={
+                "first_name": "Tagged",
+                "last_name": "Applicant",
+                "email": "tagged@example.com",
+                "utm_source": "Indeed",
+                "utm_medium": "cpc",
+                "utm_campaign": "spring-2026",
+            },
+        )
+
+        assert resp.status_code == 201
+        result = await db.exec(
+            select(Driver).where(
+                Driver.application_token == resp.json()["application_token"]
+            )
+        )
+        driver = result.one()
+        assert driver.utm_source == "Indeed"
+        assert driver.utm_medium == "cpc"
+        assert driver.utm_campaign == "spring-2026"
+        # The coarse bucket is corrected off the tag: the row was built as
+        # `universal_link` before attribution was resolved.
+        assert driver.source == HiringSource.job_board
+
+    @pytest.mark.asyncio
+    async def test_start_resolves_a_referring_driver_account(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """`ref` carries the referrer's account uuid, never their id."""
+        carrier = await _make_carrier(db, usdot="PUB200009")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "ref-start-token"
+        await carrier.save(db)
+
+        referrer = DriverAccount(email="ramirez-ref@example.com", email_verified=True)
+        await referrer.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/ref-start-token",
+            json={
+                "first_name": "Referred",
+                "last_name": "Friend",
+                "email": "friend@example.com",
+                "ref": str(referrer.uuid),
+            },
+        )
+
+        assert resp.status_code == 201
+        result = await db.exec(
+            select(Driver).where(
+                Driver.application_token == resp.json()["application_token"]
+            )
+        )
+        driver = result.one()
+        assert driver.referrer_driver_account_id == referrer.id
+        assert driver.source == HiringSource.referral
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("bad_ref", "usdot", "token"),
+        [
+            ("not-a-uuid", "PUB200010", "bad-ref-malformed"),
+            (str(uuid4()), "PUB200011", "bad-ref-unknown"),
+        ],
+        ids=["malformed", "unknown_account"],
+    )
+    async def test_start_with_an_unresolvable_ref_still_creates_the_lead(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        bad_ref: str,
+        usdot: str,
+        token: str,
+    ):
+        """A mistyped or stale referral link must still let someone apply.
+
+        The documented degrade: attribution is dropped, the application is not.
+        """
+        carrier = await _make_carrier(db, usdot=usdot)
+        carrier.public_application_enabled = True
+        carrier.public_application_token = token
+        await carrier.save(db)
+
+        resp = await client.post(
+            f"/api/v1/public/apply/start/{token}",
+            json={
+                "first_name": "Undeterred",
+                "last_name": "Applicant",
+                "email": "undeterred@example.com",
+                "ref": bad_ref,
+            },
+        )
+
+        assert resp.status_code == 201
+        result = await db.exec(
+            select(Driver).where(
+                Driver.application_token == resp.json()["application_token"]
+            )
+        )
+        driver = result.one()
+        assert driver.referrer_driver_account_id is None
+        # Nothing was attributable, so the bucket the row was built with stands.
+        assert driver.source == HiringSource.universal_link
+
+    @pytest.mark.asyncio
+    async def test_start_rejects_an_over_length_utm_tag(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The schema 422s rather than the service silently truncating.
+
+        These columns are written by an unauthenticated caller, so the ceiling
+        belongs at the edge: a 422 tells the caller their link is malformed,
+        where a silent trim would store a tag that no longer matches the one
+        the carrier is counting.
+        """
+        carrier = await _make_carrier(db, usdot="PUB200012")
+        carrier.public_application_enabled = True
+        carrier.public_application_token = "long-utm-token"
+        await carrier.save(db)
+
+        resp = await client.post(
+            "/api/v1/public/apply/start/long-utm-token",
+            json={
+                "first_name": "Too",
+                "last_name": "Long",
+                "email": "toolong@example.com",
+                "utm_source": "x" * 101,
+            },
+        )
+
+        assert resp.status_code == 422
+
+        result = await db.exec(select(Driver).where(Driver.client_id == carrier.id))
+        assert result.all() == []
+
+
+class TestApplicationLinkCustomSources:
+    """The carrier's own `utm_source` names, saved from the link dialog.
+
+    There is one link per carrier, so "a link for Indeed" is that same link
+    with a tag on it. Custom names are persisted so next month's job-fair link
+    is picked from a list rather than retyped into a second spelling that
+    splits the channel's numbers in half.
+    """
+
+    @pytest.mark.asyncio
+    async def test_sources_start_empty_and_round_trip(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200001")
+        await _give_owner_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/candidates/application-link"
+
+        assert (await client.get(url, headers=headers)).json()["custom_sources"] == []
+
+        saved = await client.patch(
+            url,
+            json={"custom_sources": ["career_fair_dallas", "  ", "yard_flyer"]},
+            headers=headers,
+        )
+
+        assert saved.status_code == 200
+        assert saved.json()["custom_sources"] == ["career_fair_dallas", "yard_flyer"]
+        assert (await client.get(url, headers=headers)).json()["custom_sources"] == [
+            "career_fair_dallas",
+            "yard_flyer",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_spellings_are_collapsed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, usdot="AL200002")
+        await _give_owner_access(db, admin_user, carrier)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/candidates/application-link",
+            json={"custom_sources": ["Job_Fair", "job_fair", "JOB_FAIR"]},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.json()["custom_sources"] == ["Job_Fair"]
+
+    @pytest.mark.asyncio
+    async def test_toggling_the_link_leaves_saved_sources_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """`custom_sources` is only rewritten when the body carries it."""
+        carrier = await _make_carrier(db, usdot="AL200003")
+        await _give_owner_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        url = f"/api/v1/carriers/{carrier.id}/candidates/application-link"
+
+        await client.patch(
+            url, json={"custom_sources": ["yard_flyer"]}, headers=headers
+        )
+        toggled = await client.patch(url, json={"enabled": True}, headers=headers)
+
+        assert toggled.json()["enabled"] is True
+        assert toggled.json()["custom_sources"] == ["yard_flyer"]
