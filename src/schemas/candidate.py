@@ -335,6 +335,82 @@ class I3ScreenDrugOrderResponse(SQLModel):
     order_reference_number: str | None = None
 
 
+class I3ScreenSiteSearchBody(SQLModel):
+    """Collection-site search filters. Blank fields fall back to the candidate."""
+
+    postal_code: str | None = None
+    search_radius: int | None = None  # snapped to 5/10/15/20/25/30/40/50/100
+    address: str | None = None
+    municipality: str | None = None
+    province: str | None = None  # two-letter state code
+    show_price: bool = True
+
+
+class I3ScreenSiteHoursItem(SQLModel):
+    """One day of operating hours. ``open_24_hours`` supersedes open/close."""
+
+    day: str
+    opens: str | None = None
+    closes: str | None = None
+    closed_for_lunch: bool = False
+    open_24_hours: bool = False
+
+
+class I3ScreenSiteItem(SQLModel):
+    """One collection-site/vendor pairing.
+
+    ``collection_site_link_id`` is the identity used to schedule — a single
+    physical site appears once per lab it works with.
+    """
+
+    collection_site_link_id: str
+    collection_site_id: str | None = None
+    name: str | None = None
+    address: str | None = None
+    address2: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    phone: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    distance_miles: float | None = None
+    resulting_vendor_name: str | None = None
+    collection_type_name: str | None = None
+    is_electronic_ordering: bool | None = None
+    dot_collection: bool | None = None
+    contract_price: str | None = None
+    hours: list[I3ScreenSiteHoursItem] = Field(default_factory=list)
+
+
+class I3ScreenSiteListResponse(SQLModel):
+    """Site search outcome.
+
+    ``success`` false with a ``message`` is a normal, actionable result (case
+    expired / already scheduled / not schedulable), not a transport error.
+    """
+
+    success: bool = True
+    message: str | None = None
+    reason: str | None = None
+    case_number: str | None = None
+    search_radius: int | None = None
+    sites: list[I3ScreenSiteItem] = Field(default_factory=list)
+
+
+class I3ScreenScheduleBody(SQLModel):
+    """Booking request. Site fields are the picked row, stored for display."""
+
+    collection_site_link_id: str
+    site: I3ScreenSiteItem | None = None
+
+
+class I3ScreenScheduleResponse(SQLModel):
+    candidate: DriverRead
+    case_number: str | None = None
+    collection_site_link_id: str | None = None
+
+
 class QuestUiUrlResponse(SQLModel):
     """Short-lived Quest DisplayURL from GetOrderDetails (open immediately)."""
 

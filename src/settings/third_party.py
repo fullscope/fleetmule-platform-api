@@ -253,13 +253,15 @@ class AccuSourceConfig(BaseModel):
 
 # QuestEspConfig is defined once in fleetmule_core.settings and reused here.
 
-# i3screen Ordering API credentials. Mirrored from fleetmule_core.settings
-# so this process can boot against a core pin that does not yet export
-# I3ScreenConfig. Field names match APP_I3SCREEN__* env vars.
+# i3screen Ordering + Scheduling API credentials. Mirrored from
+# fleetmule_core.settings so this process can boot against a core pin that does
+# not yet export I3ScreenConfig. Field names match APP_I3SCREEN__* env vars.
+# The Scheduling API reuses this login and adds no env vars of its own; only
+# the host differs, and that is resolved in core.
 
 
 class I3ScreenConfig(BaseModel):
-    """i3screen Ordering API credentials (platform-wide).
+    """i3screen Ordering + Scheduling API credentials (platform-wide).
 
     Env vars (APP_ prefix + __ nested delimiter):
         APP_I3SCREEN__ENVIRONMENT     — ``dev`` (default) or ``prod``
