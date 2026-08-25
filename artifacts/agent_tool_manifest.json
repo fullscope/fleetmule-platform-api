@@ -16251,6 +16251,18 @@
             "title": "Env",
             "x-param-in": "query"
           },
+          "inspection_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inspection Id",
+            "x-param-in": "query"
+          },
           "lawyer_id": {
             "anyOf": [
               {
