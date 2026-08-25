@@ -10,6 +10,22 @@ from src.schemas.research import CarrierDossier
 
 logger = structlog.get_logger()
 
+# Authenticated-only, with no permission gate — the state these routes have
+# always been in, and not one a gate can be added to in isolation. They read
+# the public FMCSA registry rather than carrier rows, so there is no carrier
+# in the path for ``require_carrier_permission`` to resolve; the carrier-tier
+# ``research.view`` key exists in the seed but cannot be required here,
+# because the flow that needs these routes most is looking a carrier up
+# *before* creating it, when the caller holds no carrier membership at all.
+# The system tier does not separate the populations either: every system role
+# down to ``user`` carries ``system.carriers.create``, so a gate on it would
+# admit exactly the callers already admitted while reading like a restriction.
+#
+# Closing it properly means giving the registry lookups a carrier-scoped path
+# and leaving onboarding its own narrower one, which changes the routes the
+# web app calls. Until then the exposure is bounded by authentication, and an
+# agent turn adds nothing to it: the per-run tool-call limit caps how many
+# lookups one turn can spend.
 router = APIRouter()
 
 

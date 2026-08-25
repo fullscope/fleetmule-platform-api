@@ -21,7 +21,6 @@ router = APIRouter()
 @router.get(
     "/hub-status",
     response_model=HubStatusRead,
-    tags=["agent:safety"],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
     operation_id="get_integrations_hub_status",
 )
@@ -52,6 +51,8 @@ async def get_integrations_hub_status(
     tools (e.g. Samsara/Motive integration reads under ``agent:safety``,
     permit config under ``agent:fleet``) that report the same information in
     the shape that domain's sub-agent expects; a flat 20-connector dump adds
-    no capability for an agent and would just be noise in its tool list.
+    no capability for an agent and would just be noise in its tool list — and
+    an unshaped one, since a tool result with no projection reaches the model
+    whole, on every call, for the whole conversation that follows.
     """
     return await collect_hub_status(db, client)
