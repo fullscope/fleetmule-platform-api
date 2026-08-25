@@ -212,7 +212,7 @@ async def list_autopilot_suggestions(
 @write_router.post(
     "/rules/suggestions/prompted",
     response_model=PromptedResult,
-    dependencies=[_VIEW],
+    dependencies=[_TRIAGE],
     operation_id="mark_autopilot_suggestions_prompted",
 )
 async def mark_suggestions_prompted(
@@ -228,10 +228,15 @@ async def mark_suggestions_prompted(
     saw, so the clock starts when the card renders, not when a poll or an agent
     listing fetched it.
 
-    On ``write_router`` because it writes, but gated on ``autopilot.view``
-    rather than a write key: the question it answers is "did somebody who can
-    see this suggestion see it", and anyone who can read the Rule Manager can.
-    It changes no rule's state — only when the same offer is made again.
+    Gated on ``autopilot.triage``, not ``autopilot.view``. The question it
+    answers — "did somebody who can act on this suggestion see it" — reads like
+    a view-level one, but the budget it spends is not recoverable: every rule
+    gets ``_MAX_PROMPTS`` asks in its life, and once they are gone the pattern
+    is never offered again. ``autopilot.view`` ends in ``.view``, so
+    ``_READ_ONLY_KEYS`` hands it to every ``viewer`` automatically; on that key
+    a read-only account could exhaust the prompts on every suggestion the
+    carrier will ever have. ``autopilot.triage`` is the key held by exactly the
+    roles whose seeing the card is the thing being recorded.
 
     Only rules that are still ``suggested`` and belong to this carrier are
     marked — the lookup is carrier-scoped — and ids that no longer qualify are

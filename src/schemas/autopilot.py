@@ -14,6 +14,7 @@ Three UI surfaces are served from here (PRD §11):
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from typing import Any
 
@@ -332,6 +333,11 @@ _REVERSAL_KEYS = frozenset(
 #: A note for the activity log, not a document store.
 _MAX_RESULT_KEYS = 25
 
+#: …and the key count alone bounds nothing — one key holding a base64 PDF
+#: passes it. Every value is measured on its JSON form, so a nested structure
+#: is counted by what actually gets written to ``autopilot_action_events``.
+_MAX_RESULT_VALUE_CHARS = 2_000
+
 
 class AutopilotConfigUpdate(SQLModel):
     model_config = ConfigDict(extra="ignore")
@@ -399,7 +405,15 @@ class ManualActionCreate(SQLModel):
             raise ValueError(
                 f"result may hold at most {_MAX_RESULT_KEYS} keys; got {len(v)}."
             )
-        return {k: val for k, val in v.items() if k not in _REVERSAL_KEYS}
+        kept = {k: val for k, val in v.items() if k not in _REVERSAL_KEYS}
+        for key, val in kept.items():
+            rendered = val if isinstance(val, str) else json.dumps(val, default=str)
+            if len(rendered) > _MAX_RESULT_VALUE_CHARS:
+                raise ValueError(
+                    f"result[{key!r}] is {len(rendered)} characters; the limit is "
+                    f"{_MAX_RESULT_VALUE_CHARS}."
+                )
+        return kept
 
     @field_validator("action_type")
     @classmethod

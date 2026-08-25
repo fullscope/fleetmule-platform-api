@@ -18,6 +18,23 @@ class ChatSettings(BaseSettings):
     # ── Feature flag ─────────────────────────────────────────────────────
     CHAT_ENABLED: bool = False
 
+    # ── Molly Autopilot (inbound-message triage) ─────────────────────────
+    # Platform master switch, separate from the per-carrier ``enabled`` and
+    # ``claim_autopilot_enabled`` columns. Those two govern what Molly is
+    # allowed to *do*; this one governs whether she reads at all.
+    #
+    # Needed because reading is not free. Classification is a Gemini call and a
+    # metered ``uc_autopilot_triage`` usage row per inbound message, on every
+    # carrier, from the moment the code deploys — while the per-carrier
+    # switches only gate the actions further downstream. Without this flag a
+    # deploy silently bills every carrier for a feature none of them enabled.
+    #
+    # Defaults False so it fails closed: an environment that never sets
+    # ``APP_AUTOPILOT_ENABLED`` runs no classification and spends nothing.
+    # Turning it on means adding the var to the ECS task's env — the Pydantic
+    # default is what runs otherwise.
+    AUTOPILOT_ENABLED: bool = False
+
     # ── UI model picker ──────────────────────────────────────────────────
     CHAT_ALLOWED_MODELS: list[str] = Field(
         default=[

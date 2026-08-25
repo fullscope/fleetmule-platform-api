@@ -25,12 +25,14 @@ from fleetmule_core.models.autopilot import (
     MessageClassification,
 )
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.notification import NotificationType, UserNotification
 from fleetmule_core.models.uc_contact import UcContact
 from fleetmule_core.models.uc_conversation import UcConversation
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+from fleetmule_core.services.autopilot import config_service, pattern_service
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -282,6 +284,90 @@ class TestAutopilotRbac:
             json={"action_type": "route"},
         )
         assert response.status_code == 403
+
+    async def test_a_viewer_cannot_burn_the_prompt_budget(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        super_admin_user: User,
+    ):
+        """Marking a suggestion "shown" spends something that cannot be refunded.
+
+        Every pattern gets ``_MAX_PROMPTS`` asks in its life, and once they are
+        gone the carrier is never offered that rule again — only a manual accept
+        will promote it. ``autopilot.view`` ends in ``.view``, so
+        ``_READ_ONLY_KEYS`` hands it to every viewer automatically; on that key
+        a read-only account could quietly exhaust the offers on every suggestion
+        the carrier will ever have. The route is gated on ``autopilot.triage``.
+        """
+        from fleetmule_core.models.autopilot import AutopilotPatternRule
+
+        carrier = await _carrier(db, "7770007")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+        rule_id = body["id"]
+
+        viewer = await _user(db, "viewer-prompt@example.com")
+        await assign_carrier_role(
+            db,
+            user=viewer,
+            carrier_id=carrier.id,
+            role_name="viewer",
+            actor=super_admin_user,
+        )
+        token = _token(viewer)
+
+        # Seeing the suggestion is fine — that is what viewer is for.
+        listed = await client.get(
+            f"{_base(carrier.id)}/rules/suggestions", headers=_auth(token)
+        )
+        assert listed.status_code == 200
+
+        response = await client.post(
+            f"{_base(carrier.id)}/rules/suggestions/prompted",
+            headers=_auth(token),
+            json={"rule_ids": [rule_id]},
+        )
+        assert response.status_code == 403
+
+        rule = await AutopilotPatternRule.find(db, rule_id)
+        await db.refresh(rule)
+        assert rule.prompt_count == 0
+        assert rule.last_prompted_at is None
+
+    async def test_a_triage_role_can_mark_a_suggestion_prompted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        super_admin_user: User,
+    ):
+        # The other side of the gate: the roles that actually triage the inbox
+        # are the ones whose seeing the card is the thing being recorded, and
+        # they hold autopilot.triage without autopilot.manage.
+        carrier = await _carrier(db, "7770008")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+
+        operator = await _user(db, "ops-prompt@example.com")
+        await assign_carrier_role(
+            db,
+            user=operator,
+            carrier_id=carrier.id,
+            role_name="driver_ops",
+            actor=super_admin_user,
+        )
+
+        response = await client.post(
+            f"{_base(carrier.id)}/rules/suggestions/prompted",
+            headers=_auth(_token(operator)),
+            json={"rule_ids": [body["id"]]},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["marked"] == 1
 
     async def test_an_assignee_from_another_carrier_is_rejected(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -709,6 +795,80 @@ class TestActivityLogAndUndo:
         await db.refresh(event)
         assert event.is_override is True
 
+    async def test_repeat_overrides_pause_an_unpromoted_claim_pattern(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The drift valve reaching the claim spine, end to end through HTTP.
+
+        Claim actions run off the bootstrap list, so their events carry
+        ``ran_from_rule=False`` and their rule never leaves ``learning``. The
+        ladder pauses those rather than demoting them — ``suggested`` is not a
+        status that would stop something running off the bootstrap list — and
+        ``notify_rule_transition`` has to recognise that landing as the same
+        event a promoted rule's demotion is.
+        """
+        carrier = await _carrier(db, "7770026")
+        await give_carrier_access(db, admin_user, carrier)
+        policy = await config_service.resolve(db, carrier.id)
+
+        events = []
+        for _ in range(2):
+            classification = await _classification(
+                db,
+                carrier,
+                category=MessageCategory.claims,
+                subtype="new-claim-notice",
+            )
+            event, rule, _t = await pattern_service.record_action(
+                db,
+                carrier_id=carrier.id,
+                category=MessageCategory.claims,
+                subtype="new-claim-notice",
+                action_type=AutopilotActionType.escalate,
+                destination="none",
+                performed_by=AutopilotActor.molly,
+                policy=policy,
+                classification_id=classification.id,
+                conversation_id=classification.conversation_id,
+                result={"hours_left": 4},
+            )
+            events.append(event)
+        await db.commit()
+        assert rule.status is AutopilotRuleStatus.learning
+        # Molly's own bootstrap runs are recorded but are not evidence, so the
+        # occurrence count stays at zero while the run count is honest.
+        assert rule.occurrence_count == 0
+        assert rule.execution_count == 2
+
+        first = await client.post(
+            f"{_base(carrier.id)}/events/{events[0].id}/undo",
+            headers=_auth(admin_token),
+        )
+        assert first.status_code == 200
+        assert first.json()["demoted"] is False
+
+        second = await client.post(
+            f"{_base(carrier.id)}/events/{events[1].id}/undo",
+            headers=_auth(admin_token),
+        )
+        assert second.status_code == 200
+        assert second.json()["demoted"] is True
+
+        await db.refresh(rule)
+        assert rule.status is AutopilotRuleStatus.paused
+        assert "Overridden" in rule.status_reason
+
+        # And the carrier was told, which is the whole point of stopping.
+        notifications = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.client_id == carrier.id,
+                    UserNotification.type == NotificationType.autopilot_rule_demoted,
+                )
+            )
+        ).all()
+        assert notifications, "a paused claim pattern must notify the carrier"
+
     async def test_undo_requires_manage(
         self,
         client: AsyncClient,
@@ -957,6 +1117,36 @@ class TestConfigEndpoint:
         assert body["claim_deadline_buffer_days"] == 5
         assert body["claim_autopilot_enabled"] is False
 
+    async def test_escalation_roles_round_trip(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The one config field whose audience is a list, not a number.
+
+        ``config_service.upsert`` accepts it, so if it were missing from
+        ``AutopilotConfigUpdate`` the whole per-category escalation audience
+        would be settable only from a Python shell. Empty stays empty and falls
+        back to the notification catalog's ``relevant_roles``.
+        """
+        carrier = await _carrier(db, "7770043")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.patch(
+            f"{_base(carrier.id)}/config",
+            headers=_auth(admin_token),
+            json={"escalation_roles": {"claims": ["carrier_owner", "driver_ops"]}},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["escalation_roles"] == {
+            "claims": ["carrier_owner", "driver_ops"]
+        }
+
+        read_back = await client.get(
+            f"{_base(carrier.id)}/config", headers=_auth(admin_token)
+        )
+        assert read_back.json()["escalation_roles"] == {
+            "claims": ["carrier_owner", "driver_ops"]
+        }
+
     async def test_out_of_range_values_are_rejected(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -1042,6 +1232,91 @@ class TestEventPersistence:
         assert event.pattern_key.endswith("role:dispatch-team")
         assert event.summary == "Forwarded to dispatch"
         assert event.ran_from_rule is False
+
+    async def test_a_reversal_key_in_the_payload_is_stripped(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        # ``result`` is caller input, and the ids inside a Molly-written payload
+        # are what one-click undo resolves records from. Undo also refuses to
+        # reverse a human-recorded event; this is the other of the two locks.
+        carrier = await _carrier(db, "7770053")
+        await give_carrier_access(db, admin_user, carrier)
+        classification = await _classification(db, carrier)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/classifications/{classification.id}/actions",
+            headers=_auth(admin_token),
+            json={
+                "action_type": "route",
+                "result": {"note": "sent on", "task_id": 4242, "claim_id": 99},
+            },
+        )
+        assert response.status_code == 201, response.text
+
+        event = (
+            await db.exec(
+                select(AutopilotActionEvent).where(
+                    AutopilotActionEvent.carrier_id == carrier.id
+                )
+            )
+        ).first()
+        assert event.result == {"note": "sent on"}
+
+    async def test_an_oversized_result_value_is_rejected(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A key count bounds the shape of the note, not its size.
+
+        Twenty-five keys is a cheap ceiling to pass with a single value holding
+        a base64 attachment, and ``result`` is written verbatim into
+        ``autopilot_action_events`` — a row per action on every message.
+        """
+        carrier = await _carrier(db, "7770054")
+        await give_carrier_access(db, admin_user, carrier)
+        classification = await _classification(db, carrier)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/classifications/{classification.id}/actions",
+            headers=_auth(admin_token),
+            json={"action_type": "route", "result": {"note": "x" * 5000}},
+        )
+        assert response.status_code == 422
+
+        # Nested values are measured on their JSON form, not skipped.
+        nested = await client.post(
+            f"{_base(carrier.id)}/classifications/{classification.id}/actions",
+            headers=_auth(admin_token),
+            json={
+                "action_type": "route",
+                "result": {"note": {"body": ["y" * 400] * 20}},
+            },
+        )
+        assert nested.status_code == 422
+
+        assert (
+            await db.exec(
+                select(AutopilotActionEvent).where(
+                    AutopilotActionEvent.carrier_id == carrier.id
+                )
+            )
+        ).first() is None
+
+    async def test_too_many_result_keys_are_rejected(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, "7770055")
+        await give_carrier_access(db, admin_user, carrier)
+        classification = await _classification(db, carrier)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/classifications/{classification.id}/actions",
+            headers=_auth(admin_token),
+            json={
+                "action_type": "route",
+                "result": {f"k{i}": i for i in range(26)},
+            },
+        )
+        assert response.status_code == 422
 
     async def test_the_rule_returned_matches_the_stored_pattern(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str

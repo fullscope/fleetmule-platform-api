@@ -240,11 +240,20 @@ async def notify_rule_transition(
 ) -> int:
     """Tell the carrier's admins that a learned rule changed stage.
 
-    Only the three transitions a human needs to act on or know about are sent —
-    a rule reaching ``suggested`` (there is a decision to make), reaching
-    ``active`` (it is running, and revertible for the length of its grace
-    window), and being demoted (it stopped running and needs confirming).
+    Only the transitions a human needs to act on or know about are sent — a rule
+    reaching ``suggested`` (there is a decision to make), reaching ``active``
+    (it is running, and revertible for the length of its grace window), and
+    being demoted for drift (it stopped running and needs confirming).
     Everything else is visible in the Rule Manager without a notification.
+
+    A drift demotion is matched on the *reason*, not on where it landed. The
+    ladder sends a promoted rule back to ``suggested`` and a bootstrap pattern
+    — claim intake and friends, which run off the bootstrap list rather than
+    off their status — to ``paused``, because ``suggested`` would not stop one.
+    Both are the same event to the person reading it, and the ``paused`` half is
+    the half that matters most: it is Molly having been writing claim records
+    unattended until the team overrode her twice. Matching only on
+    ``suggested`` dropped that one silently.
 
     Best-effort, like the escalation path: a notification failure must not undo
     a ladder transition that has already been persisted.
@@ -252,9 +261,7 @@ async def notify_rule_transition(
     from fleetmule_core.models.autopilot import AutopilotRuleStatus
 
     to_status = transition.to_status
-    if to_status is AutopilotRuleStatus.suggested and transition.reason.startswith(
-        "demoted"
-    ):
+    if transition.reason.startswith("demoted"):
         event_type = NotificationEventType.autopilot_rule_demoted
         title = "Molly paused a learned rule"
         message = (

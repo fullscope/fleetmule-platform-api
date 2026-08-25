@@ -287,3 +287,53 @@ class TestTextChannels:
         await on_message_event_for_triage(payload, ctx)
 
         celery.send_task.assert_not_called()
+
+
+class TestThePlatformSwitch:
+    """``APP_AUTOPILOT_ENABLED`` off means Molly does not read the inbox.
+
+    Checked here as well as in the triage service, and first: the listener runs
+    on every inbound message platform-wide, so the cheap exit belongs ahead of
+    the DB round-trip and the Redis write, not after them.
+    """
+
+    async def _text_message(self, db: AsyncSession, usdot: str) -> UcMessage:
+        carrier = Client(name="Switch Carrier", usdot_number=usdot)
+        await carrier.save(db)
+        inbox = UcInbox(carrier_id=carrier.id, name="ops", channel_type="sms")
+        await inbox.save(db)
+        contact = UcContact(carrier_id=carrier.id, name="Adjuster")
+        await contact.save(db)
+        conversation = UcConversation(
+            carrier_id=carrier.id,
+            inbox_id=inbox.id,
+            contact_id=contact.id,
+            display_id=1,
+        )
+        await conversation.save(db)
+        message = UcMessage(
+            carrier_id=carrier.id,
+            conversation_id=conversation.id,
+            inbox_id=inbox.id,
+            message_type="incoming",
+            channel_type="sms",
+            content="We are opening a claim for yesterday's collision.",
+        )
+        await message.save(db)
+        return message
+
+    async def test_nothing_is_enqueued_while_the_switch_is_off(
+        self, db: AsyncSession, monkeypatch
+    ):
+        from src.settings import get_settings
+
+        message = await self._text_message(db, "9921001")
+        ctx, celery = _ctx(db, event_type=UcEventType.MESSAGE_CREATED)
+        monkeypatch.setattr(get_settings(), "AUTOPILOT_ENABLED", False)
+
+        await on_message_event_for_triage(_payload(message), ctx)
+
+        celery.send_task.assert_not_called()
+        # Not even the idempotency key: an exit this early leaves no trace, so
+        # flipping the switch on does not have to wait out a 15-minute TTL.
+        ctx.redis.set.assert_not_called()

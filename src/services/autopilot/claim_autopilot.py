@@ -74,6 +74,7 @@ from fleetmule_core.services import claim_matter_service, incident_service
 from fleetmule_core.services.autopilot import claim_thread_service, pattern_service
 from fleetmule_core.services.autopilot.config_service import AutopilotPolicy
 from fleetmule_core.services.autopilot.taxonomy import normalize_claim_number
+from sqlalchemy import func
 from sqlmodel import col, desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -1473,16 +1474,21 @@ async def _record(
     """Write the autopilot action event for one step of the claim workflow.
 
     Claim actions run as bootstrap patterns rather than promoted rules, so
-    ``ran_from_rule`` is False — but they still feed the ladder, which is what
-    makes them show up in the Rule Manager with a real occurrence count and what
-    lets a repeatedly-overridden claim behaviour be paused like any other.
+    ``ran_from_rule`` is False. That is what keeps them *out* of the ladder's
+    occurrence count: a pattern whose count Molly can raise by herself is a
+    pattern that promotes itself, and the claim spine would otherwise reach
+    ``active`` — and so out of reach of the carrier's claim switch — without
+    anybody clicking anything. What they do still feed is the pattern row, its
+    ``execution_count`` ("Molly has run this N times" in the Rule Manager), and
+    the override history, which is what lets a repeatedly-overridden claim
+    behaviour be paused like any other.
 
     Recorded under the message's *own* category, which is what keeps that true
     for the accident reports that reach this module classified ``safety``: the
-    triage service resolves their disposition under ``safety``, so counting
-    their occurrences under ``claims`` would file every one against a pattern
-    key nothing ever reads — an occurrence count that can never promote and an
-    override that can never pause anything.
+    triage service resolves their disposition under ``safety``, so recording
+    them under ``claims`` would file every one against a pattern key nothing
+    ever reads — a run count nobody sees and an override that can never pause
+    anything.
     """
     await pattern_service.record_action(
         db,
@@ -1740,9 +1746,20 @@ async def _resolve_driver(
 ) -> Driver | None:
     """Match an extracted driver name to a roster driver, or give up.
 
-    Exact-ish first+last match only, and an ambiguous match resolves to None.
+    Exact first+last match only, and an ambiguous match resolves to None.
     Linking a claim to the wrong driver puts an incident on an innocent
     person's record, so "no link" is always the better failure.
+
+    Case-insensitive *equality*, never ``ILIKE`` — the same rule, and for the
+    same reason, as ``document_filing.resolve_entity``. This name was extracted
+    from an inbound message by an LLM, so ``%`` and ``_`` in it are supplied by
+    whoever wrote the email. Under ``ILIKE`` a driver_name of ``"% %"`` matches
+    the entire roster and ``"M_____ W___"`` matches a whole family of names,
+    and the two-row probe then resolves to whichever single driver happened to
+    match — which is not failing closed, it is picking one at random. Worse
+    than a mis-filed document: a resolved party is what ``_match_by_identity``
+    hands to ``_find_matching_incident``, so a wildcard can append a claim
+    notice to a different driver's incident file. Equality has no such reading.
     """
     cleaned = (name or "").strip()
     if not cleaned:
@@ -1754,8 +1771,8 @@ async def _resolve_driver(
     result = await db.exec(
         select(Driver)
         .where(Driver.client_id == carrier_id)
-        .where(Driver.first_name.ilike(first))
-        .where(Driver.last_name.ilike(last))
+        .where(func.lower(Driver.first_name) == first.lower())
+        .where(func.lower(Driver.last_name) == last.lower())
         .limit(2)
     )
     matches = list(result.all())
@@ -1773,14 +1790,22 @@ async def _resolve_driver(
 async def _resolve_vehicle(
     db: AsyncSession, carrier_id: int, unit_number: str | None
 ) -> Vehicle | None:
-    """Match an extracted unit number to a fleet vehicle (exact, unambiguous)."""
+    """Match an extracted unit number to a fleet vehicle (exact, unambiguous).
+
+    Equality rather than ``ILIKE``, for the reason spelled out in
+    ``_resolve_driver``: a unit_number of ``"%"`` is one wildcard away from
+    matching a single-truck fleet, and a vehicle resolves a subject on its own
+    — ``_find_matching_incident`` constrains ``driver_id`` only when a driver
+    also resolved, so a vehicle-only mis-match is enough to attach a claim
+    notice to somebody else's incident.
+    """
     cleaned = (unit_number or "").strip()
     if not cleaned:
         return None
     result = await db.exec(
         select(Vehicle)
         .where(Vehicle.client_id == carrier_id)
-        .where(Vehicle.unit_number.ilike(cleaned))
+        .where(func.lower(Vehicle.unit_number) == cleaned.lower())
         .limit(2)
     )
     matches = list(result.all())

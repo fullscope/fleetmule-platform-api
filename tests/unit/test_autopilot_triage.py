@@ -174,6 +174,72 @@ class TestTriageGuards:
         assert result.skipped_reason == "no_carrier"
         classify.assert_not_awaited()
 
+    async def test_the_platform_switch_off_reads_nothing(
+        self, db: AsyncSession, monkeypatch
+    ):
+        """``APP_AUTOPILOT_ENABLED`` is a spend switch, not a behaviour switch.
+
+        The carrier here is fully opted in — both of its own switches are on.
+        Reading is still a Gemini round-trip and a metered
+        ``uc_autopilot_triage`` row per inbound message, so a platform that has
+        not turned the feature on must not bill anybody for it. The assertion
+        that matters is ``classify.assert_not_awaited()``: the short-circuit has
+        to land *before* the model call, not after.
+        """
+        from src.settings import get_settings
+
+        carrier, _conv, message = await _setup(db, "6660003")
+        monkeypatch.setattr(get_settings(), "AUTOPILOT_ENABLED", False)
+
+        with _patched(_verdict()) as classify:
+            result = await triage_service.triage_message(db, message_id=message.id)
+
+        assert result.skipped_reason == "autopilot_disabled_platform"
+        classify.assert_not_awaited()
+        # And nothing was written: no verdict, so nothing shows in the queue.
+        assert result.classification_id is None
+        rows = list(
+            (
+                await db.exec(
+                    select(MessageClassification).where(
+                        MessageClassification.carrier_id == carrier.id
+                    )
+                )
+            ).all()
+        )
+        assert rows == []
+
+    async def test_a_failed_usage_write_ends_the_run(self, db: AsyncSession):
+        """The rollback discards the classification, so the run must stop.
+
+        ``_track_usage`` rolls back rather than swallowing, because
+        ``record_usage`` commits and a failure there leaves the session
+        rejecting every further statement. Continuing past it hands the claim
+        spine a ``message`` and ``conversation`` the rollback has expired, so
+        the run dies several frames later on a lazy refresh, pointing at
+        innocent code. Raising here is what makes the Celery retry the actual
+        outcome instead of an accident.
+        """
+        _c, _conv, message = await _setup(db, "6660004")
+
+        with (
+            _patched(_verdict(category=MessageCategory.claims)),
+            patch(
+                "src.services.autopilot.triage_service.track_autopilot_triage_tokens",
+                new=AsyncMock(side_effect=RuntimeError("usage table is gone")),
+            ),
+            patch(
+                "src.services.autopilot.triage_service.claim_autopilot"
+                ".process_claim_message",
+                new=AsyncMock(),
+            ) as claims,
+            pytest.raises(RuntimeError, match="usage table is gone"),
+        ):
+            await triage_service.triage_message(db, message_id=message.id)
+
+        # Nothing downstream ran on the rolled-back session.
+        claims.assert_not_awaited()
+
 
 # ──────────────────────────────────────────────
 # Persisting the verdict

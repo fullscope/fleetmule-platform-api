@@ -11,7 +11,10 @@ Run from Celery beat. Each pass:
 1. Finds every open claim whose response deadline falls inside the carrier's
    escalation window (including ones already past it — an overdue claim still
    deserves a shout, and stopping at the deadline would make the alert vanish
-   exactly when it matters most).
+   exactly when it matters most), on carriers that have both autopilot switches
+   on. That last filter is in the SQL, not the loop: a sweep is budget-capped,
+   and both switches default off, so a post-query skip would spend the whole
+   budget on carriers that can never escalate.
 2. Skips claims that have moved since the last alert. "Moved" means a timeline
    event, or the response task being completed — a claim somebody is visibly
    working does not need a klaxon.
@@ -27,6 +30,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import structlog
+from fleetmule_core.models.autopilot import CarrierAutopilotConfig
 from fleetmule_core.models.incident import (
     ClaimEvent,
     Incident,
@@ -79,14 +83,33 @@ async def sweep_claim_deadlines(db: AsyncSession) -> SlaSweepResult:
     horizon = now + timedelta(hours=720)
     floor = now - timedelta(days=_OVERDUE_GRACE_DAYS)
 
+    # The carrier-policy join is part of the *query*, not a post-filter. Both
+    # switches default off, so at launch all but a handful of candidate rows
+    # belong to carriers that can never escalate — filtering them in Python
+    # spends the whole ``MAX_CLAIMS_PER_SWEEP`` budget on those rows before
+    # reaching an escalatable claim, counts them in ``examined``, and fires
+    # ``claim_sla_sweep_truncated`` about work that was never eligible. An
+    # inner join means a carrier with no config row is excluded too, which is
+    # correct: no row resolves to both switches off.
     rows = await db.exec(
         select(IncidentClaim, Incident)
         .join(Incident, Incident.id == IncidentClaim.incident_id)
+        .join(
+            CarrierAutopilotConfig,
+            CarrierAutopilotConfig.carrier_id == Incident.client_id,
+        )
         .where(
+            col(CarrierAutopilotConfig.enabled).is_(True),
+            col(CarrierAutopilotConfig.claim_autopilot_enabled).is_(True),
             Incident.status == IncidentStatus.open,
             IncidentClaim.response_deadline.is_not(None),
             IncidentClaim.response_deadline <= horizon,
             IncidentClaim.response_deadline >= floor,
+            # ``NOT IN`` is NULL-propagating, so this would silently drop every
+            # stageless claim — but ``incident_claims.stage`` is NOT NULL with a
+            # server default of ``intake``, in the model and in the migration,
+            # so there are none. Make the column nullable and this needs an
+            # ``IS NULL`` arm; ``TestSlaSweep`` pins that assumption.
             col(IncidentClaim.stage).notin_(_TERMINAL_STAGES),
         )
         .order_by(IncidentClaim.response_deadline)
@@ -113,6 +136,8 @@ async def sweep_claim_deadlines(db: AsyncSession) -> SlaSweepResult:
             policy = await config_service.resolve(db, carrier_id)
             policies[carrier_id] = policy
         if not policy.enabled or not policy.claim_autopilot_enabled:
+            # Unreachable via the join above; kept so a future caller that
+            # widens the query cannot escalate on a carrier that is switched off.
             continue
 
         deadline = _aware(claim.response_deadline)

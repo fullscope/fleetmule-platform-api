@@ -16,7 +16,9 @@ Two entry points:
     Beat-scheduled safety net for claims drifting toward their response
     deadline. Does not retry: a missed pass is picked up by the next one an hour
     later, and a retrying sweep would re-alert on claims the first pass already
-    covered.
+    covered. Gated on ``APP_AUTOPILOT_ENABLED`` like the triage path — it is the
+    only autopilot work that starts from a timer rather than from an inbound
+    message, so without the guard the platform switch would leave it escalating.
 """
 
 from __future__ import annotations
@@ -61,7 +63,15 @@ async def _process_message_triage_async(payload: dict) -> None:
     logger.info("autopilot_triage_task_started", message_id=message_id)
 
     async with get_async_db_with_factory() as (db, session_factory):
-        redis = Redis.from_url(settings.REDIS_URL)
+        # Explicit socket timeouts: without them an unreachable Redis makes both
+        # the dispatcher publish and the enqueue-key release below block for as
+        # long as the kernel will let them, and this task holds a worker slot on
+        # the default queue the whole time. Failing fast hands control to the
+        # ``except`` path, which is already written to leave the message
+        # re-triageable.
+        redis = Redis.from_url(
+            settings.REDIS_URL, socket_connect_timeout=5, socket_timeout=5
+        )
         try:
             dispatcher = UcEventDispatcher(
                 redis=redis, db_session_factory=session_factory, celery=None
@@ -113,6 +123,16 @@ def sweep_claim_deadlines() -> None:
 
 async def _sweep_claim_deadlines_async() -> None:
     from src.services.autopilot.claim_sla import sweep_claim_deadlines as sweep
+    from src.settings import settings
+
+    if not settings.AUTOPILOT_ENABLED:
+        # The platform switch has to stop this too, or it is not a kill switch:
+        # flipping it off is the emergency lever, and this is the one autopilot
+        # path that runs on a timer rather than off an inbound message. Its
+        # per-carrier filters are in the SQL, so the sweep is nearly free — but
+        # "nearly free" is not the question. It sends notifications.
+        logger.info("autopilot_claim_sla_task_skipped_platform_disabled")
+        return
 
     async with get_async_db() as db:
         result = await sweep(db)

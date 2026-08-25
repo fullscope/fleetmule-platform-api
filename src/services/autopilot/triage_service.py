@@ -8,6 +8,11 @@ somewhere it can be tested on its own.
 
 What it owns is the *order* and the *guards*:
 
+* Nothing is read at all while ``APP_AUTOPILOT_ENABLED`` is off. That is a
+  platform switch, distinct from the carrier's own two: those govern what Molly
+  may *do*, this governs whether she reads. Reading costs a model call and a
+  metered usage row per message, so a carrier that never asked for autopilot
+  must not be billed for one from the moment the code ships.
 * Only inbound, content-bearing messages are triaged. An operator's own reply is
   already covered by the conversation-analysis pass, and re-triaging it would
   double-count every pattern.
@@ -59,6 +64,7 @@ from src.services.autopilot.message_body import render_message_body
 from src.services.unifiedchat_service.usage_tracking import (
     track_autopilot_triage_tokens,
 )
+from src.settings import settings
 
 logger = structlog.get_logger(__name__)
 
@@ -137,6 +143,20 @@ async def triage_message(
         # The platform (NULL-carrier) inbox has no carrier to scope rules,
         # tasks, claims or notifications to.
         result.skipped_reason = "no_carrier"
+        return result
+
+    if not settings.AUTOPILOT_ENABLED:
+        # The listener already refuses to enqueue while the platform switch is
+        # off; this covers a task that was queued before it was flipped, and any
+        # future caller that reaches the service directly. Checked *before*
+        # ``classify_message`` because that call is the cost — a Gemini
+        # round-trip plus a metered ``uc_autopilot_triage`` row per message.
+        logger.info(
+            "autopilot_triage_platform_disabled",
+            carrier_id=carrier_id,
+            message_id=message_id,
+        )
+        result.skipped_reason = "autopilot_disabled_platform"
         return result
 
     policy = await config_service.resolve(db, carrier_id)
@@ -834,6 +854,14 @@ async def _track_usage(
     message: UcMessage,
     usage: dict,
 ) -> None:
+    # Read off the instances before anything can roll back: rollback expires
+    # every persistent object, so ``conversation.id`` in the handler below would
+    # trigger a lazy re-load on a session that has just been unwound — and that
+    # raises MissingGreenlet *from inside the except block*, replacing the
+    # warning this path exists to write.
+    conversation_id = conversation.id
+    inbox_id = conversation.inbox_id
+    message_id = message.id
     try:
         await track_autopilot_triage_tokens(
             db,
@@ -841,9 +869,9 @@ async def _track_usage(
             input_tokens=usage["input_tokens"],
             output_tokens=usage["output_tokens"],
             model_spec=usage["model_spec"],
-            inbox_id=conversation.inbox_id,
-            conversation_id=conversation.id,
-            message_id=message.id,
+            inbox_id=inbox_id,
+            conversation_id=conversation_id,
+            message_id=message_id,
         )
     except Exception:
         # Rollback, not a SAVEPOINT — and not nothing. ``record_usage`` commits
@@ -858,12 +886,22 @@ async def _track_usage(
         # trade — a usage write failing is a real database problem, not a blip,
         # and ``_persist_classification`` upserts on ``message_id``, so the
         # retry re-reads the message rather than stacking a second verdict.
+        #
+        # The re-raise is the half that makes "the run ends here" true. Without
+        # it control returns to ``triage_message``, which reads the rolled-back
+        # ``classification`` on the next statement and hands the expired
+        # ``message``/``conversation`` to the claim spine. The run does still
+        # die — on a MissingGreenlet or ObjectDeletedError from a lazy refresh
+        # several frames away — but as a puzzle pointing at innocent code
+        # rather than at the write that actually failed.
         await db.rollback()
         logger.warning(
             "autopilot_triage_usage_track_failed",
-            conversation_id=conversation.id,
+            conversation_id=conversation_id,
+            message_id=message_id,
             exc_info=True,
         )
+        raise
 
 
 async def _dispatch(

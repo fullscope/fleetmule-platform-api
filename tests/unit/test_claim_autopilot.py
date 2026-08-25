@@ -1120,6 +1120,165 @@ class TestSlaSweep:
         assert result.escalated == 0
         escalate.assert_not_awaited()
 
+    async def test_a_switched_off_carriers_claims_never_reach_the_loop(
+        self, db: AsyncSession
+    ):
+        """Not merely skipped — never selected.
+
+        The sweep is budget-capped (``MAX_CLAIMS_PER_SWEEP``) and ordered by
+        deadline, and both carrier switches ship off. Filtering in the loop
+        instead of the query means that at launch the whole budget is spent on
+        rows that can never escalate, ``examined`` counts them, and the
+        truncation warning fires about work that was never eligible. So the
+        assertion is on ``examined``, not on ``escalated``.
+        """
+        from src.services.autopilot.claim_sla import sweep_claim_deadlines
+
+        carrier = await _carrier(db, "8880063", autopilot=False)
+        incident = Incident(
+            client_id=carrier.id,
+            incident_number="INC-2026-00004",
+            incident_datetime=datetime.now(UTC) - timedelta(days=10),
+        )
+        await incident.save(db)
+        await IncidentClaim(
+            incident_id=incident.id,
+            claim_number="SLA-4",
+            response_deadline=datetime.now(UTC) + timedelta(hours=12),
+        ).save(db)
+
+        with patch(
+            "src.services.autopilot.claim_sla.escalate_claim_deadline",
+            new=AsyncMock(return_value=1),
+        ) as escalate:
+            result = await sweep_claim_deadlines(db)
+
+        assert result.examined == 0
+        assert result.escalated == 0
+        escalate.assert_not_awaited()
+
+    async def test_claim_autopilot_off_alone_is_enough_to_exclude_it(
+        self, db: AsyncSession
+    ):
+        # The master switch on, the claim switch off: escalating here would push
+        # a claim alert at a carrier that asked for triage and nothing more.
+        from src.services.autopilot.claim_sla import sweep_claim_deadlines
+
+        carrier = await _carrier(db, "8880064", autopilot=False)
+        await config_service.upsert(
+            db, carrier.id, {"enabled": True, "claim_autopilot_enabled": False}
+        )
+        incident = Incident(
+            client_id=carrier.id,
+            incident_number="INC-2026-00005",
+            incident_datetime=datetime.now(UTC) - timedelta(days=10),
+        )
+        await incident.save(db)
+        await IncidentClaim(
+            incident_id=incident.id,
+            claim_number="SLA-5",
+            response_deadline=datetime.now(UTC) + timedelta(hours=12),
+        ).save(db)
+
+        with patch(
+            "src.services.autopilot.claim_sla.escalate_claim_deadline",
+            new=AsyncMock(return_value=1),
+        ):
+            result = await sweep_claim_deadlines(db)
+
+        assert result.examined == 0
+
+    async def test_the_platform_switch_stops_the_sweep(self, db: AsyncSession):
+        """``APP_AUTOPILOT_ENABLED`` off has to stop the timer-driven path too.
+
+        Every other autopilot action starts from an inbound message, and the
+        listener refuses to enqueue while the switch is off. This one starts
+        from Celery beat, so flipping the switch — the emergency lever — would
+        otherwise leave Molly escalating claims on carriers that have their own
+        two switches on. The guard is in the task rather than the sweep so the
+        sweep stays callable and testable on its own.
+        """
+        from src.settings import get_settings
+        from src.workers.tasks.autopilot import _sweep_claim_deadlines_async
+
+        settings = get_settings()
+        original = settings.AUTOPILOT_ENABLED
+        settings.AUTOPILOT_ENABLED = False
+        try:
+            with patch(
+                "src.services.autopilot.claim_sla.sweep_claim_deadlines",
+                new=AsyncMock(),
+            ) as sweep:
+                await _sweep_claim_deadlines_async()
+        finally:
+            settings.AUTOPILOT_ENABLED = original
+
+        sweep.assert_not_awaited()
+
+    async def test_the_stage_filter_can_rely_on_stage_being_set(self):
+        """The sweep filters stages with ``NOT IN``, which is NULL-propagating.
+
+        That is only safe because ``incident_claims.stage`` is NOT NULL with a
+        server default — a nullable ``stage`` would make every stageless claim
+        invisible to the sweep, and a claim nobody has moved out of intake is
+        the least likely one to have somebody watching its deadline. Pinned
+        here so making the column nullable fails loudly rather than quietly
+        shrinking what gets swept.
+        """
+        assert IncidentClaim.__table__.c.stage.nullable is False
+
+    async def test_a_stage_outside_the_terminal_list_is_swept(self, db: AsyncSession):
+        from src.services.autopilot.claim_sla import sweep_claim_deadlines
+
+        carrier = await _carrier(db, "8880065")
+        incident = Incident(
+            client_id=carrier.id,
+            incident_number="INC-2026-00006",
+            incident_datetime=datetime.now(UTC) - timedelta(days=10),
+        )
+        await incident.save(db)
+        await IncidentClaim(
+            incident_id=incident.id,
+            claim_number="SLA-6",
+            response_deadline=datetime.now(UTC) + timedelta(hours=12),
+            stage=ClaimStage.investigation,
+        ).save(db)
+
+        with patch(
+            "src.services.autopilot.claim_sla.escalate_claim_deadline",
+            new=AsyncMock(return_value=1),
+        ) as escalate:
+            result = await sweep_claim_deadlines(db)
+
+        assert result.escalated == 1
+        escalate.assert_awaited_once()
+
+    async def test_a_closed_claim_is_left_alone(self, db: AsyncSession):
+        from src.services.autopilot.claim_sla import sweep_claim_deadlines
+
+        carrier = await _carrier(db, "8880066")
+        incident = Incident(
+            client_id=carrier.id,
+            incident_number="INC-2026-00007",
+            incident_datetime=datetime.now(UTC) - timedelta(days=10),
+        )
+        await incident.save(db)
+        await IncidentClaim(
+            incident_id=incident.id,
+            claim_number="SLA-7",
+            response_deadline=datetime.now(UTC) + timedelta(hours=12),
+            stage=ClaimStage.closed,
+        ).save(db)
+
+        with patch(
+            "src.services.autopilot.claim_sla.escalate_claim_deadline",
+            new=AsyncMock(return_value=1),
+        ) as escalate:
+            result = await sweep_claim_deadlines(db)
+
+        assert result.examined == 0
+        escalate.assert_not_awaited()
+
 
 # ──────────────────────────────────────────────
 # Opening a matter without a claim number
@@ -2129,3 +2288,192 @@ class TestEveryChannelsFilesReachTheIncident:
         # judged, so nothing overrules them.
         assert incident.severity is IncidentSeverity.minor
         assert "severity" not in result2.incident_fields_updated
+
+
+# ──────────────────────────────────────────────
+# Entity resolution: LLM-supplied text is not a pattern
+# ──────────────────────────────────────────────
+
+
+class TestWildcardsInExtractedFieldsMatchNobody:
+    """``%`` and ``_`` are characters in a name, never SQL wildcards.
+
+    ``driver_name`` and ``unit_number`` are read out of an inbound email body by
+    the classifier, so whoever wrote the email chooses them. Under ``ILIKE`` a
+    driver_name of ``"% %"`` matched the entire roster and the two-row probe
+    then resolved to whichever single driver came back — not failing closed,
+    picking one at random.
+
+    The consequence is worse here than in ``document_filing``, because a
+    resolved party is the signal ``_find_matching_incident`` matches on: a
+    wildcard that lands appends a claim notice to somebody else's incident
+    file, and a vehicle is enough on its own — the incident query only
+    constrains ``driver_id`` when a driver also resolved.
+    """
+
+    async def test_a_wildcard_name_resolves_no_driver(self, db: AsyncSession):
+        carrier = await _carrier(db, "8895001")
+        driver = Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb")
+        await driver.save(db)
+
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db,
+            carrier,
+            conversation,
+            message,
+            fields={
+                "claim_number": "CLM-WILD-1",
+                "driver_name": "% %",
+                "incident_date": date.today().isoformat(),
+            },
+        )
+
+        result, _e = await _run(db, carrier, conversation, message, classification)
+
+        # The claim still opens — a claim notice we cannot attribute is exactly
+        # what must not be dropped. It just names nobody.
+        assert result.created_claim is True
+        incident = await Incident.find(db, result.incident_id)
+        assert incident.driver_id is None
+
+    async def test_a_single_char_wildcard_resolves_no_driver(self, db: AsyncSession):
+        # ``_`` is the other ILIKE metacharacter and far likelier than ``%`` to
+        # turn up in a real name field.
+        carrier = await _carrier(db, "8895002")
+        await Driver(client_id=carrier.id, first_name="Marcus", last_name="Webb").save(
+            db
+        )
+
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db,
+            carrier,
+            conversation,
+            message,
+            fields={"claim_number": "CLM-WILD-2", "driver_name": "M_____ W___"},
+        )
+
+        result, _e = await _run(db, carrier, conversation, message, classification)
+
+        incident = await Incident.find(db, result.incident_id)
+        assert incident.driver_id is None
+
+    async def test_a_wildcard_unit_number_resolves_no_vehicle(self, db: AsyncSession):
+        carrier = await _carrier(db, "8895003")
+        await Vehicle(client_id=carrier.id, unit_number="U-100").save(db)
+
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db,
+            carrier,
+            conversation,
+            message,
+            category=MessageCategory.safety,
+            subtype="accident-report",
+            fields={
+                "unit_number": "%",
+                "inspection_date": date.today().isoformat(),
+                "summary": "Reported damage.",
+            },
+        )
+
+        result, _e = await _run(db, carrier, conversation, message, classification)
+
+        linked = list(
+            (
+                await db.exec(
+                    select(IncidentVehicle).where(
+                        IncidentVehicle.incident_id == result.incident_id
+                    )
+                )
+            ).all()
+        )
+        assert linked == []
+
+    async def test_a_wildcard_cannot_merge_into_another_drivers_incident(
+        self, db: AsyncSession
+    ):
+        """The failure the escaping actually prevents.
+
+        Ida Nolan has an open incident. A second, unrelated claim notice quotes
+        the same date of loss and a driver_name of ``"% %"``. Under ILIKE that
+        resolved to Ida — the only driver on the roster — and
+        ``_match_by_identity`` appended the notice to her file.
+        """
+        carrier = await _carrier(db, "8895004")
+        ida = Driver(client_id=carrier.id, first_name="Ida", last_name="Nolan")
+        await ida.save(db)
+        loss_date = (date.today() - timedelta(days=2)).isoformat()
+
+        conv_a = await _conversation(db, carrier)
+        msg_a = await _message(db, carrier, conv_a)
+        hers = await _classification(
+            db,
+            carrier,
+            conv_a,
+            msg_a,
+            fields={
+                "claim_number": "CLM-IDA-1",
+                "driver_name": "Ida Nolan",
+                "incident_date": loss_date,
+            },
+        )
+        first, _e = await _run(db, carrier, conv_a, msg_a, hers)
+        assert first.created_incident is True
+
+        conv_b = await _conversation(db, carrier)
+        msg_b = await _message(db, carrier, conv_b)
+        wildcard = await _classification(
+            db,
+            carrier,
+            conv_b,
+            msg_b,
+            subtype="claim-status-update",
+            fields={"driver_name": "% %", "incident_date": loss_date},
+        )
+        second, _e = await _run(db, carrier, conv_b, msg_b, wildcard)
+
+        assert second.incident_id != first.incident_id
+        assert second.matched_by != "incident_identity"
+        stranger = await Incident.find(db, second.incident_id)
+        assert stranger.driver_id is None
+
+    async def test_a_real_unit_number_still_matches_in_any_case(self, db: AsyncSession):
+        # Equality, but not a stricter match than ILIKE was: a unit number typed
+        # in lower case off a phone still finds the truck.
+        carrier = await _carrier(db, "8895005")
+        vehicle = Vehicle(client_id=carrier.id, unit_number="U-101")
+        await vehicle.save(db)
+
+        conversation = await _conversation(db, carrier)
+        message = await _message(db, carrier, conversation)
+        classification = await _classification(
+            db,
+            carrier,
+            conversation,
+            message,
+            category=MessageCategory.safety,
+            subtype="accident-report",
+            fields={
+                "unit_number": "u-101",
+                "inspection_date": date.today().isoformat(),
+                "summary": "Reported damage.",
+            },
+        )
+
+        result, _e = await _run(db, carrier, conversation, message, classification)
+
+        linked = list(
+            (
+                await db.exec(
+                    select(IncidentVehicle).where(
+                        IncidentVehicle.incident_id == result.incident_id
+                    )
+                )
+            ).all()
+        )
+        assert [v.vehicle_id for v in linked] == [vehicle.id]

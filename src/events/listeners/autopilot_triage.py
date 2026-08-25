@@ -19,6 +19,10 @@ phoning in about a claim reached nothing.
 What it does instead of a debounce is guard hard on the hot path, so the cost
 stays proportionate:
 
+* The platform switch is on. ``APP_AUTOPILOT_ENABLED`` defaults False, and off
+  means Molly does not read the inbox at all — checked here, before the DB
+  round-trip, because reading is a metered model call per inbound message and
+  the per-carrier switches only gate what happens *after* the reading.
 * Incoming messages only. Outgoing replies are the operator's own words and are
   already read by the conversation-analysis pass.
 * Readable messages only, judged by the same per-channel reader the classifier
@@ -47,6 +51,7 @@ from sqlmodel import select
 
 from src.events.dispatcher import UcEventContext
 from src.services.autopilot.message_body import has_readable_content
+from src.settings import settings
 
 logger = structlog.get_logger(__name__)
 
@@ -63,6 +68,9 @@ TRIAGE_TASK_NAME = "src.workers.tasks.autopilot.process_message_triage"
 
 
 async def on_message_event_for_triage(payload: dict, ctx: UcEventContext) -> None:
+    if not settings.AUTOPILOT_ENABLED:
+        return
+
     message_id = payload.get("message_id")
     conversation_id = payload.get("conversation_id")
     if not message_id or not conversation_id:
