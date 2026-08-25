@@ -5,8 +5,8 @@ from datetime import UTC, date, datetime, timedelta
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
-from fleetmule_core.models.notification import UserNotification
 from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
+from fleetmule_core.models.notification import UserNotification
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import (

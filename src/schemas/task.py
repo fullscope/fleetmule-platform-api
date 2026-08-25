@@ -15,8 +15,10 @@ from fleetmule_core.schemas.task import (  # noqa: F401
     TaskBulkStatusRequest,
     TaskBulkStatusResponse,
     TaskCreate,
-    TaskRead as _CoreTaskRead,
     TaskUpdate,
+)
+from fleetmule_core.schemas.task import (
+    TaskRead as _CoreTaskRead,
 )
 
 

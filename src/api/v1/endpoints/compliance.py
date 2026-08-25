@@ -944,15 +944,11 @@ async def _inspection_dispute_map(
     for dispute, lawyer_name in result.all():
         if dispute.inspection_id is None:
             continue
-        grouped.setdefault(dispute.inspection_id, []).append(
-            (dispute, lawyer_name)
-        )
+        grouped.setdefault(dispute.inspection_id, []).append((dispute, lawyer_name))
 
     out: dict[int, InspectionDisputeSummary] = {}
     for insp_id, items in grouped.items():
-        active = [
-            item for item in items if item[0].status in _ACTIVE_DISPUTE_STATUSES
-        ]
+        active = [item for item in items if item[0].status in _ACTIVE_DISPUTE_STATUSES]
         primary, lawyer_name = (active or items)[0]
         if primary.id is None:
             continue

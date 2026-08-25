@@ -134,10 +134,7 @@ async def _inject_dispute_summaries(
         by_id[dispute.id] = (dispute, lawyer_name)
 
     for task in tasks:
-        if (
-            task.linked_entity_type != LINKED_DISPUTE
-            or task.linked_entity_id is None
-        ):
+        if task.linked_entity_type != LINKED_DISPUTE or task.linked_entity_id is None:
             continue
         pair = by_id.get(task.linked_entity_id)
         if pair is None:
