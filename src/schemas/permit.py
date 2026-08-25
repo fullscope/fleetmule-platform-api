@@ -5,6 +5,8 @@ from typing import Any
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitRetryStatus,
+    PermitRunSource,
+    PermitRunStatus,
     PermitStatus,
     PermitType,
 )
@@ -367,6 +369,60 @@ class PermitRetryJobRead(SQLModel):
     requested_by: int | None = None
     source_failure_category: str | None = None
     source_failure_title: str | None = None
+    created_at: datetime | None = None
+
+
+class PermitDocumentDispatchRead(SQLModel):
+    """The 202 from ``get_permit_document``.
+
+    Its own model rather than the shared ``SyncResultRead``: acquisition is
+    the only portal operation with a persisted run behind it, so it is the
+    only one that can answer "already running" or name a ``run_id``. Widening
+    the shared model would advertise both to every other operation that
+    returns it — cancellation, credential checks, inventory sync — none of
+    which can ever populate them.
+    """
+
+    #: The run's Celery task, to poll with ``get_permit_task_status``. Empty
+    #: on ``already_running`` when the existing run has not reached a worker
+    #: yet, so check it before polling.
+    task_id: str
+    #: ``dispatched`` — this call started a run.
+    #: ``already_running`` — a request for the same vehicle and portal was
+    #: already in flight, so nothing new was sent and this describes that run.
+    status: str
+    message: str
+    #: The persisted run, listed by ``list_permit_runs`` until it finishes.
+    run_id: int | None = None
+
+
+class PermitRunRead(SQLModel):
+    """A permit-acquisition run that is still in flight.
+
+    A deliberate projection rather than the row. The row carries a full
+    failure payload — screenshots, portal HTML, a Linear issue reference —
+    that no caller renders, and a tool result is re-read by a model on every
+    later turn of the conversation, so shipping the whole record is paid over
+    and over rather than once.
+
+    The outcome fields are absent for the same reason rather than by
+    oversight: only active runs are ever returned, and an active run has no
+    outcome yet. An endpoint that returns finished runs would need its own,
+    wider model.
+    """
+
+    id: int
+    client_id: int
+    vehicle_id: int
+    permit_type: PermitType
+    status: PermitRunStatus
+    source: PermitRunSource
+    is_retry: bool = False
+    celery_task_id: str | None = None
+    requested_by: int | None = None
+    # When the worker picked it up; null while it is still queued.
+    started_at: datetime | None = None
+    # When it was asked for — the "requested at" the permit page shows.
     created_at: datetime | None = None
 
 

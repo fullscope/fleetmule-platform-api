@@ -80,6 +80,15 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-stale-permit-runs": {
+        # Close permit-acquisition runs no worker is executing any more. Every
+        # reader already applies the same freshness cutoff, so this is about
+        # the stored record being true rather than about unblocking anything.
+        # 10 min is half the cutoff — often enough that a row is never stale
+        # for long, rare enough that the sweep is almost always a no-op.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_permit_runs",
+        "schedule": 600.0,  # every 10 minutes
+    },
     "poll-safety-event-sync": {
         # Skips integrations with a registered Samsara webhook — those get
         # safety events via POST /webhooks/samsara/{token} instead. This
