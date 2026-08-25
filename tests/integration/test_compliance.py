@@ -19,7 +19,7 @@ from fleetmule_core.models.carrier import (
     UserClientMembership,
 )
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.dispute import Dispute, DisputeStatus
+from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
@@ -140,6 +140,18 @@ async def _make_dispute(
     d = Dispute(**defaults)
     await d.save(db)
     return d
+
+
+async def _make_lawyer(db: AsyncSession, client_id: int, **kwargs) -> Lawyer:
+    defaults: dict = {
+        "client_id": client_id,
+        "name": "Jane Lawyer",
+        "email": "jane@example.com",
+    }
+    defaults.update(kwargs)
+    lawyer = Lawyer(**defaults)
+    await lawyer.save(db)
+    return lawyer
 
 
 async def _make_crash(db: AsyncSession, client_id: int, **kwargs) -> FmcsaCrash:
@@ -1475,7 +1487,7 @@ class TestInspectionHasDisputeFlag:
         await _add_carrier_owner_access(db, admin_user, carrier)
         insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-001")
         violation = await _make_violation(db, insp.id)
-        await _make_dispute(db, carrier.id, violation=violation)
+        dispute = await _make_dispute(db, carrier.id, violation=violation)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/inspections",
@@ -1486,6 +1498,12 @@ class TestInspectionHasDisputeFlag:
         data = response.json()
         assert len(data) == 1
         assert data[0]["has_dispute"] is True
+        assert data[0]["dispute_id"] == dispute.id
+        assert data[0]["dispute_status"] == "open"
+        assert data[0]["dispute_opened_at"] is not None
+        assert data[0]["dispute_due_date"] is None
+        assert data[0]["dispute_lawyer_name"] is None
+        assert data[0]["dispute_count"] == 1
 
     @pytest.mark.asyncio
     async def test_list_has_dispute_true_when_violation_pruned(
@@ -1524,6 +1542,9 @@ class TestInspectionHasDisputeFlag:
         data = response.json()
         assert len(data) == 1
         assert data[0]["has_dispute"] is True
+        assert data[0]["dispute_id"] == dispute.id
+        assert data[0]["dispute_status"] == "open"
+        assert data[0]["dispute_count"] == 1
 
     @pytest.mark.asyncio
     async def test_list_has_dispute_false_when_no_dispute(
@@ -1547,6 +1568,12 @@ class TestInspectionHasDisputeFlag:
         data = response.json()
         assert len(data) == 1
         assert data[0]["has_dispute"] is False
+        assert data[0]["dispute_id"] is None
+        assert data[0]["dispute_status"] is None
+        assert data[0]["dispute_opened_at"] is None
+        assert data[0]["dispute_due_date"] is None
+        assert data[0]["dispute_lawyer_name"] is None
+        assert data[0]["dispute_count"] == 0
 
     @pytest.mark.asyncio
     async def test_detail_has_dispute_true_when_violation_pruned(
@@ -1577,7 +1604,199 @@ class TestInspectionHasDisputeFlag:
         )
 
         assert response.status_code == 200
-        assert response.json()["has_dispute"] is True
+        body = response.json()
+        assert body["has_dispute"] is True
+        assert body["dispute_id"] == dispute.id
+        assert body["dispute_status"] == "open"
+        assert body["dispute_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_list_primary_dispute_prefers_active_over_newer_terminal(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An older open dispute beats a newer resolved one as the primary."""
+        carrier = await _make_client_with_dot(db, usdot="7800005")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-005")
+        v_open = await _make_violation(db, insp.id, violation_code="393.9A")
+        v_resolved = await _make_violation(
+            db, insp.id, violation_code="392.2S", sequence_no=1
+        )
+        open_dispute = await _make_dispute(
+            db,
+            carrier.id,
+            violation=v_open,
+            opened_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+        await _make_dispute(
+            db,
+            carrier.id,
+            violation=v_resolved,
+            status=DisputeStatus.resolved,
+            opened_at=datetime(2026, 6, 1, tzinfo=UTC),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        row = response.json()[0]
+        assert row["has_dispute"] is True
+        assert row["dispute_id"] == open_dispute.id
+        assert row["dispute_status"] == "open"
+        assert row["dispute_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_list_primary_dispute_prefers_newest_among_active(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Among active disputes, newest opened_at is the primary."""
+        carrier = await _make_client_with_dot(db, usdot="7800006")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-006")
+        v_old = await _make_violation(db, insp.id, violation_code="393.9A")
+        v_new = await _make_violation(
+            db, insp.id, violation_code="392.2S", sequence_no=1
+        )
+        await _make_dispute(
+            db,
+            carrier.id,
+            violation=v_old,
+            status=DisputeStatus.under_review,
+            opened_at=datetime(2026, 2, 1, tzinfo=UTC),
+        )
+        newest = await _make_dispute(
+            db,
+            carrier.id,
+            violation=v_new,
+            status=DisputeStatus.escalated,
+            opened_at=datetime(2026, 4, 1, tzinfo=UTC),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        row = response.json()[0]
+        assert row["dispute_id"] == newest.id
+        assert row["dispute_status"] == "escalated"
+        assert row["dispute_count"] == 2
+
+    @pytest.mark.asyncio
+    async def test_list_dispute_includes_lawyer_name_and_due_date(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7800007")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-007")
+        violation = await _make_violation(db, insp.id)
+        lawyer = await _make_lawyer(
+            db, carrier.id, name="Pat Counsel", email="pat-7800007@example.com"
+        )
+        dispute = await _make_dispute(
+            db,
+            carrier.id,
+            violation=violation,
+            lawyer_id=lawyer.id,
+            due_date=date(2026, 8, 1),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        row = response.json()[0]
+        assert row["dispute_id"] == dispute.id
+        assert row["dispute_lawyer_name"] == "Pat Counsel"
+        assert row["dispute_due_date"] == "2026-08-01"
+
+    @pytest.mark.asyncio
+    async def test_list_ignores_other_tenant_dispute(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A dispute for another carrier must not flag this inspection."""
+        carrier = await _make_client_with_dot(db, usdot="7800008")
+        other = await _make_client_with_dot(db, usdot="7800009")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-008")
+        await _make_dispute(
+            db,
+            other.id,
+            inspection_id=insp.id,
+            violation_code="393.9A",
+            inspection_report_number=insp.report_number,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        row = response.json()[0]
+        assert row["has_dispute"] is False
+        assert row["dispute_id"] is None
+        assert row["dispute_count"] == 0
+
+    @pytest.mark.asyncio
+    async def test_detail_dispute_includes_lawyer_name_and_due_date(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_dot(db, usdot="7800010")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        insp = await _make_inspection(db, carrier.id, report_number="RPT-HD-010")
+        violation = await _make_violation(db, insp.id)
+        lawyer = await _make_lawyer(
+            db, carrier.id, name="Alex Counsel", email="alex-7800010@example.com"
+        )
+        dispute = await _make_dispute(
+            db,
+            carrier.id,
+            violation=violation,
+            lawyer_id=lawyer.id,
+            due_date=date(2026, 9, 15),
+            status=DisputeStatus.awaiting_response,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/inspections/{insp.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["has_dispute"] is True
+        assert body["dispute_id"] == dispute.id
+        assert body["dispute_status"] == "awaiting_response"
+        assert body["dispute_lawyer_name"] == "Alex Counsel"
+        assert body["dispute_due_date"] == "2026-09-15"
+        assert body["dispute_count"] == 1
 
 
 # ---------------------------------------------------------------------------
