@@ -1,5 +1,5 @@
 {
-  "entry_count": 415,
+  "entry_count": 416,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -7600,6 +7600,18 @@
             ],
             "title": "Body Class"
           },
+          "chains_note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chains Note"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -7666,6 +7678,11 @@
               }
             ],
             "title": "Gvwr"
+          },
+          "has_chains": {
+            "default": false,
+            "title": "Has Chains",
+            "type": "boolean"
           },
           "inspection_expiry": {
             "anyOf": [
@@ -12181,6 +12198,71 @@
       },
       "path": "/api/v1/carriers/{client_id}/safety-events/{event_id}/media-urls",
       "summary": "Get Event Media Urls"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "GET",
+      "operation_id": "get_i3screen_drug_prefill",
+      "parameters_json_schema": {
+        "properties": {
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/i3screen/prefill",
+      "summary": "Get I3Screen Drug Prefill"
     },
     {
       "agent_domains": [
@@ -18673,6 +18755,7 @@
           "status": {
             "anyOf": [
               {
+                "description": "Lifecycle of one vehicle's permit on one state portal.\n\n``cancelled`` is distinct from ``expired``: expiry is the portal letting a\nterm lapse on its own, cancellation is the carrier ending it early and\ndeliberately. The two must not be conflated — a cancelled permit has to\nstay out of the renewal sweep, and states differ on what a cancellation\nrefunds (New Mexico issues no credit for the remaining year).",
                 "enum": [
                   "pending",
                   "triggered",
@@ -18680,7 +18763,8 @@
                   "completed",
                   "failed",
                   "expired",
-                  "synced"
+                  "synced",
+                  "cancelled"
                 ],
                 "title": "PermitStatus",
                 "type": "string"
@@ -21295,6 +21379,322 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/mvr/accusource/order",
       "summary": "Order Accusource Mvr"
+    },
+    {
+      "agent_domains": [
+        "hiring"
+      ],
+      "method": "POST",
+      "operation_id": "order_i3screen_drug_test",
+      "parameters_json_schema": {
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "description": "i3screen Create Order form payload. Backend normalizes to the API spec.",
+                "properties": {
+                  "address": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Address"
+                  },
+                  "city": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "City"
+                  },
+                  "dob": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Dob"
+                  },
+                  "dot_agency": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Dot Agency"
+                  },
+                  "email": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Email"
+                  },
+                  "expiration_date_time": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Expiration Date Time"
+                  },
+                  "first_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "First Name"
+                  },
+                  "lab_location_code": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Lab Location Code"
+                  },
+                  "last_name": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Last Name"
+                  },
+                  "license_number": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "License Number"
+                  },
+                  "license_state": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "License State"
+                  },
+                  "location_code": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Location Code"
+                  },
+                  "observed_collection": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Observed Collection"
+                  },
+                  "order_reason": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Order Reason"
+                  },
+                  "org_id": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Org Id"
+                  },
+                  "package_code": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Package Code"
+                  },
+                  "phone": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Phone"
+                  },
+                  "postal_code": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Postal Code"
+                  },
+                  "region": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Region"
+                  },
+                  "report_message": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Report Message"
+                  },
+                  "save_to_fleetmule": {
+                    "default": false,
+                    "title": "Save To Fleetmule",
+                    "type": "boolean"
+                  },
+                  "scheduling_mode": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Scheduling Mode"
+                  }
+                },
+                "title": "I3ScreenDrugOrderBody",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          },
+          "candidate_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Candidate Id",
+            "x-param-in": "path"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Id",
+            "x-param-in": "query"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/drug-test/i3screen/order",
+      "summary": "Order I3Screen Drug Test"
     },
     {
       "agent_domains": [
@@ -29406,6 +29806,7 @@
                           "medstop",
                           "quest",
                           "accusource",
+                          "i3screen",
                           "disabled"
                         ],
                         "type": "string"
@@ -33493,6 +33894,7 @@
           "status": {
             "anyOf": [
               {
+                "description": "Lifecycle of one vehicle's permit on one state portal.\n\n``cancelled`` is distinct from ``expired``: expiry is the portal letting a\nterm lapse on its own, cancellation is the carrier ending it early and\ndeliberately. The two must not be conflated — a cancelled permit has to\nstay out of the renewal sweep, and states differ on what a cancellation\nrefunds (New Mexico issues no credit for the remaining year).",
                 "enum": [
                   "pending",
                   "triggered",
@@ -33500,7 +33902,8 @@
                   "completed",
                   "failed",
                   "expired",
-                  "synced"
+                  "synced",
+                  "cancelled"
                 ],
                 "title": "PermitStatus",
                 "type": "string"
@@ -34443,6 +34846,18 @@
             ],
             "title": "Body Class"
           },
+          "chains_note": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chains Note"
+          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -34509,6 +34924,17 @@
               }
             ],
             "title": "Gvwr"
+          },
+          "has_chains": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Chains"
           },
           "inspection_expiry": {
             "anyOf": [
