@@ -75,8 +75,10 @@ from src.schemas.incident import (
     PresignedMediaUploadResponse,
 )
 from src.utils.filenames import (
+    is_inline_unsafe,
     resolve_content_type,
     sanitize_filename,
+    storage_headers,
 )
 
 logger = structlog.get_logger()
@@ -229,6 +231,11 @@ async def _serialize_incident(db: AsyncSessionDep, incident: Incident) -> Incide
     return IncidentRead.model_validate(data)
 
 
+def _attachment_disposition(mime_type: str | None) -> str:
+    """Preview attachments inline, except markup — that is stored XSS."""
+    return "attachment" if is_inline_unsafe(mime_type) else "inline"
+
+
 def _attachment_to_read(s3, a: IncidentAttachment) -> IncidentAttachmentRead:
     a_data = a.model_dump()
     try:
@@ -236,7 +243,7 @@ def _attachment_to_read(s3, a: IncidentAttachment) -> IncidentAttachmentRead:
             a.s3_key,
             filename=a.filename,
             content_type=a.mime_type,
-            disposition="inline",
+            disposition=_attachment_disposition(a.mime_type),
         )
     except Exception:
         a_data["download_url"] = None
@@ -1525,9 +1532,16 @@ async def upload_incident_attachment(
     )
     s3_key = _build_attachment_s3_key(client.id, incident.id, filename, scope)
 
+    # Markup is stored inert (see ``storage_headers``) so the object itself
+    # can't be rendered, whichever code path hands out a URL for it.
+    storage_type, storage_disposition = storage_headers(content_type)
+
     s3 = get_s3_service()
     success = s3.upload_file(
-        file_content=file_content, object_name=s3_key, content_type=content_type
+        file_content=file_content,
+        object_name=s3_key,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     )
     if not success:
         raise HTTPException(
@@ -1556,7 +1570,7 @@ async def upload_incident_attachment(
             attachment.s3_key,
             filename=attachment.filename,
             content_type=attachment.mime_type,
-            disposition="inline",
+            disposition=_attachment_disposition(attachment.mime_type),
         )
     except Exception:
         out["download_url"] = None
@@ -1596,7 +1610,7 @@ async def update_incident_attachment(
             row.s3_key,
             filename=row.filename,
             content_type=row.mime_type,
-            disposition="inline",
+            disposition=_attachment_disposition(row.mime_type),
         )
     except Exception:
         out["download_url"] = None

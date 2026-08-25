@@ -38,6 +38,23 @@ async def _make_driver(db: AsyncSession) -> Driver:
     return driver
 
 
+def _cdl_stub() -> ExtractedCDLData:
+    """Minimal fully-populated extraction result (every field is required)."""
+    return ExtractedCDLData(
+        first_name="Html",
+        middle_name=None,
+        last_name="Upload",
+        date_of_birth=date(1985, 6, 1),
+        license_number="DL999",
+        state="TX",
+        expiration_date=date(2030, 1, 1),
+        cdl_class="A",
+        endorsements=[],
+        restrictions=[],
+        confidence_score=0.8,
+    )
+
+
 def _mock_s3() -> MagicMock:
     s3 = MagicMock()
     s3.upload_file.return_value = True
@@ -231,6 +248,129 @@ class TestPublicDocumentScan:
         fields = body["fields"]
         assert fields["dot_medical_expiration"] == "2028-01-01"
         assert fields["medical_examiner_name"] == "Dr. Jane Doe"
+
+    async def test_scan_accepts_html_by_rendering_it_to_pdf(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """An .html print-out is rendered to PDF before vision extraction.
+
+        Vision reads PDFs and images only, so handing ``preprocess_image`` raw
+        markup raises outside any handler and the applicant gets a 500 — on an
+        upload surface the feature advertises as accepting HTML. The driver-api
+        twin of this endpoint coerces first; this one has to as well.
+        """
+        driver = await _make_driver(db)
+        seen: list[bytes] = []
+        cdl = _cdl_stub()
+        html = (
+            b"<html><body><h1>Texas MVR</h1>"
+            b"<table><tr><td>DL999</td></tr></table></body></html>"
+        )
+
+        def _capture(content: bytes) -> bytes:
+            seen.append(content)
+            return content
+
+        with (
+            patch(f"{DOCS}.preprocess_image", side_effect=_capture),
+            patch(
+                f"{DOCS}.detect_document_type",
+                new=AsyncMock(
+                    return_value=DocumentValidation(
+                        document_type="CDL",
+                        confidence_score=0.9,
+                        issuing_authority="TX",
+                        quality_issues=[],
+                    )
+                ),
+            ),
+            patch(f"{DOCS}.extract_cdl_data", new=AsyncMock(return_value=cdl)),
+            patch(f"{PUBLIC}.get_s3_service", return_value=_mock_s3()),
+        ):
+            resp = await client.post(
+                f"/api/v1/public/apply/{driver.application_token}/scan/cdl",
+                files={"file": ("mvr.html", html, "text/html")},
+            )
+
+        assert resp.status_code == 201, resp.text
+        # Extraction saw a PDF, not the markup.
+        assert seen and seen[0].startswith(b"%PDF")
+
+    async def test_scan_stores_html_upload_inert(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """The *original* markup is what gets stored — and stored unrenderable."""
+        driver = await _make_driver(db)
+        s3 = _mock_s3()
+        cdl = _cdl_stub()
+        html = b"<html><body><p>MVR</p></body></html>"
+
+        with (
+            patch(f"{DOCS}.preprocess_image", side_effect=lambda b: b),
+            patch(
+                f"{DOCS}.detect_document_type",
+                new=AsyncMock(
+                    return_value=DocumentValidation(
+                        document_type="CDL",
+                        confidence_score=0.9,
+                        issuing_authority="TX",
+                        quality_issues=[],
+                    )
+                ),
+            ),
+            patch(f"{DOCS}.extract_cdl_data", new=AsyncMock(return_value=cdl)),
+            patch(f"{PUBLIC}.get_s3_service", return_value=s3),
+        ):
+            resp = await client.post(
+                f"/api/v1/public/apply/{driver.application_token}/scan/cdl",
+                files={"file": ("mvr.html", html, "text/html")},
+            )
+
+        assert resp.status_code == 201, resp.text
+        upload_kwargs = s3.upload_file.call_args.kwargs
+        assert upload_kwargs["file_content"] == html
+        assert upload_kwargs["content_type"] == "text/plain; charset=utf-8"
+        assert upload_kwargs["content_disposition"] == "attachment"
+
+    async def test_scan_types_an_html_fragment_from_its_extension(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """``<table>``-first markup has no document tag to sniff — the name does it."""
+        driver = await _make_driver(db)
+        s3 = _mock_s3()
+        cdl = _cdl_stub()
+
+        with (
+            patch(f"{DOCS}.preprocess_image", side_effect=lambda b: b),
+            patch(
+                f"{DOCS}.detect_document_type",
+                new=AsyncMock(
+                    return_value=DocumentValidation(
+                        document_type="CDL",
+                        confidence_score=0.9,
+                        issuing_authority="TX",
+                        quality_issues=[],
+                    )
+                ),
+            ),
+            patch(f"{DOCS}.extract_cdl_data", new=AsyncMock(return_value=cdl)),
+            patch(f"{PUBLIC}.get_s3_service", return_value=s3),
+        ):
+            resp = await client.post(
+                f"/api/v1/public/apply/{driver.application_token}/scan/cdl",
+                files={
+                    "file": (
+                        "mvr.html",
+                        b"<table><tr><td>DL999</td></tr></table>",
+                        "application/octet-stream",
+                    )
+                },
+            )
+
+        assert resp.status_code == 201, resp.text
+        upload_kwargs = s3.upload_file.call_args.kwargs
+        assert upload_kwargs["content_type"] == "text/plain; charset=utf-8"
+        assert upload_kwargs["content_disposition"] == "attachment"
 
     async def test_scan_invalid_doc_kind_returns_400(
         self, client: AsyncClient, db: AsyncSession

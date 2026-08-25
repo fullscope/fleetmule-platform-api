@@ -56,7 +56,11 @@ from src.schemas.document import _ALLOWED_CONTENT_TYPES
 from src.services.dispute_lawyer_notification import (
     notify_lawyer_after_escalation,
 )
-from src.utils.filenames import resolve_content_type, sanitize_filename
+from src.utils.filenames import (
+    resolve_content_type,
+    sanitize_filename,
+    storage_headers,
+)
 
 _MAX_DISPUTE_DOC_BYTES = 25 * 1024 * 1024  # 25 MB
 
@@ -591,8 +595,11 @@ async def upload_dispute_document(
             ),
         )
 
+    # Pass the filename so a saved HTML *fragment* (one opening with
+    # ``<table>`` rather than ``<html>``) is typed from its extension instead
+    # of slipping through as whatever the browser declared.
     content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+        file_content, file.content_type or "application/octet-stream", file.filename
     )
     if content_type not in _ALLOWED_CONTENT_TYPES:
         raise HTTPException(
@@ -604,11 +611,16 @@ async def upload_dispute_document(
     uid = uuid.uuid4().hex[:12]
     s3_key = f"clients/{client.id}/disputes/{dispute.id}/documents/{uid}/{safe_name}"
 
+    # A no-op for the allowed types, kept so the "inert at rest" rule holds
+    # here too if the allowlist ever grows a renderable type.
+    storage_type, storage_disposition = storage_headers(content_type)
+
     s3 = get_s3_service()
     if not s3.upload_file(
         file_content=file_content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     ):
         logger.error(
             "dispute_document_upload_failed",

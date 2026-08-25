@@ -98,6 +98,18 @@ from src.schemas.esign import (
 from src.settings import settings
 from src.utils.filenames import detect_content_type, sanitize_filename
 
+# Content types an e-sign attachment may actually be, checked against the
+# bytes rather than the client-supplied header.
+_ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+)
+
 logger = structlog.get_logger()
 
 global_router = APIRouter()
@@ -831,7 +843,10 @@ async def upload_esign_attachment(
                 header_content_type  # trust header for zip-based office formats
             )
 
-        if detected_type is None:
+        # Check membership, not merely "was something detected": the sniffer
+        # recognizes types this endpoint does not accept (HTML, for one), and
+        # `is not None` would wave those through.
+        if detected_type not in _ESIGN_ATTACHMENT_CONTENT_TYPES:
             raise HTTPException(
                 status_code=400,
                 detail="File content does not match any allowed file type. Allowed: PDF, PNG, JPEG, DOC, DOCX.",

@@ -4349,11 +4349,19 @@ async def _store_application_document(
         f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
     )
 
+    # Markup is stored as inert text carrying an attachment disposition, so an
+    # applicant cannot get a URL that renders their own HTML in a reviewer's
+    # browser (see ``storage_headers``).
+    from src.utils.filenames import storage_headers
+
+    storage_type, storage_disposition = storage_headers(content_type)
+
     s3 = get_s3_service()
     if not s3.upload_file(
         file_content=file_content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     ):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -4406,7 +4414,7 @@ async def upload_application_document(
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+        file_content, file.content_type or "application/octet-stream", file.filename
     )
 
     doc = await _store_application_document(
@@ -4508,6 +4516,7 @@ async def scan_application_document(
         )
 
     from fleetmule_core.services.docs.documents import (
+        coerce_html_to_pdf,
         detect_document_type,
         extract_cdl_data,
         extract_medical_card_data,
@@ -4526,10 +4535,15 @@ async def scan_application_document(
             detail="File too large (max 10 MB)",
         )
     content_type = resolve_content_type(
-        front_bytes, file.content_type or "application/octet-stream"
+        front_bytes, file.content_type or "application/octet-stream", file.filename
     )
 
-    processed_front = preprocess_image(front_bytes)
+    # Vision extraction reads PDFs and images only, so an HTML upload (a state
+    # portal print-out saved as ``.html``) is sanitized and rendered to PDF
+    # first — otherwise ``preprocess_image`` raises and the request 500s.
+    processed_front = preprocess_image(
+        await coerce_html_to_pdf(front_bytes, content_type)
+    )
     doc_validation = await detect_document_type(processed_front)
     quality_issues = list(doc_validation.quality_issues)
 
@@ -4552,9 +4566,13 @@ async def scan_application_document(
             if raw_back:
                 back_bytes = raw_back
                 back_content_type = resolve_content_type(
-                    raw_back, back.content_type or "application/octet-stream"
+                    raw_back,
+                    back.content_type or "application/octet-stream",
+                    back.filename,
                 )
-                processed_back = preprocess_image(raw_back)
+                processed_back = preprocess_image(
+                    await coerce_html_to_pdf(raw_back, back_content_type)
+                )
                 back_validation = await detect_document_type(processed_back)
                 quality_issues.extend(back_validation.quality_issues)
                 try:
