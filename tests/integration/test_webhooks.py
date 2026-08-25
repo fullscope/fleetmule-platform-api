@@ -2246,7 +2246,9 @@ class TestI3ScreenWebhook:
     """POST /api/v1/webhooks/i3screen/status|result"""
 
     @staticmethod
-    def _settings(*, username: str = "hook-user", password: str = "hook-pass", env: str = "dev"):
+    def _settings(
+        *, username: str = "hook-user", password: str = "hook-pass", env: str = "dev"
+    ):
         mock_settings = MagicMock()
         mock_settings.i3screen.webhook_username = username
         mock_settings.i3screen.webhook_password.get_secret_value.return_value = password
@@ -2255,7 +2257,9 @@ class TestI3ScreenWebhook:
         return mock_settings
 
     @staticmethod
-    def _auth(username: str = "hook-user", password: str = "hook-pass") -> dict[str, str]:
+    def _auth(
+        username: str = "hook-user", password: str = "hook-pass"
+    ) -> dict[str, str]:
         token = base64.b64encode(f"{username}:{password}".encode()).decode()
         return {"Authorization": f"Basic {token}"}
 
@@ -2362,7 +2366,9 @@ class TestI3ScreenWebhook:
         assert driver.drug_test_status == "scheduled"
 
     @pytest.mark.asyncio
-    async def test_orphan_still_returns_200(self, client: AsyncClient, db: AsyncSession):
+    async def test_orphan_still_returns_200(
+        self, client: AsyncClient, db: AsyncSession
+    ):
         with (
             patch(
                 "src.api.v1.endpoints.webhooks.get_settings",

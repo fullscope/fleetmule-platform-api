@@ -1687,9 +1687,9 @@ def _verify_i3screen_basic_auth(
     if ":" not in decoded:
         return False
     user, pwd = decoded.split(":", 1)
-    return hmac.compare_digest(user.encode(), username.encode()) and hmac.compare_digest(
-        pwd.encode(), password.encode()
-    )
+    return hmac.compare_digest(
+        user.encode(), username.encode()
+    ) and hmac.compare_digest(pwd.encode(), password.encode())
 
 
 async def _process_i3screen_webhook(
@@ -1730,7 +1730,9 @@ async def _i3screen_webhook(
             return _i3screen_error(
                 401,
                 "Invalid credentials",
-                headers={"WWW-Authenticate": f'Basic realm="{_I3SCREEN_WEBHOOK_REALM}"'},
+                headers={
+                    "WWW-Authenticate": f'Basic realm="{_I3SCREEN_WEBHOOK_REALM}"'
+                },
             )
     else:
         env = get_settings().ENV

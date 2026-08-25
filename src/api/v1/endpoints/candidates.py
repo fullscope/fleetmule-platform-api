@@ -105,6 +105,9 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    I3ScreenDrugOrderBody,
+    I3ScreenDrugOrderResponse,
+    I3ScreenDrugPrefillResponse,
     InsuranceNotificationRead,
     InsuranceNotificationResponseRequest,
     InsuranceResponseRead,
@@ -137,9 +140,6 @@ from src.schemas.candidate import (
     QuestDrugOrderResponse,
     QuestDrugPrefillResponse,
     QuestUiUrlResponse,
-    I3ScreenDrugOrderBody,
-    I3ScreenDrugOrderResponse,
-    I3ScreenDrugPrefillResponse,
     RejectApplicationRequest,
     RoadTestResultRequest,
     RoadTestScheduleRequest,
@@ -3938,7 +3938,9 @@ async def get_i3screen_drug_prefill(
     """Return i3screen admin order form defaults for a candidate."""
     from dataclasses import asdict
 
-    from fleetmule_core.services.i3screen_drug_service import build_i3screen_drug_prefill
+    from fleetmule_core.services.i3screen_drug_service import (
+        build_i3screen_drug_prefill,
+    )
     from fleetmule_core.services.provider_defaults import require_drug_test_provider
 
     try:
