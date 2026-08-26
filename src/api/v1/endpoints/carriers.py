@@ -549,10 +549,35 @@ async def delete_carrier(
         )
     owner_id = carrier.owner_id
     carrier.deleted_at = datetime.now(UTC)
+    await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     await carrier.save(db)
     log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
     await _teardown_billing_on_delete(db, carrier_id=carrier_id, owner_id=owner_id)
+
+
+async def _disable_scheduled_tasks_on_delete(
+    db: AsyncSessionDep, *, carrier_id: int
+) -> None:
+    """Disable every active scheduled automation for a carrier being soft-deleted.
+
+    Flushed (not committed) here — the caller's ``carrier.save(db)`` commits it
+    in the same transaction as the ``deleted_at`` write, so a carrier can never
+    end up soft-deleted with its automations still active (unlike billing
+    teardown below, which is intentionally best-effort/separate).
+    """
+    from fleetmule_core.models.scheduled_task import ScheduledTask, ScheduledTaskStatus
+    from sqlalchemy import update as sa_update
+
+    await db.execute(
+        sa_update(ScheduledTask)
+        .where(
+            ScheduledTask.client_id == carrier_id,
+            ScheduledTask.status == ScheduledTaskStatus.active,
+        )
+        .values(status=ScheduledTaskStatus.disabled)
+    )
+    await db.flush()
 
 
 async def _teardown_billing_on_delete(

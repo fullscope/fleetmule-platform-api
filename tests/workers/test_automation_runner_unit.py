@@ -2002,6 +2002,7 @@ class TestFmcsaAutoSync:
 
         mock_client = MagicMock()
         mock_client.usdot_number = None
+        mock_client.deleted_at = None
 
         with patch(
             "fleetmule_core.models.carrier.Carrier.find",
@@ -2031,6 +2032,32 @@ class TestFmcsaAutoSync:
 
         assert result["output_data"]["status"] == "skipped"
 
+    async def test_skips_when_client_soft_deleted(self):
+        """If client is soft-deleted, returns skip result without syncing.
+
+        client_service.find_by_id filters deleted_at, so a soft-deleted
+        carrier's Client row comes back with deleted_at set — find_by_id
+        translates that to None, same as "not found".
+        """
+        mock_task = _make_task(client_id=25)
+        mock_db = AsyncMock()
+
+        mock_client = MagicMock()
+        mock_client.usdot_number = "3927167"
+        mock_client.deleted_at = datetime.now(UTC)
+
+        with patch(
+            "fleetmule_core.models.carrier.Carrier.find",
+            new_callable=AsyncMock,
+            return_value=mock_client,
+        ):
+            from src.workers.tasks.automation_runner import _handle_fmcsa_auto_sync
+
+            result = await _handle_fmcsa_auto_sync(mock_db, mock_task, None)
+
+        assert result["output_data"]["status"] == "skipped"
+        assert result["output_data"]["reason"] == "client_deleted_or_missing"
+
     async def test_fmcsa_sync_success_returns_summary(self):
         """On success, returns a summary with inspection/violation/crash counts."""
         mock_task = _make_task(client_id=10)
@@ -2038,6 +2065,7 @@ class TestFmcsaAutoSync:
 
         mock_client = MagicMock()
         mock_client.usdot_number = "1234567"
+        mock_client.deleted_at = None
 
         sync_result = {
             "inspections": {"records_upserted": 10},
@@ -2080,6 +2108,7 @@ class TestFmcsaAutoSync:
 
         mock_client = MagicMock()
         mock_client.usdot_number = "7654321"
+        mock_client.deleted_at = None
 
         sync_result = {
             "inspections": {"records_upserted": 3},
