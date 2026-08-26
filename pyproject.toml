@@ -79,7 +79,7 @@ override-dependencies = ["fleetmule-core"]
 #     <pkg> = { path = "../<pkg>", editable = true }
 # temporarily — but DO NOT commit that form because CI builds will fail.
 fleetmule-agents = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git", tag = "v0.25.0" }
-fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", rev = "a5e665ee117b9a884d703dc761e5203e68fd5fd2" }
+fleetmule-core = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git", tag = "v0.47.0" }
 
 [tool.ruff]
 line-length = 88
