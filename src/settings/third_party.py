@@ -534,6 +534,45 @@ class ThirdPartySettings(BaseSettings):
     UNIFIEDCHAT_ENABLED: bool = False
     unifiedchat: UnifiedChatConfig = Field(default_factory=UnifiedChatConfig)
 
+    # Permit dev-alert fan-out — files/bumps a Linear issue for every
+    # production permit failure, then pings developers in Slack + the infra
+    # Telegram group. Master flag ships dark (default False): when off,
+    # `permit_dev_alert_service.report_permit_failure` still files the
+    # Linear issue (that path is independently gated by the existing
+    # `LINEAR_PERMIT_FAILURE_ISSUES` flag and must keep working unmodified),
+    # but skips the Slack/Telegram sends entirely — no network calls to
+    # either channel. Flip on only after the webhook/bot secrets below are
+    # populated.
+    PERMIT_DEV_ALERTS_ENABLED: bool = False
+    # Incoming webhook URL for the #fleetmule-infra Slack channel. Empty ⇒
+    # the Slack sender is a silent no-op (not an error).
+    SLACK_INFRA_WEBHOOK_URL: SecretStr | None = None
+    # Bot token for the existing infra Telegram group (mirrors SSM
+    # /fleetmule-platform-notifications/TELEGRAM_BOT_TOKEN — a *different*
+    # bot from TELEGRAM_BOT_TOKEN above, which is the driver-facing bot).
+    # Empty ⇒ the Telegram sender is a silent no-op.
+    DEV_ALERT_TELEGRAM_BOT_TOKEN: SecretStr | None = None
+    # Chat id for the infra Telegram group (mirrors SSM
+    # /fleetmule-platform-notifications/TELEGRAM_CHAT_ID). Empty ⇒ no-op.
+    DEV_ALERT_TELEGRAM_CHAT_ID: str | None = None
+
+    # Permit portal synthetic health checks (R2) — every 6h, exercise each
+    # live state permit portal with read-only reachability + login (+ an
+    # optional deep list_vehicles check) using a real verified carrier
+    # credential, to catch selector/DOM churn before a customer does. Master
+    # flag ships dark (default False): no beat entry is registered and no
+    # alerts are sent while off — see `PERMIT_HEALTH_CHECK_ENABLED` gate
+    # around the beat schedule in `workers/celery_app.py`.
+    PERMIT_HEALTH_CHECK_ENABLED: bool = False
+    # CSV allowlist of portal keys (e.g. "kentucky,oregon") for gradual
+    # rollout. Empty (default) means all live portals (every `PORTAL_REGISTRY`
+    # entry whose capabilities include AUTHENTICATE).
+    PERMIT_HEALTH_CHECK_PORTALS: str = ""
+    # Enables the deep `list_vehicles` phase. In v1 this only ever runs for
+    # Kentucky (the only HTTP-only portal) — a browser-driven vehicle list on
+    # the other four costs minutes of solo-pool time plus CAPTCHA spend.
+    PERMIT_HEALTH_CHECK_DEEP: bool = False
+
     # Carrier-owner monthly platform subscription — feature flag
     # (APP_SUBSCRIPTION_ENABLED). When off, the subscription/usage endpoints,
     # super-admin tier/discount management, the Stripe subscription webhook,

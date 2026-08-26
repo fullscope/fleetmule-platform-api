@@ -4,10 +4,18 @@ from typing import Any
 
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
+    PermitRetryStatus,
     PermitStatus,
     PermitType,
 )
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    EmailStr,
+    Field,
+    field_validator,
+    model_validator,
+)
 from sqlmodel import SQLModel
 
 _PHONE_RE = re.compile(r"^[\d\s\+\-\(\)\.]{7,32}$")
@@ -71,7 +79,12 @@ class VehiclePermitRead(SQLModel):
 
 
 class PermitsSummary(SQLModel):
-    """Summary of permit statuses for a vehicle or carrier."""
+    """Per-status permit counts for a carrier.
+
+    One field per ``PermitStatus`` member — a status without one is counted by
+    the query and then dropped on the way out, so the totals stop adding up.
+    Add a field here whenever a status is added to the enum.
+    """
 
     pending: int = 0
     triggered: int = 0
@@ -79,6 +92,8 @@ class PermitsSummary(SQLModel):
     completed: int = 0
     failed: int = 0
     expired: int = 0
+    synced: int = 0
+    cancelled: int = 0
 
 
 class VehicleIrpDataRead(SQLModel):
@@ -304,6 +319,57 @@ class PermitTaskStatusResponse(SQLModel):
     result: dict | None = None
 
 
+class SchedulePermitRetryRequest(SQLModel):
+    """Body for POST /portal/retries — the failure modal's retry offer.
+
+    ``permit_type`` used to be a defaulted query param on this POST (silently
+    falling back to ``PermitType.oregon`` if the caller forgot it) — a
+    footgun on a mutating endpoint. It is now a required body field.
+
+    ``task_id`` (required) is the Celery task id of the failed run this
+    retry is for — the web client already has it (it dispatched the run and
+    polled ``GET /portal/task/{task_id}`` for the result). The endpoint
+    re-fetches that task's own result and requires the *worker's* verdict
+    (``failure.retry_eligible is True``) before scheduling anything — see
+    ``schedule_permit_retry`` in ``permit_portal.py``. ``failure_category``/
+    ``failure_title`` are no longer authoritative for eligibility (a client
+    could send any string); they are superseded by the values read off the
+    task's own failure summary and kept here only as an optional legacy
+    hint for older callers.
+    """
+
+    vehicle_id: int
+    permit_type: PermitType
+    task_id: str
+    # Minutes to wait before running the request again. The UI offers 30; the
+    # service clamps anything outside its own sane bounds.
+    delay_minutes: int = 30
+    # Legacy/optional — see class docstring. Not used to decide eligibility;
+    # the server derives the persisted category/title from the task's own
+    # failure summary instead.
+    failure_category: str | None = None
+    failure_title: str | None = None
+
+
+class PermitRetryJobRead(SQLModel):
+    """A scheduled second attempt at a permit request."""
+
+    id: int
+    client_id: int
+    vehicle_id: int
+    permit_type: PermitType
+    status: PermitRetryStatus
+    scheduled_for: datetime
+    dispatched_at: datetime | None = None
+    # Set once the sweep hands the job to the permits worker. The web client
+    # watches this task to deliver the retry's outcome.
+    celery_task_id: str | None = None
+    requested_by: int | None = None
+    source_failure_category: str | None = None
+    source_failure_title: str | None = None
+    created_at: datetime | None = None
+
+
 class AddVehicleToPortalRequest(SQLModel):
     """Request to add a vehicle to a state portal."""
 
@@ -316,10 +382,36 @@ class AddVehicleToPortalRequest(SQLModel):
 
 
 class RemoveVehicleFromPortalRequest(SQLModel):
-    """Request to remove a vehicle from a state portal."""
+    """Request to cancel a vehicle's permit on a state portal.
 
-    vin: str
-    portal_vehicle_guid: str  # The portal's GUID for the vehicle
+    Identify the vehicle in whichever way the caller already can. ``vehicle_id``
+    is the cheap path — the VIN is read from the fleet record server-side.
+
+    ``portal_vehicle_guid`` is optional for every portal. New Mexico, Oregon
+    and New York match on the VIN and use it only as a secondary probe, so
+    requiring it would push callers through an inventory scan (a multi-minute
+    browser job on those three) to satisfy a field their automation ignores.
+    Kentucky does select the row by its own id, but the endpoint reads that
+    from the last inventory sync and only refuses when no sync has ever stored
+    one — which portals need it is driven by
+    ``PortalInfo.removal_requires_portal_guid``, not a name check here.
+
+    At least one of ``vehicle_id`` or ``vin`` must be given.
+    """
+
+    vehicle_id: int | None = None
+    vin: str | None = None
+    # Kentucky's own vehicle GUID; on the VIN-keyed portals this carries the
+    # unit number instead, used as a fallback when the VIN match misses.
+    portal_vehicle_guid: str | None = None
+
+    @model_validator(mode="after")
+    def _require_an_identifier(self) -> "RemoveVehicleFromPortalRequest":
+        if self.vehicle_id is None and not (self.vin or "").strip():
+            raise ValueError(
+                "Provide vehicle_id or vin to identify the vehicle to cancel."
+            )
+        return self
 
 
 class GetPermitDocumentRequest(SQLModel):

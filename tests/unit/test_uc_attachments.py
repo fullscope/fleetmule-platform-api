@@ -221,6 +221,45 @@ class TestProxyTelegramFile:
         assert "my_photo.jpg" in resp.headers["content-disposition"]
         assert resp.headers["content-disposition"].startswith("inline")
 
+    def test_html_attachment_is_forced_to_an_inert_download(self):
+        """A sender-supplied .html must never render from this API origin.
+
+        Serving it inline would be stored XSS against the app's own origin —
+        strictly worse than the same payload served from object storage.
+        """
+        msg = _make_uc_message(
+            {
+                "telegram_file_id": "abc123",
+                "telegram_file_path": "documents/payload.html",
+                "mime_type": "text/html",
+                "file_name": "payload.html",
+            }
+        )
+        db = _mock_db_with_message(msg)
+        app = _build_app(db)
+        client = TestClient(app, raise_server_exceptions=False)
+
+        file_resp = _make_httpx_response(
+            200, b"<html><script>alert(1)</script></html>", "text/html"
+        )
+        http_mock = AsyncMock()
+        http_mock.get = AsyncMock(return_value=file_resp)
+        http_ctx = MagicMock()
+        http_ctx.__aenter__ = AsyncMock(return_value=http_mock)
+        http_ctx.__aexit__ = AsyncMock(return_value=False)
+
+        with (
+            _auth_ok(),
+            patch(_SETTINGS_PATCH, return_value=_make_mock_settings()),
+            patch(_HTTPX_PATCH, return_value=http_ctx),
+        ):
+            resp = client.get("/attachments/telegram/abc123")
+
+        assert resp.status_code == 200
+        assert resp.headers["content-disposition"].startswith("attachment")
+        assert "text/html" not in resp.headers["content-type"]
+        assert resp.headers["x-content-type-options"] == "nosniff"
+
     def test_uses_stored_mime_type_over_telegram_content_type(self):
         """Stored mime_type takes precedence over Telegram's response content-type."""
         msg = _make_uc_message(

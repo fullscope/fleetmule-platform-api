@@ -1,0 +1,207 @@
+"""Integration tests for the winter-chains block of carrier settings.
+
+The settings PATCH is the only way to switch the feature on, so this covers the
+default-off read, the whole-block replace, validation of the per-state windows,
+and that writing chains never disturbs a sibling settings block.
+"""
+
+import pytest
+from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+SETTINGS = "/api/v1/carriers/{carrier_id}/settings"
+
+
+async def _make_carrier(db: AsyncSession, *, usdot: str, **kwargs) -> Client:
+    carrier = Client(name="Chains Settings Co", usdot_number=usdot, **kwargs)
+    await carrier.save(db)
+    return carrier
+
+
+async def _add_membership(db: AsyncSession, user: User, carrier: Client) -> None:
+    m = UserClientMembership(user_id=user.id, client_id=carrier.id, access_scope="full")
+    await m.save(db)
+    await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+
+
+async def _patch(client: AsyncClient, token: str, carrier_id: int, body: dict):
+    return await client.patch(
+        SETTINGS.format(carrier_id=carrier_id),
+        json={"winter_chains": body},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_defaults_to_disabled_with_a_complete_shape(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    """The form must be renderable without null checks even before opt-in."""
+    carrier = await _make_carrier(db, usdot="WC000001")
+    await _add_membership(db, admin_user, carrier)
+
+    response = await client.get(
+        SETTINGS.format(carrier_id=carrier.id),
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 200
+    chains = response.json()["winter_chains"]
+    assert chains["enabled"] is False
+    assert chains["applies_to"] == ["tractor"]
+    assert chains["states"] == []
+    assert chains["notify_staff"]["enabled"] is False
+    assert chains["notify_drivers"]["enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_enabling_persists_the_whole_block(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    carrier = await _make_carrier(db, usdot="WC000002")
+    await _add_membership(db, admin_user, carrier)
+
+    response = await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {
+            "enabled": True,
+            "applies_to": ["tractor", "trailer"],
+            "pre_season_lead_days": 30,
+            "states": [
+                {
+                    "state": "co",
+                    "start_month": 9,
+                    "start_day": 1,
+                    "end_month": 5,
+                    "end_day": 31,
+                }
+            ],
+            "notify_staff": {
+                "enabled": True,
+                "roles": ["fleet_manager"],
+                "frequency": "weekly",
+                "day_of_week": 0,
+                "min_untagged": 2,
+            },
+            "notify_drivers": {
+                "enabled": True,
+                "channels": ["sms"],
+                "interval_days": 5,
+                "max_reminders": 2,
+                "custom_message": "Unit {unit_number} needs chains",
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    chains = response.json()["winter_chains"]
+    assert chains["enabled"] is True
+    assert chains["states"][0]["state"] == "CO"  # normalised
+    assert chains["notify_staff"]["roles"] == ["fleet_manager"]
+    assert chains["notify_drivers"]["interval_days"] == 5
+
+    await db.refresh(carrier)
+    assert carrier.settings["winter_chains"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_unknown_state_is_rejected(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    carrier = await _make_carrier(db, usdot="WC000003")
+    await _add_membership(db, admin_user, carrier)
+
+    response = await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {
+            "enabled": True,
+            "states": [{"state": "ZZ", "start_month": 11, "end_month": 3}],
+        },
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_impossible_day_is_rejected(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    carrier = await _make_carrier(db, usdot="WC000004")
+    await _add_membership(db, admin_user, carrier)
+
+    response = await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {
+            "enabled": True,
+            "states": [
+                {"state": "CO", "start_month": 2, "start_day": 30, "end_month": 5}
+            ],
+        },
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_enabled_driver_notify_requires_a_channel(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    carrier = await _make_carrier(db, usdot="WC000005")
+    await _add_membership(db, admin_user, carrier)
+
+    response = await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {"enabled": True, "notify_drivers": {"enabled": True, "channels": []}},
+    )
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_sibling_settings_blocks_survive_the_write(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    carrier = await _make_carrier(
+        db, usdot="WC000006", settings={"hiring_requirements": {"mvr": "clean record"}}
+    )
+    await _add_membership(db, admin_user, carrier)
+
+    response = await _patch(client, admin_token, carrier.id, {"enabled": True})
+
+    assert response.status_code == 200
+    await db.refresh(carrier)
+    assert carrier.settings["hiring_requirements"] == {"mvr": "clean record"}
+    assert carrier.settings["winter_chains"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_null_clears_the_block(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    carrier = await _make_carrier(
+        db, usdot="WC000007", settings={"winter_chains": {"enabled": True}}
+    )
+    await _add_membership(db, admin_user, carrier)
+
+    response = await client.patch(
+        SETTINGS.format(carrier_id=carrier.id),
+        json={"winter_chains": None},
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["winter_chains"]["enabled"] is False
+    await db.refresh(carrier)
+    assert "winter_chains" not in (carrier.settings or {})

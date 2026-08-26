@@ -22,6 +22,7 @@ from fleetmule_core.constants.required_documents import (
     PSP_REPORT_DOC_TYPE,
 )
 from fleetmule_core.db.encryption import get_encryption_service
+from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import PermissionDenied as DomainPermissionDenied
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -133,7 +134,6 @@ from src.schemas.candidate import (
     OrientationScheduleRequest,
     QuestCollectionSiteItem,
     QuestCollectionSiteListResponse,
-    QuestCollectionSiteSyncResponse,
     QuestDrugOrderBody,
     QuestDrugOrderResponse,
     QuestDrugPrefillResponse,
@@ -173,8 +173,10 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
+from src.services import attribution_read
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
 
 router = APIRouter()
@@ -452,7 +454,9 @@ async def list_candidates(
     sort: SortParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
+    ),
     archived_only: bool = False,
     recruiter_user_id: int | None = None,
 ) -> Any:
@@ -571,6 +575,12 @@ async def _load_insurance_notifications(
     return result
 
 
+#: ``Carrier.settings`` key holding the carrier's own ``utm_source`` names.
+#: Lives beside ``hiring_pipeline`` and ``application_questions`` rather than
+#: in its own table — it is a short list of strings edited from one dialog.
+APPLICATION_LINK_SOURCES_KEY = "application_link_sources"
+
+
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     """Build the ApplicationLinkRead response from a carrier.
 
@@ -596,10 +606,18 @@ def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     else:
         base = settings.FRONTEND_BASE_URL.rstrip("/")
         url = f"{base}/apply/start/{carrier.public_application_token}"
+    # ``settings`` is a free-form JSON column, so the saved value is only a
+    # list because the writer here made it one. A dict or a bare string under
+    # this key — written by an older shape, a fixture, or a hand-edited row —
+    # would otherwise iterate into characters or keys, or 500 outright.
+    saved_sources = (carrier.settings or {}).get(APPLICATION_LINK_SOURCES_KEY)
+    if not isinstance(saved_sources, list):
+        saved_sources = []
     return ApplicationLinkRead(
         enabled=carrier.public_application_enabled,
         token=carrier.public_application_token,
         url=url,
+        custom_sources=[str(x) for x in saved_sources],
     )
 
 
@@ -648,6 +666,13 @@ async def update_application_link(
     if body.regenerate:
         client.public_application_token = secrets.token_urlsafe(32)
 
+    if body.custom_sources is not None:
+        # Rewrite the whole settings dict rather than mutating in place: the
+        # column is plain JSON, so SQLAlchemy only notices a reassignment.
+        settings_blob = dict(client.settings or {})
+        settings_blob[APPLICATION_LINK_SOURCES_KEY] = body.custom_sources
+        client.settings = settings_blob
+
     # Lazily generate a token if one doesn't exist yet
     if client.public_application_token is None:
         client.public_application_token = secrets.token_urlsafe(32)
@@ -671,6 +696,10 @@ async def get_candidate(
     detail.insurance_notifications = await _load_insurance_notifications(
         db, candidate.id
     )
+    detail.question_answers = await attribution_read.load_question_answers(
+        db, candidate
+    )
+    detail.referral = await attribution_read.build_referral_read(db, candidate)
     return detail
 
 
@@ -4285,117 +4314,6 @@ async def list_quest_collection_sites(
 
 
 @router.post(
-    "/{candidate_id}/drug-test/quest/collection-sites/sync",
-    response_model=QuestCollectionSiteSyncResponse,
-    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
-    operation_id="sync_quest_collection_sites",
-)
-async def sync_quest_collection_sites(
-    db: AsyncSessionDep,
-    current_user: CurrentUser,
-    client: ClientDep,
-    candidate: DriverDep,
-    full: bool = Query(
-        False,
-        description=(
-            "True = FullRetrieve (off-hours; queued to Celery when possible). "
-            "False = UpdateRetrieve incremental (default for Sync sites UI)."
-        ),
-    ),
-) -> Any:
-    """Pull Quest collection sites using platform TPA Quest ESP credentials.
-
-    ESP / sites URLs follow ``APP_ENV``. LabAccount is per-carrier and not
-    required for the site dump.
-
-    Quest documents FullRetrieve as resource-intensive and off-hours only;
-    during business hours their gateway often returns HTTP 504. Interactive
-    sync defaults to UpdateRetrieve.
-    """
-    from fleetmule_core.integrations.quest_esp import QuestEspError
-    from fleetmule_core.integrations.quest_esp.credentials import (
-        QuestEspCredentialsError,
-    )
-    from fleetmule_core.services.provider_defaults import require_drug_test_provider
-    from fleetmule_core.services.quest_sites_sync import (
-        sync_quest_collection_sites_for_carrier,
-    )
-
-    try:
-        require_drug_test_provider(
-            getattr(client, "settings", None),
-            expected="quest",
-        )
-    except DomainValidationError as exc:
-        _raise_domain_error(exc)
-
-    # Empty cache must FullRetrieve (Guide §2.1); UpdateRetrieve is incremental
-    # only. Prefer Celery for non-empty full pulls so HTTP doesn't sit on Quest.
-    from fleetmule_core.models.quest import QuestCollectionSite
-    from sqlmodel import func, select
-
-    site_count = (
-        await db.execute(select(func.count()).select_from(QuestCollectionSite))
-    ).scalar_one()
-    empty_cache = int(site_count or 0) == 0
-    if empty_cache:
-        full = True
-
-    if full and not empty_cache:
-        try:
-            from src.workers.tasks.quest_sites import sync_quest_sites_for_carrier
-
-            async_result = sync_quest_sites_for_carrier.delay(client.id, True)
-            return QuestCollectionSiteSyncResponse(
-                client_id=client.id,
-                full=True,
-                mode="full_queued",
-                queued=True,
-                task_id=str(async_result.id),
-                message=(
-                    "Full site sync queued. Quest asks that FullRetrieve run "
-                    "outside business hours — check Celery worker logs."
-                ),
-            )
-        except Exception as exc:
-            logger.warning(
-                "quest_sites_full_enqueue_failed_running_inline client_id=%s err=%s",
-                client.id,
-                exc,
-            )
-
-    try:
-        result = await sync_quest_collection_sites_for_carrier(db, client.id, full=full)
-    except QuestEspCredentialsError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail={
-                "message": exc.message,
-                "suggested_action": exc.suggested_action,
-            },
-        ) from exc
-    except QuestEspError as exc:
-        detail = str(exc)
-        if (
-            "504" in detail
-            or "Gateway Timeout" in detail
-            or "Transmission Processing" in detail
-        ):
-            detail = (
-                "Quest collection-site dump failed "
-                "(timeout or Transmission Processing Failure). "
-                "Their FullRetrieve is meant for off-hours — retry later, "
-                "or place the order without a collection site (donor picks via Quest)."
-            )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=detail,
-        ) from exc
-
-    return QuestCollectionSiteSyncResponse(**result)
-
-
-@router.post(
     "/{candidate_id}/drug-test/medstop/cancel-test-request",
     response_model=MedStopCancelTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
@@ -4862,8 +4780,10 @@ async def backfill_mvr_pdf(
     provider = (candidate.mvr_provider or "").strip().lower()
     if provider == "tazworks":
         mvr_service = get_tazworks_mvr_service()
-        unavailable_detail = "TazWorks report not available yet — try again shortly."
-        service_label = "TazWorks"
+        unavailable_detail = (
+            "MVRCheck.com report not available yet — try again shortly."
+        )
+        service_label = "MVRCheck.com"
     elif provider == "accusource":
         try:
             mvr_service = AccuSourceMVRService(client=build_accusource_client())
@@ -5607,8 +5527,14 @@ async def get_cdl_documents(
     items = []
     for doc in docs:
         for f in doc.files:
+            # Markup is never previewed inline — an uploaded .html would
+            # otherwise render as a page from the storage origin (stored XSS).
             url = s3_service.get_presigned_download_url(
-                f.s3_key, expiration=900, disposition="inline"
+                f.s3_key,
+                expiration=900,
+                disposition=(
+                    "attachment" if is_inline_unsafe(f.mime_type) else "inline"
+                ),
             )
             items.append(
                 {

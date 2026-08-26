@@ -1,10 +1,11 @@
 """Integration tests for the Tasks CRUD endpoints."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.notification import UserNotification
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -1800,3 +1801,473 @@ class TestOverdueFilterAndBulkStatus:
         refreshed = await db.get(Task, task.id)
         await db.refresh(refreshed)
         assert refreshed.status != TaskStatus.done
+
+
+class TestAttachmentUploadTyping:
+    """Task attachments are typed from their bytes, not the client's header.
+
+    ``_ALLOWED_CONTENT_TYPES`` deliberately excludes markup — HTML is accepted
+    on entity *documents* only, where the download path is built to never hand
+    it out inline.  Checking the header alone let an .html file in under a
+    ``text/plain`` label: inert on the way out, but recorded under a MIME that
+    lied about what the object held, and one allowlist edit away from being a
+    real hole.
+    """
+
+    @pytest.mark.asyncio
+    async def test_html_declared_as_text_plain_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "8886001")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Upload typing task")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={
+                "file": (
+                    "notes.txt",
+                    b"<html><body><script>alert(1)</script></body></html>",
+                    "text/plain",
+                )
+            },
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Unsupported file type"
+
+    @pytest.mark.asyncio
+    async def test_html_fragment_named_html_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A saved fragment has no document tag — the extension types it."""
+        carrier = await _make_carrier(db, "8886002")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Fragment task")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            files={
+                "file": (
+                    "mvr.html",
+                    b"<table><tr><td>x</td></tr></table>",
+                    "application/octet-stream",
+                )
+            },
+        )
+
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_upload_records_the_sniffed_type_not_the_declared_one(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A PNG posted as application/pdf is stored and recorded as a PNG."""
+        from unittest.mock import MagicMock, patch
+
+        carrier = await _make_carrier(db, "8886003")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Honest mime task")
+
+        s3 = MagicMock()
+        s3.upload_file.return_value = True
+
+        with patch("src.api.v1.endpoints.tasks.get_s3_service", return_value=s3):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={
+                    "file": (
+                        "scan.pdf",
+                        b"\x89PNG\r\n\x1a\nfake",
+                        "application/pdf",
+                    )
+                },
+            )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["mime_type"] == "image/png"
+        # Non-markup keeps its own headers — no forced disposition.
+        content, _key, stored_type = s3.upload_file.call_args[0]
+        assert stored_type == "image/png"
+        assert s3.upload_file.call_args.kwargs["content_disposition"] is None
+
+    @pytest.mark.asyncio
+    async def test_pdf_upload_is_unaffected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from unittest.mock import MagicMock, patch
+
+        carrier = await _make_carrier(db, "8886004")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Pdf task")
+
+        s3 = MagicMock()
+        s3.upload_file.return_value = True
+
+        with patch("src.api.v1.endpoints.tasks.get_s3_service", return_value=s3):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/attachments/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("doc.pdf", b"%PDF-1.7 fake", "application/pdf")},
+            )
+
+        assert response.status_code == 201, response.text
+        assert response.json()["mime_type"] == "application/pdf"
+
+
+# ---------------------------------------------------------------------------
+# Dispute link-and-stamp (Phase 4)
+# ---------------------------------------------------------------------------
+
+
+async def _make_lawyer(db: AsyncSession, client_id: int, **kwargs) -> Lawyer:
+    defaults: dict = {
+        "client_id": client_id,
+        "name": "Pat Counsel",
+        "email": f"pat-{client_id}@example.com",
+    }
+    defaults.update(kwargs)
+    lawyer = Lawyer(**defaults)
+    await lawyer.save(db)
+    return lawyer
+
+
+async def _make_dispute(db: AsyncSession, client_id: int, **kwargs) -> Dispute:
+    defaults: dict = {
+        "client_id": client_id,
+        "status": DisputeStatus.open,
+        "opened_at": datetime(2026, 4, 12, 15, 30, tzinfo=UTC),
+    }
+    defaults.update(kwargs)
+    dispute = Dispute(**defaults)
+    await dispute.save(db)
+    return dispute
+
+
+class TestTaskDisputeEnrichment:
+    """Tasks linked to a dispute expose that dispute's status/date/lawyer."""
+
+    @pytest.mark.asyncio
+    async def test_create_and_get_stamp_linked_dispute(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "7114101")
+        await _add_membership(db, admin_user, carrier)
+        lawyer = await _make_lawyer(db, carrier.id)
+        dispute = await _make_dispute(
+            db,
+            carrier.id,
+            status=DisputeStatus.under_review,
+            lawyer_id=lawyer.id,
+            due_date=date(2026, 6, 1),
+        )
+
+        create = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "title": "Follow up on DataQ",
+                "linked_entity_type": "dispute",
+                "linked_entity_id": dispute.id,
+            },
+        )
+        assert create.status_code == 201, create.text
+        created = create.json()
+        assert created["linked_entity_type"] == "dispute"
+        assert created["linked_entity_id"] == dispute.id
+        assert created["dispute_status"] == "under_review"
+        assert created["dispute_opened_at"].startswith("2026-04-12")
+        assert created["dispute_due_date"] == "2026-06-01"
+        assert created["dispute_lawyer_name"] == "Pat Counsel"
+
+        detail = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/{created['id']}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert detail.status_code == 200, detail.text
+        data = detail.json()
+        assert data["dispute_status"] == "under_review"
+        assert data["dispute_opened_at"].startswith("2026-04-12")
+        assert data["dispute_due_date"] == "2026-06-01"
+        assert data["dispute_lawyer_name"] == "Pat Counsel"
+
+    @pytest.mark.asyncio
+    async def test_list_stamps_linked_and_nulls_unlinked(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "7114102")
+        await _add_membership(db, admin_user, carrier)
+        lawyer = await _make_lawyer(db, carrier.id)
+        dispute = await _make_dispute(
+            db,
+            carrier.id,
+            lawyer_id=lawyer.id,
+            due_date=date(2026, 7, 4),
+        )
+        linked = await _make_task(
+            db,
+            carrier.id,
+            title="Linked dispute task",
+            linked_entity_type="dispute",
+            linked_entity_id=dispute.id,
+        )
+        unlinked = await _make_task(db, carrier.id, title="Plain task")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200, response.text
+        items = {item["id"]: item for item in response.json()["items"]}
+
+        stamped = items[linked.id]
+        assert stamped["dispute_status"] == "open"
+        assert stamped["dispute_opened_at"].startswith("2026-04-12")
+        assert stamped["dispute_due_date"] == "2026-07-04"
+        assert stamped["dispute_lawyer_name"] == "Pat Counsel"
+
+        plain = items[unlinked.id]
+        assert plain.get("dispute_status") is None
+        assert plain.get("dispute_opened_at") is None
+        assert plain.get("dispute_due_date") is None
+        assert plain.get("dispute_lawyer_name") is None
+
+    @pytest.mark.asyncio
+    async def test_update_link_stamps_dispute(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "7114103")
+        await _add_membership(db, admin_user, carrier)
+        lawyer = await _make_lawyer(db, carrier.id)
+        dispute = await _make_dispute(
+            db,
+            carrier.id,
+            status=DisputeStatus.escalated,
+            lawyer_id=lawyer.id,
+        )
+        task = await _make_task(db, carrier.id, title="Unlinked then linked")
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "linked_entity_type": "dispute",
+                "linked_entity_id": dispute.id,
+            },
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["linked_entity_type"] == "dispute"
+        assert data["linked_entity_id"] == dispute.id
+        assert data["dispute_status"] == "escalated"
+        assert data["dispute_lawyer_name"] == "Pat Counsel"
+
+    @pytest.mark.asyncio
+    async def test_complete_returns_the_stamp(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "7114113")
+        await _add_membership(db, admin_user, carrier)
+        lawyer = await _make_lawyer(db, carrier.id)
+        dispute = await _make_dispute(db, carrier.id, lawyer_id=lawyer.id)
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Complete me",
+            linked_entity_type="dispute",
+            linked_entity_id=dispute.id,
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/complete",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["status"] == "done"
+        assert data["dispute_status"] == "open"
+        assert data["dispute_lawyer_name"] == "Pat Counsel"
+
+    @pytest.mark.asyncio
+    async def test_unlinking_clears_the_stamp(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, "7114106")
+        await _add_membership(db, admin_user, carrier)
+        dispute = await _make_dispute(db, carrier.id)
+        task = await _make_task(
+            db,
+            carrier.id,
+            title="Linked then unlinked",
+            linked_entity_type="dispute",
+            linked_entity_id=dispute.id,
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"linked_entity_type": None, "linked_entity_id": None},
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["linked_entity_type"] is None
+        assert data["linked_entity_id"] is None
+        assert data.get("dispute_status") is None
+        assert data.get("dispute_opened_at") is None
+        assert data.get("dispute_lawyer_name") is None
+
+    @pytest.mark.asyncio
+    async def test_create_rejects_foreign_dispute_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        ours = await _make_carrier(db, "7114107")
+        theirs = await _make_carrier(db, "7114108")
+        await _add_membership(db, admin_user, ours)
+        foreign_dispute = await _make_dispute(db, theirs.id)
+
+        response = await client.post(
+            f"/api/v1/carriers/{ours.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "title": "Cross-tenant link attempt",
+                "linked_entity_type": "dispute",
+                "linked_entity_id": foreign_dispute.id,
+            },
+        )
+        assert response.status_code == 422, response.text
+
+    @pytest.mark.asyncio
+    async def test_update_rejects_foreign_dispute_link(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        ours = await _make_carrier(db, "7114109")
+        theirs = await _make_carrier(db, "7114110")
+        await _add_membership(db, admin_user, ours)
+        foreign_dispute = await _make_dispute(db, theirs.id)
+        task = await _make_task(db, ours.id, title="Plain task")
+
+        response = await client.put(
+            f"/api/v1/carriers/{ours.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "linked_entity_type": "dispute",
+                "linked_entity_id": foreign_dispute.id,
+            },
+        )
+        assert response.status_code == 422, response.text
+
+    @pytest.mark.asyncio
+    async def test_unrelated_edit_of_legacy_bad_link_still_succeeds(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Rows predating the link check must stay editable."""
+        ours = await _make_carrier(db, "7114111")
+        theirs = await _make_carrier(db, "7114112")
+        await _add_membership(db, admin_user, ours)
+        foreign_dispute = await _make_dispute(db, theirs.id)
+        task = await _make_task(
+            db,
+            ours.id,
+            title="Legacy bad link",
+            linked_entity_type="dispute",
+            linked_entity_id=foreign_dispute.id,
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{ours.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Renamed anyway"},
+        )
+        assert response.status_code == 200, response.text
+        assert response.json()["title"] == "Renamed anyway"
+
+    @pytest.mark.asyncio
+    async def test_foreign_dispute_id_does_not_leak(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        ours = await _make_carrier(db, "7114104")
+        theirs = await _make_carrier(db, "7114105")
+        await _add_membership(db, admin_user, ours)
+        foreign_lawyer = await _make_lawyer(
+            db, theirs.id, name="Other Firm", email="other@example.com"
+        )
+        foreign_dispute = await _make_dispute(
+            db,
+            theirs.id,
+            lawyer_id=foreign_lawyer.id,
+            due_date=date(2026, 8, 1),
+        )
+        task = await _make_task(
+            db,
+            ours.id,
+            title="Spoofed link",
+            linked_entity_type="dispute",
+            linked_entity_id=foreign_dispute.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{ours.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["linked_entity_id"] == foreign_dispute.id
+        assert data.get("dispute_status") is None
+        assert data.get("dispute_opened_at") is None
+        assert data.get("dispute_due_date") is None
+        assert data.get("dispute_lawyer_name") is None

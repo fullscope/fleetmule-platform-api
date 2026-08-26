@@ -9,11 +9,13 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_delinquency,
     admin_mcp_usage,
+    admin_permit_health,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
     admin_usage,
     announcements,
+    application_questions,
     auth,
     billing,
     bot_dms,
@@ -36,6 +38,7 @@ from src.api.v1.endpoints import (
     incidents,
     insurance_contacts,
     integrations,
+    integrations_hub,
     mcp_connectors,
     molly_memories,
     motive_oauth,
@@ -72,6 +75,7 @@ from src.api.v1.endpoints import (
     uc_ws,
     usage,
     user_connections,
+    user_onboarding,
     users,
     vehicles,
     webhook_motive,
@@ -208,6 +212,13 @@ api_router.include_router(
     prefix="/admin",
     tags=["admin"],
 )
+# Permit portal health-check results (R2 synthetic monitoring). Ops/eng
+# surface only — no agent:* tag, so it stays off the MCP tool list.
+api_router.include_router(
+    admin_permit_health.router,
+    prefix="/admin",
+    tags=["admin"],
+)
 # Admin stats — users↔carriers hierarchy + carrier-activity. Surfaces
 # billing-sensitive balance data, so it's kept off the agent:* surface
 # (precedent: admin_delinquency).
@@ -247,6 +258,22 @@ api_router.include_router(
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
 )
+# application questions: the carrier's own questions appended to the driver
+# application. Edited in Settings → Hiring Pipeline, answered in the driver
+# portal.
+#
+# Deliberately carries NO ``agent:*`` tag, so the whole set is invisible to the
+# tgbot sub-agents. Authoring the wording of what every applicant is asked is a
+# recruiter's editorial decision, not a step in any hiring workflow a model
+# drives — and ``delete_application_question`` hard-deletes the question along
+# with every answer already given to it. The answers themselves stay readable
+# to agents on the candidate/driver detail endpoints, which is the only part of
+# this feature an agent has a reason to see.
+api_router.include_router(
+    application_questions.router,
+    prefix="/carriers/{client_id}/application-questions",
+    tags=["candidates"],
+)
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
     pev.router,
@@ -271,6 +298,11 @@ api_router.include_router(
     document_templates.generate_router,
     prefix="/carriers/{client_id}/documents",
     tags=["documents"],
+)
+api_router.include_router(
+    document_templates.carrier_template_router,
+    prefix="/carriers/{client_id}/document-templates",
+    tags=["document-templates"],
 )
 api_router.include_router(
     esign_global_router,
@@ -349,10 +381,27 @@ api_router.include_router(
     tags=["permits", "agent:fleet"],
 )
 # permit_portal: portal interaction endpoints (portal metadata, config, sync)
+# NOTE: no router-level "agent:fleet" tag here (unlike permits.router above).
+# schedule_permit_retry can enroll a vehicle and drive a decrypted-card
+# checkout, so it must never be an agent/MCP tool (see B2 in
+# docs/tickets/permit-monitoring-2-api-pr503-fixes.md). Every other endpoint
+# in this router opts in individually via its own `tags=["agent:fleet"]`
+# (the same per-endpoint opt-in pattern used by carriers.router /
+# client_users.router), so this mount intentionally omits it.
 api_router.include_router(
     permit_portal.router,
     prefix="/carriers/{client_id}/permits",
-    tags=["permits", "agent:fleet"],
+    tags=["permits"],
+)
+# Integrations hub — MUST be included before integrations.router below.
+# integrations.router mounts GET /{integration_id} on this same prefix, which
+# would otherwise swallow GET /hub-status (FastAPI tries to parse
+# "hub-status" as the int path param and returns 422) — route matching
+# follows include_router() order, not path specificity.
+api_router.include_router(
+    integrations_hub.router,
+    prefix="/carriers/{client_id}/integrations",
+    tags=["integrations"],
 )
 # Telematics integrations (Samsara)
 api_router.include_router(
@@ -507,6 +556,15 @@ api_router.include_router(
     molly_memories.router,
     prefix="/users/me/memories",
     tags=["molly"],
+)
+
+# User onboarding ("Meet Molly" setup wizard state) — user-scoped, no
+# carrier context. No agent:* tag → excluded from the MCP tool surface,
+# matching the other /users/me routers.
+api_router.include_router(
+    user_onboarding.router,
+    prefix="/users/me/onboarding",
+    tags=["users"],
 )
 
 # Public & Webhooks

@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from fleetmule_core.models.carrier_integration import (
     IntegrationRegion,
@@ -205,3 +205,71 @@ class DatatruckSyncResult(SQLModel):
     created: int
     updated: int
     errors: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Integrations hub — aggregate connector-status endpoint
+# ---------------------------------------------------------------------------
+
+#: Every connector key the hub reports, in the order the frontend groups them
+#: (telematics, screening, permits, FMCSA compliance, communication). Always
+#: returned in full — a connector a carrier has never touched still gets a
+#: ``not_connected``/``unavailable`` row rather than being omitted.
+HUB_CONNECTOR_KEYS: list[str] = [
+    # Telematics / TMS
+    "samsara",
+    "datatruck",
+    "quickmanage",
+    "motive",
+    # Screening
+    "mvrcheck",
+    "accusource",
+    "quest",
+    "medstop",
+    # Permit portals
+    "permit_kentucky",
+    "permit_oregon",
+    "permit_new_mexico",
+    "permit_new_york",
+    "permit_california_ctc",
+    # FMCSA compliance (all platform-managed, zero carrier-side config)
+    "fmcsa",
+    "psp",
+    "clearinghouse",
+    # Communication
+    "telegram_molly",
+    "inbox_email",
+    "inbox_phone",
+    "inbox_telegram",
+]
+
+
+class HubConnectorStatus(SQLModel):
+    """One connector card's status, as reported by the integrations hub."""
+
+    #: Machine key from ``HUB_CONNECTOR_KEYS``. The frontend owns labels,
+    #: descriptions, and logos — this endpoint speaks only in keys.
+    key: str
+    status: Literal[
+        "connected",
+        "not_connected",
+        "needs_attention",
+        "auto_connected",
+        "unavailable",
+        "unknown",
+    ]
+    #: Short human-readable explanation (e.g. an error message, or "Add your
+    #: USDOT number"). None when the status is self-explanatory.
+    detail: str | None = None
+    last_activity_at: datetime | None = None
+    #: Booleans/strings only — never a secret, token, or ``*_encrypted``
+    #: value. Every producer in ``integrations_hub_service`` is responsible
+    #: for keeping this allow-listed.
+    meta: dict[str, Any] | None = None
+
+
+class HubStatusRead(SQLModel):
+    """Response for ``GET .../integrations/hub-status``."""
+
+    connectors: list[HubConnectorStatus]
+    generated_at: datetime

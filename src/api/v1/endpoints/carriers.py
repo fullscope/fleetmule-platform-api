@@ -85,6 +85,7 @@ from src.schemas.carrier import (
     OwnerSummary,
 )
 from src.schemas.client import (
+    AssistantSettings,
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
@@ -118,6 +119,8 @@ _OWNER_ROLE_ASSIGN_MESSAGE = (
 
 def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     """Parse carrier.settings JSON into the API response model."""
+    from fleetmule_core.services.assistant_settings import resolve_assistant_settings
+    from fleetmule_core.services.chains_season import resolve_chains_settings
     from fleetmule_core.services.provider_defaults import resolve_default_providers
 
     rd = (
@@ -148,6 +151,10 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     # Always return effective defaults so the UI can render without null checks.
     resolved = resolve_default_providers(raw)
     dp = DefaultProvidersSettings.model_validate(resolved)
+    asst = AssistantSettings.model_validate(resolve_assistant_settings(raw))
+    # Winter chains resolves to a complete (disabled) config when unset, so the
+    # settings form renders the same shape whether or not the carrier opted in.
+    chains = resolve_chains_settings(raw)
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
@@ -156,6 +163,8 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
         insurance_notification=ins,
         driver_score_weights=dsw,
         default_providers=dp,
+        assistant=asst,
+        winter_chains=chains,
     )
 
 
@@ -774,6 +783,13 @@ async def update_carrier_settings(
         else:
             current_settings["driver_score_weights"] = dsw_update
 
+    if "winter_chains" in update_data:
+        wc_update = update_data["winter_chains"]
+        if wc_update is None:
+            current_settings.pop("winter_chains", None)
+        else:
+            current_settings["winter_chains"] = wc_update
+
     if "default_providers" in update_data:
         dp_update = update_data["default_providers"]
         if dp_update is None:
@@ -783,8 +799,32 @@ async def update_carrier_settings(
             existing_dp.update({k: v for k, v in dp_update.items() if v is not None})
             current_settings["default_providers"] = existing_dp
 
+    if "assistant" in update_data:
+        asst_update = update_data["assistant"]
+        if asst_update is None:
+            current_settings.pop("assistant", None)
+        else:
+            existing_asst = dict(current_settings.get("assistant") or {})
+            existing_asst.update(asst_update)
+            current_settings["assistant"] = existing_asst
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
+
+    if "assistant" in update_data:
+        from fleetmule_core.services.assistant_settings import (
+            is_proactive_followups_enabled,
+        )
+        from fleetmule_core.services.proactive_followup_service import (
+            sync_proactive_followup_task,
+        )
+
+        # Flushed into the same transaction as the settings write below, so
+        # the toggle and its automation cannot commit independently.
+        await sync_proactive_followup_task(
+            db, carrier.id, is_proactive_followups_enabled(carrier.settings)
+        )
+
     await carrier.save(db)
 
     return _to_client_settings_read(carrier.settings or {})

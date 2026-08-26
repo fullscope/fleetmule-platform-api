@@ -13,13 +13,18 @@ from typing import Annotated, Literal
 
 import structlog
 from fastapi import APIRouter, Query
-from fleetmule_core.db.utils import escape_ilike
+from fleetmule_core.db.utils import (
+    DATE_SEARCH_TERM_HELP,
+    escape_ilike,
+    parse_date_search_term,
+)
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import or_, select
 
 from src.api.deps import AsyncSessionDep, CarrierScope, ClientDep, CurrentUser
@@ -31,7 +36,122 @@ router = APIRouter()
 global_router = APIRouter()
 
 
-_escape_ilike = escape_ilike  # re-export for backwards compat
+# Published on the ``q`` parameter of both palette endpoints, so the schema a
+# caller reads names the same columns the predicates below match. A column a
+# caller does not know is unsearched is one whose empty result reads as an
+# absent record. A parity test holds this text and the predicates together.
+#
+# The person half also disclaims what it does NOT match, which the vehicle
+# half does not. That asymmetry is deliberate: middle name is the attribute a
+# caller reaches for and silently misses, and an explicit "not matched" tells
+# them to look elsewhere, where a positive list only invites the inference.
+PALETTE_SEARCH_DESCRIPTION = (
+    "Search term. For people, matches first name, last name, full name, "
+    "email, phone number, CDL number, and — when the term parses as a "
+    f"calendar date — an exact date of birth. {DATE_SEARCH_TERM_HELP} "
+    "Middle name is not matched. "
+    "For vehicles, matches unit number, VIN, make, model, and license plate."
+)
+
+
+# Stripped before a word is tested as a date: a term typed into a palette
+# carries the punctuation of the sentence it came from, and ``(02/01/1994)``
+# is the same disclosure as the bare date.
+_DATE_ADJACENT_PUNCT = "(),.;:'\"[]"
+
+
+def _loggable_query(q: str) -> str:
+    """The search term in a form that is safe to keep in a log sink.
+
+    A term that parses as a date is replaced rather than recorded. This
+    endpoint is what makes a date of birth a *documented* way to find a
+    person — it is in the parameter description, the tool manifest, and the
+    sub-agent's instructions — so the predictable steady state is
+    ``name`` and ``date_of_birth`` arriving as a pair and sitting in one
+    cross-tenant log stream indefinitely, readable by anyone with log access.
+    On an FCRA / PSP / Clearinghouse platform that is the wrong place for it,
+    and a log sink is the hardest place to unpublish from.
+
+    Only the date is dropped: the term is also how an operator answers "why
+    did this search return nothing", and a name in a log is the pre-existing,
+    far weaker exposure. It is the *pairing* this removes.
+
+    One function rather than a redaction at each logging call: three call
+    sites already log this term, sources of the same value multiply, and a
+    fourth added later would be written by someone who never read this.
+    ``test_no_endpoint_logs_the_raw_search_term`` fails on that bypass.
+
+    Applied per word rather than to the whole term, because the whole term is
+    not the shape the exposure arrives in. Typing a name and a date together
+    is ordinary palette behaviour — it is how anyone disambiguates two people
+    with the same name — and ``"Nkezabera 02/01/1994"`` parses as no date at
+    all, so a whole-term test leaves precisely the pairing untouched while
+    redacting the lone date that carries no name with it. Splitting on
+    whitespace and testing each word through the same parser keeps the
+    redacted set equal to the matchable set by construction, which is what
+    stops this drifting into a second date regex.
+    """
+    return " ".join(
+        "<date>" if parse_date_search_term(word.strip(_DATE_ADJACENT_PUNCT)) else word
+        for word in q.split()
+    )
+
+
+def _ilike_pattern(term: str) -> str:
+    """Wrap a raw search term as a substring ILIKE pattern.
+
+    Escaping belongs here rather than at the call sites: every predicate below
+    consumes the result, so a caller that builds its own pattern is a caller
+    that can forget to escape it and turn ``100%`` into a wildcard.
+    """
+    return f"%{escape_ilike(term)}%"
+
+
+def _driver_search_conditions(term: str) -> list[ColumnElement[bool]]:
+    """Columns a palette query matches on a person.
+
+    Both palette endpoints build the same predicate; keeping it in one place
+    is what stops the carrier-scoped and global searches from answering the
+    same question differently.
+    """
+    pattern = _ilike_pattern(term)
+    full_name = func.concat(Driver.first_name, " ", Driver.last_name)
+    conditions: list[ColumnElement[bool]] = [
+        Driver.first_name.ilike(pattern),
+        Driver.last_name.ilike(pattern),
+        full_name.ilike(pattern),
+        Driver.email.ilike(pattern),
+        Driver.phone.ilike(pattern),
+        Driver.license_number.ilike(pattern),
+    ]
+    # A date term can never match a text column, so without this the palette
+    # answers "nobody" to a question it simply never asked.
+    dob = parse_date_search_term(term)
+    if dob is not None:
+        conditions.append(Driver.date_of_birth == dob)
+    return conditions
+
+
+def _vehicle_search_conditions(term: str) -> list[ColumnElement[bool]]:
+    """Columns a palette query matches on a vehicle — see above for why one place."""
+    pattern = _ilike_pattern(term)
+    return [
+        Vehicle.unit_number.ilike(pattern),
+        Vehicle.vin.ilike(pattern),
+        Vehicle.make.ilike(pattern),
+        Vehicle.model.ilike(pattern),
+        Vehicle.license_plate.ilike(pattern),
+    ]
+
+
+# Both palettes cap results at ``limit``, so with no ORDER BY "the first N
+# matches" is whatever Postgres hands back — which can differ between the
+# carrier-scoped and the global palette, and between two identical searches
+# once the table has been vacuumed. Alphabetical rather than by relevance:
+# it promises nothing the ranking cannot keep. The id tiebreak makes the
+# order total, so equal names cannot shuffle between requests.
+_DRIVER_SEARCH_ORDER = (Driver.last_name, Driver.first_name, Driver.id)
+_VEHICLE_SEARCH_ORDER = (Vehicle.unit_number, Vehicle.id)
 
 
 def _build_driver_result(
@@ -306,7 +426,10 @@ async def search_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    q: Annotated[str, Query(min_length=2, max_length=200)],
+    q: Annotated[
+        str,
+        Query(min_length=2, max_length=200, description=PALETTE_SEARCH_DESCRIPTION),
+    ],
     entity_type: Annotated[
         Literal["driver", "vehicle"] | None, Query(alias="type")
     ] = None,
@@ -323,25 +446,15 @@ async def search_carrier(
     access (via ``ClientDep``) can search. This is intentional: the search
     palette is a navigation aid, not a privileged operation.
     """
-    pattern = f"%{_escape_ilike(q)}%"
     results: list[SearchResultItem] = []
 
     # --- Driver search ---
     if entity_type in (None, "driver"):
-        full_name = func.concat(Driver.first_name, " ", Driver.last_name)
         driver_stmt = (
             select(Driver)
             .where(Driver.client_id == client.id)
-            .where(
-                or_(
-                    Driver.first_name.ilike(pattern),
-                    Driver.last_name.ilike(pattern),
-                    full_name.ilike(pattern),
-                    Driver.email.ilike(pattern),
-                    Driver.phone.ilike(pattern),
-                    Driver.license_number.ilike(pattern),
-                )
-            )
+            .where(or_(*_driver_search_conditions(q)))
+            .order_by(*_DRIVER_SEARCH_ORDER)
             .limit(limit)
         )
         driver_rows = await db.exec(driver_stmt)
@@ -356,15 +469,8 @@ async def search_carrier(
         vehicle_stmt = (
             select(Vehicle)
             .where(Vehicle.client_id == client.id)
-            .where(
-                or_(
-                    Vehicle.unit_number.ilike(pattern),
-                    Vehicle.vin.ilike(pattern),
-                    Vehicle.make.ilike(pattern),
-                    Vehicle.model.ilike(pattern),
-                    Vehicle.license_plate.ilike(pattern),
-                )
-            )
+            .where(or_(*_vehicle_search_conditions(q)))
+            .order_by(*_VEHICLE_SEARCH_ORDER)
             .limit(limit)
         )
         vehicle_rows = await db.exec(vehicle_stmt)
@@ -379,7 +485,7 @@ async def search_carrier(
     logger.info(
         "carrier_search",
         client_id=client.id,
-        query=q,
+        query=_loggable_query(q),
         entity_type=entity_type,
         result_count=len(results),
         action_count=len(actions),
@@ -398,7 +504,10 @@ async def search_global(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     carrier_ids: CarrierScope,
-    q: Annotated[str, Query(min_length=2, max_length=200)],
+    q: Annotated[
+        str,
+        Query(min_length=2, max_length=200, description=PALETTE_SEARCH_DESCRIPTION),
+    ],
     entity_type: Annotated[
         Literal["driver", "vehicle"] | None, Query(alias="type")
     ] = None,
@@ -437,7 +546,7 @@ async def search_global(
         logger.info(
             "global_search_no_carriers",
             user_id=current_user.id,
-            query=q,
+            query=_loggable_query(q),
             action_count=len(actions),
         )
         return SearchResponse(results=[], actions=actions, query=q, count=0)
@@ -447,25 +556,15 @@ async def search_global(
     carrier_rows = await db.exec(carrier_stmt)
     carrier_map: dict[int, str] = {c.id: c.name for c in carrier_rows.all()}
 
-    pattern = f"%{_escape_ilike(q)}%"
     results: list[SearchResultItem] = []
 
     # --- Driver search across all accessible carriers ---
     if entity_type in (None, "driver"):
-        full_name = func.concat(Driver.first_name, " ", Driver.last_name)
         driver_stmt = (
             select(Driver)
             .where(Driver.client_id.in_(carrier_ids))
-            .where(
-                or_(
-                    Driver.first_name.ilike(pattern),
-                    Driver.last_name.ilike(pattern),
-                    full_name.ilike(pattern),
-                    Driver.email.ilike(pattern),
-                    Driver.phone.ilike(pattern),
-                    Driver.license_number.ilike(pattern),
-                )
-            )
+            .where(or_(*_driver_search_conditions(q)))
+            .order_by(*_DRIVER_SEARCH_ORDER)
             .limit(limit)
         )
         driver_rows = await db.exec(driver_stmt)
@@ -483,15 +582,8 @@ async def search_global(
         vehicle_stmt = (
             select(Vehicle)
             .where(Vehicle.client_id.in_(carrier_ids))
-            .where(
-                or_(
-                    Vehicle.unit_number.ilike(pattern),
-                    Vehicle.vin.ilike(pattern),
-                    Vehicle.make.ilike(pattern),
-                    Vehicle.model.ilike(pattern),
-                    Vehicle.license_plate.ilike(pattern),
-                )
-            )
+            .where(or_(*_vehicle_search_conditions(q)))
+            .order_by(*_VEHICLE_SEARCH_ORDER)
             .limit(limit)
         )
         vehicle_rows = await db.exec(vehicle_stmt)
@@ -510,7 +602,7 @@ async def search_global(
         "global_search",
         user_id=current_user.id,
         carrier_count=len(carrier_ids),
-        query=q,
+        query=_loggable_query(q),
         entity_type=entity_type,
         result_count=len(results),
         action_count=len(actions),

@@ -320,6 +320,170 @@ async def test_unknown_provider_callback_is_404(client):
     assert response.status_code == 404
 
 
+async def test_authorize_with_return_to_onboarding_carries_it_in_state(
+    client, test_user, test_token, monkeypatch
+):
+    from pydantic import SecretStr
+
+    from src.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "fake-client-id")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_SECRET", SecretStr("fake-secret"))
+
+    response = await client.post(
+        "/api/v1/users/me/connections/google-calendar/authorize",
+        json={"return_to": "onboarding"},
+        headers=_auth(test_token),
+    )
+
+    assert response.status_code == 200
+    url = response.json()["authorize_url"]
+    from urllib.parse import parse_qs, urlparse
+
+    state = parse_qs(urlparse(url).query)["state"][0]
+    decoded = connector_token_service.decode_state_token(state)
+    assert decoded.user_id == test_user.id
+    assert decoded.return_to == "onboarding"
+
+
+async def test_authorize_rejects_arbitrary_return_to_values(
+    client, test_token, monkeypatch
+):
+    """return_to is a closed enum — an absolute URL (open-redirect probe)
+    must be rejected with 422 at the schema boundary."""
+    from pydantic import SecretStr
+
+    from src.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "fake-client-id")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_SECRET", SecretStr("fake-secret"))
+
+    response = await client.post(
+        "/api/v1/users/me/connections/google-calendar/authorize",
+        json={"return_to": "https://evil.example.com/phish"},
+        headers=_auth(test_token),
+    )
+
+    assert response.status_code == 422
+
+
+# ── return_to: onboarding vs settings redirect targets ──────────────────────
+
+
+async def test_callback_return_to_onboarding_redirects_to_welcome(
+    client, db, test_user
+):
+    state = connector_token_service.create_state_token(
+        test_user.id, return_to="onboarding"
+    )
+    fake_tokens = {
+        "refresh_token": "1//new-refresh",
+        "access_token": "ya29.x",
+        "expires_in": 3600,
+        "scope": "cal-scope",
+        "id_token": None,
+    }
+
+    with patch.object(
+        connector_token_service,
+        "exchange_code",
+        new=AsyncMock(return_value=fake_tokens),
+    ):
+        response = await client.get(
+            "/api/v1/connections/google-calendar/callback",
+            params={"state": state, "code": "auth-code"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    location = response.headers["location"]
+    assert "/welcome?" in location
+    assert "connected=google_calendar" in location
+
+
+async def test_callback_return_to_onboarding_error_path_redirects_to_welcome(
+    client, test_user
+):
+    state = connector_token_service.create_state_token(
+        test_user.id, return_to="onboarding"
+    )
+
+    with patch.object(
+        connector_token_service,
+        "exchange_code",
+        new=AsyncMock(side_effect=connector_token_service.ConnectorOAuthError("nope")),
+    ):
+        response = await client.get(
+            "/api/v1/connections/google-calendar/callback",
+            params={"state": state, "code": "auth-code"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    location = response.headers["location"]
+    assert "/welcome?" in location
+    assert "connect_error=exchange_failed" in location
+
+
+async def test_callback_no_body_return_to_settings_still_redirects_to_settings(
+    client, db, test_user
+):
+    """Regression: authorize with no body / return_to='settings' behaves
+    exactly as before this change — callback still lands on /settings."""
+    state = connector_token_service.create_state_token(test_user.id)
+    fake_tokens = {
+        "refresh_token": "1//new-refresh",
+        "access_token": "ya29.x",
+        "expires_in": 3600,
+        "scope": "cal-scope",
+        "id_token": None,
+    }
+
+    with patch.object(
+        connector_token_service,
+        "exchange_code",
+        new=AsyncMock(return_value=fake_tokens),
+    ):
+        response = await client.get(
+            "/api/v1/connections/google-calendar/callback",
+            params={"state": state, "code": "auth-code"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 302
+    location = response.headers["location"]
+    assert "/settings?" in location
+    assert "connected=google_calendar" in location
+
+
+async def test_authorize_with_no_body_defaults_to_settings(
+    client, test_user, test_token, monkeypatch
+):
+    """Regression: existing callers that send no body are unaffected."""
+    from pydantic import SecretStr
+
+    from src.settings import get_settings
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_ID", "fake-client-id")
+    monkeypatch.setattr(settings, "GOOGLE_CLIENT_SECRET", SecretStr("fake-secret"))
+
+    response = await client.post(
+        "/api/v1/users/me/connections/google-calendar/authorize",
+        headers=_auth(test_token),
+    )
+
+    assert response.status_code == 200
+    url = response.json()["authorize_url"]
+    from urllib.parse import parse_qs, urlparse
+
+    state = parse_qs(urlparse(url).query)["state"][0]
+    decoded = connector_token_service.decode_state_token(state)
+    assert decoded.return_to == "settings"
+
+
 async def test_disconnecting_one_product_leaves_the_others(
     client, db, test_user, test_token
 ):

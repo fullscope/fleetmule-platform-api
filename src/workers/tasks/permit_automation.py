@@ -14,6 +14,8 @@ import re
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
+from fleetmule_core.integrations.permits.registry import portal_display_name
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -73,14 +75,10 @@ def _billing_address_fields(
 # is itself free of technical markers.
 # ---------------------------------------------------------------------------
 
-_PORTAL_DISPLAY_NAMES = {
-    "kentucky": "Kentucky KYU",
-    "oregon": "Oregon Trucking Online",
-    "new_york": "New York OSCAR",
-    "new_mexico": "New Mexico TAP",
-    "connecticut": "Connecticut",
-    "california_ctc": "California CTC",
-}
+# Portal display names now come from fleetmule_core's single source of truth
+# (`portal_display_name()` in fleetmule_core.integrations.permits.registry) —
+# the local `_PORTAL_DISPLAY_NAMES` dict this module used to keep in parallel
+# has been removed so there is exactly one place that mapping lives.
 
 _CLEAN_MESSAGES = {
     "login_failed": (
@@ -223,6 +221,243 @@ def _is_clean_message(text: str | None) -> bool:
     return not any(marker in low for marker in _TECH_MARKERS)
 
 
+# Error codes that mean the STATE PORTAL misbehaved — it went down, timed out,
+# or never rendered a page the flow needed. Nothing the operator can correct in
+# their own data, and worth running again later, so these get the portal-issue
+# banner and make the failure eligible for a scheduled retry.
+#
+# Deliberately excludes ``login_failed`` (a wrong stored password looks the
+# same as a portal outage from here) and every validation code — telling an
+# operator "the portal is having issues" when their VIN is malformed sends them
+# to wait instead of to fix it.
+#
+# Also deliberately excludes every mid-checkout / post-cart code and
+# ``automation_interrupted`` (B4 — see
+# docs/tickets/permit-monitoring-2-api-pr503-fixes.md):
+#   - ``cart_checkout_failed``, ``cart_empty_after_enroll``,
+#     ``converge_not_reached``, ``converge_checkout_not_found`` — these fire
+#     at or after the point a payment could already have been submitted to
+#     the portal/payment processor. Only the confirmation step is what
+#     failed; treating them as auto-retryable risks running a full
+#     enrollment + checkout a second time against a card that was already
+#     charged. A human has to look before this runs again.
+#   - ``automation_interrupted`` — an interrupted browser session may have
+#     already enrolled the vehicle or submitted a payment before it dropped;
+#     this must agree with ``classify_portal_exception`` in
+#     ``fleetmule_core.integrations.permits.http_base``, which leaves
+#     ``portal_issue`` unset (``None``) for this category for exactly the
+#     same reason. Both code paths must land on "not retry-eligible" so a
+#     direct retry-scheduling API call and an unhandled-exception path never
+#     disagree about whether it is safe to run the request unattended again.
+#
+# ``captcha_failed`` and ``unknown`` were added after the B2 review round:
+# the *primary* eligibility gate on POST /portal/retries is now the worker's
+# own ``failure.retry_eligible`` verdict for the specific run being retried
+# (read off the Celery task result, keyed by task_id — see
+# ``schedule_permit_retry``), not this table. Several portal clients
+# legitimately build their own ``PermitFailureSummary`` with ``portal_issue``
+# set for these two categories (Kentucky's captcha/SSO fallbacks and its
+# unclassified-failure fallback). This table is now only a SECOND,
+# defense-in-depth check against that already-server-computed category, so
+# it must not disagree with codes the primary gate already treats as
+# eligible — that would just make the secondary check reject legitimate
+# retries the worker itself approved.
+#
+# ``ambiguous_response`` is DELIBERATELY EXCLUDED, even though it also sets
+# ``portal_issue`` (Oregon's "step 2 form never appeared", NM/NY's
+# "confirmation_not_parsed", CTC's "payment_unconfirmed"). Every one of
+# those emitters' own copy warns some version of "the payment may have gone
+# through — check before retrying, to avoid a duplicate charge": the
+# ambiguity IS about whether a payment already landed, which is exactly the
+# double-charge risk this whole gate exists to prevent. The worker's primary
+# gate still computes ``retry_eligible=True`` for this category in the
+# ordinary enrollment/document-fetch flow (only payment-only operations like
+# the CTC past-due fee task force ``retry_offer=False``), so this table is
+# the ONLY backstop against it today — it must hold. A fleetmule-core
+# follow-up should give payment-confirmation-ambiguous failures their own
+# ``retry_offer=False``-equivalent treatment at the source; until then, do
+# not add this back.
+#
+# Note this table has no say over *operation-scoped* ineligibility: a
+# failure whose task ran with ``retry_offer=False`` (e.g. the CTC past-due
+# fee payment) is never retry-eligible regardless of category, because that
+# is decided per-run by the worker, not by this table.
+_PORTAL_SIDE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "portal_unavailable",
+        "verify_page_not_reached",
+        "transaction_summary_not_reached",
+        "payment_options_not_reached",
+        "vehicle_details_not_reached",
+        "cart_checkout_unavailable",
+        "enrolled_but_no_pdf",
+        "document_not_ready",
+        "portal_error",
+        "portal_layout_changed",
+        "automation_error",
+        "captcha_failed",
+        "unknown",
+    }
+)
+
+# Codes the operator resolves by correcting data or credentials — the modal
+# tells them exactly what to fix and offers no retry, because running the same
+# request again in 30 minutes would fail identically.
+_OPERATOR_ACTION_HINTS: dict[str, str] = {
+    "login_failed": (
+        "Check the portal username and password saved for this carrier under "
+        "Settings → Integrations → Permits, then try again."
+    ),
+    "enrollment_failed": (
+        "Review this vehicle's VIN, make, model year, weight and plate/state, "
+        "correct anything that looks wrong, then try again."
+    ),
+    "step2_validation_failed": (
+        "Review this vehicle's make, weight and plate/state — the portal "
+        "rejected one of them — then try again."
+    ),
+    "missing_vehicle_fields": (
+        "Edit the vehicle to fill in the fields this portal requires, then try again."
+    ),
+    "no_vin": "Add this vehicle's VIN, then try again.",
+    "payment_declined": (
+        "Use a different permit card, or contact the card issuer, then try again."
+    ),
+    "no_payment_card": (
+        "Add a permit card under Settings → Permit Cards, then try again."
+    ),
+    "not_found_on_portal": (
+        "Enrol the vehicle on the portal first, then fetch its permit."
+    ),
+}
+
+
+async def _poll_permit_document(portal_client, vin: str, **kwargs) -> bytes | None:
+    """Fetch the permit PDF during a post-enrollment wait, tolerating blips.
+
+    These calls run in a retry loop *after* the vehicle is already enrolled on
+    the portal, polling for a document the portal has not finished generating.
+    A timeout on one of those polls means "not ready yet, and the portal is
+    slow", not "the request failed" — so it must not abort the loop and throw
+    away a successful enrollment.
+    """
+    try:
+        return await portal_client.get_permit_document(vin, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — a poll blip is not a failure
+        logger.info("permit_document_poll_attempt_failed", error=str(exc)[:200])
+        return None
+
+
+async def _poll_inventory_proof(portal_client, vin: str, **kwargs) -> bytes | None:
+    """Best-effort proof-of-enrollment PDF; ``None`` if the portal won't give one."""
+    try:
+        return await portal_client.get_inventory_proof_pdf(vin, **kwargs)
+    except Exception as exc:  # noqa: BLE001 — proof is a nicety, not the result
+        logger.info("permit_inventory_proof_failed", error=str(exc)[:200])
+        return None
+
+
+def _enrollment_failure_info(op_result, permit_type: str) -> tuple:
+    """Build the ``(error, message, screenshot, content_type)`` tuple for a
+    failed enrollment.
+
+    Prefers the portal client's own classification when it made one. The
+    fallback "enrollment_failed" copy tells the operator to go and check the
+    vehicle's details — right when the portal rejected the data, wrong when
+    the portal simply never responded, which is what a classified summary is
+    telling us. Getting this right matters beyond the modal: this code is the
+    error the engineering ticket is titled with.
+    """
+    summary = getattr(op_result, "failure", None)
+    screenshot = getattr(op_result, "screenshot_bytes", None)
+    content_type = getattr(op_result, "screenshot_content_type", "image/png")
+    if summary is not None:
+        return (summary.category, summary.detail, screenshot, content_type)
+
+    flash = op_result.message if _is_clean_message(op_result.message) else None
+    return (
+        "enrollment_failed",
+        _user_message(permit_type, "enrollment_failed", portal_flash=flash),
+        screenshot,
+        content_type,
+    )
+
+
+def _enrollment_exception_result(exc: BaseException, portal_client, permit_type: str):
+    """Convert a blown-up ``add_vehicle`` call into a failed result object.
+
+    Enrollment runs a long browser wizard, and any step in it can raise —
+    a form field that never rendered, a navigation that never resolved. Left
+    unhandled these escape the task and the operator gets ``str(exception)``:
+    this is where the Oregon "``waiting for locator("#VIN")``" toast came from.
+
+    Returning a :class:`PermitOperationResult` instead of re-raising lets the
+    existing per-portal failure branches handle it exactly like a portal-
+    reported enrollment failure, screenshot and all.
+    """
+    from fleetmule_core.integrations.permits.http_base import (
+        PermitOperationResult,
+        classify_portal_exception,
+    )
+
+    portal_display = portal_display_name(permit_type)
+    summary = classify_portal_exception(
+        exc, portal_label=portal_display, operation_label="vehicle enrollment"
+    )
+    logger.warning(
+        "permit_enrollment_raised",
+        permit_type=permit_type,
+        category=summary.category,
+        error=str(exc)[:300],
+    )
+    return PermitOperationResult(
+        success=False,
+        message=summary.detail,
+        error=summary.category,
+        failure=summary,
+        # Captured by the portal client's browser session as it unwound; None
+        # when the page was already gone.
+        screenshot_bytes=getattr(portal_client, "_last_failure_screenshot", None),
+    )
+
+
+def _fallback_failure_summary(permit_type: str, error_code: str, message: str) -> dict:
+    """Build a user-facing failure summary when the portal client gave none.
+
+    Older code paths (and any portal client that has not been taught to
+    classify a particular branch yet) return only an error code and a clean
+    sentence. The failure modal still needs a title, a body, a suggested
+    action, and a verdict on whose fault it was — so synthesise them from the
+    code rather than letting the UI fall back to showing the code itself.
+    """
+    portal = portal_display_name(permit_type)
+    is_portal_side = error_code in _PORTAL_SIDE_ERROR_CODES
+    if is_portal_side:
+        title = f"The {portal} portal did not complete this permit request"
+        action = (
+            "Try again in a few minutes — state portals are often slow or "
+            "briefly offline."
+        )
+    else:
+        title = f"This {portal} permit request could not be completed"
+        action = _OPERATOR_ACTION_HINTS.get(error_code)
+
+    return {
+        "title": title,
+        "detail": message,
+        "category": error_code or "unknown",
+        "suggested_action": action,
+        "portal_issue": (
+            f"The {portal} portal is having issues right now"
+            if is_portal_side
+            else None
+        ),
+        "portal_name": portal,
+        "retry_eligible": False,
+        "evidence": {"error_code": error_code},
+    }
+
+
 def _user_message(
     permit_type: str, error_code: str, portal_flash: str | None = None
 ) -> str:
@@ -230,9 +465,7 @@ def _user_message(
 
     Appends the portal's own flash/alert text only when it is itself clean.
     """
-    portal = _PORTAL_DISPLAY_NAMES.get(
-        permit_type, permit_type.replace("_", " ").title()
-    )
+    portal = portal_display_name(permit_type)
     base = _CLEAN_MESSAGES.get(error_code, _CLEAN_MESSAGES["default"]).format(p=portal)
     if portal_flash and _is_clean_message(portal_flash):
         return f"{base} Portal said: “{portal_flash.strip()[:200]}”"
@@ -253,20 +486,21 @@ def _user_message(
 )
 def run_permit_automation(self, permit_id: int) -> dict:
     """Run permit automation for a specific VehiclePermit record."""
-    try:
-        return run_async(_run_automation(permit_id))
-    except Exception as exc:
-        logger.error(
-            "permit_automation_task_failed",
-            permit_id=permit_id,
-            error=str(exc),
-            exc_info=True,
-        )
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            run_async(_mark_permit_failed(permit_id, str(exc)))
-            raise
+            return run_async(_run_automation(permit_id))
+        except Exception as exc:
+            logger.error(
+                "permit_automation_task_failed",
+                permit_id=permit_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                run_async(_mark_permit_failed(permit_id, str(exc)))
+                raise
 
 
 async def _run_automation(permit_id: int) -> dict:
@@ -600,22 +834,196 @@ def get_permit_document_browser(
     permit_type: str,
     vehicle_id: int,
     user_id: int,
+    auto_retry: bool = False,
 ) -> dict:
-    """Fetch permit document via Playwright browser automation (KY/OR/NM/NY)."""
-    try:
+    """Fetch permit document via Playwright browser automation (KY/OR/NM/NY).
+
+    Never raises. A permit request that blows up unexpectedly still has to
+    reach the operator as a sentence about their permit — letting the
+    exception escape would mark the Celery task FAILURE and leave the UI with
+    nothing but ``str(exception)`` to show, which is exactly how Playwright
+    selector dumps used to end up in a toast.
+
+    Args:
+        auto_retry: True when this run is the scheduled second attempt at a
+            request that already failed. It suppresses the "retry
+            automatically" offer on any resulting failure, and is recorded on
+            the engineering ticket.
+    """
+    task_id = getattr(self.request, "id", None)
+    # Opened here, in the task's *synchronous* body, rather than inside any
+    # one of the three `run_async` calls below: `loop.create_task` copies the
+    # context of the frame that calls it, so a scope opened out here is the
+    # same mutable evidence object in all three. Opened inside one of them, a
+    # screenshot taken during the run would be gone by the time the failure
+    # is reported from the next one.
+    with capture_permit_run():
+        try:
+            result = run_async(
+                _get_document_browser(
+                    carrier_id,
+                    permit_type,
+                    vehicle_id,
+                    user_id,
+                    task_id=task_id,
+                    auto_retry=auto_retry,
+                )
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_document_browser_task_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            return run_async(
+                _unexpected_failure_result(
+                    exc,
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vehicle_id=vehicle_id,
+                    user_id=user_id,
+                    task_id=task_id,
+                    auto_retry=auto_retry,
+                )
+            )
         return run_async(
-            _get_document_browser(carrier_id, permit_type, vehicle_id, user_id)
+            _finalize_permit_result(
+                result,
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                user_id=user_id,
+                task_id=task_id,
+                auto_retry=auto_retry,
+            )
         )
-    except Exception as exc:
-        logger.error(
-            "permit_document_browser_task_failed",
+
+
+async def _unexpected_failure_result(
+    exc: BaseException,
+    *,
+    carrier_id: int,
+    permit_type: str,
+    vehicle_id: int,
+    user_id: int,
+    task_id: str | None,
+    auto_retry: bool,
+) -> dict:
+    """Turn an unhandled exception into the same shape a handled failure has.
+
+    The portal clients classify what they can see; this covers everything they
+    could not — a parser blowing up, a Playwright timeout raised outside a
+    guarded call, a driver dying mid-run. The operator gets a clean summary
+    and the engineering ticket gets the stack.
+    """
+    from fleetmule_core.integrations.permits.http_base import (
+        classify_portal_exception,
+    )
+
+    portal_display = portal_display_name(permit_type)
+    summary = classify_portal_exception(
+        exc, portal_label=portal_display, operation_label="permit request"
+    )
+    return await _save_failure_proof(
+        carrier_id=carrier_id,
+        vehicle_id=vehicle_id,
+        user_id=user_id,
+        permit_type=permit_type,
+        portal_name=portal_display,
+        error=summary.category,
+        message=summary.detail,
+        proof_bytes=None,
+        failure=summary.to_dict(),
+        task_id=task_id,
+        auto_retry=auto_retry,
+    )
+
+
+async def _finalize_permit_result(
+    result: dict,
+    *,
+    carrier_id: int,
+    permit_type: str,
+    vehicle_id: int,
+    user_id: int,
+    task_id: str | None,
+    auto_retry: bool,
+) -> dict:
+    """Settle everything that depends on how a permit run turned out.
+
+    On success: drop any retry still queued for this vehicle+portal. The
+    operator got the permit themselves, and letting a scheduled retry run an
+    enrollment the portal has already accepted is how duplicate registrations
+    happen.
+
+    On failure: guarantee a complete failure summary. Most failures funnel
+    through :func:`_save_failure_proof`, which already does this; a handful of
+    branches return early with their own dict (the "enrolled but the PDF isn't
+    ready yet" cases, say). Catching those here makes the contract the
+    frontend relies on hold for *every* result — a failed run always carries
+    ``failure.title``/``detail``/``portal_name`` and an explicit
+    ``retry_eligible`` verdict, and engineering always hears about it once.
+    """
+    if not isinstance(result, dict):
+        return result
+
+    if result.get("success") is not False:
+        try:
+            from fleetmule_core.models.permit import PermitType
+
+            from src.services.permit_retry_service import cancel_pending_retries_for
+
+            async with get_async_db() as db:
+                await cancel_pending_retries_for(
+                    db,
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    permit_type=PermitType(permit_type),
+                )
+        except Exception as exc:  # noqa: BLE001 — cleanup must not fail the run
+            logger.warning("permit_retry_supersede_failed", error=str(exc))
+        return result
+
+    portal_display = portal_display_name(permit_type)
+    error_code = str(result.get("error") or "unknown")
+    message = str(result.get("message") or "")
+
+    failure = result.get("failure")
+    if not isinstance(failure, dict):
+        failure = _fallback_failure_summary(permit_type, error_code, message)
+        result["failure"] = failure
+    failure.setdefault("portal_name", portal_display)
+
+    evidence = failure.setdefault("evidence", {})
+    already_reported = isinstance(evidence, dict) and "linear_issue" in evidence
+    if already_reported:
+        return result
+
+    failure["retry_eligible"] = bool(failure.get("portal_issue")) and not auto_retry
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        # `db=None`: this function does not otherwise touch the database, so
+        # opening a session here would exist solely to satisfy an unused
+        # parameter — see `report_permit_failure`'s docstring.
+        await report_permit_failure(
+            None,
+            source="automation",
+            portal=permit_type,
             carrier_id=carrier_id,
-            permit_type=permit_type,
+            error_message=message,
+            summary=failure,
             vehicle_id=vehicle_id,
-            error=str(exc),
-            exc_info=True,
+            task_id=task_id,
+            user_id=user_id,
+            auto_retry=auto_retry,
         )
-        raise
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_linear_report_skipped", error=str(exc))
+    return result
 
 
 async def _get_document_browser(
@@ -623,6 +1031,9 @@ async def _get_document_browser(
     permit_type: str,
     vehicle_id: int,
     user_id: int,
+    *,
+    task_id: str | None = None,
+    auto_retry: bool = False,
 ) -> dict:
     """Fetch permit document, auto-enrolling the vehicle if not found.
 
@@ -935,7 +1346,12 @@ async def _get_document_browser(
                     permit_type=permit_type,
                     vin=vehicle_vin,
                 )
-                op_result = await portal_client.add_vehicle(vehicle_data)
+                try:
+                    op_result = await portal_client.add_vehicle(vehicle_data)
+                except Exception as enroll_exc:
+                    op_result = _enrollment_exception_result(
+                        enroll_exc, portal_client, permit_type
+                    )
                 if op_result.success:
                     logger.info(
                         "permit_document_browser_auto_enroll_succeeded",
@@ -957,8 +1373,8 @@ async def _get_document_browser(
                         )
                         for retry_i, wait_s in enumerate([10, 20, 30], start=1):
                             await asyncio.sleep(wait_s)
-                            pdf_bytes = await portal_client.get_permit_document(
-                                vehicle_vin
+                            pdf_bytes = await _poll_permit_document(
+                                portal_client, vehicle_vin
                             )
                             if pdf_bytes:
                                 logger.info(
@@ -982,29 +1398,13 @@ async def _get_document_browser(
                             vin=vehicle_vin,
                             error=op_result.error or op_result.message,
                         )
-                        _flash = (
-                            op_result.message
-                            if _is_clean_message(op_result.message)
-                            else None
-                        )
-                        _failure_info = (
-                            "enrollment_failed",
-                            _user_message(
-                                permit_type, "enrollment_failed", portal_flash=_flash
-                            ),
-                            getattr(op_result, "screenshot_bytes", None),
-                            getattr(
-                                op_result,
-                                "screenshot_content_type",
-                                "image/png",
-                            ),
-                        )
                         # Carry the portal's specific failure summary (e.g. the
                         # exact validation messages) so the user sees a precise
                         # modal rather than the generic enrollment_failed text.
                         _op_failure = getattr(op_result, "failure", None)
                         if _op_failure is not None:
                             _failure_summary = _op_failure.to_dict()
+                        _failure_info = _enrollment_failure_info(op_result, permit_type)
 
     elif permit_type == "oregon":
         from fleetmule_core.integrations.permits.oregon_wmt import OregonWMTClient
@@ -1023,7 +1423,7 @@ async def _get_document_browser(
             pdf_bytes = await portal_client.get_permit_document(
                 vehicle_vin, unit_number=known_unit or None
             )
-        except RuntimeError as login_exc:
+        except Exception as login_exc:
             logger.warning(
                 "permit_document_browser_login_failed",
                 carrier_id=carrier_id,
@@ -1040,12 +1440,27 @@ async def _get_document_browser(
                 _or_err = _login_summary.category
                 _or_msg = _login_summary.detail
             else:
-                _or_err = "login_failed"
-                _or_msg = _user_message(permit_type, "login_failed")
+                # Nothing classified it, so classify it here rather than
+                # falling back to "login_failed" — telling the operator to
+                # check their password when the portal actually timed out
+                # sends them after the wrong thing.
+                from fleetmule_core.integrations.permits.http_base import (
+                    classify_portal_exception,
+                )
+
+                _or_summary = classify_portal_exception(
+                    login_exc,
+                    portal_label=portal_display_name("oregon"),
+                    operation_label="permit document download",
+                )
+                _failure_summary = _or_summary.to_dict()
+                _or_err = _or_summary.category
+                _or_msg = _or_summary.detail
             _failure_info = (
                 _or_err,
                 _or_msg,
-                getattr(portal_client, "_last_login_screenshot", None),
+                getattr(portal_client, "_last_failure_screenshot", None)
+                or getattr(portal_client, "_last_login_screenshot", None),
                 "image/png",
             )
 
@@ -1066,7 +1481,12 @@ async def _get_document_browser(
                 permit_type=permit_type,
                 vin=vehicle_vin,
             )
-            op_result = await portal_client.add_vehicle(vehicle_data)
+            try:
+                op_result = await portal_client.add_vehicle(vehicle_data)
+            except Exception as enroll_exc:
+                op_result = _enrollment_exception_result(
+                    enroll_exc, portal_client, permit_type
+                )
             if op_result.success:
                 logger.info(
                     "permit_document_browser_auto_enroll_succeeded",
@@ -1108,7 +1528,8 @@ async def _get_document_browser(
                         wait_secs=wait_secs,
                     )
                     await asyncio.sleep(wait_secs)
-                    pdf_bytes = await portal_client.get_permit_document(
+                    pdf_bytes = await _poll_permit_document(
+                        portal_client,
                         vehicle_vin,
                         unit_number=known_unit or None,
                     )
@@ -1124,8 +1545,8 @@ async def _get_document_browser(
                 # proof-of-enrollment PDF of the vehicle inventory so the
                 # Get Permit flow always attaches an artifact.
                 if not pdf_bytes:
-                    proof_pdf = await portal_client.get_inventory_proof_pdf(
-                        vehicle_vin, unit_number=known_unit or None
+                    proof_pdf = await _poll_inventory_proof(
+                        portal_client, vehicle_vin, unit_number=known_unit or None
                     )
                     if proof_pdf:
                         proof_bytes = proof_pdf
@@ -1158,7 +1579,8 @@ async def _get_document_browser(
                         wait_secs=wait_secs,
                     )
                     await asyncio.sleep(wait_secs)
-                    pdf_bytes = await portal_client.get_permit_document(
+                    pdf_bytes = await _poll_permit_document(
+                        portal_client,
                         vehicle_vin,
                         unit_number=dup_unit or None,
                     )
@@ -1173,8 +1595,8 @@ async def _get_document_browser(
                 # Capture an inventory proof PDF if the formal document is
                 # still unavailable on an already-enrolled vehicle.
                 if not pdf_bytes:
-                    proof_pdf = await portal_client.get_inventory_proof_pdf(
-                        vehicle_vin, unit_number=dup_unit or None
+                    proof_pdf = await _poll_inventory_proof(
+                        portal_client, vehicle_vin, unit_number=dup_unit or None
                     )
                     if proof_pdf:
                         proof_bytes = proof_pdf
@@ -1222,20 +1644,10 @@ async def _get_document_browser(
                     vin=vehicle_vin,
                     error=op_result.error or op_result.message,
                 )
-                _flash = (
-                    op_result.message if _is_clean_message(op_result.message) else None
-                )
-                _failure_info = (
-                    "enrollment_failed",
-                    _user_message(
-                        permit_type, "enrollment_failed", portal_flash=_flash
-                    ),
-                    getattr(op_result, "screenshot_bytes", None),
-                    "image/png",
-                )
                 _op_failure = getattr(op_result, "failure", None)
                 if _op_failure is not None:
                     _failure_summary = _op_failure.to_dict()
+                _failure_info = _enrollment_failure_info(op_result, permit_type)
 
     elif permit_type == "california_ctc":
         # CA CTC get-document mirrors the list-vehicle flow: log in, open the
@@ -1336,6 +1748,31 @@ async def _get_document_browser(
                     ),
                     "reasons": reasons,
                     "can_proceed_payment": doc_result.can_proceed_payment,
+                    # Carried as a failure summary too, so the result modal can
+                    # show the portal's reasons wherever the operator happens
+                    # to be — this is a finding about their vehicle, not a
+                    # broken automation, so no portal-issue banner and no
+                    # retry offer: waiting 30 minutes fixes nothing.
+                    "failure": {
+                        "title": ("This vehicle is not compliant with California CTC"),
+                        "detail": (
+                            "The California CTC portal lists this vehicle as "
+                            "non-compliant, so it will not issue a compliance "
+                            "certificate until the reasons below are cleared."
+                        ),
+                        "category": "non_compliant",
+                        "suggested_action": (
+                            "Clear the reasons listed below on the California "
+                            "CTC portal, then fetch the certificate again."
+                        ),
+                        "portal_issue": None,
+                        "portal_name": portal_display_name("california_ctc"),
+                        "retry_eligible": False,
+                        "evidence": {
+                            "reasons": reasons,
+                            "can_proceed_payment": doc_result.can_proceed_payment,
+                        },
+                    },
                 }
             elif doc_result.status == "not_found":
                 # Vehicle is not on the CTC portal — register it.  Acquisition
@@ -1834,9 +2271,7 @@ async def _get_document_browser(
     # which opens its own fresh session internally.
     if _failure_info is not None:
         f_error, f_message, f_screenshot, f_content_type = _failure_info
-        portal_display = _PORTAL_DISPLAY_NAMES.get(
-            permit_type, permit_type.replace("_", " ").title()
-        )
+        portal_display = portal_display_name(permit_type)
         return await _save_failure_proof(
             carrier_id=carrier_id,
             vehicle_id=vehicle_id,
@@ -1848,6 +2283,8 @@ async def _get_document_browser(
             proof_bytes=f_screenshot,
             content_type=f_content_type,
             failure=_failure_summary,
+            task_id=task_id,
+            auto_retry=auto_retry,
         )
 
     # Decide what to attach.  Prefer the structured PDF/certificate; if
@@ -1881,9 +2318,7 @@ async def _get_document_browser(
             vin=vehicle_vin,
         )
         if action == "enrolled_and_fetched":
-            _portal_display = _PORTAL_DISPLAY_NAMES.get(
-                permit_type, permit_type.replace("_", " ").title()
-            )
+            _portal_display = portal_display_name(permit_type)
             return {
                 "success": False,
                 "error": "enrolled_but_no_pdf",
@@ -2088,17 +2523,18 @@ def pay_ctc_past_due_fee(
     Dispatched by the "Proceed payment" action when a CTC get-document returns
     ``non_compliant`` with ``can_proceed_payment=True``.
     """
-    try:
-        return run_async(_pay_ctc_past_due_fee(carrier_id, vehicle_id, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_pay_ctc_fee_task_failed",
-            carrier_id=carrier_id,
-            vehicle_id=vehicle_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        raise
+    with capture_permit_run():
+        try:
+            return run_async(_pay_ctc_past_due_fee(carrier_id, vehicle_id, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_pay_ctc_fee_task_failed",
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            raise
 
 
 async def _pay_ctc_past_due_fee(
@@ -2268,6 +2704,10 @@ async def _pay_ctc_past_due_fee(
             proof_bytes=pay_result.screenshot_bytes,
             content_type=pay_result.screenshot_content_type,
             failure=_pay_failure.to_dict() if _pay_failure is not None else None,
+            operation="Pay past-due CTC fee",
+            # A scheduled retry re-runs the document fetch, not the payment —
+            # offering one here would promise the wrong thing.
+            retry_offer=False,
         )
 
     # Payment accepted — fetch the now-available Compliance Certificate.  Run it
@@ -2294,6 +2734,43 @@ async def _pay_ctc_past_due_fee(
     }
 
 
+def _captured_proof(default_content_type: str) -> tuple[bytes | None, str, bool]:
+    """The screenshot core's capture scope holds for this run, if any.
+
+    Returns ``(None, default_content_type, True)`` outside a scope, or when
+    nothing visual was captured — a pure-HTTP failure with no browser page
+    open, for instance, which legitimately has no picture to show.
+
+    The third element says whether the image is a *failure* capture. The scope
+    keeps the last page it was given and only marks it ``at_failure`` when a
+    failure path took it, so what comes back here may be a mid-run
+    confirmation page — the last thing photographed before the run ended, not
+    the thing that broke. The caller has to carry that answer through, because
+    the ticket captions the image on it and a mid-run page captioned
+    "Screenshot at point of failure" sends a triager looking for a bug on a
+    page that was working.
+    """
+    try:
+        from fleetmule_core.integrations.permits.failure_capture import current_run
+
+        run = current_run()
+    except Exception as exc:  # noqa: BLE001 — evidence must not break the failure path
+        logger.warning("permit_failure_capture_unavailable", error=str(exc))
+        return None, default_content_type, True
+    if run is None or not run.screenshot:
+        return None, default_content_type, True
+    logger.info(
+        "permit_failure_proof_recovered_from_capture",
+        page_url=run.page_url,
+        at_failure=run.screenshot_at_failure,
+    )
+    return (
+        run.screenshot,
+        run.screenshot_content_type or default_content_type,
+        run.screenshot_at_failure,
+    )
+
+
 async def _save_failure_proof(
     *,
     carrier_id: int,
@@ -2306,6 +2783,10 @@ async def _save_failure_proof(
     proof_bytes: bytes | None,
     content_type: str = "image/png",
     failure: dict | None = None,
+    operation: str = "Get permit document",
+    task_id: str | None = None,
+    auto_retry: bool = False,
+    retry_offer: bool = True,
 ) -> dict:
     """Attach a last-page screenshot/PDF to the vehicle when a permit attempt
     fails, then return the failure dict.
@@ -2316,15 +2797,53 @@ async def _save_failure_proof(
     type so it is visible on the vehicle but does NOT masquerade as a valid
     permit in the compliance checklist.
 
+    This is also the single funnel every user-triggered permit failure passes
+    through, so it is where two cross-cutting decisions are made:
+
+    * whether the operator may be offered an automatic retry — only when the
+      portal (not their data) was at fault, and only when this run was not
+      itself a retry, so a portal that is genuinely down cannot put the
+      request into an endless self-rescheduling loop;
+    * filing the engineering ticket with the technical half of the failure.
+
+    Args:
+        retry_offer: Pass False for an operation the retry scheduler cannot
+            reproduce. The scheduler only knows how to re-run a document
+            fetch, so offering "we'll try again in 30 minutes" after a failed
+            *payment* would quietly run something else entirely.
+
     This function opens its own fresh DB session so it can be called after
     the long browser poll loop without relying on a session that may have
     timed out on the RDS side.
     """
     base = {"success": False, "error": error, "message": message}
-    if failure:
-        # Structured, user-facing failure summary so the frontend can render a
-        # specific failure modal instead of an opaque toast.
-        base["failure"] = failure
+    # True for a caller-threaded image: the branches that pass `proof_bytes`
+    # took the shot on the failure itself. Only the capture-scope fallback
+    # below can hand back something older, and it says so.
+    proof_at_failure = True
+    if proof_bytes is None:
+        # Most failure branches never thread `screenshot_bytes` back out —
+        # they return a classified summary and drop the image on the floor,
+        # which is how tickets ended up saying "no screenshot was captured"
+        # for runs that had captured several. The capture scope opened by the
+        # task still holds the last page the portal client saw, so take it
+        # from there rather than making every branch remember.
+        proof_bytes, content_type, proof_at_failure = _captured_proof(content_type)
+    if failure is None:
+        # Every failure reaching the operator gets a structured summary, even
+        # when the portal client did not build one: the modal must never fall
+        # back to rendering a raw error code or an exception string.
+        failure = _fallback_failure_summary(permit_type, error, message)
+    # Name the portal and settle retry eligibility here — the portal client
+    # cannot know whether it is running the operator's first attempt or the
+    # scheduled retry of one.
+    failure.setdefault("portal_name", portal_name)
+    failure["retry_eligible"] = (
+        retry_offer and bool(failure.get("portal_issue")) and not auto_retry
+    )
+    # Structured, user-facing failure summary so the frontend can render a
+    # specific failure modal instead of an opaque toast.
+    base["failure"] = failure
     # Whether we have a real captured artifact (portal screenshot / PDF / HTML)
     # rather than the synthesized plain-text fallback below. Only real artifacts
     # are worth linking into the failure modal for the operator to look at.
@@ -2335,6 +2854,11 @@ async def _save_failure_proof(
             f"Permit attempt failed.\n\nError: {error}\n\nMessage: {message}"
         ).encode()
         content_type = "text/plain"
+    # Populated below when a real artifact was captured and uploaded; carried
+    # out of the try/except so the engineering ticket links the same image the
+    # operator sees, whatever happened to the document record afterwards.
+    screenshot_url: str | None = None
+    result = base
     try:
         from datetime import date
 
@@ -2368,7 +2892,7 @@ async def _save_failure_proof(
         )
         if not upload_ok:
             logger.warning("permit_failure_proof_upload_failed", s3_key=s3_key)
-            return base
+            raise RuntimeError("permit failure proof upload failed")
 
         # Surface a direct, viewable link to the failure screenshot inside the
         # structured failure summary so the result modal can show the operator
@@ -2376,7 +2900,7 @@ async def _save_failure_proof(
         # them hunt through the vehicle's documents. Inline disposition so the
         # browser renders the image rather than downloading it. Skipped for the
         # plain-text fallback (nothing visual to look at).
-        if has_visual_proof and isinstance(base.get("failure"), dict):
+        if has_visual_proof:
             screenshot_url = s3_service.get_presigned_download_url(
                 s3_key,
                 expiration=86400,
@@ -2385,7 +2909,7 @@ async def _save_failure_proof(
                 disposition="inline",
             )
             if screenshot_url:
-                evidence = base["failure"].setdefault("evidence", {})
+                evidence = failure.setdefault("evidence", {})
                 if isinstance(evidence, dict):
                     evidence["screenshot_url"] = screenshot_url
 
@@ -2418,10 +2942,50 @@ async def _save_failure_proof(
             error=error,
             document_id=document.id,
         )
-        return {**base, "proof_document_id": document.id}
+        result = {**base, "proof_document_id": document.id}
     except Exception as exc:
         logger.warning("permit_failure_proof_save_failed", error=str(exc))
-        return base
+
+    # File the engineering ticket (and ping developers) last, with whatever
+    # evidence survived. Never let it change the outcome the operator gets —
+    # `report_permit_failure` swallows its own errors, and this guard covers
+    # an import-time failure on top.
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        evidence = failure.setdefault("evidence", {})
+        if isinstance(evidence, dict) and screenshot_url:
+            evidence.setdefault("screenshot_url", screenshot_url)
+            # Travels with the URL, because the reporter cannot tell from the
+            # URL alone whether it is looking at the page that broke or the
+            # last page this run happened to photograph.
+            evidence.setdefault("screenshot_at_failure", proof_at_failure)
+
+        # `db=None`: this function does not otherwise touch the database, so
+        # opening a session here would exist solely to satisfy an unused
+        # parameter — see `report_permit_failure`'s docstring.
+        await report_permit_failure(
+            None,
+            source="automation",
+            portal=permit_type,
+            carrier_id=carrier_id,
+            error_message=message,
+            summary=failure,
+            vehicle_id=vehicle_id,
+            operation=operation,
+            task_id=task_id,
+            user_id=user_id,
+            auto_retry=auto_retry,
+        )
+        # `report_permit_failure` writes `evidence["linear_issue"]` /
+        # `["linear_issue_url"]` in place on `failure` — that also marks this
+        # failure as "already attempted" for the `_finalize_permit_result`
+        # backstop below, so it does not file a second issue for the same
+        # event.
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_linear_report_skipped", error=str(exc))
+
+    return result
 
 
 def _get_automation_class(permit_type: str):

@@ -519,7 +519,22 @@ TagFilter(allow_tag_prefixes=settings.MCP_ALLOW_TAG_PREFIXES).apply_to_server(
 # path="/" places the Streamable HTTP endpoint at the root of the mounted sub-app.
 # Default is "/mcp" (full URL: {MCP_PATH}/mcp), but we want {MCP_PATH}/ so that
 # MCPServerStreamableHTTP clients can connect to just settings.MCP_SERVER_URL.
-_mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lifespan
+#
+# stateless_http drops per-session transports: no session ID is issued and no
+# state is pinned to the serving process, so a deploy no longer strands live
+# connectors on a task that has gone away. Safe here because every tool is a
+# request/response proxy over a REST route — nothing uses server-initiated
+# messages, subscriptions, progress reporting or SSE resumability. A tool that
+# needs one of those is what would make this worth revisiting.
+#
+# The handshake still advertises `logging` and `listChanged`, which are
+# FastMCP defaults and would need the GET stream this mode declines. Inert
+# either way: the tool, prompt and resource lists are built from routes at
+# import and never change, so nothing here has a notification to send.
+_mcp_http_app = _mcp_server.http_app(
+    path="/",
+    stateless_http=True,
+)  # sets module global used in lifespan
 
 # ---------------------------------------------------------------------------
 # MCP middleware stack — correct ordering (outermost → innermost):
@@ -545,9 +560,13 @@ _mcp_http_app = _mcp_server.http_app(path="/")  # sets module global used in lif
 # ---------------------------------------------------------------------------
 
 # P5.5 — Session → client_id binding (innermost auth layer).
-# Each Mcp-Session-Id is bound to a single client_id on first use; subsequent
-# requests with a different client_id are rejected (enforce) or logged
-# (log_only) depending on MCP_SESSION_CLIENT_BINDING.
+# Intended to bind each Mcp-Session-Id to one client_id and reject requests
+# that cross tenants. It cannot do that here, because no request on this
+# surface carries the client_id it keys on — see the "Scope" section of
+# src/mcp/session_binding.py. Left wired because it returns before reaching
+# Redis and so costs nothing, and because the replacement is a different
+# design rather than a config change; the startup warning below keeps an
+# operator from reading `enforce` here and inferring a live protection.
 from src.mcp.session_binding import MCPSessionClientBindingMiddleware  # noqa: E402
 
 _mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
@@ -555,6 +574,17 @@ _mcp_http_app_with_session_binding = MCPSessionClientBindingMiddleware(
     mode=settings.MCP_SESSION_CLIENT_BINDING,
     session_ttl_seconds=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
 )
+
+if settings.MCP_SESSION_CLIENT_BINDING != "off":
+    logger.warning(
+        "mcp.session_binding.inert",
+        configured_mode=settings.MCP_SESSION_CLIENT_BINDING,
+        reason=(
+            "no request on this surface carries both an Mcp-Session-Id and an "
+            "explicit client_id; tenant separation here comes from RBAC"
+        ),
+        remedy="set APP_MCP_SESSION_CLIENT_BINDING=off, or make the check in-band",
+    )
 
 # Wrap the MCP ASGI app with BotApiKeyAuthMiddleware so that the Telegram
 # agent-tgbot can authenticate with X-Bot-Api-Key + X-Telegram-User-Id

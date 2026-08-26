@@ -26,6 +26,10 @@ from fleetmule_core.schemas.candidate import (  # noqa: F401
 )
 from sqlmodel import Field, SQLModel
 
+from src.schemas.application_question import (
+    CandidateQuestionAnswerRead,
+    CandidateReferralRead,
+)
 from src.schemas.driver import DriverRead
 
 
@@ -290,21 +294,6 @@ class QuestCollectionSiteItem(SQLModel):
 
 class QuestCollectionSiteListResponse(SQLModel):
     sites: list[QuestCollectionSiteItem] = Field(default_factory=list)
-
-
-class QuestCollectionSiteSyncResponse(SQLModel):
-    """Result of pulling Quest collection sites with platform credentials."""
-
-    client_id: int | None = None
-    full: bool = False
-    mode: str = "update"  # full | update | update_fallback | full_queued
-    since: str | None = None
-    parsed: int = 0
-    upserted: int = 0
-    credential_source: str = "env"
-    message: str | None = None
-    queued: bool = False
-    task_id: str | None = None
 
 
 class AccuSourceMvrOrderResponse(SQLModel):
@@ -668,6 +657,14 @@ class CandidateDetailRead(DriverRead):
     # Per-email insurance notification history (manual + auto sends) with the
     # insurance agents' captured replies. Newest first.
     insurance_notifications: list[InsuranceNotificationRead] = []
+    # The carrier's own extra application questions, with what this candidate
+    # answered. Empty when the carrier asks none, or when the candidate came
+    # from somewhere other than the driver portal (answers are keyed to a
+    # portable driver account, which only a portal applicant has).
+    question_answers: list[CandidateQuestionAnswerRead] = []
+    # Where they came from — the apply link's UTM tags and the referring
+    # driver, resolved to a name. Null when nothing was captured.
+    referral: CandidateReferralRead | None = None
 
 
 class CdlDocumentItem(SQLModel):

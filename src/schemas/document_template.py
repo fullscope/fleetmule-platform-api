@@ -46,6 +46,31 @@ class DocumentTemplateUpdate(SQLModel):
     version: int | None = None
 
 
+class DocumentTemplateSummary(SQLModel):
+    """What a carrier-scoped listing returns about a template.
+
+    Deliberately not :class:`DocumentTemplateRead`: that carries ``s3_key``
+    and the full ``content_html``, and this listing is on the agent surface,
+    where a response is not read once and discarded but appended to a model's
+    context for the rest of the conversation. Whole template documents there
+    would crowd out the conversation for no gain — the fields below are all
+    that is needed to choose a template and fill it.
+
+    ``placeholders`` earns its place for that second reason: it names the
+    ``{{custom.*}}`` keys the template expects, which is otherwise
+    unobtainable and leaves the caller guessing at the generate call.
+    """
+
+    id: int
+    name: str
+    category: DocumentTemplateCategory
+    description: str | None = None
+    placeholders: list | None = None
+    is_global: bool
+    status: DocumentTemplateStatus
+    version: int
+
+
 class DocumentTemplateRead(SQLModel):
     id: int
     name: str

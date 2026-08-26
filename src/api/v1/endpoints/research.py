@@ -10,6 +10,22 @@ from src.schemas.research import CarrierDossier
 
 logger = structlog.get_logger()
 
+# Authenticated-only, with no permission gate — the state these routes have
+# always been in, and not one a gate can be added to in isolation. They read
+# the public FMCSA registry rather than carrier rows, so there is no carrier
+# in the path for ``require_carrier_permission`` to resolve; the carrier-tier
+# ``research.view`` key exists in the seed but cannot be required here,
+# because the flow that needs these routes most is looking a carrier up
+# *before* creating it, when the caller holds no carrier membership at all.
+# The system tier does not separate the populations either: every system role
+# down to ``user`` carries ``system.carriers.create``, so a gate on it would
+# admit exactly the callers already admitted while reading like a restriction.
+#
+# Closing it properly means giving the registry lookups a carrier-scoped path
+# and leaving onboarding its own narrower one, which changes the routes the
+# web app calls. Until then the exposure is bounded by authentication, and an
+# agent turn adds nothing to it: the per-run tool-call limit caps how many
+# lookups one turn can spend.
 router = APIRouter()
 
 
@@ -27,6 +43,8 @@ def _log_fmcsa_failure(event: str, exc: Exception, **extra: Any) -> None:
 @router.get(
     "/carrier",
     response_model=CarrierDossier,
+    tags=["agent:compliance"],
+    operation_id="research_carrier_by_dot",
 )
 async def get_carrier(
     current_user: CurrentUser, dot: str | None = None, mc: str | None = None
@@ -55,6 +73,8 @@ async def get_carrier(
 @router.get(
     "/carriers/name/{name}",
     response_model=list[CarrierDossier],
+    tags=["agent:compliance"],
+    operation_id="research_carriers_by_name",
 )
 async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
     """
@@ -71,6 +91,13 @@ async def get_carriers_by_name(current_user: CurrentUser, name: str) -> Any:
         ) from e
 
 
+# No agent:* tag on the two routes below, unlike their siblings: QCMobile
+# serves neither dataset, so both are stubs that answer with an empty list for
+# every carrier. A tag would give an agent a tool named for inspection or
+# crash history that reports "none on record" about carriers that have both,
+# and an empty list carries nothing to mark it as a stub — the caller cannot
+# tell a clean record from an unimplemented one. Tag them when a real source
+# is wired up, not before.
 @router.get(
     "/carrier/{dot}/inspections",
     response_model=list[Any],
@@ -96,6 +123,8 @@ async def get_carrier_crashes(current_user: CurrentUser, dot: str) -> Any:
 @router.get(
     "/carrier/{dot}/basics",
     response_model=Any,
+    tags=["agent:compliance"],
+    operation_id="research_carrier_basics",
 )
 async def get_carrier_basics(current_user: CurrentUser, dot: str) -> Any:
     """
