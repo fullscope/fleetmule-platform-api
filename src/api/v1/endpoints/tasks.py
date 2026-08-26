@@ -6,6 +6,7 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.dispute import Dispute, Lawyer
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
@@ -67,6 +68,88 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
     row = result.one()
     object.__setattr__(task, "subtask_count", row.total or 0)
     object.__setattr__(task, "subtask_completed_count", row.completed or 0)
+
+
+LINKED_DISPUTE = "dispute"
+
+
+async def _assert_dispute_link_owned(
+    db: AsyncSessionDep,
+    client_id: int,
+    linked_entity_type: str | None,
+    linked_entity_id: int | None,
+) -> None:
+    """Reject a dispute link that points outside this carrier.
+
+    ``linked_entity_*`` is polymorphic and unconstrained by a foreign key, so
+    without this check a caller could store any carrier's dispute id on their
+    own task. Reads are already tenant-scoped, so this only stops the bad
+    reference from being persisted in the first place.
+    """
+    if linked_entity_type != LINKED_DISPUTE or linked_entity_id is None:
+        return
+    result = await db.exec(
+        select(Dispute.id).where(
+            Dispute.id == linked_entity_id,
+            Dispute.client_id == client_id,
+        )
+    )
+    if result.first() is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Dispute not found for this carrier",
+        )
+
+
+async def _inject_dispute_summaries(
+    db: AsyncSessionDep, client_id: int, tasks: list[Task]
+) -> None:
+    """Stamp read-only dispute fields onto tasks linked to a dispute.
+
+    Date and lawyer come from the Dispute (+ Lawyer) row — the task only
+    stores ``linked_entity_type`` / ``linked_entity_id``. Scoped by
+    ``client_id`` so a foreign dispute id cannot leak onto this carrier.
+    """
+    dispute_ids = [
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type == LINKED_DISPUTE and t.linked_entity_id is not None
+    ]
+    if not dispute_ids:
+        return
+
+    result = await db.execute(
+        select(Dispute, Lawyer.name)
+        .select_from(Dispute)
+        .outerjoin(Lawyer, Dispute.lawyer_id == Lawyer.id)
+        .where(
+            Dispute.client_id == client_id,
+            Dispute.id.in_(dispute_ids),
+        )
+    )
+    by_id: dict[int, tuple[Dispute, str | None]] = {}
+    for dispute, lawyer_name in result.all():
+        if dispute.id is None:
+            continue
+        by_id[dispute.id] = (dispute, lawyer_name)
+
+    for task in tasks:
+        if task.linked_entity_type != LINKED_DISPUTE or task.linked_entity_id is None:
+            continue
+        pair = by_id.get(task.linked_entity_id)
+        if pair is None:
+            continue
+        dispute, lawyer_name = pair
+        object.__setattr__(task, "dispute_status", dispute.status)
+        object.__setattr__(task, "dispute_opened_at", dispute.opened_at)
+        object.__setattr__(task, "dispute_due_date", dispute.due_date)
+        object.__setattr__(task, "dispute_lawyer_name", lawyer_name)
+
+
+async def _enrich_task_read(db: AsyncSessionDep, task: Task) -> None:
+    """Populate the non-column fields a single-task response serializes."""
+    await _inject_subtask_counts(db, task)
+    await _inject_dispute_summaries(db, task.client_id, [task])
 
 
 async def _apply_reply_task_completion(
@@ -225,6 +308,7 @@ async def list_tasks(
             total, completed = counts_map.get(item.id, (0, 0))
             object.__setattr__(item, "subtask_count", total)
             object.__setattr__(item, "subtask_completed_count", completed)
+        await _inject_dispute_summaries(db, client.id, result.items)
 
     return result
 
@@ -243,6 +327,9 @@ async def create_task(
     task_in: TaskCreate,
 ) -> Any:
     """Create a new task under this client."""
+    await _assert_dispute_link_owned(
+        db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
+    )
     task = Task(
         client_id=client.id,
         created_by=current_user.id,
@@ -293,7 +380,7 @@ async def create_task(
 
     await db.commit()
 
-    await _inject_subtask_counts(db, task)
+    await _enrich_task_read(db, task)
     return task
 
 
@@ -328,6 +415,7 @@ async def get_task(
         "subtask_completed_count",
         sum(1 for s in subtasks if s.is_completed),
     )
+    await _inject_dispute_summaries(db, client.id, [task_detail])
     return task_detail
 
 
@@ -346,6 +434,16 @@ async def update_task(
 ) -> Any:
     """Update a task."""
     update_data = task_in.model_dump(exclude_unset=True)
+
+    # Only when the caller touches the link — validating on every edit would
+    # block unrelated changes to rows that predate this check.
+    if "linked_entity_type" in update_data or "linked_entity_id" in update_data:
+        await _assert_dispute_link_owned(
+            db,
+            client.id,
+            update_data.get("linked_entity_type", task.linked_entity_type),
+            update_data.get("linked_entity_id", task.linked_entity_id),
+        )
 
     is_creator = task.created_by == current_user.id
     is_task_admin = await has_carrier_permission(
@@ -472,7 +570,7 @@ async def update_task(
     if changes:
         await db.commit()
 
-    await _inject_subtask_counts(db, task)
+    await _enrich_task_read(db, task)
     return task
 
 
@@ -576,7 +674,7 @@ async def complete_task(
 
     await db.commit()
 
-    await _inject_subtask_counts(db, task)
+    await _enrich_task_read(db, task)
     return task
 
 

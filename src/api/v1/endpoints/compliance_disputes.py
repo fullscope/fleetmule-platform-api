@@ -250,6 +250,7 @@ async def list_disputes(
     sort: SortParams = Depends(),
     status_filter: DisputeStatus | None = None,
     violation_id: int | None = None,
+    inspection_id: int | None = None,
     lawyer_id: int | None = None,
 ) -> Any:
     stmt = select(Dispute).where(Dispute.client_id == client.id)
@@ -257,6 +258,8 @@ async def list_disputes(
         stmt = stmt.where(Dispute.status == status_filter)
     if violation_id is not None:
         stmt = stmt.where(Dispute.violation_id == violation_id)
+    if inspection_id is not None:
+        stmt = stmt.where(Dispute.inspection_id == inspection_id)
     if lawyer_id is not None:
         stmt = stmt.where(Dispute.lawyer_id == lawyer_id)
     stmt = apply_sorting(
