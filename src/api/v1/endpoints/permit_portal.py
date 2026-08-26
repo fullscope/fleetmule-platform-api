@@ -295,6 +295,10 @@ async def update_permit_config(
     return config
 
 
+# No agent:* tag, unlike its list/create/update siblings: deleting the config
+# drops the portal login binding, and rebuilding it requires entering portal
+# credentials — a write that is deliberately kept off the agent surface. An
+# agent could therefore take this action but never undo it, so it stays manual.
 @router.delete(
     "/config/{config_id}",
     status_code=status.HTTP_204_NO_CONTENT,
