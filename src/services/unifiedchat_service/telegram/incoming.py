@@ -7,7 +7,7 @@ from fleetmule_core.models.uc_channel_telegram import ChannelTelegram
 from fleetmule_core.models.uc_conversation import ConversationStatus
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, ContentType
-from fleetmule_core.models.user import User
+from fleetmule_core.services import user_service
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -212,10 +212,11 @@ class TelegramIncomingMessageService:
         # assign them as a member of the conversation. Unmatched senders are
         # external contacts and add no member.
         if self.is_group:
-            staff_result = await self.db.exec(
-                select(User).where(User.telegram_chat_id == sender_id_str)
-            )
-            staff_user = staff_result.first()
+            # Shared lookup: ``users.telegram_chat_id`` has no unique
+            # constraint, so a re-linked account matches twice, and the
+            # lookup prefers the live row rather than seating whichever one
+            # came back first.
+            staff_user = await user_service.find_by_telegram_id(self.db, sender_id_str)
             if staff_user is not None:
                 await add_member(self.db, conversation.id, staff_user.id)
 
