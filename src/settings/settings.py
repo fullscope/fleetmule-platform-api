@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from typing import Literal
 
@@ -54,7 +55,20 @@ def get_settings(env: EnvironmentType | None = None) -> Settings:
     if env is None:
         env = Settings().ENV
     if env == "prod":
-        return Settings(DEBUG=False, LOG_LEVEL="INFO", ENV="prod", ENABLE_DOCS=False)
+        overrides: dict = {
+            "DEBUG": False,
+            "LOG_LEVEL": "INFO",
+            "ENV": "prod",
+            "ENABLE_DOCS": False,
+        }
+        # File logging defaults off in prod: the rotating file handlers do
+        # synchronous writes inside the event loop and nothing reads the
+        # files in a container; stdout logging is unaffected. Guarded on the
+        # env var because init kwargs outrank env in pydantic-settings — an
+        # explicit APP_LOG_FILE_ENABLED must still win.
+        if "APP_LOG_FILE_ENABLED" not in os.environ:
+            overrides["LOG_FILE_ENABLED"] = False
+        return Settings(**overrides)
     return Settings()
 
 
