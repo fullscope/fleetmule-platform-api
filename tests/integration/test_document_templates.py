@@ -890,3 +890,197 @@ class TestGenerateDocument:
         assert resp.status_code == 201
         data = resp.json()
         assert data["client_id"] == carrier.id
+
+
+# ---------------------------------------------------------------------------
+# GET /carriers/{client_id}/document-templates/  (agent-reachable discovery)
+# ---------------------------------------------------------------------------
+
+
+class TestListCarrierTemplates:
+    """The only route that yields a ``template_id`` without a system role."""
+
+    @pytest.mark.asyncio
+    async def test_lists_own_and_global_but_not_another_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
+        other = Client(name="Rival", usdot_number=_next_usdot())
+        await other.save(db)
+
+        mine = await _make_template(db, name="Mine", client_id=carrier.id)
+        shared = await _make_template(db, name="Shared", client_id=None)
+        theirs = await _make_template(db, name="Theirs", client_id=other.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/document-templates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        listed = {item["id"] for item in resp.json()["items"]}
+        assert mine.id in listed
+        assert shared.id in listed
+        assert theirs.id not in listed
+
+    @pytest.mark.asyncio
+    async def test_archived_templates_are_not_offered(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
+        active = await _make_template(db, name="Current", client_id=carrier.id)
+        archived = await _make_template(
+            db,
+            name="Retired",
+            client_id=carrier.id,
+            status=DocumentTemplateStatus.archived,
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/document-templates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        listed = {item["id"] for item in resp.json()["items"]}
+        assert active.id in listed
+        assert archived.id not in listed
+
+    @pytest.mark.asyncio
+    async def test_response_carries_no_template_body(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The whole point of the slim schema: this reaches a model's context."""
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
+        await _make_template(db, name="Slim", client_id=carrier.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/document-templates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        item = resp.json()["items"][0]
+        assert "content_html" not in item
+        assert "s3_key" not in item
+        # Placeholders must survive — they are why the listing is useful.
+        assert item["placeholders"] == ["company.name", "driver.fullName"]
+
+    @pytest.mark.asyncio
+    async def test_requires_carrier_membership(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier the caller holds no role on is not readable."""
+        other = Client(name="Rival", usdot_number=_next_usdot())
+        await other.save(db)
+        await _make_template(db, name="Theirs", client_id=other.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{other.id}/document-templates/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 403
+
+
+class TestGenerateDocumentTenancy:
+    """``template_id`` is caller-supplied; the model guesses when it cannot list."""
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_template_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
+        other = Client(name="Rival", usdot_number=_next_usdot())
+        await other.save(db)
+        theirs = await _make_template(db, name="Private", client_id=other.id)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.document_templates.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.docs.templates.TemplateService.generate_pdf",
+                new_callable=AsyncMock,
+                return_value=b"%PDF-1.4 fake",
+            ) as mock_render,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={"template_id": theirs.id},
+            )
+
+        assert resp.status_code == 422
+        # Nothing may have been rendered or stored on the way to the refusal.
+        mock_render.assert_not_awaited()
+        mock_s3.upload_file.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_supplied_value_cannot_become_markup(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``custom_fields`` reaches WeasyPrint, which resolves URLs it is given."""
+        carrier = await _make_client_with_carrier_owner(db, admin_user)
+        t = await _make_template(
+            db,
+            name="WithCustom",
+            client_id=carrier.id,
+            content_html="<p>{{custom.note}}</p>",
+        )
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.document_templates.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.docs.templates.TemplateService.generate_pdf",
+                new_callable=AsyncMock,
+                return_value=b"%PDF-1.4 fake",
+            ) as mock_render,
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/documents/generate",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={
+                    "template_id": t.id,
+                    "custom_fields": {
+                        "note": '<img src="http://169.254.169.254/latest/meta-data/">'
+                    },
+                },
+            )
+
+        assert resp.status_code == 201
+        rendered = mock_render.await_args.args[0]
+        assert "<img" not in rendered
+        assert "&lt;img" in rendered

@@ -1,9 +1,11 @@
 """Admin bot allowlist check endpoints.
 
-Provides the two allowlist endpoints used by the Telegram agent-tgbot to
-verify whether a DM sender or a group is authorised to interact with the bot.
+Verify whether a DM sender or a group is authorised to interact with the bot,
+and whether a Telegram account is linked to a live Fleetmule user.  Each
+endpoint answers by asking the same ``fleetmule_core`` service the bot itself
+uses, so the two surfaces cannot disagree about which carrier a chat is.
 
-Both endpoints are protected by a signed MCP JWT (surface="tgbot").
+Every endpoint is protected by a signed MCP JWT (surface="tgbot").
 
 Mounted at /api/v1/admin/bot — no ``agent:*`` tag, so FastMCP does not expose
 them as agent tools.
@@ -11,8 +13,7 @@ them as agent tools.
 
 import structlog
 from fastapi import APIRouter, Depends
-from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
-from sqlmodel import select
+from fleetmule_core.services import admin_service, user_service
 
 from src.api.deps import AsyncSessionDep, require_signed_bot_token
 
@@ -28,36 +29,17 @@ async def check_dm_allowed(
 ) -> dict:
     """Check if a Telegram user is allowed to DM the bot.
 
-    Passes if:
-    1. The telegram_user_id matches an active admin/super_admin user (bypass), or
-    2. The telegram_user_id is explicitly whitelisted in bot_allowed_dms for any client.
+    Delegates to ``admin_service.is_dm_allowed`` rather than restating the
+    rule: which carrier a DM belongs to decides which tenant the bot writes
+    into, and a second copy of that decision here is one that drifts from the
+    one the bot itself applies.
+
+    ``client_id`` is null for an admin and for a DM allow-listed for more than
+    one carrier — in both cases the allowlist does not name a single carrier
+    and the surface asks.
     """
-    from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
-    from fleetmule_core.models.user import SystemRoleEnum, User
-
-    # 1. Admin / super_admin bypass — RBAC v2: read denormalized users.system_role.
-    admin_result = await db.exec(
-        select(User).where(
-            User.telegram_chat_id == telegram_user_id,
-            User.role.in_([SystemRoleEnum.super_admin, SystemRoleEnum.admin]),
-            User.is_active == True,  # noqa: E712
-        )
-    )
-    if admin_result.first():
-        return {"allowed": True, "client_id": None}
-
-    # 2. Explicit whitelist
-    dm_result = await db.exec(
-        select(BotAllowedDM).where(
-            BotAllowedDM.telegram_user_id == telegram_user_id,
-            BotAllowedDM.is_active == True,  # noqa: E712
-        )
-    )
-    dm = dm_result.first()
-    if dm:
-        return {"allowed": True, "client_id": dm.client_id}
-
-    return {"allowed": False, "client_id": None}
+    allowed, client_id = await admin_service.is_dm_allowed(db, telegram_user_id)
+    return {"allowed": allowed, "client_id": client_id}
 
 
 @router.get("/groups/check")
@@ -67,29 +49,18 @@ async def check_group_allowed(
 ) -> dict:
     """Check if a Telegram group is whitelisted for any client.
 
-    Used by the bot to verify group authorization on join.
+    Used by the bot to verify group authorization on join.  Delegates to
+    ``admin_service.resolve_group`` so a group registered to several carriers
+    resolves the same way here as it does on every turn.
     """
-    stmt = select(BotAllowedGroup).where(
-        BotAllowedGroup.telegram_group_id == telegram_group_id,
-        BotAllowedGroup.is_active == True,  # noqa: E712
+    allowed, client_id, read_all = await admin_service.resolve_group(
+        db, telegram_group_id
     )
-    result = await db.exec(stmt)
-    group = result.first()
-
-    if group:
-        from fleetmule_core.models.carrier import Carrier as Client
-
-        client_obj = await Client.find(db, group.client_id)
-        read_all = False
-        if client_obj and client_obj.settings:
-            tb = client_obj.settings.get("telegram_bot") or {}
-            read_all = bool(tb.get("read_all_messages", False))
-        return {
-            "allowed": True,
-            "client_id": group.client_id,
-            "read_all_messages": read_all,
-        }
-    return {"allowed": False, "client_id": None, "read_all_messages": False}
+    return {
+        "allowed": allowed,
+        "client_id": client_id,
+        "read_all_messages": read_all,
+    }
 
 
 @router.get("/user/check")
@@ -108,12 +79,7 @@ async def check_user_linked(
     Returns:
         ``{"linked": bool, "is_active": bool, "user_id": int | None}``
     """
-    from fleetmule_core.models.user import User
-
-    result = await db.exec(
-        select(User).where(User.telegram_chat_id == telegram_user_id)
-    )
-    user = result.first()
+    user = await user_service.find_by_telegram_id(db, telegram_user_id)
     if user is None:
         return {"linked": False, "is_active": False, "user_id": None}
     return {

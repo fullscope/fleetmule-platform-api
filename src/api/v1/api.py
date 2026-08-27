@@ -302,6 +302,11 @@ api_router.include_router(
     tags=["documents"],
 )
 api_router.include_router(
+    document_templates.carrier_template_router,
+    prefix="/carriers/{client_id}/document-templates",
+    tags=["document-templates"],
+)
+api_router.include_router(
     esign_global_router,
     prefix="/esign",
     tags=["esign"],
