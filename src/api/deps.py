@@ -17,7 +17,7 @@ from fleetmule_core.models.document_template import DocumentTemplate
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
 from fleetmule_core.models.insurance_contact import InsuranceContact
-from fleetmule_core.models.permit import VehiclePermit
+from fleetmule_core.models.permit import PermitRunSource, VehiclePermit
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.task_attachment import TaskAttachment
@@ -486,6 +486,35 @@ async def authenticate_request(request: Request) -> User:
             await db_gen.__anext__()
         except StopAsyncIteration:
             pass
+
+
+async def get_request_source(
+    x_bot_api_key: str | None = Header(default=None, alias="X-Bot-Api-Key"),
+) -> PermitRunSource:
+    """Which surface placed this request, for the audit trail on a permit run.
+
+    Lives beside the authentication that reads the same header rather than in
+    the endpoint, so the two cannot drift apart.
+
+    Reading the header is not a second authentication decision. An endpoint
+    body only runs once every dependency has resolved, and ``get_current_user``
+    rejects a request whose bot key is present and wrong — so any request that
+    reaches a caller of this value is one authentication already accepted. The
+    argument does not rest on which dependency resolves first, which FastAPI
+    does not promise.
+
+    Two known limits, both benign because nothing branches on the result — it
+    is recorded and displayed, never used to decide what a request may do, so
+    a wrong answer mislabels a row rather than authorizing anything. An MCP
+    client holding a bearer token (Claude Desktop) reads as ``web``, since that
+    path carries no distinguishing header. And the vocabulary is borrowed from
+    the permit domain because a permit run is its only consumer; a second one
+    should promote the enum somewhere neutral rather than widen this.
+    """
+    return PermitRunSource.agent if x_bot_api_key else PermitRunSource.web
+
+
+RequestSource = Annotated[PermitRunSource, Depends(get_request_source)]
 
 
 # ──────────────────────────────────────────────

@@ -2190,7 +2190,7 @@ def _inject_signature_field_values(
 
     for section in fields_definition.get("sections", []):
         for field in section.get("fields", []):
-            if field.get("type") != "signature":
+            if field.get("type") not in ("signature", "initials"):
                 continue
             fid = field.get("id", "")
             if not fid or fid in field_values:
@@ -3115,8 +3115,8 @@ async def sign_esign_document(
                         continue  # Skip fields for other signers
                     if field_def.get("filled_by") == "sender":
                         continue  # Sender fields validated at creation time
-                    if field_def.get("type") == "signature":
-                        continue  # Signature validated via signature_data, not field_values
+                    if field_def.get("type") in ("signature", "initials"):
+                        continue  # Signature/initials validated via signature_data, not field_values
                     if field_def.get("required") and not (
                         signature_in.field_values or {}
                     ).get(field_def["id"]):

@@ -1374,6 +1374,37 @@ async def _sweep_stale_inventory_fetches() -> dict:
     return {"swept": swept}
 
 
+@app.task(
+    name="src.workers.tasks.permit_sync.sweep_stale_permit_runs",
+    soft_time_limit=120,
+    time_limit=180,
+)
+def sweep_stale_permit_runs() -> dict:
+    """Beat task: close permit-acquisition runs that no worker is executing.
+
+    A run only leaves ``queued``/``running`` when the task that owns it writes
+    the outcome, so a task that never ran (worker down, message lost on a
+    restart) or that died mid-run leaves the row claiming to be live forever.
+
+    Readers already apply the same freshness cutoff, so this is not what keeps
+    the permit page honest or what stops an abandoned run blocking the next
+    request — both hold without it. What it fixes is the record: without this,
+    a run's stored status is a claim nobody ever retracts, and every later
+    count of how permit requests turned out is wrong by however many workers
+    have died.
+    """
+    return run_async(_sweep_stale_permit_runs())
+
+
+async def _sweep_stale_permit_runs() -> dict:
+    from src.services.permit_run_service import expire_stale_permit_runs
+
+    async with get_async_db() as db:
+        expired = await expire_stale_permit_runs(db)
+
+    return {"expired": expired}
+
+
 # ── list_vehicles_browser ─────────────────────────────────────────────────────
 
 
