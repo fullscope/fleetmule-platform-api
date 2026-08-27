@@ -292,3 +292,40 @@ class TestVoicePresence:
         # engaged for the full TTL window.
         keys_called = {call.args[0] for call in fake_redis.zrem.call_args_list}
         assert keys_called == {"uc:voice:online", "uc:voice:busy"}
+
+    async def test_heartbeat_batch_refreshes_all_identities_in_one_zadd(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        fake_redis,
+    ):
+        """The batched body (one request per tick for all the browser's
+        Devices) lands as a single multi-member ZADD."""
+        idents = [f"operator-{admin_user.id}-{i}-aabb" for i in (1, 2, 3)]
+        resp = await client.post(
+            HEARTBEAT_URL,
+            json={"identities": idents},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "count": 3}
+        fake_redis.zadd.assert_called_once()
+        key, mapping = fake_redis.zadd.call_args.args
+        assert key == "uc:voice:online"
+        assert set(mapping) == set(idents)
+
+    async def test_heartbeat_expired_token_is_401(
+        self,
+        client: AsyncClient,
+        fake_redis,
+    ):
+        """The DB-free auth path still enforces JWT validity — garbage
+        tokens don't refresh presence."""
+        resp = await client.post(
+            HEARTBEAT_URL,
+            json={"identity": "operator-1-aabb"},
+            headers={"Authorization": "Bearer not-a-jwt"},
+        )
+        assert resp.status_code == 401
+        fake_redis.zadd.assert_not_called()
