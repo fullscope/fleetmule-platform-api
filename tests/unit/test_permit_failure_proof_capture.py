@@ -176,6 +176,7 @@ PERMIT_TASKS = [
     ("permit_sync", "ingest_hut_vehicle_list", False, "parses an email attachment"),
     ("permit_sync", "sweep_stale_hut_requests", False, "DB-only sweep"),
     ("permit_sync", "sweep_stale_inventory_fetches", False, "DB-only sweep"),
+    ("permit_sync", "sweep_stale_permit_runs", False, "DB-only sweep"),
 ]
 
 PORTAL_TASKS = [
