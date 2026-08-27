@@ -25,14 +25,17 @@ import hashlib
 import hmac
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # ---------------------------------------------------------------------------
 # URL constants
@@ -100,6 +103,83 @@ def _make_tw_session_factory(db):
         yield db
 
     return _factory
+
+
+_SCREENING_AUTO_ADVANCE_SETTINGS = {
+    "hiring_pipeline": {
+        "steps": [{"id": "mvr", "enabled": True, "position": 0}],
+        "enforce_order": False,
+        "auto_advance": {"enabled": True},
+    }
+}
+
+
+async def _enable_mvr_auto_advance(db: AsyncSession, carrier: Client) -> None:
+    carrier.settings = dict(_SCREENING_AUTO_ADVANCE_SETTINGS)
+    await carrier.save(db)
+
+
+async def _post_tw_order_completed(
+    client: AsyncClient,
+    db: AsyncSession,
+    *,
+    timestamp: int | None = None,
+) -> None:
+    """POST order.completed and run the background task against *db*."""
+    mock_mvr = MagicMock()
+    mock_mvr.get_order_status = AsyncMock(
+        return_value={
+            "orderDetail": {
+                "status": "complete",
+                "reportUrl": "https://tazworks.example/report/ord",
+            }
+        }
+    )
+    mock_mvr.get_order_report_pdf = AsyncMock(return_value=_FAKE_PDF)
+    mock_s3 = MagicMock()
+    mock_s3.upload_file = MagicMock(return_value=True)
+
+    payload = _tw_payload("order.completed", _TW_ORDER_GUID)
+    if timestamp is not None:
+        payload = _tw_payload("order.completed", _TW_ORDER_GUID, timestamp=timestamp)
+
+    with (
+        patch(
+            "fleetmule_core.db.session.async_session_factory",
+            _make_tw_session_factory(db),
+        ),
+        patch(
+            "fleetmule_core.services.mvr_service.get_mvr_service",
+            return_value=mock_mvr,
+        ),
+        patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ),
+        patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new_callable=AsyncMock,
+        ),
+    ):
+        resp = await client.post(_TAZWORKS_URL, json=payload)
+    assert resp.status_code == 200
+
+
+async def _mvr_auto_advance_activities(
+    db: AsyncSession, driver_id: int
+) -> list[CandidateActivity]:
+    result = await db.execute(
+        select(CandidateActivity).where(
+            CandidateActivity.driver_id == driver_id,
+            CandidateActivity.type == "stage_change",
+        )
+    )
+    return [
+        a
+        for a in result.scalars().all()
+        if (a.metadata_ or {}).get("auto") is True
+        and (a.metadata_ or {}).get("trigger_step") == "mvr"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -825,6 +905,106 @@ class TestTazworksWebhook:
         assert resp.status_code == 200
         # get_order_status must NOT have been called (event was skipped)
         mock_mvr.get_order_status.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_order_completed_auto_advances_fresh_pending_mvr(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        test_driver: Driver,
+    ):
+        """First completion of an in-flight MVR still auto-advances Screening."""
+        await _enable_mvr_auto_advance(db, test_carrier)
+        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.mvr_status = "pending"
+        test_driver.mvr_ordered_at = datetime.now(UTC) - timedelta(hours=2)
+        test_driver.mvr_completed_at = None
+        await test_driver.save(db)
+
+        await _post_tw_order_completed(client, db)
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.lifecycle_stage == LifecycleStage.background_check
+        assert await _mvr_auto_advance_activities(db, test_driver.id)
+
+    @pytest.mark.asyncio
+    async def test_order_completed_does_not_auto_advance_after_manual_completion(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        test_driver: Driver,
+    ):
+        """The Samba case: MVR resolved by hand, then a delayed callback lands.
+
+        The report must still be ingested; only the stage move is suppressed.
+        """
+        await _enable_mvr_auto_advance(db, test_carrier)
+        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.mvr_status = "pending"
+        test_driver.mvr_ordered_at = datetime(2026, 6, 11, 18, 37, tzinfo=UTC)
+        test_driver.mvr_completed_at = None
+        await test_driver.save(db)
+
+        await CandidateActivity(
+            driver_id=test_driver.id,
+            type="step_manually_completed",
+            description="Step <b>mvr</b> manually marked as complete",
+            metadata_={"step": "mvr", "notes": "Ran in Samba"},
+            actor_id="46",
+        ).save(db)
+
+        event_ts = int(datetime(2026, 8, 28, 12, 0, tzinfo=UTC).timestamp())
+        await _post_tw_order_completed(client, db, timestamp=event_ts)
+
+        await db.refresh(test_driver)
+        # Result still ingested…
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.mvr_completed_at is not None
+        assert test_driver.mvr_report_document_id is not None
+        # …but the candidate is not moved.
+        assert test_driver.lifecycle_stage == LifecycleStage.screening
+        assert await _mvr_auto_advance_activities(db, test_driver.id) == []
+
+    @pytest.mark.asyncio
+    async def test_order_completed_does_not_auto_advance_after_manual_stage_change(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        test_driver: Driver,
+    ):
+        """Recruiter already moved the candidate after this order was placed."""
+        await _enable_mvr_auto_advance(db, test_carrier)
+        ordered_at = datetime.now(UTC) - timedelta(hours=2)
+        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.mvr_status = "pending"
+        test_driver.mvr_ordered_at = ordered_at
+        test_driver.mvr_completed_at = None
+        await test_driver.save(db)
+
+        activity = CandidateActivity(
+            driver_id=test_driver.id,
+            type="stage_change",
+            description="Stage changed from Screening to Compliance Review",
+            metadata_={
+                "old_stage": "screening",
+                "new_stage": "background_check",
+            },
+            actor_id="46",
+        )
+        await activity.save(db)
+
+        await _post_tw_order_completed(client, db)
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.mvr_completed_at is not None
+        assert test_driver.mvr_report_document_id is not None
+        assert test_driver.lifecycle_stage == LifecycleStage.screening
+        assert await _mvr_auto_advance_activities(db, test_driver.id) == []
 
 
 # ---------------------------------------------------------------------------
