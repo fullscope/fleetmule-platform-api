@@ -118,6 +118,19 @@ class SecuritySettings(BaseSettings):
     #   APP_PUBLIC_RATE_LIMIT_CARRIER_SEARCH=20/minute
     PUBLIC_RATE_LIMIT_CARRIER_SEARCH: str = "20/minute"
 
+    # Per-IP limit for the public truck-binder inspector page (index, per-doc
+    # view, merged PDF). Sized for how the page is actually used: one officer,
+    # on one phone, paging through a dozen documents at a roadside stop — a
+    # burst of a few dozen requests over a couple of minutes is normal.
+    #
+    # It is not the primary defence against token guessing (a 256-bit token is),
+    # but it does cap how fast a scripted caller can work through a token space
+    # or re-pull a carrier's whole document set from one address.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_BINDER=60/minute
+    PUBLIC_RATE_LIMIT_BINDER: str = "60/minute"
+
     # When True, the legacy ``bot:<id>:<hmac>`` token format and the
     # ``X-Telegram-User-Id`` header are still accepted.  All callers
     # (fleetmule-agent-tgbot Phase 4) have migrated to JWTs, so this

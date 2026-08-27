@@ -1,5 +1,5 @@
 {
-  "entry_count": 418,
+  "entry_count": 427,
   "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
   "manifest_version": 1,
   "tools": [
@@ -7891,6 +7891,77 @@
         "fleet"
       ],
       "method": "POST",
+      "operation_id": "create_vehicle_binder_share_link",
+      "parameters_json_schema": {
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "properties": {
+                  "channel": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Channel"
+                  }
+                },
+                "title": "ShareLinkCreate",
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payload"
+          },
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "title": "Vehicle Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "vehicle_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}/share",
+      "summary": "Freeze this truck's binder behind a fresh expiring link."
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "POST",
       "operation_id": "create_work_order",
       "parameters_json_schema": {
         "properties": {
@@ -9597,6 +9668,111 @@
     },
     {
       "agent_domains": [
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "deliver_driver_binder",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "driver_id": {
+            "title": "Driver Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which unit, when the driver is assigned to more than one. Omit and the single assignment is used.",
+            "title": "Vehicle Id",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id",
+          "driver_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/drivers/{driver_id}/deliver",
+      "summary": "Resolve a driver to their truck and return everything needed to answer them."
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "POST",
+      "operation_id": "deliver_vehicle_binder",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "title": "Vehicle Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "vehicle_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}/deliver",
+      "summary": "Same one-call delivery, addressed by unit rather than by driver."
+    },
+    {
+      "agent_domains": [
         "safety"
       ],
       "method": "DELETE",
@@ -10982,6 +11158,92 @@
     },
     {
       "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_binder_settings",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/settings",
+      "summary": "The carrier's binder configuration, defaulted."
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_binder_share_link",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "share_id": {
+            "title": "Share Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "share_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/shares/{share_id}",
+      "summary": "One share link with its full view history."
+    },
+    {
+      "agent_domains": [
         "hiring"
       ],
       "method": "GET",
@@ -12245,6 +12507,59 @@
       },
       "path": "/api/v1/carriers/{client_id}/safety-events/{event_id}/media-urls",
       "summary": "Return fresh video URLs for a safety event, re-fetching from Samsara if stale."
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_fleet_binder_readiness",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Filter to complete | gaps | expiring.",
+            "title": "Status",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/readiness",
+      "summary": "Binder readiness for every active tractor, worst first."
     },
     {
       "agent_domains": [
@@ -14490,6 +14805,52 @@
     },
     {
       "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "get_vehicle_binder",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "title": "Vehicle Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "vehicle_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}",
+      "summary": "Compose this tractor's current binder."
+    },
+    {
+      "agent_domains": [
         "driver_ops",
         "fleet"
       ],
@@ -15552,6 +15913,59 @@
       },
       "path": "/api/v1/carriers/{client_id}/candidates/",
       "summary": "List candidates for a client with pagination and sorting."
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "list_carrier_binder_share_links",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 500,
+            "title": "Limit",
+            "type": "integer",
+            "x-param-in": "query"
+          },
+          "live_only": {
+            "default": false,
+            "title": "Live Only",
+            "type": "boolean",
+            "x-param-in": "query"
+          }
+        },
+        "required": [
+          "client_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/shares",
+      "summary": "Every share link this carrier has minted — the audit list."
     },
     {
       "agent_domains": [
@@ -19944,6 +20358,58 @@
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/assignments",
       "summary": "List driver assignments for a vehicle."
+    },
+    {
+      "agent_domains": [
+        "fleet"
+      ],
+      "method": "GET",
+      "operation_id": "list_vehicle_binder_share_links",
+      "parameters_json_schema": {
+        "properties": {
+          "client_id": {
+            "title": "Client Id",
+            "type": "integer",
+            "x-param-in": "path"
+          },
+          "env": {
+            "anyOf": [
+              {
+                "enum": [
+                  "dev",
+                  "test",
+                  "staging",
+                  "prod"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Env",
+            "x-param-in": "query"
+          },
+          "live_only": {
+            "default": false,
+            "title": "Live Only",
+            "type": "boolean",
+            "x-param-in": "query"
+          },
+          "vehicle_id": {
+            "title": "Vehicle Id",
+            "type": "integer",
+            "x-param-in": "path"
+          }
+        },
+        "required": [
+          "client_id",
+          "vehicle_id"
+        ],
+        "type": "object"
+      },
+      "path": "/api/v1/carriers/{client_id}/binder/vehicles/{vehicle_id}/shares",
+      "summary": "Share links minted for this unit, newest first."
     },
     {
       "agent_domains": [
