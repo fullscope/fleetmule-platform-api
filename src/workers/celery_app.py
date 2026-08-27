@@ -80,6 +80,15 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-stale-permit-runs": {
+        # Close permit-acquisition runs no worker is executing any more. Every
+        # reader already applies the same freshness cutoffs, so this is about
+        # the stored record being true rather than about unblocking anything —
+        # which is why the interval is not tied to either cutoff and can stay
+        # short enough that a row is rarely stale for long.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_permit_runs",
+        "schedule": 600.0,  # every 10 minutes
+    },
     "poll-safety-event-sync": {
         # Skips integrations with a registered Samsara webhook — those get
         # safety events via POST /webhooks/samsara/{token} instead. This
@@ -273,13 +282,16 @@ app.conf.include = [
 ]
 
 app.conf.task_routes = {
-    # The two permit sweepers are DB-only and exist to clean up after a browser
+    # The permit sweepers are DB-only and exist to clean up after a browser
     # worker that is wedged, dead, or an hour deep in a single fetch — exactly
     # when the `permits` queue (served by one `--pool=solo` worker shared with
     # `clearinghouse`) is not draining. Keep them on the default queue so they
-    # still run then. Exact task names take precedence over the glob below.
+    # still run then — a sweep routed onto `permits` cannot run in precisely
+    # the scenario it exists for. Exact task names take precedence over the
+    # glob below.
     "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches": {"queue": "celery"},
     "src.workers.tasks.permit_sync.sweep_stale_hut_requests": {"queue": "celery"},
+    "src.workers.tasks.permit_sync.sweep_stale_permit_runs": {"queue": "celery"},
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},
