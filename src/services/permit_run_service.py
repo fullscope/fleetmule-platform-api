@@ -11,18 +11,41 @@ ordered in chat left the permit page still offering *Get Permit*.
 
 Staleness
 ---------
-A run is believed to be active only while it is queued/running *and* younger
-than :attr:`PermitRun.STALE_AFTER`. A worker killed mid-run never writes a
-terminal status, and a row that claims to be running forever would block that
-vehicle's portal for good — the freshness bound is derived at read time rather
-than depending on a sweep having run, so the cutoff holds even if the sweep is
-broken or has not fired yet. :func:`expire_stale_permit_runs` then closes the
-rows so they stop lying about their state; it is a tidy-up, not the guarantee.
+A run is believed to be active only while it is queued/running *and* young
+enough — and the two statuses are young for different reasons, measured on
+different clocks.
+
+A *running* row is bounded by how long the browser task may take, from
+``started_at``: the worker has the job, so the only thing that stops it
+writing an outcome is dying. :data:`RUNNING_STALE_AFTER`.
+
+A *queued* row has not started, and the wait before it does is a property of
+the queue rather than of this run. The ``permits`` queue is served by a single
+``--pool=solo`` worker shared with ``clearinghouse``, each job up to its own
+``time_limit``, so a handful of vehicles ordered together — or a renewal sweep
+— puts hours between enqueue and start. Measuring a queued run against the
+running bound would fail it while its message is still sitting in the broker,
+and a false failure is not a cosmetic one: the row stops blocking, the user is
+told it failed, they order again, and *both* messages eventually run — two
+enrolments with the state and two charges, the exact duplicate this module
+exists to prevent. So a queued run is bounded by :data:`QUEUED_STALE_AFTER`,
+measured from ``created_at`` and long by design. Waiting costs only "you
+cannot re-order this one yet", which is the safe direction to fail in.
+
+The messages carry the same bound as an ``expires``, so the broker and the row
+stop believing in a queued run at the same moment rather than merely at
+similar ones: a message that outlives its row is discarded by the worker
+instead of executing against a run somebody has already been told is dead.
+
+The bound is derived at read time rather than depending on a sweep having run,
+so it holds even if the sweep is broken or has not fired yet.
+:func:`expire_stale_permit_runs` then closes the rows so they stop lying about
+their state; it is a tidy-up, not the guarantee.
 """
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import structlog
 from fleetmule_core.models.permit import (
@@ -31,6 +54,7 @@ from fleetmule_core.models.permit import (
     PermitRunStatus,
     PermitType,
 )
+from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
@@ -39,13 +63,40 @@ logger = structlog.get_logger()
 
 ACTIVE_STATUSES = (PermitRunStatus.queued, PermitRunStatus.running)
 
+#: How long a *running* row is believed, measured from ``started_at``. The
+#: browser task's own ``time_limit`` is 600 s; ``PermitRun.STALE_AFTER`` is
+#: sized against it and is the same number, read from the model so the bound
+#: and the reason for it stay in one place.
+RUNNING_STALE_AFTER: timedelta = PermitRun.STALE_AFTER
 
-def _stale_cutoff() -> datetime:
-    return datetime.now(UTC) - PermitRun.STALE_AFTER
+#: How long a *queued* row is believed, measured from ``created_at``. This is
+#: a bound on broker wait, not on work, so it is deliberately far longer than
+#: :data:`RUNNING_STALE_AFTER` — see the module docstring for why failing a
+#: run that is still waiting is the expensive direction.
+QUEUED_STALE_AFTER: timedelta = timedelta(hours=12)
 
 
-def _active_clause(cutoff: datetime):
-    return (PermitRun.status.in_(ACTIVE_STATUSES)) & (PermitRun.created_at >= cutoff)
+def _active_clause():
+    """Rows a reader should still believe are going to produce a result.
+
+    One authority. :func:`expire_stale_permit_runs` closes the complement of
+    this rather than restating it, so a bound changed here cannot leave the
+    sweep expiring rows the readers still trust — or worse, the other way
+    round, where the sweep fails a run the caller is about to be handed.
+
+    ``started_at`` is written by :func:`mark_run_running` and so is always set
+    on a running row; the coalesce covers the row that somehow is not, which
+    falls back to the queued clock instead of being read as infinitely old.
+    """
+    now = datetime.now(UTC)
+    running = (PermitRun.status == PermitRunStatus.running) & (
+        func.coalesce(PermitRun.started_at, PermitRun.created_at)
+        >= now - RUNNING_STALE_AFTER
+    )
+    queued = (PermitRun.status == PermitRunStatus.queued) & (
+        PermitRun.created_at >= now - QUEUED_STALE_AFTER
+    )
+    return running | queued
 
 
 #: Most runs one listing will return. A carrier can in principle have one
@@ -77,7 +128,7 @@ async def active_permit_runs(
     """
     stmt = select(PermitRun).where(
         PermitRun.client_id == carrier_id,
-        _active_clause(_stale_cutoff()),
+        _active_clause(),
     )
     if vehicle_id is not None:
         stmt = stmt.where(PermitRun.vehicle_id == vehicle_id)
@@ -106,13 +157,18 @@ async def find_active_run(
     the caller has already established that the vehicle is theirs, and adding
     ``client_id`` here would let a request whose carrier context disagrees
     with the vehicle's owner slip past the uniqueness this exists to read.
+
+    That rests on a vehicle never changing carrier while a run is live, which
+    nothing enforces — so callers that echo the run back to a user compare
+    ``run.client_id`` against their own and refuse a mismatch rather than
+    handing one carrier another's run id.
     """
     stmt = (
         select(PermitRun)
         .where(
             PermitRun.vehicle_id == vehicle_id,
             PermitRun.permit_type == permit_type,
-            _active_clause(_stale_cutoff()),
+            _active_clause(),
         )
         .order_by(PermitRun.created_at.desc())
         .limit(1)
@@ -150,7 +206,7 @@ async def expire_stale_permit_runs(
     """
     stmt = select(PermitRun).where(
         PermitRun.status.in_(ACTIVE_STATUSES),
-        PermitRun.created_at < _stale_cutoff(),
+        ~_active_clause(),
     )
     if vehicle_id is not None:
         stmt = stmt.where(PermitRun.vehicle_id == vehicle_id)
@@ -164,11 +220,19 @@ async def expire_stale_permit_runs(
 
     now = datetime.now(UTC)
     for run in stale:
+        # The two statuses failed at different points and the operator can act
+        # on the difference: a run that never started was dropped before the
+        # portal was touched and is safe to place again, while one that did
+        # start may have enrolled the vehicle before it died.
+        never_started = run.status == PermitRunStatus.queued
         run.status = PermitRunStatus.failed
         run.finished_at = now
         run.error_message = (
-            "The permit request stopped without reporting a result — it may "
-            "or may not have reached the portal."
+            "The permit request waited too long to start and was never sent "
+            "to the portal. It is safe to request it again."
+            if never_started
+            else "The permit request stopped without reporting a result — it "
+            "may or may not have reached the portal."
         )
         db.add(run)
     await db.commit()

@@ -383,10 +383,12 @@ class PermitDocumentDispatchRead(SQLModel):
     which can ever populate them.
     """
 
-    #: The run's Celery task, to poll with ``get_permit_task_status``. Empty
+    #: The run's Celery task, to poll with ``get_permit_task_status``. Absent
     #: on ``already_running`` when the existing run has not reached a worker
-    #: yet, so check it before polling.
-    task_id: str
+    #: yet — there is no task to poll, and an empty string would be passed to
+    #: ``get_permit_task_status`` as though there were, whatever the prose
+    #: here says. Use ``run_id`` and ``list_permit_runs`` in that case.
+    task_id: str | None = None
     #: ``dispatched`` — this call started a run.
     #: ``already_running`` — a request for the same vehicle and portal was
     #: already in flight, so nothing new was sent and this describes that run.

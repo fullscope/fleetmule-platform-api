@@ -25,7 +25,7 @@ from fleetmule_core.models.permit import (
     PermitRunStatus,
     PermitType,
 )
-from fleetmule_core.models.user import User
+from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
 from sqlmodel import select
@@ -45,6 +45,22 @@ async def _carrier(db: AsyncSession, user: User, usdot: str) -> Client:
     ).save(db)
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
     return carrier
+
+
+async def _user_with_no_role_on(db: AsyncSession, email: str) -> tuple[User, str]:
+    """An active account with no carrier role anywhere yet, and its token."""
+    from src.core.security import create_access_token, get_password_hash
+
+    user = User(
+        email=email,
+        first_name="No",
+        last_name="Access",
+        hashed_password=get_password_hash("pw"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    return user, create_access_token(subject=str(user.id))
 
 
 async def _vehicle(db: AsyncSession, carrier: Client, unit: str = "1058") -> Vehicle:
@@ -68,7 +84,10 @@ def _fake_celery(monkeypatch, task_id: str = "task-1") -> list[dict]:
     sent: list[dict] = []
 
     def fake_send_task(name, args=None, **kwargs):
-        sent.append({"name": name, "args": args})
+        # kwargs are recorded, not dropped: `expires` is what stops a message
+        # outliving the row that authorises it, and a double that swallows it
+        # would let that go untested while still looking green.
+        sent.append({"name": name, "args": args, **kwargs})
 
         class FakeTask:
             id = task_id
@@ -442,8 +461,12 @@ class TestDuplicateRequestsAreRefused:
             json={"vehicle_id": vehicle.id},
         )
         assert response.status_code == 202
-        assert response.json()["status"] == "already_running"
-        assert response.json()["task_id"] == ""
+        body = response.json()
+        assert body["status"] == "already_running"
+        # Absent, not empty: a caller handed ``task_id: ""`` polls with it,
+        # and a model does so regardless of what the description says.
+        assert "task_id" not in body
+        assert body["run_id"] is not None
         assert sent == []
 
 
@@ -647,3 +670,123 @@ class TestListingPermission:
             f"/api/v1/carriers/{carrier.id}/permits/portal/runs"
         )
         assert response.status_code == 401
+
+    async def test_a_stranger_to_this_carrier_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        """Authenticated is not authorised. This listing names vehicles and the
+        permits being ordered for them, and it is on the agent surface, so the
+        gate is the only thing between one carrier's fleet activity and
+        another carrier's assistant.
+        """
+        carrier = await _carrier(db, admin_user, "9950020")
+        outsider, token = await _user_with_no_role_on(db, "outsider@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/runs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 403
+        assert outsider.id != admin_user.id
+
+    async def test_a_member_of_another_carrier_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User
+    ):
+        """RBAC v2 has no admin bypass for carrier data, and a full role on one
+        carrier says nothing about another."""
+        theirs = await _carrier(db, admin_user, "9950021")
+        _, token = await _user_with_no_role_on(db, "elsewhere@example.com")
+        # Give them everything — on a different carrier.
+        other = await _carrier(db, admin_user, "9950022")
+        neighbour = (
+            await db.exec(select(User).where(User.email == "elsewhere@example.com"))
+        ).first()
+        await UserClientMembership(
+            user_id=neighbour.id, client_id=other.id, access_scope="full"
+        ).save(db)
+        await auto_assign_carrier_owner(db, user=neighbour, carrier=other)
+
+        response = await client.get(
+            f"/api/v1/carriers/{theirs.id}/permits/portal/runs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 403
+
+        # …and the same request against their own carrier goes through, so the
+        # test is about tenancy rather than about a token that works nowhere.
+        allowed = await client.get(
+            f"/api/v1/carriers/{other.id}/permits/portal/runs",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert allowed.status_code == 200
+
+
+class TestTheBrokerForgetsWhenTheRowDoes:
+    async def test_a_dispatched_message_expires_with_its_run(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The row stops believing in a queued run after QUEUED_STALE_AFTER. If
+        the message does not stop at the same moment, one that outlives its row
+        still executes — against a run the user was told is dead and may have
+        replaced. That is the second enrolment and the second charge.
+        """
+        from src.services.permit_run_service import QUEUED_STALE_AFTER
+
+        carrier = await _carrier(db, admin_user, "9950030")
+        vehicle = await _vehicle(db, carrier)
+        sent = _fake_celery(monkeypatch)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.json()["status"] == "dispatched"
+        assert len(sent) == 1
+        assert sent[0]["expires"] == QUEUED_STALE_AFTER.total_seconds()
+
+
+class TestRunBelongingToAnotherCarrier:
+    async def test_a_run_owned_by_another_carrier_is_refused_not_echoed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """``find_active_run`` matches on vehicle + portal alone, which is right
+        while a vehicle belongs to one carrier for the life of a run. If that
+        stops holding, the alternative to refusing is handing this carrier
+        another's run id and task id.
+        """
+        carrier = await _carrier(db, admin_user, "9950031")
+        other = await _carrier(db, admin_user, "9950032")
+        vehicle = await _vehicle(db, carrier)
+        sent = _fake_celery(monkeypatch)
+
+        await PermitRun(
+            client_id=other.id,
+            vehicle_id=vehicle.id,
+            permit_type=PermitType.kentucky,
+            status=PermitRunStatus.running,
+            source=PermitRunSource.web,
+            started_at=datetime.now(UTC),
+            celery_task_id="theirs-1",
+        ).save(db)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/get-document"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": vehicle.id},
+        )
+        assert response.status_code == 409
+        assert "theirs-1" not in response.text
+        assert sent == []
