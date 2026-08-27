@@ -37,7 +37,7 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import UcMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import select
@@ -48,6 +48,7 @@ from twilio.twiml.voice_response import VoiceResponse
 from src.api.deps import (
     AsyncSessionDep,
     CurrentUser,
+    CurrentUserId,
     authenticate_request,
     get_uc_db,
     get_uc_dispatcher,
@@ -160,13 +161,33 @@ class VoiceTokensResponse(BaseModel):
 
 
 class VoicePresenceRequest(BaseModel):
-    identity: str
+    """Body for ``/heartbeat`` and ``/offline``.
+
+    The browser sends one request per tick carrying every identity it holds
+    (one per registered Device / inbox) in ``identities``. ``identity``
+    (singular) is the legacy single-Device field, still accepted so a cached
+    SPA build keeps working; when both are present the union is used.
+    """
+
+    identity: str | None = None
+    identities: list[str] = Field(default_factory=list, max_length=200)
     # When the browser's Twilio Device is ringing (incoming invite) or in
     # a call, the heartbeat reports ``is_busy=True`` so the platform can
     # exclude this identity from new incoming-call fan-out and reject
     # outbound calls the same user tries to start. Defaults to False so
     # /offline / clean-unmount paths don't accidentally mark a user busy.
+    # User-level state, so it applies to every identity in the batch.
     is_busy: bool = False
+
+    def all_identities(self) -> list[str]:
+        """Union of the legacy single field and the batch, order-preserving."""
+        seen: dict[str, None] = {}
+        if self.identity:
+            seen[self.identity] = None
+        for ident in self.identities:
+            if ident:
+                seen[ident] = None
+        return list(seen)
 
 
 def _identity_for(user_id: int, inbox_id: int) -> str:
@@ -196,26 +217,35 @@ def _identity_belongs_to(identity: str, user_id: int) -> bool:
     return identity.startswith(f"operator-{user_id}-")
 
 
-async def _register_presence(redis: Any, identity: str) -> None:
-    now = int(time.time())
-    await redis.zadd(VOICE_PRESENCE_KEY, {identity: now + VOICE_PRESENCE_TTL_SECONDS})
+async def _register_presence(redis: Any, *identities: str) -> None:
+    """Refresh the presence TTL for one or more identities in one ZADD."""
+    if not identities:
+        return
+    expiry = int(time.time()) + VOICE_PRESENCE_TTL_SECONDS
+    await redis.zadd(VOICE_PRESENCE_KEY, dict.fromkeys(identities, expiry))
 
 
-async def _deregister_presence(redis: Any, identity: str) -> None:
-    await redis.zrem(VOICE_PRESENCE_KEY, identity)
+async def _deregister_presence(redis: Any, *identities: str) -> None:
+    if not identities:
+        return
+    await redis.zrem(VOICE_PRESENCE_KEY, *identities)
     # Going offline always implies "no longer busy" — clear any busy entry
     # so a dropped browser doesn't leave the user marked engaged.
-    await redis.zrem(VOICE_BUSY_KEY, identity)
+    await redis.zrem(VOICE_BUSY_KEY, *identities)
 
 
-async def _register_busy(redis: Any, identity: str) -> None:
-    """Mark ``identity`` as engaged in a call (ringing or in-progress)."""
-    now = int(time.time())
-    await redis.zadd(VOICE_BUSY_KEY, {identity: now + VOICE_PRESENCE_TTL_SECONDS})
+async def _register_busy(redis: Any, *identities: str) -> None:
+    """Mark identities as engaged in a call (ringing or in-progress)."""
+    if not identities:
+        return
+    expiry = int(time.time()) + VOICE_PRESENCE_TTL_SECONDS
+    await redis.zadd(VOICE_BUSY_KEY, dict.fromkeys(identities, expiry))
 
 
-async def _deregister_busy(redis: Any, identity: str) -> None:
-    await redis.zrem(VOICE_BUSY_KEY, identity)
+async def _deregister_busy(redis: Any, *identities: str) -> None:
+    if not identities:
+        return
+    await redis.zrem(VOICE_BUSY_KEY, *identities)
 
 
 async def get_online_operators(redis: Any) -> list[str]:
@@ -433,49 +463,63 @@ async def mint_voice_tokens(
 @router.post("/heartbeat")
 async def voice_heartbeat(
     body: VoicePresenceRequest,
-    current_user: CurrentUser,
+    user_id: CurrentUserId,
     redis: Any = Depends(get_uc_redis),
 ) -> dict:
     """Refresh the TTL on this operator's presence (and busy) entries.
 
     The frontend calls this on an interval shorter than
-    ``VOICE_PRESENCE_TTL_SECONDS``. Missing a few heartbeats is recoverable
-    (the next one re-registers), but going silent for the full TTL window
-    evicts the Device from the fan-out list until the next heartbeat.
+    ``VOICE_PRESENCE_TTL_SECONDS``, sending every identity it holds in one
+    request. Missing a few heartbeats is recoverable (the next one
+    re-registers), but going silent for the full TTL window evicts the
+    Device from the fan-out list until the next heartbeat.
 
     ``is_busy`` is the browser's report of whether its Twilio Device is
     ringing or actively in a call. While true the heartbeat refreshes the
-    busy entry; when it flips back to false the busy entry is removed
+    busy entries; when it flips back to false the busy entries are removed
     immediately (rather than waiting for TTL) so a finished call clears
     the lock without delay. If the browser goes silent altogether the
-    busy entry expires via the same TTL as presence.
+    busy entries expire via the same TTL as presence.
+
+    Deliberately DB-free (``CurrentUserId``, not ``CurrentUser``): this is
+    the hottest endpoint on the API and its only work is two Redis writes.
     """
-    if not _identity_belongs_to(body.identity, current_user.id):
-        raise HTTPException(status_code=403, detail="Identity mismatch")
-    await _register_presence(redis, body.identity)
+    identities = body.all_identities()
+    if not identities:
+        return {"ok": True, "count": 0}
+    # All-or-nothing ownership check before any write.
+    for identity in identities:
+        if not _identity_belongs_to(identity, user_id):
+            raise HTTPException(status_code=403, detail="Identity mismatch")
+    await _register_presence(redis, *identities)
     if body.is_busy:
-        await _register_busy(redis, body.identity)
+        await _register_busy(redis, *identities)
     else:
-        await _deregister_busy(redis, body.identity)
-    return {"ok": True}
+        await _deregister_busy(redis, *identities)
+    return {"ok": True, "count": len(identities)}
 
 
 @router.post("/offline")
 async def voice_offline(
     body: VoicePresenceRequest,
-    current_user: CurrentUser,
+    user_id: CurrentUserId,
     redis: Any = Depends(get_uc_redis),
 ) -> dict:
-    """Explicitly remove this Device from the fan-out list.
+    """Explicitly remove Devices from the fan-out list.
 
     Called on clean unmount / Device teardown so a signed-off browser stops
     receiving call invites immediately instead of staying in the set until
-    its TTL expires.
+    its TTL expires.  Accepts the same batched body as ``/heartbeat`` and is
+    DB-free for the same reason.
     """
-    if not _identity_belongs_to(body.identity, current_user.id):
-        raise HTTPException(status_code=403, detail="Identity mismatch")
-    await _deregister_presence(redis, body.identity)
-    return {"ok": True}
+    identities = body.all_identities()
+    if not identities:
+        return {"ok": True, "count": 0}
+    for identity in identities:
+        if not _identity_belongs_to(identity, user_id):
+            raise HTTPException(status_code=403, detail="Identity mismatch")
+    await _deregister_presence(redis, *identities)
+    return {"ok": True, "count": len(identities)}
 
 
 @router.get("/recording/{call_sid}")

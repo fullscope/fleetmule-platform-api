@@ -1,3 +1,4 @@
+import asyncio
 import tomllib
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -745,11 +746,18 @@ async def health_check():
             },
         )
 
-    db_ok = True
-    try:
+    # Hard-bound the DB probe: this route is the ALB health check and must
+    # answer within its own deadline regardless of pool state. A slow or
+    # starved DB reports "degraded" (still 200) instead of blocking until
+    # the ALB times out and ECS kills the task.
+    async def _db_probe() -> None:
         async with AsyncSessionPool() as db:
             conn = await db.connection()
             await conn.execute(text("SELECT 1"))
+
+    db_ok = True
+    try:
+        await asyncio.wait_for(_db_probe(), timeout=2.0)
     except Exception:
         db_ok = False
 

@@ -35,6 +35,12 @@ class RDBSettings(BaseSettings):
             )
 
         # 3. Postgres
+        #
+        # NOTE: these values do NOT reach the API's engine — that is built in
+        # fleetmule-core (``fleetmule_core.db.session``) from core's own
+        # Settings.DB_ENGINE_OPTIONS; tune pool behaviour there. The only
+        # consumer of this dict is the Celery async bridge, which strips
+        # every pool_* key for NullPool.
         elif "postgresql" in self.DATABASE_URL:
             options.update(
                 {
