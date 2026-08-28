@@ -4,6 +4,9 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.credential import ClientCredential, CredentialStatus
+from fleetmule_core.services.portal_login_service import (
+    reset_verification_after_login_change,
+)
 from sqlmodel import select
 
 from src.api.deps import (
@@ -371,25 +374,12 @@ async def update_credential(
         await link_credential_to_permit_config(db, credential)
 
     if login_changed:
-        from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-
-        stmt = select(CarrierPermitConfig).where(
-            CarrierPermitConfig.credential_id == credential.id,
-            CarrierPermitConfig.credential_verified == True,  # noqa: E712
+        # Shared with the in-chat capture path, which rotates the same rows.
+        # A rule enforced in one of the two places a login can be edited is a
+        # rule that disagrees with itself as soon as the other one is used.
+        await reset_verification_after_login_change(
+            db, credential, acting_user_id=current_user.id
         )
-        result = await db.execute(stmt)
-        reset_configs = result.scalars().all()
-        for cfg in reset_configs:
-            cfg.credential_verified = False
-            await cfg.save(db)
-        if reset_configs:
-            logger.info(
-                "credential_verification_reset_on_secret_change",
-                credential_id=credential.id,
-                client_id=credential.client_id,
-                config_ids=[c.id for c in reset_configs],
-                user_id=current_user.id,
-            )
     logger.info(
         "credential_updated",
         credential_id=credential.id,

@@ -406,6 +406,92 @@ def file_response_operation_ids(app: Any) -> set[str]:
     return found
 
 
+def _response_schemas(
+    operation: dict[str, Any],
+    components: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Resolved success-response schemas for *operation*."""
+    schemas: list[dict[str, Any]] = []
+    for code, body in (operation.get("responses") or {}).items():
+        if not str(code).startswith("2") or not isinstance(body, dict):
+            continue
+        media = (body.get("content") or {}).get("application/json")
+        if not isinstance(media, dict):
+            continue
+        schemas.append(_resolve_schema(media.get("schema", {}), components))
+    return schemas
+
+
+def _secret_fields_in(schema: Any, *, depth: int = 0) -> set[str]:
+    """Field names anywhere in *schema* that can carry a secret.
+
+    Recurses because a secret is rarely at the top level: a paginated list
+    puts the record under ``items``, and a record puts its login fields one
+    level below that. Bounded so a self-referential schema cannot spin.
+    """
+    from fleetmule_core.utils.agent_exposure import schema_holds_a_secret
+
+    found: set[str] = set()
+    if depth > 12 or not isinstance(schema, dict):
+        return found
+
+    properties = schema.get("properties")
+    if isinstance(properties, dict):
+        for name, child in properties.items():
+            if schema_holds_a_secret(name, child):
+                found.add(name)
+            found |= _secret_fields_in(child, depth=depth + 1)
+
+    for key in ("items", "additionalProperties", "not"):
+        child = schema.get(key)
+        if isinstance(child, dict):
+            found |= _secret_fields_in(child, depth=depth + 1)
+
+    for key in ("allOf", "anyOf", "oneOf"):
+        for child in schema.get(key) or []:
+            found |= _secret_fields_in(child, depth=depth + 1)
+
+    return found
+
+
+def _credential_exposure(
+    operation: dict[str, Any],
+    operation_id: str,
+    path: str,
+    parameters_schema: dict[str, Any],
+    components: dict[str, Any],
+) -> str | None:
+    """Why this operation must not be published as a tool, or None.
+
+    Anything a model can call, it can be talked into calling. So a route that
+    *takes* a password is a route through which a model could write one, and a
+    route that *returns* one has handed it to every later turn of the
+    conversation — the transcript is replayed to the provider on each of them.
+
+    This runs where the mistake is made: adding an ``agent:*`` tag to such a
+    route turns the manifest job red on that pull request, rather than
+    surfacing days later in the repository the manifest is synced into. The
+    agent side re-derives the request half and the credential-vault paths from
+    the shipped manifest; this is the only side that can see a response body.
+    """
+    from fleetmule_core.utils.agent_exposure import credential_route_exposure
+
+    exposures = sorted(_secret_fields_in(parameters_schema))
+    if exposures:
+        return f"accepts {', '.join(exposures)}"
+
+    for schema in _response_schemas(operation, components):
+        returned = sorted(_secret_fields_in(schema))
+        if returned:
+            return f"returns {', '.join(returned)}"
+
+    # The half no schema can show. ``get_credential_totp`` returns
+    # ``{code, period, seconds_remaining}`` — three names that look like
+    # nothing — and hands back a live authenticator code. What gives it away
+    # is that it is mounted in the vault.
+    return credential_route_exposure(operation_id, path)
+
+
 # ---------------------------------------------------------------------------
 # Core manifest builder
 # ---------------------------------------------------------------------------
@@ -413,13 +499,14 @@ def file_response_operation_ids(app: Any) -> set[str]:
 
 def build_manifest(
     schema: dict[str, Any], file_response_ids: set[str] | None = None
-) -> tuple[dict[str, Any], list[str]]:
+) -> tuple[dict[str, Any], list[str], list[str]]:
     """Build the manifest document from the OpenAPI *schema*.
 
-    Returns ``(manifest, unusable)`` where *unusable* describes every
+    Returns ``(manifest, unusable, exposing)``. *unusable* describes every
     ``agent:*`` tagged operation skipped because the consumer could not build
-    a tool from it. It is returned alongside rather than carried inside the
-    manifest so it cannot reach the committed file by accident.
+    a tool from it; *exposing* describes every one skipped because it carries
+    a credential. Both are returned alongside rather than carried inside the
+    manifest so they cannot reach the committed file by accident.
     """
     excluded_ids = file_response_ids or set()
     components = schema.get("components", {})
@@ -427,6 +514,7 @@ def build_manifest(
 
     entries: list[dict[str, Any]] = []
     unusable: list[str] = []
+    exposing: list[str] = []
 
     for path, path_item in sorted(paths.items()):
         for method, operation in sorted(path_item.items()):
@@ -507,6 +595,20 @@ def build_manifest(
             # for cleaner tool invocation.
             parameters_schema = _build_parameters_schema(operation, components)
 
+            # A tagged route that carries a credential is refused outright.
+            # Skipping the entry as well as failing the run matters: the run
+            # exits non-zero and writes nothing, so a manifest can never be
+            # produced with the route in it even if this check is later moved
+            # behind a flag.
+            exposure = _credential_exposure(
+                operation, operation_id, path, parameters_schema, components
+            )
+            if exposure is not None:
+                exposing.append(
+                    f"{method.upper()} {path} ({operation_id}) — {exposure}",
+                )
+                continue
+
             entry: dict[str, Any] = {
                 "agent_domains": agent_domains,
                 "method": method.upper(),
@@ -520,13 +622,17 @@ def build_manifest(
     # Sort entries by operation_id for determinism
     entries.sort(key=lambda e: e["operation_id"])
 
-    return {
-        "autogenerated_id_marker": _AUTOGENERATED_ID_MARKER,
-        "entry_count": len(entries),
-        "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
-        "manifest_version": MANIFEST_VERSION,
-        "tools": entries,
-    }, unusable
+    return (
+        {
+            "autogenerated_id_marker": _AUTOGENERATED_ID_MARKER,
+            "entry_count": len(entries),
+            "generated_from": "fleetmule-api/scripts/generate_agent_tool_manifest.py",
+            "manifest_version": MANIFEST_VERSION,
+            "tools": entries,
+        },
+        unusable,
+        exposing,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    - {operation_id}", flush=True)
 
     print("Building manifest …", flush=True)
-    manifest, unusable = build_manifest(schema, file_response_ids)
+    manifest, unusable, exposing = build_manifest(schema, file_response_ids)
 
     # A tagged route that cannot become a tool is worse than an untagged one:
     # the tag advertises a capability that exists nowhere. Fail here so the
@@ -598,6 +704,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {item}", file=sys.stderr)
         print(
             "\nGive each an explicit operation_id=, or drop its agent:* tag.",
+            file=sys.stderr,
+        )
+        return 1
+
+    # A route carrying a credential must never become a tool. Failing here is
+    # the point: it turns the pull request that adds the tag red, on the day
+    # it is added, in the repository where the route lives.
+    if exposing:
+        print(
+            f"\nERROR: {len(exposing)} agent-tagged operation(s) carry a credential:",
+            file=sys.stderr,
+        )
+        for item in exposing:
+            print(f"  - {item}", file=sys.stderr)
+        print(
+            "\nA model that can read a password has been handed one, and a "
+            "model that can write one was told it. Drop the agent:* tag. If "
+            "the route genuinely carries nothing sensitive, say so where the "
+            "policy is defined — fleetmule_core.utils.agent_exposure — rather "
+            "than here.",
             file=sys.stderr,
         )
         return 1
