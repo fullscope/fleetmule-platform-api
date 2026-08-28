@@ -252,11 +252,23 @@ api_router.include_router(
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
 )
-# candidates internal: application form CRUD + PDF exports — exposed to agent:hiring
+# candidates internal: application form CRUD — exposed to agent:hiring
 api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
+#
+# The tag has two consumers — the Tier-2 manifest and the MCP tag filter —
+# and both read it as "this is a tool a model may call". These routes answer
+# with a PDF, which a model cannot pass on or read, so offering them produces
+# a call that spends a context window and cannot succeed. The web app keeps
+# downloading them from the same paths.
+api_router.include_router(
+    candidates.export_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
 )
 # application questions: the carrier's own questions appended to the driver
 # application. Edited in Settings → Hiring Pipeline, answered in the driver
