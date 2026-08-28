@@ -2,7 +2,8 @@
 
 Downloads video from Samsara signed URLs and sends to eligible users /
 automation groups. On Telegram rate limit (HTTP 429) or clips over 50 MB,
-uploads to S3 and sends a presigned download link instead of the file.
+uploads to S3 under ``temp/safety-event-videos/`` and sends a 1-hour
+presigned download link instead of the file.
 
 Also delivers to Telegram groups on active ``UcAutomationRule``
 "notify_channels" rows for ``safety_event_created``.
@@ -26,19 +27,21 @@ from src.workers.tasks.safety_event_sync import (
 logger = structlog.get_logger(__name__)
 
 MAX_TELEGRAM_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
-_S3_VIDEO_PREFIX = "safety-event-videos"
-_PRESIGNED_LINK_EXPIRATION_SECONDS = 7 * 24 * 60 * 60  # 7 days
-_LINK_MESSAGE_RETRY_SLEEP_CAP = 5  # avoid soft_time_limit on large retry_after
+# Ephemeral prefix — pair with an S3 lifecycle Expiration on this prefix.
+_S3_VIDEO_PREFIX = "temp/safety-event-videos"
+# STS task-role creds die in hours; do not claim a 7-day URL.
+_PRESIGNED_LINK_EXPIRATION_SECONDS = 3600  # 1 hour
+_DEFAULT_RATE_LIMIT_COUNTDOWN = 60
 
 
 @app.task(
     name="notifications.send_safety_event_videos",
     autoretry_for=(Exception,),
     dont_autoretry_for=(SystemExit, KeyboardInterrupt, TelegramRateLimitError),
-    retry_backoff=True,
+    retry_backoff=_DEFAULT_RATE_LIMIT_COUNTDOWN,
     retry_backoff_max=600,
     retry_jitter=True,
-    max_retries=2,
+    max_retries=3,
     time_limit=360,
     soft_time_limit=300,
 )
@@ -60,16 +63,11 @@ async def _send_safety_event_videos(
     from fleetmule_core.models.driver import Driver
     from fleetmule_core.models.notification_preferences import (
         EVENT_CATALOG,
-        NotificationChannel,
         NotificationEventType,
     )
     from fleetmule_core.models.safety_event import SafetyEvent
     from fleetmule_core.models.user import User
     from fleetmule_core.models.user_carrier_role import UserCarrierRole
-    from fleetmule_core.services.notification_preferences_service import (
-        should_notify_user,
-        user_has_role_for_event,
-    )
     from sqlmodel import select
 
     from src.settings import settings
@@ -163,17 +161,19 @@ async def _send_safety_event_videos(
 
             # Build caption once for this event
             event_id = f"#{evt.id}" if evt.id else ""
-            caption = (
+            caption_md = (
                 f"\U0001f3a5 *{labels}* {event_id}\n{vehicle} | \U0001f552 {time_str}"
             )
+            caption_plain = (
+                f"\U0001f3a5 {labels} {event_id}\n{vehicle} | \U0001f552 {time_str}"
+            )
             if driver_name:
-                caption += f"\n\U0001f464 {driver_name}"
+                driver_line = f"\n\U0001f464 {driver_name}"
                 if driver and driver.phone:
-                    caption += f" | \U0001f4de {driver.phone}"
+                    driver_line += f" | \U0001f4de {driver.phone}"
+                caption_md += driver_line
+                caption_plain += driver_line
 
-            # Cache Telegram file_ids per video file so we upload bytes
-            # only once and reuse the cached id for subsequent users.
-            # Key: filename, Value: Telegram file_id
             file_id_cache: dict[str, str] = {}
 
             bot_token = settings.TELEGRAM_BOT_TOKEN.get_secret_value()
@@ -181,39 +181,35 @@ async def _send_safety_event_videos(
                 del video_files
                 continue
 
-            pending_user_ids = [u.id for u in users]
+            oversized_files = [
+                item for item in video_files if len(item[1]) > MAX_TELEGRAM_VIDEO_BYTES
+            ]
+            oversized_links: list[tuple[str, str]] = []
+            if oversized_files:
+                oversized_links = await asyncio.to_thread(
+                    _upload_videos_and_presign_links,
+                    client_id=client_id,
+                    event_id=evt.id,
+                    video_files=oversized_files,
+                )
+                if not oversized_links:
+                    del video_files
+                    raise RuntimeError(
+                        "safety video oversized S3 upload/presign failed"
+                    )
+
+            pending_user_ids: list[int] = []
+            for user in users:
+                if await _user_is_telegram_eligible(db, user, client_id, event_type):
+                    pending_user_ids.append(user.id)
             pending_group_ids = list(group_chat_ids)
             users_by_id = {u.id: u for u in users}
 
             try:
-                # Deliver to each eligible user
                 for user in users:
-                    # Re-check RBAC role at delivery time (role may have been
-                    # revoked between enqueue and delivery).
-                    if not await user_has_role_for_event(
-                        db, user.id, client_id, event_type
+                    if not await _user_is_telegram_eligible(
+                        db, user, client_id, event_type
                     ):
-                        logger.debug(
-                            "safety_video_skip_role_revoked",
-                            user_id=user.id,
-                            event_type=event_type.value,
-                            client_id=client_id,
-                        )
-                        if user.id in pending_user_ids:
-                            pending_user_ids.remove(user.id)
-                        continue
-
-                    # Drop non-Telegram recipients before send so S3-link
-                    # fallback does not notify opted-out users.
-                    if not user.telegram_chat_id:
-                        if user.id in pending_user_ids:
-                            pending_user_ids.remove(user.id)
-                        continue
-
-                    wants_telegram = await should_notify_user(
-                        db, user.id, event_type, NotificationChannel.telegram
-                    )
-                    if not wants_telegram:
                         if user.id in pending_user_ids:
                             pending_user_ids.remove(user.id)
                         continue
@@ -221,28 +217,26 @@ async def _send_safety_event_videos(
                     await _send_telegram_with_video(
                         user,
                         video_files,
-                        caption,
+                        caption_md,
                         bot_token,
                         file_id_cache,
-                        client_id=client_id,
-                        event_id=evt.id,
+                        oversized_links=oversized_links,
+                        caption_plain=caption_plain,
                     )
                     if user.id in pending_user_ids:
                         pending_user_ids.remove(user.id)
 
-                # Group chats after DMs so file_id_cache can be reused.
-                # Isolate non-rate-limit failures per chat.
                 for chat_id in group_chat_ids:
                     try:
                         await _send_videos_to_chat(
                             chat_id,
                             video_files,
-                            caption,
+                            caption_md,
                             bot_token,
                             file_id_cache,
                             automation_delivery=True,
-                            client_id=client_id,
-                            event_id=evt.id,
+                            oversized_links=oversized_links,
+                            caption_plain=caption_plain,
                         )
                         if chat_id in pending_group_ids:
                             pending_group_ids.remove(chat_id)
@@ -266,11 +260,27 @@ async def _send_safety_event_videos(
                     pending_users=len(pending_user_ids),
                     pending_groups=len(pending_group_ids),
                 )
+                sendable_files = [
+                    item
+                    for item in video_files
+                    if len(item[1]) <= MAX_TELEGRAM_VIDEO_BYTES
+                ]
+                sendable_links: list[tuple[str, str]] = []
+                if sendable_files:
+                    sendable_links = await asyncio.to_thread(
+                        _upload_videos_and_presign_links,
+                        client_id=client_id,
+                        event_id=evt.id,
+                        video_files=sendable_files,
+                    )
+                links = sendable_links + oversized_links
                 delivered = await _deliver_s3_video_links(
+                    db=db,
                     client_id=client_id,
                     event_id=evt.id,
-                    video_files=video_files,
-                    caption=caption,
+                    event_type=event_type,
+                    links=links,
+                    caption_plain=caption_plain,
                     bot_token=bot_token,
                     users_by_id=users_by_id,
                     pending_user_ids=pending_user_ids,
@@ -452,6 +462,23 @@ async def _resolve_automation_telegram_chat_ids(
     return chat_ids
 
 
+async def _user_is_telegram_eligible(db, user, client_id: int, event_type) -> bool:
+    """True when the user still has the role, a chat id, and telegram opted in."""
+    from fleetmule_core.models.notification_preferences import NotificationChannel
+    from fleetmule_core.services.notification_preferences_service import (
+        should_notify_user,
+        user_has_role_for_event,
+    )
+
+    if not getattr(user, "telegram_chat_id", None):
+        return False
+    if not await user_has_role_for_event(db, user.id, client_id, event_type):
+        return False
+    return await should_notify_user(
+        db, user.id, event_type, NotificationChannel.telegram
+    )
+
+
 async def _send_telegram_with_video(
     user,
     video_files: list[tuple[str, bytes]],
@@ -459,8 +486,8 @@ async def _send_telegram_with_video(
     bot_token: str,
     file_id_cache: dict[str, str],
     *,
-    client_id: int,
-    event_id: int,
+    oversized_links: list[tuple[str, str]],
+    caption_plain: str,
 ) -> None:
     """Send video files to a user's personal Telegram DM chat."""
     await _send_videos_to_chat(
@@ -470,8 +497,8 @@ async def _send_telegram_with_video(
         bot_token,
         file_id_cache,
         user_id=user.id,
-        client_id=client_id,
-        event_id=event_id,
+        oversized_links=oversized_links,
+        caption_plain=caption_plain,
     )
 
 
@@ -484,13 +511,13 @@ async def _send_videos_to_chat(
     *,
     user_id: int | None = None,
     automation_delivery: bool = False,
-    client_id: int | None = None,
-    event_id: int | None = None,
+    oversized_links: list[tuple[str, str]] | None = None,
+    caption_plain: str | None = None,
 ) -> None:
-    """Send clips to ``chat_id``; oversized clips become S3 download links.
+    """Send clips to ``chat_id``; oversized clips use precomputed S3 links.
 
     Rate-limit errors propagate so the caller can fall back to S3 links for
-    remaining recipients.
+    remaining recipients. Oversized-link send failure raises so Celery retries.
     """
     from fleetmule_core.services.telegram_share_service import TelegramShareService
 
@@ -505,11 +532,11 @@ async def _send_videos_to_chat(
 
     cached_items: list[tuple[str, str]] = []
     upload_items: list[tuple[str, bytes]] = []
-    oversized_items: list[tuple[str, bytes]] = []
+    has_oversized = False
 
     for filename, content in video_files:
         if len(content) > MAX_TELEGRAM_VIDEO_BYTES:
-            oversized_items.append((filename, content))
+            has_oversized = True
             logger.warning(
                 "safety_video_telegram_too_large",
                 video_filename=filename,
@@ -593,31 +620,28 @@ async def _send_videos_to_chat(
         if rate_limit_exc is not None:
             raise rate_limit_exc
 
-    if oversized_items and client_id is not None and event_id is not None:
-        links = _upload_videos_and_presign_links(
-            client_id=client_id,
-            event_id=event_id,
-            video_files=oversized_items,
-        )
-        if links:
-            message = _format_video_links_message(
-                caption,
-                links,
-                reason="too large for Telegram (>50MB)",
+    if has_oversized:
+        if not oversized_links:
+            logger.error(
+                "safety_video_oversized_links_missing",
+                oversized=True,
+                **log_fields,
             )
-            await _send_text_to_chat(
-                chat_id,
-                message,
-                bot_token,
-                user_id=user_id,
-                automation_delivery=automation_delivery,
-            )
-    elif oversized_items:
-        logger.error(
-            "safety_video_oversized_missing_ids",
-            oversized_count=len(oversized_items),
-            **log_fields,
+            raise RuntimeError("oversized video S3 links missing")
+        message = _format_video_links_message(
+            caption_plain or caption,
+            oversized_links,
+            reason="too large for Telegram (>50MB)",
         )
+        ok = await _send_text_to_chat(
+            chat_id,
+            message,
+            bot_token,
+            user_id=user_id,
+            automation_delivery=automation_delivery,
+        )
+        if not ok:
+            raise RuntimeError("oversized video link delivery failed")
 
 
 def _upload_videos_and_presign_links(
@@ -686,7 +710,9 @@ async def _send_text_to_chat(
     """Send a plain-text message to ``chat_id``.
 
     Uses ``parse_mode=None`` so filenames/URLs with underscores cannot break
-    Telegram Markdown parsing. Returns True on successful delivery.
+    Telegram Markdown parsing. Returns True on successful delivery. HTTP 429
+    is not slept here — the caller fails closed so Celery retries with
+    ``retry_backoff=60``.
     """
     from fleetmule_core.services.telegram_share_service import TelegramShareService
 
@@ -705,32 +731,12 @@ async def _send_text_to_chat(
             return False
         return True
     except TelegramRateLimitError as exc:
-        sleep_for = min(
-            max(int(exc.retry_after or 0), 1),
-            _LINK_MESSAGE_RETRY_SLEEP_CAP,
-        )
         logger.warning(
             "safety_video_link_message_rate_limited",
             retry_after=exc.retry_after,
-            sleep_for=sleep_for,
             **log_fields,
         )
-        await asyncio.sleep(sleep_for)
-        try:
-            ok = await service.send_message(
-                chat_id=chat_id, text=message, parse_mode=None
-            )
-            if not ok:
-                logger.warning(
-                    "safety_video_link_message_failed_after_retry", **log_fields
-                )
-                return False
-            return True
-        except Exception:
-            logger.exception(
-                "safety_video_link_message_error_after_retry", **log_fields
-            )
-            return False
+        return False
     except Exception:
         logger.exception("safety_video_link_message_error", **log_fields)
         return False
@@ -738,30 +744,26 @@ async def _send_text_to_chat(
 
 async def _deliver_s3_video_links(
     *,
+    db,
     client_id: int,
     event_id: int,
-    video_files: list[tuple[str, bytes]],
-    caption: str,
+    event_type,
+    links: list[tuple[str, str]],
+    caption_plain: str,
     bot_token: str,
     users_by_id: dict,
     pending_user_ids: list[int],
     pending_group_chat_ids: list[str],
     reason: str,
 ) -> bool:
-    """Upload clips to S3 and send download links to pending Telegram targets.
+    """Send precomputed S3 download links to pending Telegram targets.
 
-    Returns True only when at least one Telegram link message was delivered
-    (or there was nothing pending). Returns False when S3 produces no links
-    or every send attempt fails — so the caller can Celery-retry.
+    Re-checks role and telegram preference before DMing a user. Returns True
+    only when every attempted send succeeds (or nothing was eligible).
     """
     if not pending_user_ids and not pending_group_chat_ids:
         return True
 
-    links = _upload_videos_and_presign_links(
-        client_id=client_id,
-        event_id=event_id,
-        video_files=video_files,
-    )
     if not links:
         logger.error(
             "safety_video_link_fallback_no_links",
@@ -771,38 +773,61 @@ async def _deliver_s3_video_links(
         )
         return False
 
-    message = _format_video_links_message(caption, links, reason=reason)
+    message = _format_video_links_message(caption_plain, links, reason=reason)
 
     delivery_results: list[bool] = []
     for user_id in pending_user_ids:
         user = users_by_id.get(user_id)
-        if user is None or not user.telegram_chat_id:
+        if user is None:
             continue
-        delivery_results.append(
-            await _send_text_to_chat(
-                user.telegram_chat_id,
-                message,
-                bot_token,
+        if not await _user_is_telegram_eligible(db, user, client_id, event_type):
+            logger.debug(
+                "safety_video_link_skip_not_eligible",
                 user_id=user_id,
+                event_id=event_id,
             )
+            continue
+        ok = await _send_text_to_chat(
+            user.telegram_chat_id,
+            message,
+            bot_token,
+            user_id=user_id,
         )
+        if not ok:
+            logger.error(
+                "safety_video_s3_link_target_failed",
+                user_id=user_id,
+                event_id=event_id,
+            )
+        delivery_results.append(ok)
 
     for chat_id in pending_group_chat_ids:
-        delivery_results.append(
-            await _send_text_to_chat(
-                chat_id,
-                message,
-                bot_token,
+        ok = await _send_text_to_chat(
+            chat_id,
+            message,
+            bot_token,
+            automation_delivery=True,
+        )
+        if not ok:
+            logger.error(
+                "safety_video_s3_link_target_failed",
+                chat_id=chat_id,
+                event_id=event_id,
                 automation_delivery=True,
             )
-        )
+        delivery_results.append(ok)
 
-    if not delivery_results or not any(delivery_results):
+    if not delivery_results:
+        return True
+
+    delivered_count = sum(1 for ok in delivery_results if ok)
+    if delivered_count != len(delivery_results):
         logger.error(
             "safety_video_s3_links_delivery_failed",
             event_id=event_id,
             client_id=client_id,
             link_count=len(links),
+            delivered=delivered_count,
             attempted=len(delivery_results),
             reason=reason,
         )
@@ -815,7 +840,7 @@ async def _deliver_s3_video_links(
         link_count=len(links),
         pending_users=len(pending_user_ids),
         pending_groups=len(pending_group_chat_ids),
-        delivered=sum(1 for ok in delivery_results if ok),
+        delivered=delivered_count,
         attempted=len(delivery_results),
         reason=reason,
     )
