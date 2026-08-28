@@ -371,39 +371,56 @@ async def _process_tazworks_order_completed(
                 db=db,
             )
 
-        # Auto-trigger insurance notification if configured
+        # Insurance auto-send + stage auto-advance are pipeline decisions, so
+        # they only fire while this result is still the live hiring signal. A
+        # human who already completed the MVR step by hand (e.g. ran it in
+        # Samba) or already moved the candidate takes precedence over a late
+        # or unsolicited callback; the report above is ingested either way.
         if normalized_status in ("clear", "review"):
-            try:
-                from fleetmule_core.services import hiring_service
+            from fleetmule_core.services import hiring_service
 
-                await hiring_service.maybe_auto_send_insurance_notification(
-                    db,
-                    candidate=driver,
-                    trigger_step="mvr",
+            try:
+                fire_pipeline_effects = (
+                    await hiring_service.should_auto_advance_after_mvr_completion(
+                        db, candidate=driver
+                    )
                 )
             except Exception:
+                # Fail closed: never move a candidate on an unverifiable state.
                 logger.warning(
-                    "insurance_auto_send_failed_after_mvr",
+                    "mvr_completion_gate_failed",
                     driver_id=driver.id,
+                    order_guid=order_guid,
                     exc_info=True,
                 )
+                fire_pipeline_effects = False
 
-        # Auto-advance stage after MVR result
-        if normalized_status in ("clear", "review"):
-            try:
-                from fleetmule_core.services import hiring_service
+            if fire_pipeline_effects:
+                try:
+                    await hiring_service.maybe_auto_send_insurance_notification(
+                        db,
+                        candidate=driver,
+                        trigger_step="mvr",
+                    )
+                except Exception:
+                    logger.warning(
+                        "insurance_auto_send_failed_after_mvr",
+                        driver_id=driver.id,
+                        exc_info=True,
+                    )
 
-                await hiring_service.maybe_auto_advance(
-                    db,
-                    candidate=driver,
-                    trigger_step="mvr",
-                )
-            except Exception:
-                logger.warning(
-                    "auto_advance_failed_after_mvr",
-                    driver_id=driver.id,
-                    exc_info=True,
-                )
+                try:
+                    await hiring_service.maybe_auto_advance(
+                        db,
+                        candidate=driver,
+                        trigger_step="mvr",
+                    )
+                except Exception:
+                    logger.warning(
+                        "auto_advance_failed_after_mvr",
+                        driver_id=driver.id,
+                        exc_info=True,
+                    )
 
         # Opportunistic composite score recompute after MVR result
         try:

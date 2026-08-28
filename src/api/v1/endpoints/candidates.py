@@ -190,6 +190,11 @@ from src.utils.recruiter import resolve_recruiter_assignment
 
 router = APIRouter()
 internal_router = APIRouter()
+# Separate from ``internal_router`` so it can be mounted without an
+# ``agent:*`` tag. These routes answer with a file, which is not a tool
+# result: a model has no way to pass one on, and the tag is what would offer
+# it as something to call. The web app downloads them exactly as before.
+export_router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
@@ -1697,7 +1702,7 @@ async def delete_application_entry(
         return _build_application_response(app)
 
 
-@internal_router.get(
+@export_router.get(
     "/{candidate_id}/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="export_candidate_application_pdf",
@@ -1746,7 +1751,7 @@ async def export_candidate_application_pdf(
     )
 
 
-@internal_router.get(
+@export_router.get(
     "/{candidate_id}/consents/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="export_candidate_consent_pdf",

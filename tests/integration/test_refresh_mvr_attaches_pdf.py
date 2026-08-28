@@ -12,9 +12,11 @@ RBAC v2: admin_user bypasses carrier-permission checks automatically.
 
 from __future__ import annotations
 
+import contextlib
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import EntityDocument, EntityDocumentFile
@@ -368,3 +370,134 @@ class TestRefreshMvrAttachesPdf:
         )
 
         assert resp.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Cross-channel ordering: refresh-mvr vs the TazWorks webhook
+# ---------------------------------------------------------------------------
+
+# The webhook extracts the order GUID from resourcePath, so this order id must
+# be UUID-shaped (unlike the plain _ORDER_ID used by the tests above).
+_UUID_ORDER_ID = "5da87ec6-bb3b-4ab1-b0c7-b1112822a80c"
+
+
+def _webhook_session_factory(db):
+    """async_session_factory stand-in so the webhook's background task uses *db*."""
+
+    @contextlib.asynccontextmanager
+    async def _factory():
+        yield db
+
+    return _factory
+
+
+class TestRefreshThenWebhookOrdering:
+    """A recruiter-initiated poll must not disarm the webhook's auto-advance.
+
+    ``refresh-mvr`` stamps ``mvr_completed_at`` but never advances the stage
+    itself, so if it wins the race against the provider callback, the callback
+    is the only thing left that can advance the candidate.
+    """
+
+    @pytest.mark.asyncio
+    async def test_refresh_before_webhook_still_auto_advances(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier_with_membership(db, admin_user, usdot="RFR100010")
+        carrier.settings = {
+            "hiring_pipeline": {
+                "steps": [{"id": "mvr", "enabled": True, "position": 0}],
+                "enforce_order": False,
+                "auto_advance": {"enabled": True},
+            }
+        }
+        await carrier.save(db)
+
+        candidate = await _make_candidate_with_mvr_order(
+            db,
+            carrier.id,
+            order_id=_UUID_ORDER_ID,
+            last_name="RaceWinner",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+
+        mock_mvr = MagicMock()
+        mock_mvr.get_order_status = AsyncMock(return_value=_COMPLETE_STATUS_RESPONSE)
+        mock_mvr.get_order_report_pdf = AsyncMock(return_value=_FAKE_PDF)
+        mock_s3 = MagicMock()
+        mock_s3.upload_file = MagicMock(return_value=True)
+
+        # 1. Recruiter clicks "Refresh MVR" and the order is already complete.
+        with (
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=mock_s3
+            ),
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        assert resp.status_code == 200
+
+        await db.refresh(candidate)
+        assert candidate.mvr_completed_at is not None
+        assert candidate.lifecycle_stage == LifecycleStage.screening
+
+        # 2. The provider callback for that same fresh order arrives afterwards.
+        with (
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _webhook_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.mvr_service.get_mvr_service",
+                return_value=mock_mvr,
+            ),
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=mock_s3
+            ),
+            patch(
+                "fleetmule_core.services.notification_service."
+                "notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                "/api/v1/webhooks/tazworks",
+                json={
+                    "version": 1,
+                    "resourceGuid": _UUID_ORDER_ID,
+                    "event": "order.completed",
+                    "resourcePath": f"/clients/abc/orders/{_UUID_ORDER_ID}",
+                    # Newer than mvr_completed_at, so the pre-existing
+                    # out-of-order guard does not short-circuit the event.
+                    "timestamp": 4102444800,
+                    "baseClientGuid": "abc",
+                    "instanceGuid": "def",
+                },
+            )
+        assert resp.status_code == 200
+
+        await db.refresh(candidate)
+        assert candidate.lifecycle_stage == LifecycleStage.background_check
+
+        result = await db.execute(
+            select(CandidateActivity).where(
+                CandidateActivity.driver_id == candidate.id,
+                CandidateActivity.type == "stage_change",
+            )
+        )
+        auto_moves = [
+            a
+            for a in result.scalars().all()
+            if (a.metadata_ or {}).get("trigger_step") == "mvr"
+        ]
+        assert len(auto_moves) == 1

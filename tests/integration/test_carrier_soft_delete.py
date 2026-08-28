@@ -297,6 +297,74 @@ class TestCarrierSoftDeleteDataRetention:
         assert row.name == "Retain Carrier"
 
 
+class TestCarrierSoftDeleteDisablesScheduledTasks:
+    """DELETE /carriers/{id} disables the carrier's scheduled automations too.
+
+    Regression for ENG-497: soft-deleted carriers kept running scheduled
+    automations (and emailing former members) forever.
+    """
+
+    @pytest.mark.asyncio
+    async def test_delete_disables_all_active_scheduled_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        from fleetmule_core.models.scheduled_task import (
+            ScheduledTask,
+            ScheduledTaskStatus,
+            ScheduledTaskType,
+        )
+
+        carrier = await _make_carrier(db, name="ScheduledTaskTeardown Carrier")
+        await auto_assign_carrier_owner(db, user=super_admin_user, carrier=carrier)
+        await _give_membership(db, super_admin_user, carrier)
+
+        active_task = ScheduledTask(
+            client_id=carrier.id,
+            name="FMCSA Auto-Sync",
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            interval_minutes=1440,
+            status=ScheduledTaskStatus.active,
+            delivery_channels=[],
+            is_system=True,
+        )
+        await active_task.save(db)
+        already_disabled_task = ScheduledTask(
+            client_id=carrier.id,
+            name="Document Analysis",
+            task_type=ScheduledTaskType.document_ai_backfill,
+            interval_minutes=1440,
+            status=ScheduledTaskStatus.disabled,
+            delivery_channels=[],
+            is_system=True,
+        )
+        await already_disabled_task.save(db)
+        carrier_id = carrier.id
+        active_task_id = active_task.id
+        await db.commit()
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert resp.status_code == 204
+
+        db.expire_all()
+        result = await db.execute(
+            select(ScheduledTask).where(ScheduledTask.client_id == carrier_id)
+        )
+        tasks = result.scalars().all()
+        assert len(tasks) == 2
+        assert all(t.status == ScheduledTaskStatus.disabled for t in tasks)
+
+        # The previously-active task in particular flipped to disabled.
+        flipped = next(t for t in tasks if t.id == active_task_id)
+        assert flipped.status == ScheduledTaskStatus.disabled
+
+
 class _FakeStripe:
     """Records cancel calls so teardown behaviour can be asserted."""
 

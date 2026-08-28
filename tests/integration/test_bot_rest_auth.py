@@ -303,3 +303,66 @@ class TestBotRestAuthRbacDenial:
             f"Expected 403 for viewer creating driver via bot auth, "
             f"got {response.status_code}: {response.text}"
         )
+
+
+# ---------------------------------------------------------------------------
+# (f) Bot headers on a multipart body — how the agent uploads a file
+# ---------------------------------------------------------------------------
+
+
+class TestBotRestAuthWithMultipartBody:
+    """Bot-key auth has to survive the request the agent actually sends.
+
+    Every other case here carries a JSON body or none. File uploads are the
+    one agent path that does not: the client drops its ``Content-Type:
+    application/json`` header so httpx can set the multipart boundary
+    instead. Auth reads headers and the endpoint reads the body, so the two
+    are independent in principle — this pins that they are in practice,
+    because the failure would appear only on upload routes.
+    """
+
+    async def test_bot_headers_authenticate_a_multipart_upload(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Reaching the endpoint's own 20-file cap proves auth passed first.
+
+        A rejected key would have produced 401/403 before the body was
+        looked at, and a mis-parsed body would not have counted 21 files.
+        """
+        carrier = await _make_carrier(db, "BOTUP001")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/bulk-intake",
+            files=[
+                ("files", (f"d{i}.pdf", b"%PDF-1.4 fake", "application/pdf"))
+                for i in range(21)
+            ],
+            headers=_bot_headers(admin_user.id),
+        )
+
+        assert response.status_code == 400, response.text
+        assert "20" in response.text
+
+    async def test_wrong_bot_key_is_rejected_before_the_body_is_read(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """A multipart body must not become a way past the key check."""
+        carrier = await _make_carrier(db, "BOTUP002")
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/documents/bulk-intake",
+            files=[("files", ("d.pdf", b"%PDF-1.4 fake", "application/pdf"))],
+            headers=_bot_headers(
+                admin_user.id, bot_key="wrong-key-wrong-key-wrong-key-xx"
+            ),
+        )
+
+        assert response.status_code in (401, 403), response.text

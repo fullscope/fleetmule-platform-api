@@ -159,6 +159,48 @@ class TestTelegramToken:
         assert "inactive" in response.json()["detail"].lower()
 
     @pytest.mark.asyncio
+    async def test_relinked_account_signs_in_despite_a_dead_duplicate(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An account linked, deactivated and linked again must still sign in.
+
+        ``users.telegram_chat_id`` has no unique constraint, so both rows match.
+        The dead one is created first on purpose: reading whichever row came
+        back first refuses the live account as inactive.
+        """
+        chat_id = "555444333"
+        dead = User(
+            email="tg_dead@example.com",
+            first_name="Dead",
+            last_name="Link",
+            hashed_password=get_password_hash("TelegramPass1"),
+            role=SystemRoleEnum.user,
+            is_active=False,
+            telegram_chat_id=chat_id,
+        )
+        await dead.save(db)
+        live = User(
+            email="tg_live@example.com",
+            first_name="Live",
+            last_name="Link",
+            hashed_password=get_password_hash("TelegramPass1"),
+            role=SystemRoleEnum.user,
+            is_active=True,
+            telegram_chat_id=chat_id,
+        )
+        await live.save(db)
+
+        response = await client.post(
+            _URL,
+            json={"telegram_chat_id": chat_id},
+            headers={"X-Bot-Api-Key": _TEST_BOT_API_KEY},
+        )
+
+        assert response.status_code == 200
+
+    @pytest.mark.asyncio
     async def test_returned_jwt_is_valid(
         self, client: AsyncClient, db: AsyncSession, telegram_user: User
     ):

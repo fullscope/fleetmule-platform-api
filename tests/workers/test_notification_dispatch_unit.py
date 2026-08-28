@@ -35,6 +35,7 @@ def _make_payload(
     title: str = "Test Title",
     message: str = "Test message.",
     entity_id: int = 42,
+    entity_name: str | None = None,
     action_url: str | None = "/carriers/1/hiring/42",
 ) -> dict:
     return {
@@ -43,6 +44,7 @@ def _make_payload(
         "title": title,
         "message": message,
         "entity_id": entity_id,
+        "entity_name": entity_name,
         "action_url": action_url,
     }
 
@@ -299,6 +301,65 @@ class TestSendNotificationEmailAsync:
         assert call_kwargs["to"] == "happy@example.com"
         expected_key = f"notif:{event_type}:{user_id}:{entity_id}"
         assert call_kwargs["idempotency_key"] == expected_key
+
+    async def test_email_forwards_entity_name_to_subject_builder(self):
+        """ENG-530: entity_name must reach the subject builder so notices for
+        different carriers/drivers don't collide on a generic event title."""
+        from src.workers.tasks.notification_dispatch import (
+            _send_notification_email_async,
+        )
+
+        user_id = 7
+        mock_user = _make_mock_user(user_id=user_id, email="happy@example.com")
+        mock_carrier = _make_mock_carrier(carrier_id=1, name="Taylor Transportation")
+
+        mock_db = MagicMock()
+        mock_db.get = AsyncMock(side_effect=[mock_user, mock_carrier])
+
+        mock_email_service = MagicMock()
+        mock_email_service.send_notification_email = MagicMock()
+        mock_settings = _make_mock_settings()
+
+        payload = _make_payload(
+            event_type="mvr_completed",
+            client_id=1,
+            entity_id=99,
+            entity_name="Jane Driver",
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(mock_db),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_default_email_service",
+                return_value=mock_email_service,
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".user_has_role_for_event",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_preferences_service"
+                ".should_notify_user",
+                new=AsyncMock(return_value=True),
+            ),
+            patch(
+                "fleetmule_core.services.notification_email_builder"
+                ".build_notification_email_html",
+                return_value=("subject", "<html></html>"),
+            ) as mock_builder,
+            patch(
+                "src.workers.tasks.notification_dispatch.settings",
+                mock_settings,
+            ),
+        ):
+            await _send_notification_email_async(user_id, payload)
+
+        mock_builder.assert_called_once()
+        assert mock_builder.call_args.kwargs["entity_name"] == "Jane Driver"
 
 
 # ---------------------------------------------------------------------------

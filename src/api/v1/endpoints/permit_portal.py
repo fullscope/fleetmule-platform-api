@@ -38,6 +38,7 @@ from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
     CurrentUser,
+    RequestSource,
 )
 from src.deps.rbac import require_carrier_permission
 from src.schemas.document import EntityDocumentRead
@@ -48,10 +49,12 @@ from src.schemas.permit import (
     CarrierPermitConfigRead,
     CarrierPermitConfigUpdate,
     GetPermitDocumentRequest,
+    PermitDocumentDispatchRead,
     PermitInventoryFetchRead,
     PermitInventorySnapshotRead,
     PermitPortalVehicleRead,
     PermitRetryJobRead,
+    PermitRunRead,
     PermitTaskStatusResponse,
     PortalInfoRead,
     PortalVehicleRead,
@@ -295,6 +298,10 @@ async def update_permit_config(
     return config
 
 
+# No agent:* tag, unlike its list/create/update siblings: deleting the config
+# drops the portal login binding, and rebuilding it requires entering portal
+# credentials — a write that is deliberately kept off the agent surface. An
+# agent could therefore take this action but never undo it, so it stays manual.
 @router.delete(
     "/config/{config_id}",
     status_code=status.HTTP_204_NO_CONTENT,
@@ -1280,7 +1287,7 @@ async def remove_vehicle_from_portal(
     "/portal/get-document",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     response_model=EntityDocumentRead | None,
-    responses={202: {"model": SyncResultRead}},
+    responses={202: {"model": PermitDocumentDispatchRead}},
     operation_id="get_permit_document",
     tags=["agent:fleet"],
 )
@@ -1288,6 +1295,7 @@ async def get_permit_document(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    request_source: RequestSource,
     request_body: GetPermitDocumentRequest,
     permit_type: PermitType = PermitType.kentucky,
 ) -> Any:
@@ -1298,15 +1306,27 @@ async def get_permit_document(
     portal's fee (New Mexico $10/yr, New York $1.50 biennial, California
     variable). Never call it to inspect or find an existing permit; use
     ``list_permits_by_vehicle`` for that, and ``remove_vehicle_from_portal``
-    to cancel one. Calling it twice can double-enroll the vehicle.
+    to cancel one.
+
+    Calling it again while a request for the same vehicle and portal is still
+    running is safe: nothing new is dispatched and the response describes the
+    run already going (``status`` ``"already_running"``, with that run's
+    ``task_id``, or no ``task_id`` at all if it has not reached a worker yet
+    — use ``run_id`` and ``list_permit_runs`` then). Calling it again *after*
+    one has finished is a fresh acquisition and can enroll and charge a second
+    time, so do that only when the user asked for it. That guard is this
+    operation's alone — ``create_permit`` and ``retry_permit`` reach the same
+    portal with nothing de-duplicating them.
 
     All portals with browser or hybrid access_mode (KY, OR, NM, NY) dispatch a
-    Celery task to the browser-worker and return 202 immediately.
-    Poll the task status via GET /portal/task/{task_id}.
+    Celery task to the browser-worker and return 202 immediately with
+    ``status`` ``"dispatched"``. Poll it via GET /portal/task/{task_id}.
 
     Returns HTTP 404 if the portal does not support GET_DOCUMENT.
     Returns HTTP 422 if the vehicle is not found, does not belong to this carrier,
     or has no VIN.
+    Returns HTTP 503 if the request could not be queued at all — nothing
+    reached the portal, so it is safe to try again.
     """
     if not has_capability(permit_type, PortalCapability.GET_DOCUMENT):
         info = get_portal(permit_type)
@@ -1347,20 +1367,139 @@ async def get_permit_document(
                 ),
             )
 
+        # Claim the run BEFORE dispatching. Two things depend on the row
+        # existing by the time this returns: the permit page has to be able to
+        # show *Processing* to somebody who did not place the request, and a
+        # second request for the same vehicle + portal has to be turned away
+        # rather than enrolling the vehicle with the state a second time and
+        # charging the carrier's card again.
+        from src.services.permit_run_service import (
+            QUEUED_STALE_AFTER,
+            attach_task_id,
+            fail_permit_run_by_id,
+            start_permit_run,
+        )
+
+        run, created = await start_permit_run(
+            db,
+            carrier_id=client.id,
+            vehicle_id=request_body.vehicle_id,
+            permit_type=permit_type,
+            source=request_source,
+            requested_by=current_user.id,
+        )
+        if not created:
+            # Somebody is already ordering this exact permit. Hand back the
+            # run they started, so the caller reports (and polls) the real
+            # request instead of believing it opened a second one.
+            if run.client_id != client.id:
+                # ``find_active_run`` matches on vehicle + portal alone, which
+                # is right while a vehicle belongs to one carrier for the life
+                # of a run. If that ever stops holding, the alternative to
+                # refusing is echoing another carrier's run id and task id
+                # back to this one.
+                logger.error(
+                    "permit_run_carrier_mismatch",
+                    request_client_id=client.id,
+                    run_client_id=run.client_id,
+                    run_id=run.id,
+                    vehicle_id=request_body.vehicle_id,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        "A permit request for this vehicle is already running "
+                        "under a different carrier."
+                    ),
+                )
+            logger.info(
+                "permit_document_browser_already_running",
+                client_id=client.id,
+                permit_type=permit_type,
+                vehicle_id=request_body.vehicle_id,
+                run_id=run.id,
+                task_id=run.celery_task_id,
+            )
+            content: dict[str, Any] = {
+                "status": "already_running",
+                "message": (
+                    f"A {portal_info.name} permit request for this vehicle "
+                    "is already in progress — no second request was sent."
+                ),
+                "run_id": run.id,
+            }
+            # Omitted rather than empty when the run has not reached a worker:
+            # a caller handed ``task_id: ""`` polls with it regardless of what
+            # the docstring says, and gets a stranger's answer or a 404.
+            if run.celery_task_id:
+                content["task_id"] = run.celery_task_id
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=content,
+            )
+
         # Dispatch async Celery task for browser/hybrid portals (KY, OR, NM, NY)
         from src.workers.celery_app import app as celery_app
 
-        task = celery_app.send_task(
-            "src.workers.tasks.permit_automation.get_permit_document_browser",
-            args=[
-                client.id,
-                permit_type.value,
-                request_body.vehicle_id,
-                current_user.id,
-            ],
-            queue="permits",
-        )
+        try:
+            task = celery_app.send_task(
+                "src.workers.tasks.permit_automation.get_permit_document_browser",
+                args=[
+                    client.id,
+                    permit_type.value,
+                    request_body.vehicle_id,
+                    current_user.id,
+                ],
+                queue="permits",
+                # The row stops believing in a queued run after
+                # QUEUED_STALE_AFTER; the message has to stop at the same
+                # moment, not merely a similar one. Without this a message
+                # that outlives its row still executes — against a run the
+                # user has already been told is dead and may have replaced,
+                # which is a second enrolment and a second charge.
+                expires=QUEUED_STALE_AFTER.total_seconds(),
+            )
+        except Exception:
+            logger.exception(
+                "permit_document_browser_dispatch_failed",
+                client_id=client.id,
+                permit_type=permit_type,
+                vehicle_id=request_body.vehicle_id,
+                run_id=run.id,
+            )
+            # The run is claimed but nothing will ever work on it, so close it
+            # rather than let it hold the vehicle's portal until it goes
+            # stale. Guarded because whatever stopped the broker may well have
+            # stopped the database too, and a failure here must not turn a
+            # clean 503 into a 500 — the staleness sweep is the backstop.
+            try:
+                await fail_permit_run_by_id(
+                    db,
+                    run.id,
+                    message=(
+                        "The permit request could not be queued. Please try again."
+                    ),
+                )
+            except Exception:  # noqa: BLE001 — the 503 outranks the bookkeeping
+                logger.warning(
+                    "permit_run_close_after_dispatch_failure_failed", run_id=run.id
+                )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Could not queue the permit request. Please try again.",
+            ) from None
+
         task_id = task.id if task is not None else "mock"
+        try:
+            await attach_task_id(db, run.id, task_id)
+        except Exception:  # noqa: BLE001 — the work is already dispatched
+            # Reporting failure here would be a lie the user acts on: the task
+            # is running, and a retry prompted by a 500 would be refused by
+            # the run this write failed to annotate. The worker re-attaches
+            # the id itself when it picks the run up.
+            logger.warning(
+                "permit_run_task_id_attach_failed", run_id=run.id, task_id=task_id
+            )
 
         logger.info(
             "permit_document_browser_dispatched",
@@ -1368,6 +1507,8 @@ async def get_permit_document(
             permit_type=permit_type,
             vehicle_id=request_body.vehicle_id,
             task_id=task_id,
+            run_id=run.id,
+            source=str(request_source),
         )
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
@@ -1375,6 +1516,7 @@ async def get_permit_document(
                 "task_id": task_id,
                 "status": "dispatched",
                 "message": f"Permit document retrieval started for {portal_info.name}",
+                "run_id": run.id,
             },
         )
 
@@ -2020,6 +2162,41 @@ async def schedule_permit_retry(
         user_id=current_user.id,
     )
     return job
+
+
+@router.get(
+    "/portal/runs",
+    response_model=list[PermitRunRead],
+    dependencies=[Depends(require_carrier_permission("permits.view"))],
+    operation_id="list_permit_runs",
+    tags=["agent:fleet"],
+)
+async def list_permit_runs(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    vehicle_id: int | None = None,
+) -> Any:
+    """Permits currently being fetched for this carrier's vehicles.
+
+    The permit page renders one *Processing* card per row, which is the only
+    way a request placed somewhere else — in chat, by a colleague, in another
+    tab — becomes visible here. Worth reading before ordering a permit: a
+    vehicle and portal listed here already has one being fetched, and asking
+    again would be refused rather than starting a second run.
+
+    Covers ``get_permit_document`` only. Enrolling a vehicle, cancelling a
+    registration and paying a past-due fee also run in the background and are
+    not listed here, so an empty result does not mean the portal is idle.
+
+    Abandoned runs drop out on their own, so an empty list means nothing is
+    running rather than that nothing was ever asked for. A carrier-wide list
+    is capped at 200 — pass ``vehicle_id`` for a complete answer about one
+    vehicle, which is never more than one run per portal.
+    """
+    from src.services.permit_run_service import active_permit_runs
+
+    return await active_permit_runs(db, carrier_id=client.id, vehicle_id=vehicle_id)
 
 
 @router.get(
