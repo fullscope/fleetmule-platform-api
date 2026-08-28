@@ -478,8 +478,9 @@ class _BusyRedisStub:
         self._bucket(key).update(mapping)
         return len(mapping)
 
-    async def zrem(self, key, member):
-        return 1 if self._bucket(key).pop(member, None) is not None else 0
+    async def zrem(self, key, *members):
+        bucket = self._bucket(key)
+        return sum(1 for m in members if bucket.pop(m, None) is not None)
 
 
 class TestBusyPresenceHelpers:
@@ -541,23 +542,24 @@ class TestHeartbeatBusyState:
     ``is_busy`` flag, with the same TTL semantics as presence."""
 
     def _make_app(self, user_id: int = 5):
-        from src.api.deps import get_current_active_user, get_uc_redis
+        # /heartbeat and /offline are deliberately DB-free: they resolve the
+        # caller through get_current_user_id (JWT-only), not the session-
+        # opening get_current_active_user — so that's the dependency to
+        # override here.
+        from src.api.deps import get_current_user_id, get_uc_redis
 
         app = FastAPI()
         app.include_router(uc_twilio_voice.router, prefix="/voice")
-        user = MagicMock()
-        user.id = user_id
-        user.is_active = True
 
-        async def _user():
-            return user
+        async def _user_id():
+            return user_id
 
         redis = _BusyRedisStub()
 
         async def _redis():
             return redis
 
-        app.dependency_overrides[get_current_active_user] = _user
+        app.dependency_overrides[get_current_user_id] = _user_id
         app.dependency_overrides[get_uc_redis] = _redis
         return app, redis
 
@@ -621,6 +623,117 @@ class TestHeartbeatBusyState:
         assert resp.status_code == 403
         # Lock unchanged.
         assert "operator-9-other" in redis.busy
+
+
+class TestBatchedPresence:
+    """One request per tick carrying every identity the browser holds,
+    refreshed via multi-member ZADD/ZREM."""
+
+    _make_app = TestHeartbeatBusyState._make_app
+
+    def test_heartbeat_batch_registers_every_identity(self):
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        idents = ["operator-5-1-aa", "operator-5-2-bb", "operator-5-3-cc"]
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identities": idents, "is_busy": True},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "count": 3}
+        for ident in idents:
+            assert ident in redis.online
+            assert ident in redis.busy
+
+    def test_heartbeat_batch_clears_busy_for_every_identity(self):
+        app, redis = self._make_app(user_id=5)
+        idents = ["operator-5-1-aa", "operator-5-2-bb"]
+        for ident in idents:
+            redis.busy[ident] = 9_999_999_999
+
+        client = TestClient(app)
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identities": idents, "is_busy": False},
+        )
+
+        assert resp.status_code == 200
+        assert not redis.busy
+        for ident in idents:
+            assert ident in redis.online
+
+    def test_heartbeat_batch_with_one_forged_identity_writes_nothing(self):
+        """All-or-nothing: a forged entry rejects the whole batch before any
+        write, matching the single-identity 403 semantics — never silently
+        dropping the bad entry while refreshing the rest."""
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        resp = client.post(
+            "/voice/heartbeat",
+            json={"identities": ["operator-5-1-aa", "operator-9-1-zz"]},
+        )
+
+        assert resp.status_code == 403
+        assert not redis.online
+        assert not redis.busy
+
+    def test_heartbeat_merges_legacy_field_with_batch(self):
+        """A body carrying both the legacy singular field and the batch
+        refreshes the union (rollout window: cached SPA + new SPA shapes)."""
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        resp = client.post(
+            "/voice/heartbeat",
+            json={
+                "identity": "operator-5-1-aa",
+                "identities": ["operator-5-1-aa", "operator-5-2-bb"],
+            },
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["count"] == 2
+        assert set(redis.online) == {"operator-5-1-aa", "operator-5-2-bb"}
+
+    def test_heartbeat_empty_body_is_a_noop(self):
+        app, redis = self._make_app(user_id=5)
+        client = TestClient(app)
+
+        resp = client.post("/voice/heartbeat", json={})
+
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "count": 0}
+        assert not redis.online
+
+    def test_offline_batch_removes_presence_and_busy_for_all(self):
+        app, redis = self._make_app(user_id=5)
+        idents = ["operator-5-1-aa", "operator-5-2-bb"]
+        for ident in idents:
+            redis.online[ident] = 9_999_999_999
+            redis.busy[ident] = 9_999_999_999
+
+        client = TestClient(app)
+        resp = client.post("/voice/offline", json={"identities": idents})
+
+        assert resp.status_code == 200
+        assert not redis.online
+        assert not redis.busy
+
+    def test_offline_batch_with_forged_identity_removes_nothing(self):
+        app, redis = self._make_app(user_id=5)
+        redis.online["operator-9-1-zz"] = 9_999_999_999
+
+        client = TestClient(app)
+        resp = client.post(
+            "/voice/offline",
+            json={"identities": ["operator-5-1-aa", "operator-9-1-zz"]},
+        )
+
+        assert resp.status_code == 403
+        assert "operator-9-1-zz" in redis.online
 
 
 # ---------------------------------------------------------------------------

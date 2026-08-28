@@ -400,6 +400,53 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 
 
+async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
+    """Resolve the caller's user id from the JWT alone — no DB session.
+
+    For high-frequency endpoints that only need to know *who* is calling
+    (e.g. the voice presence heartbeat, which touches nothing but Redis).
+    Same JWT validation as ``get_current_user`` Path 1, but never opens a
+    pooled DB connection. Trade-off: no ``is_active`` re-check — a
+    deactivated user is cut off by any other endpoint's 401 within the
+    access-token TTL, so only use this where that window is acceptable.
+    """
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if not token:
+        raise credentials_exception
+
+    try:
+        secret = settings.SECRET_KEY
+        if hasattr(secret, "get_secret_value"):
+            secret = secret.get_secret_value()
+
+        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+
+        # Same guard as get_current_user: reject non-access tokens (e.g.
+        # MFA step-up tokens) so this path can't bypass the second factor.
+        if payload.get("type") != "access":
+            raise credentials_exception
+
+        sub = payload.get("sub")
+        if sub is None:
+            raise credentials_exception
+        user_id = int(sub)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.debug("jwt_decode_error", exc_info=True)
+        raise credentials_exception from None
+
+    structlog.contextvars.bind_contextvars(user_id=user_id)
+    return user_id
+
+
+CurrentUserId = Annotated[int, Depends(get_current_user_id)]
+
+
 async def authenticate_request(request: Request) -> User:
     """Authenticate a request from its ``Authorization: Bearer`` header.
 
