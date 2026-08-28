@@ -35,7 +35,21 @@ async def _load_carrier_permit_cards(db, carrier_id: int) -> list:
     from fleetmule_core.services.billing import card_service
 
     card = await card_service.assigned_permit_card_for_carrier(db, carrier_id)
-    return [card] if card else []
+    if card is None:
+        logger.warning("permit_card_resolved_none", carrier_id=carrier_id)
+        return []
+    # Record which card a run is about to be charged on — without this there is
+    # no way to tell an assigned-card charge from a silent pool fallback.
+    assignment = await card_service.get_assignment(db, carrier_id)
+    logger.info(
+        "permit_card_resolved",
+        carrier_id=carrier_id,
+        card_id=card.id,
+        card_label=card.card_label,
+        card_last_four=card.card_last_four,
+        is_fallback=not (assignment and assignment.card_id == card.id),
+    )
+    return [card]
 
 
 def _billing_address_fields(
@@ -570,7 +584,7 @@ async def _run_automation(permit_id: int) -> dict:
                 credential.secondary_identifier or credential.notes or ""
             )
 
-        # Load the owner's unified-wallet permit cards (primary then backup).
+        # Resolve the carrier's assigned permit card (one card per carrier).
         cards = await _load_carrier_permit_cards(db, permit.client_id)
 
         payment_card = None
@@ -2757,8 +2771,8 @@ async def _pay_ctc_past_due_fee(
         carrier_state = getattr(carrier, "state", "") or ""
         carrier_zip_code = getattr(carrier, "zip_code", "") or ""
 
-        # Default card first (is_default_backup ascending → primary before
-        # backup), matching the get-document auto-enroll card selection.
+        # The carrier's assigned permit card, matching the get-document
+        # auto-enroll card selection.
         cards = await _load_carrier_permit_cards(db, carrier_id)
         if not cards:
             return {

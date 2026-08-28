@@ -270,6 +270,72 @@ class TestPermitCardAssignment:
         assert rows[carrier.id]["card_id"] == card["id"]
         assert rows[carrier.id]["carrier_name"] == carrier.name
 
+    async def test_list_reports_the_card_actually_charged(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        """/assignments must expose the effective card, not just the pick.
+
+        The settings UI used to render a bare "—" for a carrier whose assigned
+        card had been removed, which read as "nothing set" while permit runs
+        charged the oldest pool card.
+        """
+        carrier = await _make_owned_carrier(db, test_user, "9991014")
+        headers = {"Authorization": f"Bearer {test_token}"}
+        oldest = (await client.post(BASE, headers=headers, json=_RAW)).json()
+        second = (
+            await client.post(
+                BASE,
+                headers=headers,
+                json={
+                    **_RAW,
+                    "card_label": "Second",
+                    "card_number": "4000000000000002",
+                },
+            )
+        ).json()
+
+        # Adding the first card configures the carrier outright — no implicit
+        # fallback left to reason about.
+        rows = {
+            r["carrier_id"]: r
+            for r in (await client.get(f"{BASE}/assignments", headers=headers)).json()
+        }
+        row = rows[carrier.id]
+        assert row["card_id"] == oldest["id"]
+        assert row["is_fallback"] is False
+        assert row["assignment_is_stale"] is False
+        assert row["effective_card_id"] == oldest["id"]
+
+        # Explicit pick → effective card is the pick, no fallback.
+        await client.put(
+            f"{BASE}/assignments/{carrier.id}",
+            headers=headers,
+            json={"card_id": second["id"]},
+        )
+        rows = {
+            r["carrier_id"]: r
+            for r in (await client.get(f"{BASE}/assignments", headers=headers)).json()
+        }
+        row = rows[carrier.id]
+        assert row["card_id"] == second["id"]
+        assert row["effective_card_id"] == second["id"]
+        assert row["is_fallback"] is False
+
+        # Removing the picked card moves the carrier onto the remaining card
+        # rather than leaving a pointer to a dead one.
+        assert (
+            await client.delete(f"{BASE}/{second['id']}", headers=headers)
+        ).status_code == 204
+        rows = {
+            r["carrier_id"]: r
+            for r in (await client.get(f"{BASE}/assignments", headers=headers)).json()
+        }
+        row = rows[carrier.id]
+        assert row["card_id"] == oldest["id"]
+        assert row["assignment_is_stale"] is False
+        assert row["is_fallback"] is False
+        assert row["effective_card_id"] == oldest["id"]
+
     async def test_assign_unowned_carrier_404(
         self, client: AsyncClient, db: AsyncSession, test_user, test_token
     ):
@@ -343,6 +409,237 @@ class TestAssignedCardSelection:
         assigned = await card_service.assigned_permit_card_for_carrier(db, carrier.id)
         assert assigned is not None and assigned.id == second.id
 
+    async def test_removing_assigned_card_detaches_the_assignment(
+        self, db: AsyncSession, test_user
+    ):
+        """Replacing a carrier's card must not silently revert it to the oldest.
+
+        Cards are soft-deleted, so the ``ON DELETE SET NULL`` FK never fires.
+        Left alone the assignment kept pointing at the dead card, the resolver
+        rejected it, and the carrier fell back to the owner's *first* pool card
+        — charging the operator's oldest card instead of the replacement they
+        had just added.
+        """
+        carrier = await _make_owned_carrier(db, test_user, "9991021")
+        oldest = await card_service.create_card(
+            db,
+            test_user,
+            card_label="Oldest",
+            card_holder_name="Jane",
+            card_number="4242424242424242",
+            card_expiry="12/30",
+            card_cvv="123",
+            billing_address="1 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
+        )
+        assigned = await card_service.create_card(
+            db,
+            test_user,
+            card_label="Assigned",
+            card_holder_name="Jane",
+            card_number="4000000000000002",
+            card_expiry="11/29",
+            card_cvv="456",
+            billing_address="2 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
+        )
+        await card_service.set_carrier_card(db, carrier.id, assigned.id)
+
+        # The operator "updates the card": remove the assigned one, add its
+        # replacement.
+        await card_service.delete_card(db, assigned)
+
+        # The dead pointer is replaced by a live card, never left dangling.
+        row = await card_service.get_assignment(db, carrier.id)
+        assert row is not None and row.card_id == oldest.id
+
+        replacement = await card_service.create_card(
+            db,
+            test_user,
+            card_label="Replacement",
+            card_holder_name="Jane",
+            card_number="5555555555554444",
+            card_expiry="10/31",
+            card_cvv="789",
+            billing_address="3 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
+        )
+
+        # Re-picking the replacement sticks.
+        await card_service.set_carrier_card(db, carrier.id, replacement.id)
+        got = await card_service.assigned_permit_card_for_carrier(db, carrier.id)
+        assert got is not None and got.id == replacement.id, (
+            f"picked {got.card_label!r}, not the replacement"
+        )
+        assert got.id != oldest.id
+
+    async def test_deleting_an_unassigned_card_leaves_others_alone(
+        self, db: AsyncSession, test_user
+    ):
+        """Detaching is scoped to the deleted card, not the whole pool."""
+        carrier = await _make_owned_carrier(db, test_user, "9991022")
+        keeper = await card_service.create_card(
+            db,
+            test_user,
+            card_label="Keeper",
+            card_holder_name="Jane",
+            card_number="4242424242424242",
+            card_expiry="12/30",
+            card_cvv="123",
+            billing_address="1 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
+        )
+        spare = await card_service.create_card(
+            db,
+            test_user,
+            card_label="Spare",
+            card_holder_name="Jane",
+            card_number="4000000000000002",
+            card_expiry="11/29",
+            card_cvv="456",
+            billing_address="2 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
+        )
+        await card_service.set_carrier_card(db, carrier.id, keeper.id)
+
+        await card_service.delete_card(db, spare)
+
+        row = await card_service.get_assignment(db, carrier.id)
+        assert row is not None and row.card_id == keeper.id
+        got = await card_service.assigned_permit_card_for_carrier(db, carrier.id)
+        assert got is not None and got.id == keeper.id
+
+
+class TestPermitCardAlwaysConfigured:
+    """Owner has at least one permit card ⇒ every carrier has one configured.
+
+    The card is materialised on ``carrier_permit_cards`` rather than re-derived
+    at run time, so Settings and the permit worker read the same explicit row.
+    """
+
+    async def _card(self, db, user, label: str, pan: str):
+        return await card_service.create_card(
+            db,
+            user,
+            card_label=label,
+            card_holder_name="Jane",
+            card_number=pan,
+            card_expiry="12/30",
+            card_cvv="123",
+            billing_address="1 Market St",
+            billing_city="San Francisco",
+            billing_state="CA",
+            billing_zip="94107",
+        )
+
+    async def test_first_card_backfills_existing_carriers(
+        self, db: AsyncSession, test_user
+    ):
+        """Adding the first card configures carriers that predate it."""
+        a = await _make_owned_carrier(db, test_user, "9994000")
+        b = await _make_owned_carrier(db, test_user, "9994001")
+        assert await card_service.get_assignment(db, a.id) is None
+
+        first = await self._card(db, test_user, "First", "4242424242424242")
+
+        for carrier in (a, b):
+            row = await card_service.get_assignment(db, carrier.id)
+            assert row is not None and row.card_id == first.id
+
+    async def test_later_cards_do_not_steal_existing_assignments(
+        self, db: AsyncSession, test_user
+    ):
+        """A second card must not silently repoint carriers already configured."""
+        carrier = await _make_owned_carrier(db, test_user, "9994002")
+        first = await self._card(db, test_user, "First", "4242424242424242")
+        await self._card(db, test_user, "Second", "4000000000000002")
+
+        row = await card_service.get_assignment(db, carrier.id)
+        assert row is not None and row.card_id == first.id
+
+    async def test_new_carrier_inherits_the_default_card(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        """A carrier created after the pool exists starts configured.
+
+        Goes through the real POST so it exercises the production path — the
+        create endpoint sets ``owner_id`` inline rather than calling
+        ``set_initial_owner`` (that helper commits, which would break the
+        endpoint's single-transaction guarantee).
+        """
+        headers = {"Authorization": f"Bearer {test_token}"}
+        first = await self._card(db, test_user, "First", "4242424242424242")
+
+        res = await client.post(
+            "/api/v1/carriers/",
+            headers=headers,
+            json={"name": "Fresh Carrier", "usdot_number": "9994003"},
+        )
+        assert res.status_code in (200, 201), res.text
+        carrier_id = res.json()["id"]
+
+        row = await card_service.get_assignment(db, carrier_id)
+        assert row is not None and row.card_id == first.id
+
+    async def test_clearing_an_assignment_falls_back_to_the_default(
+        self, db: AsyncSession, test_user
+    ):
+        """ "No specific card" means the default card, not no card."""
+        carrier = await _make_owned_carrier(db, test_user, "9994004")
+        first = await self._card(db, test_user, "First", "4242424242424242")
+        second = await self._card(db, test_user, "Second", "4000000000000002")
+        await card_service.set_carrier_card(db, carrier.id, second.id)
+
+        await card_service.set_carrier_card(db, carrier.id, None)
+        got = await card_service.ensure_carrier_permit_card(db, carrier.id)
+
+        assert got is not None and got.id == first.id
+        row = await card_service.get_assignment(db, carrier.id)
+        assert row is not None and row.card_id == first.id
+
+    async def test_deleting_the_last_card_leaves_nothing_to_charge(
+        self, db: AsyncSession, test_user
+    ):
+        """With an empty pool the assignment is cleared, not left dangling."""
+        carrier = await _make_owned_carrier(db, test_user, "9994005")
+        only = await self._card(db, test_user, "Only", "4242424242424242")
+        assert (await card_service.get_assignment(db, carrier.id)).card_id == only.id
+
+        await card_service.delete_card(db, only)
+
+        row = await card_service.get_assignment(db, carrier.id)
+        assert row is not None and row.card_id is None
+        assert await card_service.assigned_permit_card_for_carrier(db, carrier.id) is (
+            None
+        )
+
+    async def test_endpoint_reports_every_carrier_as_configured(
+        self, client: AsyncClient, db: AsyncSession, test_user, test_token
+    ):
+        carrier = await _make_owned_carrier(db, test_user, "9994006")
+        headers = {"Authorization": f"Bearer {test_token}"}
+        card = (await client.post(BASE, headers=headers, json=_RAW)).json()
+
+        rows = {
+            r["carrier_id"]: r
+            for r in (await client.get(f"{BASE}/assignments", headers=headers)).json()
+        }
+        row = rows[carrier.id]
+        assert row["card_id"] == card["id"]
+        assert row["effective_card_id"] == card["id"]
+        assert row["is_fallback"] is False
+        assert row["assignment_is_stale"] is False
+
 
 class TestAssignedCardEndpoint:
     """GET /carriers/{id}/permits/assigned-card — carrier-scoped read."""
@@ -359,13 +656,14 @@ class TestAssignedCardEndpoint:
         assert r0.status_code == 200
         assert r0.json()["card_id"] is None
 
-        # A card with no explicit assignment → shown as the fallback default.
+        # Adding the owner's first card configures this carrier explicitly, so
+        # it is reported as a real assignment, not a fallback.
         card = (await client.post(BASE, headers=headers, json=_RAW)).json()
         r1 = await client.get(url, headers=headers)
         b1 = r1.json()
         assert b1["card_id"] == card["id"]
         assert b1["card_last_four"] == "4242"
-        assert b1["is_fallback"] is True
+        assert b1["is_fallback"] is False
 
         # Explicit assignment → not a fallback.
         await client.put(
