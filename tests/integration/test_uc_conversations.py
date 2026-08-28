@@ -1078,6 +1078,53 @@ class TestListConversationTasks:
         assert items[0]["subtask_count"] == 2
         assert items[0]["subtask_completed_count"] == 1
 
+    async def test_stamps_linked_dispute_on_conversation_tasks(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        from datetime import date
+
+        from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
+        from fleetmule_core.models.task import Task, TaskCreatedSource
+
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        lawyer = Lawyer(
+            client_id=_DEFAULT_CARRIER_ID,
+            name="Pat Counsel",
+            email="pat-uc@example.com",
+        )
+        await lawyer.save(db)
+        dispute = Dispute(
+            client_id=_DEFAULT_CARRIER_ID,
+            status=DisputeStatus.open,
+            opened_at=datetime(2026, 4, 12, 15, 30, tzinfo=UTC),
+            due_date=date(2026, 6, 1),
+            lawyer_id=lawyer.id,
+        )
+        await dispute.save(db)
+        task = Task(
+            client_id=_DEFAULT_CARRIER_ID,
+            title="Dispute follow-up",
+            created_source=TaskCreatedSource.ai_agent,
+            source_conversation_id=conv.id,
+            linked_entity_type="dispute",
+            linked_entity_id=dispute.id,
+        )
+        await task.save(db)
+
+        response = await ac.get(
+            BASE + f"/{conv.id}/tasks",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["dispute_status"] == "open"
+        assert item["dispute_opened_at"].startswith("2026-04-12")
+        assert item["dispute_due_date"] == "2026-06-01"
+        assert item["dispute_lawyer_name"] == "Pat Counsel"
+
     async def test_empty_when_no_tasks(self, uc_client: tuple, db: AsyncSession):
         ac, _, token = uc_client
         inbox = await _make_inbox(db)

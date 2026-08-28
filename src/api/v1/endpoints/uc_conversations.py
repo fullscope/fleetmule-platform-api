@@ -17,7 +17,6 @@ from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
-from fleetmule_core.schemas.task import TaskRead
 from pydantic import BaseModel, model_validator
 from sqlalchemy import case, func
 from sqlmodel import desc, select
@@ -31,8 +30,10 @@ from src.api.deps import (
     get_uc_dispatcher,
     uc_scope_filter,
 )
+from src.api.v1.endpoints.tasks import _inject_dispute_summaries
 from src.api.v1.pagination import FleetPage, paginate
 from src.events.types import UcEventType
+from src.schemas.task import TaskRead
 from src.schemas.uc_contact import ContactRead
 from src.schemas.uc_conversation import (
     ConversationMemberCreate,
@@ -1155,6 +1156,9 @@ async def list_conversation_tasks(
             total, completed = counts_map.get(item.id, (0, 0))
             object.__setattr__(item, "subtask_count", total)
             object.__setattr__(item, "subtask_completed_count", completed)
+        await _inject_dispute_summaries(
+            db, conversation.carrier_id, result.items
+        )
 
     return result
 
