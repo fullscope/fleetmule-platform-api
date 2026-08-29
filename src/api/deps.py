@@ -17,7 +17,7 @@ from fleetmule_core.models.document_template import DocumentTemplate
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fleet_maintenance import DVIRReport, PMSchedule, WorkOrder
 from fleetmule_core.models.insurance_contact import InsuranceContact
-from fleetmule_core.models.permit import VehiclePermit
+from fleetmule_core.models.permit import PermitRunSource, VehiclePermit
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task
 from fleetmule_core.models.task_attachment import TaskAttachment
@@ -400,6 +400,53 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 CurrentInactiveUser = Annotated[User, Depends(get_current_inactive_user)]
 
 
+async def get_current_user_id(token: TokenDep, settings: SettingsDep) -> int:
+    """Resolve the caller's user id from the JWT alone — no DB session.
+
+    For high-frequency endpoints that only need to know *who* is calling
+    (e.g. the voice presence heartbeat, which touches nothing but Redis).
+    Same JWT validation as ``get_current_user`` Path 1, but never opens a
+    pooled DB connection. Trade-off: no ``is_active`` re-check — a
+    deactivated user is cut off by any other endpoint's 401 within the
+    access-token TTL, so only use this where that window is acceptable.
+    """
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    if not token:
+        raise credentials_exception
+
+    try:
+        secret = settings.SECRET_KEY
+        if hasattr(secret, "get_secret_value"):
+            secret = secret.get_secret_value()
+
+        payload = jwt.decode(token, secret, algorithms=[settings.ALGORITHM])
+
+        # Same guard as get_current_user: reject non-access tokens (e.g.
+        # MFA step-up tokens) so this path can't bypass the second factor.
+        if payload.get("type") != "access":
+            raise credentials_exception
+
+        sub = payload.get("sub")
+        if sub is None:
+            raise credentials_exception
+        user_id = int(sub)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.debug("jwt_decode_error", exc_info=True)
+        raise credentials_exception from None
+
+    structlog.contextvars.bind_contextvars(user_id=user_id)
+    return user_id
+
+
+CurrentUserId = Annotated[int, Depends(get_current_user_id)]
+
+
 async def authenticate_request(request: Request) -> User:
     """Authenticate a request from its ``Authorization: Bearer`` header.
 
@@ -439,6 +486,35 @@ async def authenticate_request(request: Request) -> User:
             await db_gen.__anext__()
         except StopAsyncIteration:
             pass
+
+
+async def get_request_source(
+    x_bot_api_key: str | None = Header(default=None, alias="X-Bot-Api-Key"),
+) -> PermitRunSource:
+    """Which surface placed this request, for the audit trail on a permit run.
+
+    Lives beside the authentication that reads the same header rather than in
+    the endpoint, so the two cannot drift apart.
+
+    Reading the header is not a second authentication decision. An endpoint
+    body only runs once every dependency has resolved, and ``get_current_user``
+    rejects a request whose bot key is present and wrong — so any request that
+    reaches a caller of this value is one authentication already accepted. The
+    argument does not rest on which dependency resolves first, which FastAPI
+    does not promise.
+
+    Two known limits, both benign because nothing branches on the result — it
+    is recorded and displayed, never used to decide what a request may do, so
+    a wrong answer mislabels a row rather than authorizing anything. An MCP
+    client holding a bearer token (Claude Desktop) reads as ``web``, since that
+    path carries no distinguishing header. And the vocabulary is borrowed from
+    the permit domain because a permit run is its only consumer; a second one
+    should promote the enum somewhere neutral rather than widen this.
+    """
+    return PermitRunSource.agent if x_bot_api_key else PermitRunSource.web
+
+
+RequestSource = Annotated[PermitRunSource, Depends(get_request_source)]
 
 
 # ──────────────────────────────────────────────
