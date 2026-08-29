@@ -654,10 +654,34 @@ class TestBinderSettings:
             headers=_auth(admin_token),
         )
         assert got.status_code == 200
-        assert got.json() == {
-            "share_ttl_hours": 72,
-            "include_driver_documents": False,
-            "allow_share_links": True,
+        body = got.json()
+        assert body["share_ttl_hours"] == 72
+        assert body["include_driver_documents"] is False
+        assert body["allow_share_links"] is True
+
+        # A carrier that has never opened the block reads back its whole binder
+        # with everything on, not an empty list it would have to populate before
+        # it could switch anything off.
+        assert body["documents"], "settings should seed the configurable types"
+        assert all(rule["enabled"] for rule in body["documents"])
+        assert all(rule["is_required"] for rule in body["documents"])
+        assert {rule["layer"] for rule in body["documents"]} <= {
+            "truck",
+            "trailer",
+            "carrier",
+            "driver",
+        }
+
+        assert body["cover_page"] == {
+            "enabled": True,
+            "has_logo": False,
+            "company_name": None,
+            "address": None,
+            "phone": None,
+            "email": None,
+            "show_vehicle_details": True,
+            "button_label": "Open Binder",
+            "compliance_note": None,
         }
 
         patched = await client.patch(
@@ -1057,7 +1081,17 @@ class TestAgentSurfaceContract:
 
     def test_binary_returning_binder_routes_are_not_agent_tools(self):
         exposed = self._agent_ops()
-        for op_id in ("download_vehicle_binder_pdf", "get_binder_share_qr"):
+        for op_id in (
+            "download_vehicle_binder_pdf",
+            "get_binder_share_qr",
+            "download_binder_qr_card",
+            "download_vehicle_binder_document_file",
+            "get_binder_cover_logo",
+            # Multipart, not binary-returning — but the JSON REST transport
+            # cannot drive a multipart body, so a tool built from it is a tool
+            # the model can only fail to call.
+            "upload_binder_document_bulk",
+        ):
             assert op_id not in exposed, (
                 f"{op_id} streams binary; as an agent tool it would decode "
                 "the bytes as text into the model's context. Mount it on "
@@ -1070,8 +1104,32 @@ class TestAgentSurfaceContract:
             "revoke_binder_share_link",
             "revoke_all_binder_share_links",
             "update_binder_settings",
+            "upload_binder_cover_logo",
+            "delete_binder_cover_logo",
         ):
             assert op_id not in exposed, f"{op_id} must stay off the agent surface"
+
+    def test_the_binder_management_tools_are_exposed_to_fleet(self):
+        """The capabilities a driver asks for by voice, from one domain only.
+
+        Sending a QR, fetching a named document, switching one off, and
+        uploading a replacement are all things drivers ask Molly for from the
+        road. A capability she cannot see is a capability they do not have.
+        """
+        exposed = self._agent_ops()
+        for op_id in (
+            "get_vehicle_binder_qr_card",
+            "list_vehicle_binder_documents",
+            "deliver_vehicle_binder_document",
+            "set_vehicle_binder_document_enabled",
+            "set_binder_documents_enabled_bulk",
+            "upload_vehicle_binder_document",
+        ):
+            assert op_id in exposed, f"{op_id} must be an agent tool"
+            assert exposed[op_id] == ["agent:fleet"], (
+                f"{op_id} should be fleet-only — every extra domain is another "
+                "sub-agent prompt that has to teach the same workflow."
+            )
 
     def test_the_delivery_tools_are_exposed_to_fleet(self):
         """The 3 a.m. path has to be reachable, and from one domain only."""
@@ -1082,3 +1140,402 @@ class TestAgentSurfaceContract:
                 f"{op_id} should be fleet-only — every extra domain is another "
                 "sub-agent prompt that has to teach the same workflow."
             )
+
+
+# ---------------------------------------------------------------------------
+# Binder document configuration and per-truck toggles
+# ---------------------------------------------------------------------------
+
+
+class TestBinderDocumentConfiguration:
+    """What a carrier puts in its binders, and what one truck does differently.
+
+    The behaviour worth guarding is the distinction between a *gap* and a
+    *disabled* type. A gap is a claim about the carrier's compliance made to an
+    officer; a disabled type is a statement about the binder. Rendering the
+    second as the first manufactures violations out of a configuration choice.
+    """
+
+    @pytest.mark.asyncio
+    async def test_settings_seed_every_configurable_type(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000100")
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/settings",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200
+        rows = r.json()["documents"]
+
+        by_layer: dict[str, set[str]] = {}
+        for rule in rows:
+            by_layer.setdefault(rule["layer"], set()).add(rule["document_type"])
+
+        assert by_layer["truck"] == {
+            "Lease agreement",
+            "IRP apportioned registration cab card",
+        }
+        assert by_layer["carrier"] == {"FMCSA operating authority (MC and USDOT)"}
+
+    @pytest.mark.asyncio
+    async def test_disabling_a_type_removes_it_from_the_binder_not_the_gaps(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000101")
+        tractor = await _make_vehicle(db, carrier.id, "9001")
+
+        before = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}",
+            headers=_auth(admin_token),
+        )
+        assert "Lease agreement" in {g["display_name"] for g in before.json()["gaps"]}
+
+        patched = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/settings",
+            headers=_auth(admin_token),
+            json={
+                "documents": [
+                    {
+                        "document_type": "Lease agreement",
+                        "layer": "truck",
+                        "enabled": False,
+                    }
+                ]
+            },
+        )
+        assert patched.status_code == 200
+
+        after = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}",
+            headers=_auth(admin_token),
+        )
+        names = {g["display_name"] for g in after.json()["gaps"]}
+        assert "Lease agreement" not in names
+        # The other required type is untouched — a rule list names what to
+        # remove, not what to keep.
+        assert "IRP apportioned registration cab card" in names
+
+    @pytest.mark.asyncio
+    async def test_vehicle_documents_list_shows_disabled_slots(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """You cannot turn back on what the list no longer mentions."""
+        carrier = await _make_carrier(db, admin_user, "BD000102")
+        tractor = await _make_vehicle(db, carrier.id, "9002")
+
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            json={
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": False,
+            },
+        )
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200
+        rows = {d["document_type"]: d for d in r.json()["documents"]}
+
+        assert rows["Lease agreement"]["enabled"] is False
+        assert rows["Lease agreement"]["is_overridden"] is True
+        assert rows["IRP apportioned registration cab card"]["enabled"] is True
+        assert rows["IRP apportioned registration cab card"]["is_overridden"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_per_truck_toggle_leaves_other_trucks_alone(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000103")
+        mine = await _make_vehicle(db, carrier.id, "9003")
+        theirs = await _make_vehicle(db, carrier.id, "9004")
+
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{mine.id}/documents",
+            headers=_auth(admin_token),
+            json={
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": False,
+            },
+        )
+
+        for vehicle, expected in ((mine, False), (theirs, True)):
+            r = await client.get(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{vehicle.id}",
+                headers=_auth(admin_token),
+            )
+            present = "Lease agreement" in {g["display_name"] for g in r.json()["gaps"]}
+            assert present is expected
+
+    @pytest.mark.asyncio
+    async def test_bulk_toggle_applies_to_the_named_trucks_only(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000104")
+        a = await _make_vehicle(db, carrier.id, "9005")
+        b = await _make_vehicle(db, carrier.id, "9006")
+        untouched = await _make_vehicle(db, carrier.id, "9007")
+
+        r = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/documents/toggle",
+            headers=_auth(admin_token),
+            json={
+                "vehicle_ids": [a.id, b.id],
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": False,
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["updated"] == 2
+
+        left = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{untouched.id}",
+            headers=_auth(admin_token),
+        )
+        assert "Lease agreement" in {g["display_name"] for g in left.json()["gaps"]}
+
+    @pytest.mark.asyncio
+    async def test_bulk_toggle_ignores_another_carriers_unit(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A stale id in a selection must not reach across the tenant line."""
+        mine = await _make_carrier(db, admin_user, "BD000105")
+        my_truck = await _make_vehicle(db, mine.id, "9008")
+
+        other_owner = User(
+            email="bulk-other@example.com",
+            first_name="Other",
+            last_name="Owner",
+            hashed_password="x",
+            is_active=True,
+            role=SystemRoleEnum.manager,
+        )
+        await other_owner.save(db)
+        theirs = await _make_carrier(db, other_owner, "BD000106")
+        their_truck = await _make_vehicle(db, theirs.id, "9009")
+
+        r = await client.post(
+            f"/api/v1/carriers/{mine.id}/binder/documents/toggle",
+            headers=_auth(admin_token),
+            json={
+                "vehicle_ids": [my_truck.id, their_truck.id],
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": False,
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["updated"] == 1
+
+    @pytest.mark.asyncio
+    async def test_unknown_layer_is_rejected_on_write(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The write path names the mistake; the compose path folds it."""
+        carrier = await _make_carrier(db, admin_user, "BD000107")
+        tractor = await _make_vehicle(db, carrier.id, "9010")
+
+        r = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            json={
+                "document_type": "Lease agreement",
+                "layer": "spaceship",
+                "enabled": False,
+            },
+        )
+        assert r.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_uploading_an_unconfigured_type_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A file filed under a type nobody configured reads as never uploaded."""
+        carrier = await _make_carrier(db, admin_user, "BD000108")
+        tractor = await _make_vehicle(db, carrier.id, "9011")
+
+        r = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            json={
+                "document_type": "Interstellar hauling permit",
+                "filename": "x.pdf",
+                "file_base64": "cGRm",
+            },
+        )
+        assert r.status_code == 422
+        assert "not a document type" in r.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_toggles_require_binder_manage(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Viewer can read the slots and cannot change them."""
+        carrier = await _make_carrier(db, admin_user, "BD000109")
+        tractor = await _make_vehicle(db, carrier.id, "9012")
+        _, viewer_token = await _user_with_role(
+            db, carrier, "viewer", "binder-viewer@example.com", admin_user
+        )
+
+        readable = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(viewer_token),
+        )
+        assert readable.status_code == 200
+
+        denied = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(viewer_token),
+            json={
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": False,
+            },
+        )
+        assert denied.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Cover page and the QR card
+# ---------------------------------------------------------------------------
+
+
+class TestCoverPageAndQrCard:
+    @pytest.mark.asyncio
+    async def test_cover_falls_back_to_the_carrier_record(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A carrier that never opened the settings still gets a correct cover."""
+        carrier = await _make_carrier(db, admin_user, "BD000110")
+        carrier.phone = "(689) 688-6801"
+        carrier.address = "773 S Kirkman Road Ste 119"
+        carrier.city = "Orlando"
+        carrier.state = "FL"
+        carrier.zip_code = "32811"
+        await carrier.save(db)
+
+        tractor = await _make_vehicle(db, carrier.id, "U-501")
+        made = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
+            headers=_auth(admin_token),
+        )
+        token = made.json()["token"]
+
+        r = await client.get(f"/api/v1/public/binder/{token}/cover")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["company_name"] == "Binder Test Carrier"
+        assert body["address"] == "773 S Kirkman Road Ste 119 Orlando, FL 32811"
+        assert body["phone"] == "(689) 688-6801"
+        assert body["button_label"] == "Open Binder"
+        assert body["compliance_note"].startswith("OFFICIAL FMCSA")
+        assert body["unit_number"] == "U-501"
+
+    @pytest.mark.asyncio
+    async def test_cover_overrides_win_and_are_live(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The cover reads the carrier live, so a correction reaches old cards."""
+        carrier = await _make_carrier(db, admin_user, "BD000111")
+        tractor = await _make_vehicle(db, carrier.id, "U-502")
+
+        made = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
+            headers=_auth(admin_token),
+        )
+        token = made.json()["token"]
+
+        # Configured *after* the link was minted — the snapshot froze the
+        # documents, not the letterhead.
+        patched = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/settings",
+            headers=_auth(admin_token),
+            json={
+                "cover_page": {
+                    "company_name": "Ramex Transport",
+                    "email": "admin@ramexcorp.com",
+                    "show_vehicle_details": False,
+                }
+            },
+        )
+        assert patched.status_code == 200
+
+        r = await client.get(f"/api/v1/public/binder/{token}/cover")
+        assert r.json()["company_name"] == "Ramex Transport"
+        assert r.json()["email"] == "admin@ramexcorp.com"
+        assert r.json()["vehicle"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_expired_link_reveals_nothing_on_the_cover(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000112")
+        tractor = await _make_vehicle(db, carrier.id, "U-503")
+
+        made = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
+            headers=_auth(admin_token),
+        )
+        token = made.json()["token"]
+
+        link = (
+            await db.exec(select(BinderShareLink).where(BinderShareLink.token == token))
+        ).first()
+        link.expires_at = datetime.now(UTC) - timedelta(hours=1)
+        await link.save(db)
+
+        r = await client.get(f"/api/v1/public/binder/{token}/cover")
+        assert r.status_code == 404
+        assert r.json()["detail"] == (
+            "This binder link has expired. Ask the driver to generate a new one."
+        )
+
+    @pytest.mark.asyncio
+    async def test_qr_card_reuses_a_live_link(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Opening the screen twice must not invalidate the card in the cab."""
+        carrier = await _make_carrier(db, admin_user, "BD000113")
+        tractor = await _make_vehicle(db, carrier.id, "U-504")
+
+        first = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/qr",
+            headers=_auth(admin_token),
+        )
+        assert first.status_code == 200, first.text
+        second = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/qr",
+            headers=_auth(admin_token),
+        )
+
+        assert first.json()["share"]["token"] == second.json()["share"]["token"]
+        assert first.json()["share_url"].endswith(first.json()["share"]["token"])
+        assert first.json()["unit_number"] == "U-504"
+
+    @pytest.mark.asyncio
+    async def test_qr_card_pdf_downloads(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, "BD000114")
+        tractor = await _make_vehicle(db, carrier.id, "U-505")
+
+        card = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/qr",
+            headers=_auth(admin_token),
+        )
+        share_id = card.json()["share"]["id"]
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/shares/{share_id}/qr-card.pdf",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "application/pdf"
+        assert r.content.startswith(b"%PDF")

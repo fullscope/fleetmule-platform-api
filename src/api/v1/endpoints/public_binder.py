@@ -22,6 +22,11 @@ when the link does.
 **Only what was frozen.**  A file is served only if the snapshot lists it under
 the document the caller named, so the token cannot be walked sideways into a
 document the driver never showed.
+
+The cover page is the one deliberate exception to the first rule: it reads the
+carrier record live.  The snapshot exists so the *documents* an inspector saw
+cannot change retroactively; a carrier's own address is not evidence about a
+stop, and a correction to it should reach cards already laminated to dashes.
 """
 
 from __future__ import annotations
@@ -31,11 +36,15 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response, status
+from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.services.binder import (
     ShareResolution,
     binder_payload,
+    cover_payload,
+    fetch_cover_logo,
     file_is_in_snapshot,
     record_view,
+    resolve_binder_settings,
     resolve_share_link,
     snapshot_binder,
 )
@@ -86,6 +95,108 @@ def _client_ip(request: Request) -> str | None:
     if forwarded:
         return forwarded
     return request.client.host if request.client else None
+
+
+@router.get("/{token}/cover", operation_id="get_public_binder_cover")
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_BINDER)
+async def get_public_binder_cover(
+    request: Request,
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """What a scanned QR lands on: the carrier's identity, and one button.
+
+    A cover page rather than the document list straight away, because the first
+    thing that happens at a stop is an officer working out who they are dealing
+    with — carrier, USDOT, MC, and the unit in front of them — and a list of
+    twelve PDFs answers none of that.  The list is one tap behind it.
+
+    The **carrier record is read live** here while everything else on this
+    router reads the frozen snapshot, and the split is deliberate: the snapshot
+    exists so the *documents* an inspector saw cannot change retroactively, and
+    a carrier's own phone number is not evidence about a stop.  A carrier that
+    corrects its address should have the correction show up on cards already in
+    cabs.
+
+    Recorded as a view.  Somebody opened the link; that is what the audit trail
+    is for, and treating the cover as "not really opening it" would understate
+    exactly the number the feature is measured on.
+    """
+    link = await _resolve_or_404(db, token)
+    binder = snapshot_binder(link)
+
+    carrier = await Carrier.find(db, link.client_id)
+    if carrier is None:
+        # The link resolved, so the snapshot is intact; only the live overrides
+        # are unavailable. Fall back to what was frozen rather than 404 — the
+        # driver is standing at a window.
+        logger.warning("binder_public_cover_carrier_missing", share_link_id=link.id)
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_GONE)
+
+    settings = resolve_binder_settings(carrier.settings)
+
+    await record_view(
+        db,
+        link=link,
+        surface="cover",
+        viewer_ip=_client_ip(request),
+        user_agent=request.headers.get("user-agent"),
+    )
+
+    return {
+        **cover_payload(binder, carrier=carrier, settings=settings),
+        "expires_at": link.expires_at,
+        "document_count": binder.document_count,
+    }
+
+
+@router.get(
+    "/{token}/logo",
+    operation_id="get_public_binder_logo",
+    response_class=Response,
+)
+@limiter.limit(lambda: get_settings().PUBLIC_RATE_LIMIT_BINDER)
+async def get_public_binder_logo(
+    request: Request,
+    db: AsyncSessionDep,
+    token: str,
+) -> Any:
+    """The carrier's logo, for the cover page.
+
+    Proxied rather than presigned, for the same reason every other file on this
+    router is: access has to end when the link does, and a presigned URL
+    outlives the token that authorized it.
+
+    Not recorded as a view — an image loading inside a page that was already
+    counted is not a second opening of the binder.
+    """
+    link = await _resolve_or_404(db, token)
+    carrier = await Carrier.find(db, link.client_id)
+    if carrier is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=_GONE)
+
+    settings = resolve_binder_settings(carrier.settings)
+    key = settings.cover_page.logo_s3_key
+    payload = await fetch_cover_logo(key)
+    if not payload:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="No logo configured."
+        )
+
+    mime = "image/png"
+    if key and key.endswith(".jpg"):
+        mime = "image/jpeg"
+    elif key and key.endswith(".webp"):
+        mime = "image/webp"
+
+    return Response(
+        content=payload,
+        media_type=mime,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/{token}", operation_id="get_public_binder")

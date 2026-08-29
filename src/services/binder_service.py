@@ -30,6 +30,7 @@ __all__ = [
     "PDF_MIME",
     "build_binder_pdf",
     "cab_card_url",
+    "cover_url",
     "fetch_document_file",
     "share_qr_png",
     "share_url",
@@ -51,6 +52,17 @@ def share_url(token: str) -> str:
     """
     base = (get_settings().FRONTEND_BASE_URL or "").rstrip("/")
     return f"{base}/binder/{token}"
+
+
+def cover_url(token: str) -> str:
+    """Where a scanned QR actually lands.
+
+    The same page as ``share_url`` — the cover is a state of the public binder
+    route, not a second route.  One URL is what makes a printed card reusable:
+    a card whose code pointed at a cover page would stop working the day a
+    carrier switched the cover off, and the cards are laminated to a dash.
+    """
+    return share_url(token)
 
 
 def share_qr_png(token: str) -> bytes:

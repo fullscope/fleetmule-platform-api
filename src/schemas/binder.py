@@ -68,6 +68,12 @@ class BinderIdentityRead(BaseModel):
     license_plate_state: str | None = None
     trailer_unit_number: str | None = None
     driver_name: str | None = None
+    #: Carried so the cover page can render from a frozen snapshot. ``None`` on
+    #: a link minted before these existed — the cover drops the row rather than
+    #: failing.
+    year: int | None = None
+    make: str | None = None
+    model: str | None = None
 
 
 class BinderRead(BaseModel):
@@ -149,6 +155,13 @@ class BinderDeliveryRead(BaseModel):
     qr_filename: str
     qr_mime: str | None = None
 
+    #: The printable in-cab card the QR sits on — carrier identity, the code,
+    #: and the FMCSA citation an officer asks for. Same contract as the keys
+    #: above: ``None`` when the render or the upload did not land.
+    qr_card_s3_key: str | None = None
+    qr_card_filename: str | None = None
+    qr_card_mime: str | None = None
+
     #: Browser-facing equivalents for the web UIs. Both stream binary, so they
     #: are of no use to an agent.
     pdf_url: str
@@ -189,10 +202,68 @@ class FleetReadinessRead(BaseModel):
     vehicles: list[VehicleReadinessRead]
 
 
+class BinderDocumentRuleRead(BaseModel):
+    """One row of the carrier's binder document list."""
+
+    document_type: str
+    #: ``truck`` | ``trailer`` | ``carrier`` | ``driver``
+    layer: str
+    enabled: bool = True
+    #: What a human reads — the global-document prefix already stripped. Read
+    #: side only; the writer sends ``document_type``.
+    display_name: str | None = None
+    #: False when this type is no longer in the carrier's required-documents
+    #: config and survives only because somebody made a decision about it. The
+    #: settings UI greys the row rather than hiding it, so the decision stays
+    #: findable.
+    is_required: bool = True
+
+
+class BinderCoverPageRead(BaseModel):
+    enabled: bool = True
+    #: Whether a logo has been uploaded. The key itself is not published — the
+    #: object is served through the API so an expired link leaves no working
+    #: image URL behind.
+    has_logo: bool = False
+    company_name: str | None = None
+    address: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    show_vehicle_details: bool = True
+    button_label: str
+    compliance_note: str | None = None
+
+
+class BinderCoverPageUpdate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    enabled: bool | None = None
+    company_name: str | None = None
+    address: str | None = None
+    phone: str | None = None
+    email: str | None = None
+    show_vehicle_details: bool | None = None
+    button_label: str | None = None
+    compliance_note: str | None = None
+
+
 class BinderSettingsRead(BaseModel):
     share_ttl_hours: int
     include_driver_documents: bool
     allow_share_links: bool
+    #: Every configurable type with its state — seeded from the carrier's
+    #: required-documents config, so this is the whole binder rather than only
+    #: the rows somebody has already edited.
+    documents: list[BinderDocumentRuleRead] = Field(default_factory=list)
+    cover_page: BinderCoverPageRead
+
+
+class BinderDocumentRuleUpdate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    document_type: str = Field(min_length=1, max_length=255)
+    layer: str = "truck"
+    enabled: bool = True
 
 
 class BinderSettingsUpdate(BaseModel):
@@ -201,6 +272,167 @@ class BinderSettingsUpdate(BaseModel):
     share_ttl_hours: int | None = None
     include_driver_documents: bool | None = None
     allow_share_links: bool | None = None
+    #: The whole list, not a patch: the settings screen renders every row and
+    #: submits every row, and a partial update has no way to express "this type
+    #: is no longer configured".
+    documents: list[BinderDocumentRuleUpdate] | None = None
+    cover_page: BinderCoverPageUpdate | None = None
+
+
+# ---------------------------------------------------------------------------
+# Per-truck document management
+# ---------------------------------------------------------------------------
+
+
+class BinderVehicleDocumentRead(BaseModel):
+    """One row of a truck's binder, as the manager screen renders it.
+
+    Deliberately not ``BinderDocumentRead``: that shape describes a document
+    that exists, and half of what a manager works from here is the slots that
+    do not — the enabled type with nothing behind it, which is the row they are
+    about to upload against.
+    """
+
+    document_type: str
+    display_name: str
+    layer: str
+    enabled: bool
+    #: True when this truck carries an explicit decision rather than inheriting
+    #: the fleet default. Lets the UI mark the row as overridden.
+    is_overridden: bool = False
+    #: Absent when the slot is empty.
+    document_id: int | None = None
+    status: str | None = None
+    issue_date: datetime | None = None
+    expiry_date: datetime | None = None
+    days_to_expiry: int | None = None
+    is_expiring_soon: bool = False
+    is_pending_review: bool = False
+    files: list[BinderFileRead] = Field(default_factory=list)
+    #: ``missing`` | ``expired`` | ``None`` when the slot is filled.
+    gap_reason: str | None = None
+
+
+class BinderVehicleDocumentsRead(BaseModel):
+    vehicle_id: int
+    unit_number: str
+    documents: list[BinderVehicleDocumentRead] = Field(default_factory=list)
+
+
+class BinderDocumentToggleUpdate(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    document_type: str = Field(min_length=1, max_length=255)
+    layer: str = "truck"
+    enabled: bool
+
+
+class BinderDocumentToggleBulkUpdate(BinderDocumentToggleUpdate):
+    #: Which trucks the one decision applies to.
+    vehicle_ids: list[int] = Field(min_length=1, max_length=500)
+
+
+class BinderBulkToggleResult(BaseModel):
+    updated: int
+
+
+class BinderDocumentUpload(BaseModel):
+    """A JSON document upload, for callers that cannot drive multipart.
+
+    Molly is the reason this exists: the agent REST transport speaks JSON, so a
+    multipart-only upload route is invisible to her, and "upload this photo of
+    the new cab card to unit 7943" is a request drivers make from the road.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    document_type: str = Field(min_length=1, max_length=255)
+    filename: str = Field(min_length=1, max_length=255)
+    #: Base64, capped upstream of the decode — see the endpoint.
+    file_base64: str = Field(min_length=1)
+    notes: str | None = Field(default=None, max_length=1000)
+
+
+class BinderDocumentUploadResult(BaseModel):
+    """One document filed against one truck."""
+
+    document_id: int
+    document_type: str
+    vehicle_id: int
+    unit_number: str
+    #: Always ``pending_review``. Named rather than implied so a reply can say
+    #: so: the file is in the binder, and Safety has not signed off on it yet.
+    status: str
+
+
+class BinderBulkUploadOutcome(BaseModel):
+    vehicle_id: int
+    unit_number: str | None = None
+    document_id: int | None = None
+    #: ``uploaded`` or the reason it was not.
+    status: str
+    detail: str | None = None
+
+
+class BinderBulkUploadResult(BaseModel):
+    """One file, many trucks — reported per truck.
+
+    Partial success is the normal outcome, not an error: a manager selecting
+    forty units may have archived one of them this morning. Every truck gets a
+    row, and the caller is told which ones did not take.
+    """
+
+    document_type: str
+    uploaded: int
+    failed: int
+    results: list[BinderBulkUploadOutcome] = Field(default_factory=list)
+
+
+class BinderDocumentDeliveryRead(BaseModel):
+    """One binder document, addressed for the agent's file-delivery tool."""
+
+    document_id: int
+    document_type: str
+    display_name: str
+    #: ``None`` when the file is not reachable in storage — absent rather than
+    #: broken, for the same reason the delivery payload nulls its keys.
+    s3_key: str | None = None
+    filename: str
+    mime_type: str
+    expiry_date: datetime | None = None
+    #: Browser-facing route. Streams binary, so it is of no use to an agent.
+    download_url: str
+
+
+# ---------------------------------------------------------------------------
+# The QR card
+# ---------------------------------------------------------------------------
+
+
+class BinderQrCardRead(BaseModel):
+    """Everything needed to draw or print the in-cab QR card.
+
+    The web apps draw the card from these fields and the server prints it from
+    the same ones, so the printed copy and the previewed one cannot disagree
+    about a phone number.
+    """
+
+    share: ShareLinkRead
+    cover: BinderCoverPageRead
+    unit_number: str
+    usdot_number: str | None = None
+    mc_number: str | None = None
+    #: What the QR encodes — the public binder URL.
+    share_url: str
+    #: Browser-facing routes for the bare code and the printable card.
+    qr_png_url: str
+    qr_card_pdf_url: str
+    #: S3 keys for the agent's file-delivery tool. ``None`` when the object did
+    #: not land in storage.
+    qr_s3_key: str | None = None
+    qr_filename: str
+    qr_card_s3_key: str | None = None
+    qr_card_filename: str
 
 
 # ``VehicleReadinessRead`` references ``ExpiringDocumentRead`` before it is
