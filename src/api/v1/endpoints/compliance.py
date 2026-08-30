@@ -2159,7 +2159,10 @@ async def sync_compliance_data(
             )
 
             await notify_fmcsa_inspections_synced(
-                client_id=client.id, new_count=new_insp_count, db=db
+                client_id=client.id,
+                new_count=new_insp_count,
+                db=db,
+                inspection_ids=result.get("inspections", {}).get("created_ids", []),
             )
         except Exception as exc:
             logger.error(

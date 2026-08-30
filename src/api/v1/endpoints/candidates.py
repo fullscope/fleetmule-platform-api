@@ -5285,7 +5285,7 @@ async def record_road_test_result(
                 db,
                 candidate,
                 pdf_bytes,
-                document_type="Road Test",
+                document_type="Road Test Certificate",
                 filename=filename,
                 uploaded_by_id=str(current_user.id),
             )
