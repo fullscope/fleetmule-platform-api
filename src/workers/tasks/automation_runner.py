@@ -930,7 +930,10 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     if errors:
         output_text += f" Errors in: {', '.join(errors)}."
 
-    await _notify_new_fmcsa_inspections(task.client_id, insp_new_count, db)
+    insp_created_ids = result.get("inspections", {}).get("created_ids", [])
+    await _notify_new_fmcsa_inspections(
+        task.client_id, insp_new_count, insp_created_ids, db
+    )
 
     return {
         "output_text": output_text,
@@ -938,7 +941,9 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     }
 
 
-async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> None:
+async def _notify_new_fmcsa_inspections(
+    client_id: int, new_count: int, inspection_ids: list[int], db
+) -> None:
     """Fire the "N new FMCSA inspections" notification, if any were found.
 
     Shared by the scheduled auto-sync task and the manual "Sync" button on the
@@ -956,7 +961,10 @@ async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> N
 
     try:
         await notify_fmcsa_inspections_synced(
-            client_id=client_id, new_count=new_count, db=db
+            client_id=client_id,
+            new_count=new_count,
+            db=db,
+            inspection_ids=inspection_ids,
         )
     except Exception as exc:
         logger.error(
