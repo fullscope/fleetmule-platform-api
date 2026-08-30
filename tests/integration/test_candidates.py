@@ -2632,7 +2632,7 @@ class TestRecordRoadTestResultFormPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "Road Test",
+                EntityDocument.document_type == "Road Test Certificate",
             )
         )
         assert result.one_or_none() is None
@@ -2705,12 +2705,12 @@ class TestRecordRoadTestResultFormPdf:
         result = await db.exec(
             select(EntityDocument).where(
                 EntityDocument.entity_id == candidate.id,
-                EntityDocument.document_type == "Road Test",
+                EntityDocument.document_type == "Road Test Certificate",
             )
         )
         doc = result.one_or_none()
         assert doc is not None
-        assert doc.document_type == "Road Test"
+        assert doc.document_type == "Road Test Certificate"
 
     @pytest.mark.asyncio
     async def test_record_road_test_result_falls_back_to_candidate_license(
