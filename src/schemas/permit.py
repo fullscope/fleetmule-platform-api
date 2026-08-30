@@ -251,11 +251,26 @@ class PermitCardRead(BaseModel):
 
 
 class PermitCardAssignmentRead(BaseModel):
-    """Which permit card a carrier the owner owns uses (None = fall back)."""
+    """Which permit card a carrier the owner owns uses.
+
+    ``card_id`` is the operator's explicit choice (None = no choice made). The
+    ``effective_*`` fields are the card that will actually be charged, which
+    differs from the choice whenever the fallback kicks in — so the settings UI
+    can never imply a card that permit runs will not use.
+    """
 
     carrier_id: int
     carrier_name: str
     card_id: int | None = None
+    effective_card_id: int | None = None
+    effective_card_label: str | None = None
+    effective_card_last_four: str | None = None
+    # True when no usable explicit assignment exists and the carrier is riding
+    # the owner's first pool card.
+    is_fallback: bool = False
+    # True when ``card_id`` points at a card that is gone or unusable — the
+    # operator's choice is no longer being honoured and needs re-picking.
+    assignment_is_stale: bool = False
 
 
 class PermitCardAssignmentUpdate(BaseModel):
@@ -265,9 +280,9 @@ class PermitCardAssignmentUpdate(BaseModel):
 class AssignedPermitCardRead(BaseModel):
     """The card a specific carrier will use for permit purchases (masked).
 
-    ``is_fallback`` is True when the carrier has no explicit assignment and is
-    using the owner's default (first) permit card. All fields are null when the
-    owner has no permit cards at all.
+    ``is_fallback`` is True when the carrier has no usable explicit assignment
+    and is riding the oldest card in the owner's pool. All fields are null when
+    the owner has no permit cards at all.
     """
 
     card_id: int | None = None

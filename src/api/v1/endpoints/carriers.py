@@ -464,6 +464,20 @@ async def create_carrier(
     await db.commit()
     await db.refresh(carrier)
 
+    # Give the carrier its owner's default permit card. Deliberately after the
+    # commit: this writes (and commits) its own row, and it must not enlarge the
+    # atomic block above. A failure here is recoverable — the carrier simply has
+    # no assignment until the owner's next card add backfills it — so it never
+    # fails carrier creation.
+    try:
+        from fleetmule_core.services.billing import card_service
+
+        await card_service.ensure_carrier_permit_card(db, carrier.id)
+    except Exception:
+        log.warning(
+            "permit_card_default_assign_failed", client_id=carrier.id, exc_info=True
+        )
+
     return await _build_carrier_read(db, carrier)
 
 
