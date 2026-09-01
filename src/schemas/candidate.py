@@ -336,7 +336,12 @@ class I3ScreenDrugOrderResponse(SQLModel):
 
 
 class I3ScreenSiteSearchBody(SQLModel):
-    """Collection-site search filters. Blank fields fall back to the candidate."""
+    """Collection-site search filters.
+
+    A blank ZIP falls back to the candidate, then the carrier. An explicit
+    ZIP is ZIP-only unless street/city/state are also sent — omitted address
+    fields are not filled from the candidate.
+    """
 
     postal_code: str | None = None
     search_radius: int | None = None  # snapped to 5/10/15/20/25/30/40/50/100

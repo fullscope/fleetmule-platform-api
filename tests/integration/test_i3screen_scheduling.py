@@ -156,7 +156,7 @@ class TestI3ScreenCollectionSites:
             json={"postal_code": "80204"},
         )
 
-        assert resp.status_code == 422
+        assert resp.status_code == 400
         assert "order" in resp.text.lower()
 
     @pytest.mark.asyncio
@@ -273,7 +273,7 @@ class TestI3ScreenCollectionSites:
             json={"postal_code": "80204"},
         )
 
-        assert resp.status_code == 422
+        assert resp.status_code == 400
         assert "credentials" in resp.text.lower()
 
     @pytest.mark.asyncio
@@ -306,7 +306,7 @@ class TestI3ScreenCollectionSites:
             json={"postal_code": "80204"},
         )
 
-        assert resp.status_code == 422
+        assert resp.status_code == 400
 
 
 class TestI3ScreenSchedule:
@@ -399,7 +399,7 @@ class TestI3ScreenSchedule:
             json={"collection_site_link_id": "8679"},
         )
 
-        assert resp.status_code == 422
+        assert resp.status_code == 400
         assert "Order not found" in resp.text
 
         await db.refresh(candidate)

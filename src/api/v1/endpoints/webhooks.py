@@ -1704,9 +1704,9 @@ def _verify_i3screen_basic_auth(
     if ":" not in decoded:
         return False
     user, pwd = decoded.split(":", 1)
-    return hmac.compare_digest(
-        user.encode(), username.encode()
-    ) and hmac.compare_digest(pwd.encode(), password.encode())
+    user_ok = hmac.compare_digest(user.encode(), username.encode())
+    pass_ok = hmac.compare_digest(pwd.encode(), password.encode())
+    return user_ok and pass_ok
 
 
 async def _process_i3screen_webhook(
