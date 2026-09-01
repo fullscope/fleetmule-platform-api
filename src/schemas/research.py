@@ -69,3 +69,10 @@ class CarrierSuggestion(BaseModel):
     city: str | None = None
     state: str | None = None
     zip: str | None = None
+    operating_status: str | None = None
+    mailing_address: str | None = None
+    mailing_city: str | None = None
+    mailing_state: str | None = None
+    mailing_zip: str | None = None
+    officer: str | None = None
+    out_of_service: bool | None = None
