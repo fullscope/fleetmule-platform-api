@@ -1619,6 +1619,58 @@ class TestComplianceScanHandler:
 # ---------------------------------------------------------------------------
 
 
+def _make_early_candidate(
+    driver_id: int,
+    *,
+    first_name: str,
+    last_name: str,
+    created_at: datetime,
+    stage: str = "lead",
+):
+    candidate = MagicMock()
+    candidate.id = driver_id
+    candidate.first_name = first_name
+    candidate.last_name = last_name
+    candidate.created_at = created_at
+    candidate.lifecycle_stage = MagicMock()
+    candidate.lifecycle_stage.value = stage
+    candidate.archived_at = None
+    return candidate
+
+
+def _followup_exec_results(
+    candidates,
+    *,
+    activity: dict[int, datetime] | None = None,
+    candidate_activity: dict[int, datetime] | None = None,
+    submitted: dict[int, datetime] | None = None,
+):
+    """Build the four exec() results _handle_inactive_candidate_followup issues:
+    candidates, Activity feed, CandidateActivity timeline, application submissions.
+    """
+
+    def _rows(mapping, id_attr, ts_attr):
+        rows = []
+        for entity_id, ts in (mapping or {}).items():
+            row = MagicMock()
+            setattr(row, id_attr, entity_id)
+            setattr(row, ts_attr, ts)
+            rows.append(row)
+        result = MagicMock()
+        result.all.return_value = rows
+        return result
+
+    candidates_result = MagicMock()
+    candidates_result.all.return_value = candidates
+
+    return [
+        candidates_result,
+        _rows(activity, "entity_id", "last_activity"),
+        _rows(candidate_activity, "driver_id", "last_activity"),
+        _rows(submitted, "driver_id", "submitted_at"),
+    ]
+
+
 class TestInactiveCandidateFollowup:
     async def test_no_candidates_returns_early(self):
         """When there are no early-pipeline candidates, output says so."""
@@ -1650,27 +1702,18 @@ class TestInactiveCandidateFollowup:
         now = datetime.now(UTC)
 
         # One candidate with very recent activity
-        mock_candidate = MagicMock()
-        mock_candidate.id = 1
-        mock_candidate.first_name = "John"
-        mock_candidate.last_name = "Doe"
-        mock_candidate.created_at = now - timedelta(hours=1)
-        mock_candidate.lifecycle_stage = MagicMock()
-        mock_candidate.lifecycle_stage.value = "lead"
-        mock_candidate.archived_at = None
+        mock_candidate = _make_early_candidate(
+            1,
+            first_name="John",
+            last_name="Doe",
+            created_at=now - timedelta(hours=1),
+        )
 
-        candidates_result = MagicMock()
-        candidates_result.all.return_value = [mock_candidate]
-
-        # Activity map: recent activity for this candidate (1h ago)
-        activity_row = MagicMock()
-        activity_row.entity_id = 1
-        activity_row.last_activity = now - timedelta(hours=1)
-
-        activity_result = MagicMock()
-        activity_result.all.return_value = [activity_row]
-
-        mock_db.exec = AsyncMock(side_effect=[candidates_result, activity_result])
+        mock_db.exec = AsyncMock(
+            side_effect=_followup_exec_results(
+                [mock_candidate], activity={1: now - timedelta(hours=1)}
+            )
+        )
         mock_db.commit = AsyncMock()
 
         from src.workers.tasks.automation_runner import (
@@ -1691,23 +1734,16 @@ class TestInactiveCandidateFollowup:
 
         now = datetime.now(UTC)
 
-        mock_candidate = MagicMock()
-        mock_candidate.id = 2
-        mock_candidate.first_name = "Jane"
-        mock_candidate.last_name = "Smith"
-        mock_candidate.created_at = now - timedelta(hours=100)
-        mock_candidate.lifecycle_stage = MagicMock()
-        mock_candidate.lifecycle_stage.value = "screening"
-        mock_candidate.archived_at = None
+        mock_candidate = _make_early_candidate(
+            2,
+            first_name="Jane",
+            last_name="Smith",
+            created_at=now - timedelta(hours=100),
+            stage="screening",
+        )
 
-        candidates_result = MagicMock()
-        candidates_result.all.return_value = [mock_candidate]
-
-        # No activity at all for this candidate
-        activity_result = MagicMock()
-        activity_result.all.return_value = []
-
-        mock_db.exec = AsyncMock(side_effect=[candidates_result, activity_result])
+        # No activity of any kind for this candidate
+        mock_db.exec = AsyncMock(side_effect=_followup_exec_results([mock_candidate]))
         mock_db.add = MagicMock()
         mock_db.commit = AsyncMock()
 
@@ -1724,6 +1760,195 @@ class TestInactiveCandidateFollowup:
         assert (
             mock_candidate.archived_at == now or mock_candidate.archived_at is not None
         )
+
+    async def test_recent_candidate_activity_prevents_archive(self):
+        """ENG-620 regression: a lead who just completed their application has a
+        fresh CandidateActivity row but no carrier-feed Activity row (advance_stage
+        only writes one of those for active/inactive stages). Reading the Activity
+        feed alone fell back to created_at and archived them."""
+        mock_task = _make_task(
+            client_id=10, config={"inactive_hours": 24, "archive_after_hours": 72}
+        )
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+
+        mock_candidate = _make_early_candidate(
+            3,
+            first_name="Bahiredin",
+            last_name="Hasen",
+            created_at=now - timedelta(hours=200),
+            stage="screening",
+        )
+
+        mock_db.exec = AsyncMock(
+            side_effect=_followup_exec_results(
+                [mock_candidate],
+                candidate_activity={3: now - timedelta(hours=2)},
+            )
+        )
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        assert result["output_data"]["archived"] == []
+        assert result["output_data"]["inactive"] == []
+        assert mock_candidate.archived_at is None
+
+    async def test_newest_signal_wins_across_sources(self):
+        """With several signals present, the newest one decides — a stale
+        Activity row must not drag `last_seen` back past a fresh one."""
+        mock_task = _make_task(
+            client_id=10, config={"inactive_hours": 24, "archive_after_hours": 72}
+        )
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+
+        mock_candidate = _make_early_candidate(
+            7,
+            first_name="Multi",
+            last_name="Signal",
+            created_at=now - timedelta(hours=400),
+        )
+
+        mock_db.exec = AsyncMock(
+            side_effect=_followup_exec_results(
+                [mock_candidate],
+                activity={7: now - timedelta(hours=300)},
+                candidate_activity={7: now - timedelta(hours=200)},
+                submitted={7: now - timedelta(hours=30)},
+            )
+        )
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        # 30h since the newest signal: past the 24h inactive threshold but well
+        # short of the 72h archive threshold.
+        assert result["output_data"]["archived"] == []
+        assert len(result["output_data"]["inactive"]) == 1
+        assert result["output_data"]["inactive"][0]["hours_inactive"] == 30
+        assert mock_candidate.archived_at is None
+
+    async def test_recent_application_submission_prevents_archive(self):
+        """A submitted application is proof of life even when the carrier has
+        auto-advance disabled, so no stage-change activity row exists at all."""
+        mock_task = _make_task(
+            client_id=10, config={"inactive_hours": 24, "archive_after_hours": 72}
+        )
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+
+        mock_candidate = _make_early_candidate(
+            4,
+            first_name="Ada",
+            last_name="Lovelace",
+            created_at=now - timedelta(hours=500),
+        )
+
+        mock_db.exec = AsyncMock(
+            side_effect=_followup_exec_results(
+                [mock_candidate], submitted={4: now - timedelta(hours=3)}
+            )
+        )
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        assert result["output_data"]["archived"] == []
+        assert mock_candidate.archived_at is None
+
+    async def test_naive_candidate_activity_timestamp_is_compared_as_utc(self):
+        """Timestamps come back naive from SQLite; they must not be treated as
+        stale (or raise) when mixed with the aware `now`."""
+        mock_task = _make_task(
+            client_id=10, config={"inactive_hours": 24, "archive_after_hours": 72}
+        )
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+
+        mock_candidate = _make_early_candidate(
+            5,
+            first_name="Naive",
+            last_name="Stamp",
+            created_at=(now - timedelta(hours=300)).replace(tzinfo=None),
+        )
+
+        mock_db.exec = AsyncMock(
+            side_effect=_followup_exec_results(
+                [mock_candidate],
+                candidate_activity={5: (now - timedelta(hours=1)).replace(tzinfo=None)},
+            )
+        )
+        mock_db.add = MagicMock()
+        mock_db.commit = AsyncMock()
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        assert result["output_data"]["archived"] == []
+        assert mock_candidate.archived_at is None
+
+    async def test_auto_archive_logs_candidate_activity(self):
+        """Auto-archiving must leave a trace on the candidate's own timeline —
+        the driver page reads CandidateActivity, so archiving silently is what
+        made this look like an unattributed recruiter action."""
+        from fleetmule_core.models.candidate import CandidateActivity
+
+        mock_task = _make_task(
+            client_id=10, config={"inactive_hours": 24, "archive_after_hours": 72}
+        )
+        mock_db = AsyncMock()
+
+        now = datetime.now(UTC)
+
+        mock_candidate = _make_early_candidate(
+            6,
+            first_name="Stale",
+            last_name="Lead",
+            created_at=now - timedelta(hours=100),
+        )
+
+        mock_db.exec = AsyncMock(side_effect=_followup_exec_results([mock_candidate]))
+        added: list = []
+        mock_db.add = MagicMock(side_effect=added.append)
+        mock_db.commit = AsyncMock()
+
+        from src.workers.tasks.automation_runner import (
+            _handle_inactive_candidate_followup,
+        )
+
+        result = await _handle_inactive_candidate_followup(mock_db, mock_task, None)
+
+        assert len(result["output_data"]["archived"]) == 1
+
+        logged = [a for a in added if isinstance(a, CandidateActivity)]
+        assert len(logged) == 1
+        assert logged[0].driver_id == 6
+        assert logged[0].type == "auto_archived"
+        assert logged[0].metadata_["auto"] is True
+        assert logged[0].metadata_["scheduled_task_id"] == mock_task.id
 
 
 # ---------------------------------------------------------------------------

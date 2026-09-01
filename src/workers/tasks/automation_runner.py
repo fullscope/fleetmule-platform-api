@@ -656,9 +656,24 @@ async def _compliance_scan_report(db, task, run):
 
 
 async def _handle_inactive_candidate_followup(db, task, _run):
-    """Find candidates with no recent activity and optionally auto-archive stale ones."""
+    """Find candidates with no recent activity and optionally auto-archive stale ones.
+
+    "Last seen" is the newest of every signal that means a human touched the
+    candidate: the carrier-wide ``Activity`` feed, the candidate's own
+    ``CandidateActivity`` timeline (stage changes, notes, emails — what the
+    recruiter actually sees on the driver page), and the moment they submitted
+    their application. Reading only the ``Activity`` feed archived candidates
+    who were plainly active: ``advance_stage`` writes a ``CandidateActivity``
+    row for every stage change but only writes an ``Activity`` row when the new
+    stage is ``active``/``inactive``, so a lead who finished their application
+    and auto-advanced to ``screening`` left no trace here at all and fell back
+    to ``created_at`` — their lead-creation date, usually already past the
+    archive threshold.
+    """
+    from fleetmule_core.models.candidate import CandidateActivity
     from fleetmule_core.models.carrier import Activity
     from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
 
     config = task.config or {}
@@ -707,18 +722,50 @@ async def _handle_inactive_candidate_followup(db, task, _run):
         row.entity_id: row.last_activity for row in activity_result.all()
     }
 
+    # Fetch latest CandidateActivity.created_at per driver. This table has no
+    # client_id of its own; it is scoped by driver_id, and candidate_ids came
+    # from the client-scoped query above, so tenant isolation holds.
+    latest_candidate_activity_stmt = (
+        select(
+            CandidateActivity.driver_id,
+            func.max(CandidateActivity.created_at).label("last_activity"),
+        )
+        .where(CandidateActivity.driver_id.in_(candidate_ids))
+        .group_by(CandidateActivity.driver_id)
+    )
+    candidate_activity_result = await db.exec(latest_candidate_activity_stmt)
+    candidate_activity_map: dict[int, datetime] = {
+        row.driver_id: row.last_activity for row in candidate_activity_result.all()
+    }
+
+    # Submitting an application is itself proof of life, and it is recorded even
+    # when the carrier has auto-advance turned off (so no stage-change row is
+    # written at all).
+    submitted_stmt = select(
+        DriverApplication.driver_id, DriverApplication.submitted_at
+    ).where(
+        DriverApplication.driver_id.in_(candidate_ids),
+        DriverApplication.submitted_at.is_not(None),
+    )
+    submitted_result = await db.exec(submitted_stmt)
+    submitted_map: dict[int, datetime] = {
+        row.driver_id: row.submitted_at for row in submitted_result.all()
+    }
+
     inactive_list = []
     archived_list = []
 
     for driver in candidates:
-        last_activity = activity_map.get(driver.id)
-
-        # Determine "last seen" — use Activity timestamp if present, else driver created_at
-        last_seen = last_activity if last_activity is not None else driver.created_at
-
-        # Ensure both datetimes are timezone-aware for comparison
-        if last_seen is not None and last_seen.tzinfo is None:
-            last_seen = last_seen.replace(tzinfo=UTC)
+        # "Last seen" is the newest signal of any kind; created_at is only the
+        # floor for a candidate who has no recorded activity whatsoever.
+        signals = [
+            activity_map.get(driver.id),
+            candidate_activity_map.get(driver.id),
+            submitted_map.get(driver.id),
+            driver.created_at,
+        ]
+        known = [_ensure_utc(s) for s in signals if s is not None]
+        last_seen = max(known) if known else None
 
         if last_seen is None or last_seen > inactive_cutoff:
             # Still active — skip
@@ -731,6 +778,25 @@ async def _handle_inactive_candidate_followup(db, task, _run):
             driver.archived_at = now
             driver.archived_reason = f"Auto-archived: no activity for {hours_inactive}h"
             db.add(driver)
+            # Log it on the candidate's own timeline. Without this the driver
+            # page shows an archived candidate with no explanation, which is
+            # what made this look like an unattributed recruiter action.
+            db.add(
+                CandidateActivity(
+                    driver_id=driver.id,
+                    type="auto_archived",
+                    description=(
+                        "Auto-archived by the <b>Inactive Candidate Follow-up</b> "
+                        f"automation — no activity for {hours_inactive}h"
+                    ),
+                    metadata_={
+                        "auto": True,
+                        "scheduled_task_id": task.id,
+                        "hours_inactive": hours_inactive,
+                        "archive_after_hours": archive_after_hours,
+                    },
+                )
+            )
             archived_list.append(
                 {
                     "driver_id": driver.id,
