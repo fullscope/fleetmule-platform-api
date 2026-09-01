@@ -494,31 +494,37 @@ class EmploymentHistoryCreate(BaseModel):
         default=None, description="Employer's email address"
     )
     employer_dot: str | None = Field(
-        default=None, description="Employer USDOT number when known"
+        default=None, max_length=20, description="Employer USDOT number when known"
     )
+    # max_length mirrors the employment_history column widths. SQLModel disables
+    # validation on table=True models, so without these an overlong value is a
+    # Postgres StringDataRightTruncation (500) instead of a 422.
     employer_mc: str | None = Field(
-        default=None, description="Employer MC number when known"
+        default=None, max_length=20, description="Employer MC number when known"
     )
     employer_dba: str | None = Field(
-        default=None, description="Employer DBA name when known"
+        default=None, max_length=255, description="Employer DBA name when known"
     )
     employer_officer: str | None = Field(
-        default=None, description="Company officer name from carrier census"
+        default=None,
+        max_length=255,
+        description="Company officer name from carrier census",
     )
     employer_mailing_address: str | None = Field(
-        default=None, description="Employer mailing street address"
+        default=None, max_length=255, description="Employer mailing street address"
     )
     employer_mailing_city: str | None = Field(
-        default=None, description="Employer mailing city"
+        default=None, max_length=100, description="Employer mailing city"
     )
     employer_mailing_state: str | None = Field(
-        default=None, description="Employer mailing state"
+        default=None, max_length=100, description="Employer mailing state"
     )
     employer_mailing_zip: str | None = Field(
-        default=None, description="Employer mailing zip"
+        default=None, max_length=20, description="Employer mailing zip"
     )
     employer_operating_status: str | None = Field(
         default=None,
+        max_length=40,
         description="FMCSA census operating status (ACTIVE/INACTIVE), not authority",
     )
     employer_out_of_service: bool | None = Field(
