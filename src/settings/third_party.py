@@ -287,7 +287,7 @@ class FmcsaPspConfig(BaseModel):
 
 
 class SearchMuleConfig(BaseModel):
-    """SearchMule API credentials (SMS BASIC percentiles).
+    """SearchMule API credentials (SMS BASIC percentiles + carrier name search).
 
     Env vars (APP_ prefix + __ nested delimiter):
         APP_SEARCHMULE__API_BASE_URL — e.g. https://searchmule.io

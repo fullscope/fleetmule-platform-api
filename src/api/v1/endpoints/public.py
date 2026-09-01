@@ -19,8 +19,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.integrations.searchmule import search_employer_carriers
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Activity, AlertSeverity, Carrier
@@ -1057,38 +1057,21 @@ async def search_carriers_for_application(
     db: AsyncSessionDep,
     token: str,
     q: str = Query(
-        ..., min_length=3, max_length=100, description="Carrier name to search"
+        ..., min_length=3, max_length=120, description="Carrier name to search"
     ),
 ) -> list[CarrierSuggestion]:
-    """Search FMCSA carriers by name for employment history auto-fill."""
+    """Search carriers by name for employment history auto-fill.
+
+    SearchMule is primary; FMCSA QCMobile is the fallback when SearchMule
+    is unconfigured, errors, or returns no matches.
+    """
     await _get_driver_by_token(db, token)
     try:
-        results = await get_fmcsa_service().get_carriers_by_name(q)
-    except Exception as exc:
-        log_kwargs: dict[str, Any] = {
-            "query": q,
-            "error": str(exc),
-            "error_type": type(exc).__name__,
-        }
-        if isinstance(exc, httpx.HTTPStatusError):
-            log_kwargs["status_code"] = exc.response.status_code
-        logger.warning("fmcsa_carrier_search_failed", **log_kwargs)
+        results = await search_employer_carriers(q)
+    except Exception:
+        logger.warning("employer_lookup_unhandled", query=q, exc_info=True)
         return []
-    return [
-        CarrierSuggestion(
-            legal_name=c.legal_name,
-            dba_name=c.dba_name,
-            dot_number=c.dot_number,
-            mc_number=c.mc_number,
-            phone=c.phone,
-            email=c.email,
-            address=c.address,
-            city=c.city,
-            state=c.state,
-            zip=c.zip,
-        )
-        for c in results
-    ]
+    return [CarrierSuggestion.model_validate(c.model_dump()) for c in results]
 
 
 # --- Employment History CRUD ---
@@ -1164,7 +1147,9 @@ async def update_employment(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    # exclude_unset so explicit JSON nulls (e.g. clearing USDOT on manual
+    # employer name entry) are applied; omitted fields are left alone.
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
