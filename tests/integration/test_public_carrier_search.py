@@ -147,7 +147,7 @@ class TestUpdateEmploymentUnsetSemantics:
             },
         )
         assert resp.status_code == 200
-        entries = resp.json()["employment_history"]
+        entries = resp.json()["application"]["employment_history"]
         return entries[-1]["id"]
 
     async def _get_entry(self, db: AsyncSession, entry_id: int) -> EmploymentHistory:
@@ -249,7 +249,7 @@ class TestEmploymentFieldLengthCaps:
             f"/api/v1/public/apply/{token}/application/employment",
             json={"employer_name": "Robertson Freight"},
         )
-        entry_id = create.json()["employment_history"][-1]["id"]
+        entry_id = create.json()["application"]["employment_history"][-1]["id"]
 
         resp = await client.put(
             f"/api/v1/public/apply/{token}/application/employment/{entry_id}",
