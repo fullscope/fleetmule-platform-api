@@ -2684,7 +2684,7 @@ class TestSendCopyEmailOnSigning:
 
 
 class TestDateSignedAutofillScope:
-    """Verify date_signed auto-fill is scoped to PEV templates only (API #9)."""
+    """Signature-date fields are filled from signed_at for every template category."""
 
     _FIELDS_WITH_DATE_SIGNED = {
         "sections": [
@@ -2753,10 +2753,10 @@ class TestDateSignedAutofillScope:
         return agreement, signer
 
     @pytest.mark.asyncio
-    async def test_non_pev_template_does_not_autofill_date_signed(
+    async def test_non_pev_template_autofills_date_signed(
         self, client: AsyncClient, db
     ):
-        """Server must NOT inject date_signed for non-PEV templates."""
+        """Server injects date_signed for non-PEV templates from signed_at."""
         agreement, signer = await self._create_template_agreement_signer(
             db,
             category=EsignCategory.contract,
@@ -2788,12 +2788,11 @@ class TestDateSignedAutofillScope:
 
         assert response.status_code == 200
 
-        # Fetch the signed signer to check stored filled_fields
         result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
         updated_signer = result.one()
         stored: dict = updated_signer.filled_fields or {}
-        # date_signed was not provided — server must NOT have injected it
-        assert "date_signed" not in stored
+        assert "date_signed" in stored
+        assert stored["date_signed"] != ""
 
     @pytest.mark.asyncio
     async def test_pev_template_autofills_date_signed_when_omitted(

@@ -42,7 +42,6 @@ from fleetmule_core.models.esign import (
     EsignAgreementStatus,
     EsignArtifact,
     EsignArtifactType,
-    EsignCategory,
     EsignEvent,
     EsignEventType,
     EsignSigner,
@@ -52,9 +51,9 @@ from fleetmule_core.models.esign import (
 )
 from fleetmule_core.services import referral_service
 from fleetmule_core.services.docs.esign import (
+    apply_signed_dates,
     expand_repeat_blocks as _expand_repeat_blocks,
-)
-from fleetmule_core.services.docs.esign import (
+    is_signature_date_field,
     preprocess_overlay_field_values as _core_preprocess_overlay,
 )
 from fleetmule_core.services.docs.pdf import normalize_signature_image
@@ -2149,6 +2148,7 @@ def _inject_signature_field_values(
     field_values: dict,
     signers: list["EsignSigner"],
     fields_definition: dict | None,
+    fallback_dates: dict[str, str] | None = None,
 ) -> None:
     """Inject signer signature images as inline <img> HTML into field_values.
 
@@ -2156,6 +2156,9 @@ def _inject_signature_field_values(
     within the HTML rather than as a separate signatures section.  This mutates
     *field_values* in-place, adding entries like ``field_values["signature"] =
     '<img src="data:image/png;base64,..." />'``.
+
+    When *fallback_dates* maps a signature field id to ``MM/DD/YYYY`` (no Date
+    Signed field on the template), the date is appended under the image.
     """
     if not signers or not fields_definition:
         return
@@ -2173,6 +2176,7 @@ def _inject_signature_field_values(
     if not first_sig:
         return
 
+    dates = fallback_dates or {}
     for section in fields_definition.get("sections", []):
         for field in section.get("fields", []):
             if field.get("type") not in ("signature", "initials"):
@@ -2190,10 +2194,17 @@ def _inject_signature_field_values(
                 if not sig_data.startswith("data:image/"):
                     continue
                 safe_sig_data = html_module.escape(sig_data, quote=True)
-                field_values[fid] = (
+                img_html = (
                     f'<img src="{safe_sig_data}" '
                     f'style="max-height: 50px; max-width: 200px;" />'
                 )
+                date_str = dates.get(fid)
+                if date_str and field.get("type") != "initials":
+                    img_html += (
+                        f'<div style="font-size: 9pt; margin-top: 2px;">'
+                        f"{html_module.escape(date_str)}</div>"
+                    )
+                field_values[fid] = img_html
 
 
 # W-9 tax classification select → checkbox mapping
@@ -2327,6 +2338,12 @@ async def _generate_signed_document_pdf(
     from pypdf import PdfReader, PdfWriter
 
     field_values = dict(agreement.field_values or {})
+    fallback_dates = apply_signed_dates(
+        field_values,
+        signers,
+        template.fields_definition,
+        template.overlay_config,
+    )
 
     if template.renderer_type == RendererType.pdf_overlay:
         if not template.overlay_config:
@@ -2339,10 +2356,6 @@ async def _generate_signed_document_pdf(
             template.overlay_config,
             fields_definition=template.fields_definition,
         )
-
-        # Auto-fill sign_date with today's date if not already set
-        if not field_values.get("sign_date"):
-            field_values["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
 
         preprocessed = _preprocess_overlay_field_values(
             field_values, template.overlay_config
@@ -2368,6 +2381,7 @@ async def _generate_signed_document_pdf(
                 template.overlay_config,
                 preprocessed,
                 base_pdf_bytes,
+                fallback_dates,
             )
         except (ValueError, FileNotFoundError):
             raise HTTPException(
@@ -2400,7 +2414,10 @@ async def _generate_signed_document_pdf(
         # Inject signature images as <img> tags into field_values so they
         # get compiled into the HTML inline (WeasyPrint handles the layout).
         _inject_signature_field_values(
-            field_values, signers, template.fields_definition
+            field_values,
+            signers,
+            template.fields_definition,
+            fallback_dates=fallback_dates,
         )
         compiled_html = _compile_esign_html_public(
             template.content_html or "",
@@ -2766,15 +2783,29 @@ async def preview_esign_pdf(
             }
         )
 
+    from types import SimpleNamespace
+
+    now = datetime.now(UTC)
+    preview_signers = [
+        SimpleNamespace(
+            order=s.order,
+            signed_at=s.signed_at or (now if s.id == signer.id else None),
+        )
+        for s in all_signers
+    ]
+    fallback_dates = apply_signed_dates(
+        merged,
+        preview_signers,
+        template.fields_definition,
+        template.overlay_config,
+    )
+
     if template.renderer_type == RendererType.pdf_overlay:
         if not template.overlay_config:
             raise HTTPException(
                 status_code=400,
                 detail="Template missing overlay configuration",
             )
-        # Auto-fill sign_date for overlay templates
-        if not merged.get("sign_date"):
-            merged["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
 
         preprocessed = _preprocess_overlay_field_values(merged, template.overlay_config)
 
@@ -2797,6 +2828,7 @@ async def preview_esign_pdf(
                 template.overlay_config,
                 preprocessed,
                 base_pdf_bytes,
+                fallback_dates,
             )
         except (ValueError, FileNotFoundError):
             raise HTTPException(
@@ -3031,20 +3063,21 @@ async def sign_esign_document(
             raise HTTPException(status_code=400, detail="Not your turn to sign")
 
     # 2b. Process field values (for form-based templates)
+    form_template = await EsignTemplate.find(db, agreement.template_id)
+    if signature_in.field_values is None:
+        signature_in.field_values = {}
+
+    if form_template is not None:
+        from types import SimpleNamespace
+
+        apply_signed_dates(
+            signature_in.field_values,
+            [SimpleNamespace(order=signer.order, signed_at=datetime.now(UTC))],
+            form_template.fields_definition,
+            form_template.overlay_config,
+        )
+
     if signature_in.field_values:
-        form_template = await EsignTemplate.find(db, agreement.template_id)
-
-        # Auto-fill date_signed only for PEV templates.  Other template
-        # categories receive exactly the values the signer provided.
-        if (
-            "date_signed" not in signature_in.field_values
-            and form_template is not None
-            and form_template.category == EsignCategory.pev
-        ):
-            signature_in.field_values["date_signed"] = datetime.now(UTC).strftime(
-                "%m/%d/%Y"
-            )
-
         # Validate required fields for this signer's role
         if form_template and form_template.fields_definition:
             signer_role = _get_signer_role(signer, form_template.fields_definition)
@@ -3102,6 +3135,8 @@ async def sign_esign_document(
                         continue  # Sender fields validated at creation time
                     if field_def.get("type") in ("signature", "initials"):
                         continue  # Signature/initials validated via signature_data, not field_values
+                    if is_signature_date_field(field_def):
+                        continue  # Stamped from signed_at; signer does not type it
                     if field_def.get("required") and not (
                         signature_in.field_values or {}
                     ).get(field_def["id"]):
