@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fleetmule_core.models.document import EntityType
@@ -15,7 +15,7 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     RendererType,
 )
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -780,15 +780,8 @@ class TemplatePdfPagesRequest(SQLModel):
     """Insert or delete a page in a template base PDF stored in S3."""
 
     s3_key: str
-    action: str  # "insert" (blank page after page_index) or "delete"
-    page_index: int  # 0-based
-
-    @field_validator("action")
-    @classmethod
-    def validate_action(cls, value: str) -> str:
-        if value not in {"insert", "delete"}:
-            raise ValueError("action must be 'insert' or 'delete'")
-        return value
+    action: Literal["insert", "delete"]
+    page_index: int = Field(ge=0)
 
 
 class TemplatePdfPagesResponse(SQLModel):

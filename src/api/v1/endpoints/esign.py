@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
@@ -117,6 +118,10 @@ _ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
 logger = structlog.get_logger()
 
 global_router = APIRouter()
+# Designer page insert/delete stays off the agent:* surface: overlay page
+# remapping lives in the browser, and a model that called this then saved
+# the new s3_key would silently shift every later placement.
+pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
 # tracked via `last_notified_at` on EsignAgreement / EsignPackage.
@@ -190,6 +195,7 @@ async def _mutate_template_pdf_pages(
     except OverlayAiJobError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+    cancel = threading.Event()
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(
@@ -198,10 +204,12 @@ async def _mutate_template_pdf_pages(
                 request.action,
                 request.page_index,
                 new_s3_prefix,
+                cancel,
             ),
             timeout=_PDF_PAGE_MUTATE_TIMEOUT_SECONDS,
         )
     except TimeoutError:
+        cancel.set()
         logger.warning(
             "esign_pdf_pages_timeout",
             action=request.action,
@@ -219,8 +227,10 @@ def _mutate_template_pdf_sync(
     action: str,
     page_index: int,
     new_s3_prefix: str,
+    cancel: threading.Event,
 ) -> TemplatePdfPagesResponse:
     """Blocking S3 + pypdf rewrite. Call only from ``asyncio.to_thread``."""
+    from botocore.exceptions import ClientError
     from fleetmule_core.integrations.s3 import get_s3_service
     from fleetmule_core.services.docs.pdf.pdf_pages import (
         PdfPageEditError,
@@ -229,7 +239,17 @@ def _mutate_template_pdf_sync(
     )
 
     s3_service = get_s3_service()
-    pdf_bytes = s3_service.download_file(s3_key)
+    try:
+        pdf_bytes = s3_service.download_file(s3_key)
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="download", s3_key=s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if cancel.is_set():
+        logger.warning("esign_pdf_pages_abandoned", stage="after_download", s3_key=s3_key)
+        raise TimeoutError
     if not pdf_bytes:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -255,26 +275,44 @@ def _mutate_template_pdf_sync(
             detail=str(exc),
         ) from exc
 
+    if cancel.is_set():
+        logger.warning("esign_pdf_pages_abandoned", stage="before_upload", s3_key=s3_key)
+        raise TimeoutError
+
     original_name = sanitize_filename(s3_key.rsplit("/", 1)[-1] or "template.pdf")
     new_s3_key = f"{new_s3_prefix.rstrip('/')}/{uuid4()}/{original_name}"
-    uploaded = s3_service.upload_file(
-        file_content=mutated,
-        object_name=new_s3_key,
-        content_type="application/pdf",
-    )
+    try:
+        uploaded = s3_service.upload_file(
+            file_content=mutated,
+            object_name=new_s3_key,
+            content_type="application/pdf",
+        )
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="upload", s3_key=new_s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
     if not uploaded:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to save updated PDF",
         )
 
-    url = s3_service.get_presigned_download_url(
-        object_name=new_s3_key,
-        expiration=3600,
-        filename=original_name,
-        disposition="inline",
-        content_type="application/pdf",
-    )
+    try:
+        url = s3_service.get_presigned_download_url(
+            object_name=new_s3_key,
+            expiration=3600,
+            filename=original_name,
+            disposition="inline",
+            content_type="application/pdf",
+        )
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="presign", s3_key=new_s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
     if not url:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -645,7 +683,7 @@ async def mutate_global_template_pdf_pages(
     return await _mutate_template_pdf_pages(
         request,
         new_s3_prefix="esign/templates/global",
-        tenant_prefixes=None,
+        tenant_prefixes=("esign/templates/global/",),
     )
 
 
@@ -1172,7 +1210,7 @@ async def get_overlay_ai_config_endpoint() -> OverlayAIConfigResponse:
     return OverlayAIConfigResponse(**get_overlay_ai_config())
 
 
-@router.post(
+@pages_router.post(
     "/templates/pdf-pages",
     response_model=TemplatePdfPagesResponse,
     operation_id="mutate_esign_template_pdf_pages",
@@ -1184,8 +1222,6 @@ async def mutate_template_pdf_pages(
     client: ClientDep,
 ) -> TemplatePdfPagesResponse:
     """Insert a blank page after ``page_index`` or delete that page."""
-    from src.services.overlay_ai_jobs import tenant_prefixes_for_client
-
     logger.info(
         "template_pdf_pages",
         user_id=current_user.id,
@@ -1196,7 +1232,10 @@ async def mutate_template_pdf_pages(
     return await _mutate_template_pdf_pages(
         request,
         new_s3_prefix=f"esign/attachments/{client.id}",
-        tenant_prefixes=tenant_prefixes_for_client(client.id),
+        tenant_prefixes=(
+            f"esign/attachments/{client.id}/",
+            f"esign/{client.id}/",
+        ),
     )
 
 

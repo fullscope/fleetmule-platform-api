@@ -16,11 +16,14 @@ from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas as rl_canvas
 
 from src.api.deps import get_client, get_current_active_user
+from src.api.v1.endpoints.esign import global_router as esign_global_router
+from src.api.v1.endpoints.esign import pages_router as esign_pages_router
 from src.api.v1.endpoints.esign import router as esign_router
 
 _GET_S3_SERVICE = "fleetmule_core.integrations.s3.get_s3_service"
 _CARRIER_FIND = "fleetmule_core.models.carrier.Carrier.find"
 _HAS_CARRIER_PERMISSION = "src.deps.rbac.has_carrier_permission"
+_HAS_SYSTEM_PERMISSION = "src.deps.rbac.has_system_permission"
 
 
 def _labeled_pdf(labels: list[str]) -> bytes:
@@ -67,6 +70,7 @@ def _build_app(carrier: MagicMock | None = None) -> FastAPI:
     user = _make_mock_user()
     app = FastAPI()
     app.include_router(esign_router, prefix="/carriers/{client_id}/esign")
+    app.include_router(esign_pages_router, prefix="/carriers/{client_id}/esign")
 
     async def _override_current_user():
         return user
@@ -96,6 +100,31 @@ def _rbac_patches(carrier: MagicMock):
         patch(_CARRIER_FIND, new=_find),
         patch(_HAS_CARRIER_PERMISSION, new=_has_permission),
     )
+
+
+def _build_global_app() -> FastAPI:
+    user = _make_mock_user()
+    app = FastAPI()
+    app.include_router(esign_global_router, prefix="/esign")
+
+    async def _override_current_user():
+        return user
+
+    async def _override_get_db():
+        yield AsyncMock()
+
+    from fleetmule_core.db.session import get_db as core_get_db
+
+    app.dependency_overrides[get_current_active_user] = _override_current_user
+    app.dependency_overrides[core_get_db] = _override_get_db
+    return app
+
+
+def _system_perm_patch():
+    async def _has_permission(*_args, **_kwargs):
+        return True
+
+    return patch(_HAS_SYSTEM_PERMISSION, new=_has_permission)
 
 
 def _post(http: TestClient, payload: dict):
@@ -332,6 +361,128 @@ class TestMutateTemplatePdfPages:
             elapsed = time.monotonic() - start
 
         assert result.page_count == 3
-        assert elapsed < 0.40, (
+        assert elapsed < 0.28, (
             f"event loop was blocked during PDF rewrite (elapsed={elapsed:.3f}s)"
         )
+
+    def test_rejects_same_tenant_clients_prefix(self):
+        """This endpoint is not a generic documents-read bypass."""
+        carrier = _make_mock_carrier(42)
+        app = _build_app(carrier)
+        http = TestClient(app, raise_server_exceptions=False)
+        mock_s3 = _make_mock_s3_service(_labeled_pdf(["A"]))
+        find_patch, perm_patch = _rbac_patches(carrier)
+
+        with find_patch, perm_patch, patch(_GET_S3_SERVICE, return_value=mock_s3):
+            resp = _post(
+                http,
+                {
+                    "s3_key": "clients/42/driver/1/medical_certificate/secret.pdf",
+                    "action": "insert",
+                    "page_index": 0,
+                },
+            )
+
+        assert resp.status_code == 403
+        mock_s3.download_file.assert_not_called()
+
+    def test_rejects_negative_page_index(self):
+        carrier = _make_mock_carrier(42)
+        app = _build_app(carrier)
+        http = TestClient(app, raise_server_exceptions=False)
+        find_patch, perm_patch = _rbac_patches(carrier)
+
+        with find_patch, perm_patch:
+            resp = _post(
+                http,
+                {
+                    "s3_key": "esign/attachments/42/abc/form.pdf",
+                    "action": "insert",
+                    "page_index": -1,
+                },
+            )
+
+        assert resp.status_code == 422
+
+    async def test_timeout_does_not_upload_an_orphan(self):
+        from src.api.v1.endpoints.esign import _mutate_template_pdf_pages
+        from src.schemas.esign import TemplatePdfPagesRequest
+
+        pdf_bytes = _labeled_pdf(["A"])
+        mock_s3 = _make_mock_s3_service(pdf_bytes)
+
+        def slow_download(_key: str) -> bytes:
+            time.sleep(0.25)
+            return pdf_bytes
+
+        mock_s3.download_file = MagicMock(side_effect=slow_download)
+        request = TemplatePdfPagesRequest(
+            s3_key="esign/attachments/42/abc/form.pdf",
+            action="insert",
+            page_index=0,
+        )
+
+        with (
+            patch(_GET_S3_SERVICE, return_value=mock_s3),
+            patch("src.api.v1.endpoints.esign._PDF_PAGE_MUTATE_TIMEOUT_SECONDS", 0.05),
+        ):
+            from fastapi import HTTPException
+
+            try:
+                await _mutate_template_pdf_pages(
+                    request,
+                    new_s3_prefix="esign/attachments/42",
+                    tenant_prefixes=("esign/attachments/42/",),
+                )
+                raise AssertionError("expected timeout")
+            except HTTPException as exc:
+                assert exc.status_code == 504
+            await asyncio.sleep(0.35)
+
+        mock_s3.upload_file.assert_not_called()
+
+
+class TestMutateGlobalTemplatePdfPages:
+    def test_rejects_carrier_document_key(self):
+        app = _build_global_app()
+        http = TestClient(app, raise_server_exceptions=False)
+        mock_s3 = _make_mock_s3_service(_labeled_pdf(["A", "B"]))
+
+        with (
+            _system_perm_patch(),
+            patch(_GET_S3_SERVICE, return_value=mock_s3),
+        ):
+            resp = http.post(
+                "/esign/global-templates/pdf-pages",
+                json={
+                    "s3_key": "clients/9999/driver/1/medical_certificate/secret.pdf",
+                    "action": "insert",
+                    "page_index": 0,
+                },
+            )
+
+        assert resp.status_code == 403
+        mock_s3.download_file.assert_not_called()
+
+    def test_insert_accepts_global_template_key(self):
+        app = _build_global_app()
+        http = TestClient(app, raise_server_exceptions=False)
+        mock_s3 = _make_mock_s3_service(_labeled_pdf(["A", "B"]))
+
+        with (
+            _system_perm_patch(),
+            patch(_GET_S3_SERVICE, return_value=mock_s3),
+        ):
+            resp = http.post(
+                "/esign/global-templates/pdf-pages",
+                json={
+                    "s3_key": "esign/templates/global/abc/form.pdf",
+                    "action": "insert",
+                    "page_index": 0,
+                },
+            )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["page_count"] == 3
+        assert data["s3_key"].startswith("esign/templates/global/")
