@@ -52,8 +52,12 @@ from fleetmule_core.models.esign import (
 from fleetmule_core.services import referral_service
 from fleetmule_core.services.docs.esign import (
     apply_signed_dates,
-    expand_repeat_blocks as _expand_repeat_blocks,
     is_signature_date_field,
+)
+from fleetmule_core.services.docs.esign import (
+    expand_repeat_blocks as _expand_repeat_blocks,
+)
+from fleetmule_core.services.docs.esign import (
     preprocess_overlay_field_values as _core_preprocess_overlay,
 )
 from fleetmule_core.services.docs.pdf import normalize_signature_image
