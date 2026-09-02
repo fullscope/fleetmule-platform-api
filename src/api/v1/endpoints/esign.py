@@ -248,7 +248,9 @@ def _mutate_template_pdf_sync(
             detail="Storage error while updating the PDF",
         ) from exc
     if cancel.is_set():
-        logger.warning("esign_pdf_pages_abandoned", stage="after_download", s3_key=s3_key)
+        logger.warning(
+            "esign_pdf_pages_abandoned", stage="after_download", s3_key=s3_key
+        )
         raise TimeoutError
     if not pdf_bytes:
         raise HTTPException(
@@ -276,7 +278,9 @@ def _mutate_template_pdf_sync(
         ) from exc
 
     if cancel.is_set():
-        logger.warning("esign_pdf_pages_abandoned", stage="before_upload", s3_key=s3_key)
+        logger.warning(
+            "esign_pdf_pages_abandoned", stage="before_upload", s3_key=s3_key
+        )
         raise TimeoutError
 
     original_name = sanitize_filename(s3_key.rsplit("/", 1)[-1] or "template.pdf")
