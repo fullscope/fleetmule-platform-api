@@ -774,3 +774,26 @@ class OverlayAIConfigResponse(SQLModel):
 
     max_ai_detect_pages: int
     ai_detect_pages_per_batch: int | None = None
+
+
+class TemplatePdfPagesRequest(SQLModel):
+    """Insert or delete a page in a template base PDF stored in S3."""
+
+    s3_key: str
+    action: str  # "insert" (blank page after page_index) or "delete"
+    page_index: int  # 0-based
+
+    @field_validator("action")
+    @classmethod
+    def validate_action(cls, value: str) -> str:
+        if value not in {"insert", "delete"}:
+            raise ValueError("action must be 'insert' or 'delete'")
+        return value
+
+
+class TemplatePdfPagesResponse(SQLModel):
+    """Updated PDF location after a page insert/delete."""
+
+    s3_key: str
+    page_count: int
+    url: str
