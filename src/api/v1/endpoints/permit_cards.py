@@ -139,19 +139,42 @@ async def _owned_carriers(db: AsyncSessionDep, owner: User) -> list[Client]:
 async def list_assignments(
     owner: BillingManagerDep, db: AsyncSessionDep
 ) -> list[PermitCardAssignmentRead]:
-    """List the owner's carriers and each one's assigned permit card."""
+    """List the owner's carriers, their chosen card, and the card actually used.
+
+    Resolved in memory against the owner's pool rather than per carrier, which
+    mirrors ``card_service.assigned_permit_card_for_carrier`` exactly (every
+    carrier here is owned by ``owner``) without N round-trips.
+    """
     carriers = await _owned_carriers(db, owner)
     assignments = await card_service.assignments_for_carriers(
         db, [c.id for c in carriers]
     )
-    return [
-        PermitCardAssignmentRead(
-            carrier_id=c.id,
-            carrier_name=c.name,
-            card_id=assignments.get(c.id),
+    # Same query + ordering the resolver uses, so `pool[0]` is the same fallback
+    # card a permit run would pick.
+    pool = await card_service.permit_cards_for_owner(db, owner.id)
+    by_id = {c.id: c for c in pool}
+    fallback = pool[0] if pool else None
+
+    rows: list[PermitCardAssignmentRead] = []
+    for c in carriers:
+        chosen_id = assignments.get(c.id)
+        chosen = by_id.get(chosen_id) if chosen_id is not None else None
+        effective = chosen or fallback
+        rows.append(
+            PermitCardAssignmentRead(
+                carrier_id=c.id,
+                carrier_name=c.name,
+                card_id=chosen_id,
+                effective_card_id=effective.id if effective else None,
+                effective_card_label=effective.card_label if effective else None,
+                effective_card_last_four=(
+                    effective.card_last_four if effective else None
+                ),
+                is_fallback=chosen is None and effective is not None,
+                assignment_is_stale=chosen_id is not None and chosen is None,
+            )
         )
-        for c in carriers
-    ]
+    return rows
 
 
 @router.put("/assignments/{carrier_id}", response_model=PermitCardAssignmentRead)
@@ -175,8 +198,17 @@ async def set_assignment(
                 detail="Card not found",
             )
     await card_service.set_carrier_card(db, carrier_id, payload.card_id)
+    # Clearing means "use my default card", not "use nothing" — materialise the
+    # owner's first card so the carrier is never left without one configured.
+    effective = await card_service.ensure_carrier_permit_card(db, carrier_id)
+    row = await card_service.get_assignment(db, carrier_id)
     return PermitCardAssignmentRead(
         carrier_id=carrier.id,
         carrier_name=carrier.name,
-        card_id=payload.card_id,
+        card_id=row.card_id if row else None,
+        effective_card_id=effective.id if effective else None,
+        effective_card_label=effective.card_label if effective else None,
+        effective_card_last_four=effective.card_last_four if effective else None,
+        is_fallback=False,
+        assignment_is_stale=False,
     )
