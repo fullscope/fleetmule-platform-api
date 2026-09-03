@@ -27,7 +27,11 @@ preferences_router = APIRouter()
 inbox_channels_router = APIRouter()
 
 
-@catalog_router.get("", response_model=list[NotificationEventCatalogItem])
+@catalog_router.get(
+    "",
+    response_model=list[NotificationEventCatalogItem],
+    operation_id="list_notification_events",
+)
 async def list_notification_events(
     current_user: CurrentUser,
 ) -> Any:
@@ -36,7 +40,11 @@ async def list_notification_events(
     return get_event_catalog()
 
 
-@preferences_router.get("", response_model=dict[str, dict[str, bool]])
+@preferences_router.get(
+    "",
+    response_model=dict[str, dict[str, bool]],
+    operation_id="get_notification_preferences",
+)
 async def get_notification_preferences(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -46,7 +54,11 @@ async def get_notification_preferences(
     return await get_user_preferences(db, current_user.id)
 
 
-@preferences_router.put("", response_model=dict[str, dict[str, bool]])
+@preferences_router.put(
+    "",
+    response_model=dict[str, dict[str, bool]],
+    operation_id="update_notification_preferences",
+)
 async def update_notification_preferences(
     *,
     db: AsyncSessionDep,
@@ -60,7 +72,11 @@ async def update_notification_preferences(
     return await get_user_preferences(db, current_user.id)
 
 
-@inbox_channels_router.get("", response_model=InboxChannelNotifications)
+@inbox_channels_router.get(
+    "",
+    response_model=InboxChannelNotifications,
+    operation_id="get_inbox_channel_notifications",
+)
 async def get_inbox_channel_notifications(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -70,7 +86,11 @@ async def get_inbox_channel_notifications(
     return await get_inbox_channel_preferences(db, current_user.id)
 
 
-@inbox_channels_router.put("", response_model=InboxChannelNotifications)
+@inbox_channels_router.put(
+    "",
+    response_model=InboxChannelNotifications,
+    operation_id="update_inbox_channel_notifications",
+)
 async def update_inbox_channel_notifications(
     *,
     db: AsyncSessionDep,
