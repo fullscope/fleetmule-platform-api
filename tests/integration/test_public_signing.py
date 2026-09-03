@@ -501,6 +501,29 @@ _MINIMAL_PDF = (
 )
 
 
+def _blank_letter_pdf() -> bytes:
+    """Letter-size blank PDF so overlay text is extractable after merge."""
+    from io import BytesIO
+
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    buf = BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=letter)
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+def _extract_pdf_text(pdf_bytes: bytes) -> str:
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    reader = PdfReader(BytesIO(pdf_bytes))
+    return "\n".join(page.extract_text() or "" for page in reader.pages)
+
+
 def _mock_s3():
     """Return a MagicMock that satisfies all S3 calls made by the signing endpoint."""
     s3 = MagicMock()
@@ -715,9 +738,13 @@ class TestFormBasedSigning:
         # Reload agreement and signer to verify persistence
         await db.refresh(agreement)
         await db.refresh(signer)
+        from datetime import UTC, datetime
+
+        today = datetime.now(UTC).strftime("%m/%d/%Y")
         assert agreement.field_values is not None
         assert agreement.field_values.get("driver_name") == "John Doe"
-        assert agreement.field_values.get("sign_date") == "03/07/2026"
+        # sign_date is stamped from signed_at; the client value is ignored
+        assert agreement.field_values.get("sign_date") == today
         assert signer.filled_fields is not None
         assert signer.filled_fields.get("driver_name") == "John Doe"
 
@@ -2836,6 +2863,349 @@ class TestDateSignedAutofillScope:
         # For PEV templates date_signed must be auto-injected when absent
         assert "date_signed" in stored
         assert stored["date_signed"] != ""
+
+    @pytest.mark.asyncio
+    async def test_client_supplied_date_signed_is_ignored(
+        self, client: AsyncClient, db
+    ):
+        """POST date_signed is stripped; stored value is the server signed_at date."""
+        from datetime import UTC, datetime
+
+        agreement, signer = await self._create_template_agreement_signer(
+            db,
+            category=EsignCategory.contract,
+            usdot="9871003",
+        )
+        today = datetime.now(UTC).strftime("%m/%d/%Y")
+        payload = {
+            "signer_name": "Test Signer",
+            "signature_data": _SIGNATURE_B64,
+            "user_agent": "Mozilla/5.0",
+            "field_values": {
+                "driver_name": "John Doe",
+                "date_signed": "01/01/1999",
+            },
+        }
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch("fleetmule_core.services.docs.pdf.pdf_service", new=_mock_pdf()),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json=payload,
+            )
+
+        assert response.status_code == 200
+        result = await db.exec(select(EsignSigner).where(EsignSigner.id == signer.id))
+        stored: dict = result.one().filled_fields or {}
+        assert stored["date_signed"] == today
+        assert stored["date_signed"] != "01/01/1999"
+
+        refreshed = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.id == agreement.id)
+        )
+        assert (refreshed.one().field_values or {})["date_signed"] == today
+
+    @pytest.mark.asyncio
+    async def test_second_signer_cannot_rewrite_first_signer_date(
+        self, client: AsyncClient, db
+    ):
+        """Signer 2 POSTing date_signed must not overwrite signer 1's stamp."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="Date Rewrite Co",
+            usdot_number="9871004",
+            driver_count=2,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+        fields_def = {
+            "sections": [
+                {
+                    "id": "main",
+                    "title": "Main",
+                    "fields": [
+                        {
+                            "id": "driver_name",
+                            "label": "Full Name",
+                            "type": "text",
+                            "required": True,
+                            "signer_role": "driver",
+                        },
+                        {
+                            "id": "date_signed",
+                            "label": "Date Signed",
+                            "type": "date",
+                            "required": False,
+                            "signer_role": "driver",
+                        },
+                        {
+                            "id": "rep_name",
+                            "label": "Rep Name",
+                            "type": "text",
+                            "required": True,
+                            "signer_role": "company_rep",
+                        },
+                        {
+                            "id": "date_signed_2",
+                            "label": "Date Signed",
+                            "type": "date_signed",
+                            "required": False,
+                            "signer_role": "company_rep",
+                        },
+                    ],
+                }
+            ],
+            "signer_roles": [
+                {"role": "driver", "label": "Driver", "order": 1},
+                {"role": "company_rep", "label": "Company Rep", "order": 2},
+            ],
+        }
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Two Signer Dates",
+            content_html="<p>{{driver_name}} {{date_signed}} {{rep_name}} {{date_signed_2}}</p>",
+            fields_definition=fields_def,
+            category=EsignCategory.contract,
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+        signer1 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Driver One",
+            email="d1@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer1.save(db)
+        signer2 = EsignSigner(
+            agreement_id=agreement.id,
+            name="Rep One",
+            email="r1@example.com",
+            status="pending",
+            order=2,
+        )
+        await signer2.save(db)
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            r1 = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer1.token}",
+                json={
+                    "signer_name": "Driver One",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                    "field_values": {"driver_name": "Driver One"},
+                },
+            )
+            assert r1.status_code == 200
+
+        refreshed = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.id == agreement.id)
+        )
+        after_first = dict(refreshed.one().field_values or {})
+        first_date = after_first["date_signed"]
+        assert first_date != "01/01/1999"
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            r2 = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
+                json={
+                    "signer_name": "Rep One",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                    "field_values": {
+                        "rep_name": "Rep One",
+                        "date_signed": "01/01/1999",
+                    },
+                },
+            )
+            assert r2.status_code == 200
+
+        refreshed = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.id == agreement.id)
+        )
+        after_second = dict(refreshed.one().field_values or {})
+        today = datetime.now(UTC).strftime("%m/%d/%Y")
+        assert after_second["date_signed"] == first_date
+        assert after_second["date_signed"] != "01/01/1999"
+        assert after_second["date_signed_2"] == today
+
+    @pytest.mark.asyncio
+    async def test_overlay_pdf_stamps_value_key_date(
+        self, client: AsyncClient, db
+    ):
+        """Completion overlay reads value_key; client-supplied dates do not win."""
+        from datetime import UTC, datetime
+
+        test_client = Client(
+            name="Overlay Date Co",
+            usdot_number="9871005",
+            driver_count=1,
+            vehicle_count=1,
+        )
+        await test_client.save(db)
+        overlay_config = {
+            "fields": {
+                "date_p1": {
+                    "page": 0,
+                    "x": 72,
+                    "y": 700,
+                    "font_size": 12,
+                    "value_key": "sign_date",
+                },
+                "sign_date_2": {
+                    "page": 0,
+                    "x": 72,
+                    "y": 660,
+                    "font_size": 12,
+                    "value_key": "sign_date",
+                },
+            },
+            "signatures": {
+                "sig_1": {
+                    "page": 0,
+                    "x": 72,
+                    "y": 200,
+                    "width": 150,
+                    "height": 40,
+                }
+            },
+        }
+        template = EsignTemplate(
+            client_id=test_client.id,
+            name="Overlay Date Template",
+            category=EsignCategory.contract,
+            s3_key="docs/overlay-date-test.pdf",
+            renderer_type=RendererType.pdf_overlay,
+            overlay_config=overlay_config,
+            fields_definition={
+                "sections": [
+                    {
+                        "id": "sec1",
+                        "title": "Dates",
+                        "fields": [
+                            {
+                                "id": "sign_date",
+                                "label": "Date Signed",
+                                "type": "date",
+                                "required": False,
+                            }
+                        ],
+                    }
+                ],
+                "signer_roles": [{"role": "driver", "order": 1}],
+            },
+            status=EsignStatus.active,
+        )
+        await template.save(db)
+        agreement = EsignAgreement(
+            client_id=test_client.id,
+            template_id=template.id,
+            entity_type="driver",
+            entity_id=1,
+            status="pending",
+        )
+        await agreement.save(db)
+        signer = EsignSigner(
+            agreement_id=agreement.id,
+            name="Overlay Signer",
+            email="ov@example.com",
+            status="pending",
+            order=1,
+        )
+        await signer.save(db)
+
+        base_pdf = _blank_letter_pdf()
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = False
+        mock_s3.upload_file.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
+        mock_s3.download_file.return_value = base_pdf
+
+        today = datetime.now(UTC).strftime("%m/%d/%Y")
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service.generate_signatures_page_pdf",
+                return_value=_MINIMAL_PDF,
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            response = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer.token}",
+                json={
+                    "signer_name": "Overlay Signer",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                    "field_values": {
+                        "sign_date": "01/01/1999",
+                        "date_p1": "01/01/1999",
+                    },
+                },
+            )
+
+        assert response.status_code == 200
+        upload_calls = mock_s3.upload_file.call_args_list
+        assert upload_calls
+        uploaded = upload_calls[0].kwargs.get("file_content")
+        assert uploaded is not None
+        text = _extract_pdf_text(uploaded)
+        assert today in text
+        assert "01/01/1999" not in text
+        assert text.count(today) >= 2
+
+        refreshed = await db.exec(
+            select(EsignAgreement).where(EsignAgreement.id == agreement.id)
+        )
+        stored = dict(refreshed.one().field_values or {})
+        assert stored.get("sign_date") == today
+        assert stored.get("sign_date") != "01/01/1999"
 
 
 class TestWeasyprintSignaturesPage:

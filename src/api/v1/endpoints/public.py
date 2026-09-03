@@ -2329,6 +2329,58 @@ def _inject_overlay_signature_values(
             field_values[target] = sig_data
 
 
+def _strip_client_signature_dates(
+    field_values: dict,
+    fields_definition: dict | None,
+    overlay_config: dict | None,
+) -> None:
+    """Remove signature-date keys from a client payload before stamping.
+
+    ``apply_signed_dates`` skips non-empty values, so a POSTed ``date_signed``
+    would otherwise beat ``signed_at`` — including overwriting another
+    signer's already-stamped date. The web client hides these fields; nothing
+    legitimate sends them.
+    """
+    defs_by_id: dict[str, dict] = {}
+
+    def _walk(fields: list) -> None:
+        for field in fields or []:
+            if not isinstance(field, dict):
+                continue
+            if field.get("type") == "repeatable_group":
+                _walk(field.get("fields") or [])
+                continue
+            fid = field.get("id")
+            if fid:
+                defs_by_id[str(fid)] = field
+
+    for section in (fields_definition or {}).get("sections", []) or []:
+        if isinstance(section, dict):
+            _walk(section.get("fields") or [])
+
+    drop: set[str] = set()
+    for key in list(field_values):
+        if is_signature_date_field(defs_by_id.get(key), key):
+            drop.add(key)
+
+    overlay_fields = (overlay_config or {}).get("fields") or {}
+    if isinstance(overlay_fields, dict):
+        for fid, cfg in overlay_fields.items():
+            fid_str = str(fid)
+            target = str(
+                (cfg.get("value_key") if isinstance(cfg, dict) else None) or fid_str
+            )
+            field_for_match = defs_by_id.get(target) or defs_by_id.get(fid_str)
+            if is_signature_date_field(
+                field_for_match, target
+            ) or is_signature_date_field(defs_by_id.get(fid_str), fid_str):
+                drop.add(fid_str)
+                drop.add(target)
+
+    for key in drop:
+        field_values.pop(key, None)
+
+
 async def _generate_signed_document_pdf(
     template: "EsignTemplate",
     agreement: "EsignAgreement",
@@ -3071,12 +3123,22 @@ async def sign_esign_document(
     if signature_in.field_values is None:
         signature_in.field_values = {}
 
+    signed_at = datetime.now(UTC)
     if form_template is not None:
         from types import SimpleNamespace
 
+        _strip_client_signature_dates(
+            signature_in.field_values,
+            form_template.fields_definition,
+            form_template.overlay_config,
+        )
+        signature_in.field_values = {
+            **(agreement.field_values or {}),
+            **signature_in.field_values,
+        }
         apply_signed_dates(
             signature_in.field_values,
-            [SimpleNamespace(order=signer.order, signed_at=datetime.now(UTC))],
+            [SimpleNamespace(order=signer.order, signed_at=signed_at)],
             form_template.fields_definition,
             form_template.overlay_config,
         )
@@ -3165,7 +3227,7 @@ async def sign_esign_document(
 
     # 3. Process Signature
     signer.status = EsignSignerStatus.signed
-    signer.signed_at = datetime.now(UTC)
+    signer.signed_at = signed_at
     signer.ip_address = request.client.host if request.client else None
     if signature_in.signature_data:
         # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent
