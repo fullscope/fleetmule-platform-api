@@ -32,11 +32,13 @@ from sqlmodel import select
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.billing_constants import MIN_TOPUP_CENTS
-from src.deps.rbac import require_billing_manager
+from src.deps.rbac import list_billing_accounts, require_billing_manager
 from src.schemas.billing import (
     AutoTopupRead,
     AutoTopupUpdate,
     BalanceRead,
+    BillingAccountCarrierRead,
+    BillingAccountRead,
     BillingDetailsRead,
     BillingDetailsUpdate,
     LedgerEntryRead,
@@ -86,6 +88,42 @@ async def _fail_save(db: AsyncSessionDep, topup: Topup, reason: str) -> None:
     topup.status = TopupStatus.failed
     topup.failure_reason = (reason or "")[:512] or None
     await topup.save(db)
+
+
+# ---------------------------------------------------------------------------
+# Accounts (which billing account is this surface showing?)
+# ---------------------------------------------------------------------------
+@router.get("/accounts", response_model=list[BillingAccountRead])
+async def list_accounts(
+    current_user: CurrentUser, db: AsyncSessionDep
+) -> list[BillingAccountRead]:
+    """List the billing accounts the caller may act on.
+
+    Not gated by :func:`require_billing_manager`: a caller with no billing
+    authority gets an empty list rather than a 403, so the UI can ask this
+    question without having to guess the answer first.  Every other endpoint
+    here takes the chosen ``owner_id`` from this list as a query param; the
+    first entry is the one they resolve to when it is omitted.
+    """
+    accounts = await list_billing_accounts(db, current_user)
+    return [
+        BillingAccountRead(
+            owner_id=a.owner.id,
+            owner_name=(
+                " ".join(
+                    part for part in (a.owner.first_name, a.owner.last_name) if part
+                ).strip()
+                or a.owner.email
+            ),
+            owner_email=a.owner.email,
+            is_self=a.is_self,
+            carriers=[
+                BillingAccountCarrierRead(carrier_id=c.id, carrier_name=c.name)
+                for c in a.carriers
+            ],
+        )
+        for a in accounts
+    ]
 
 
 # ---------------------------------------------------------------------------
