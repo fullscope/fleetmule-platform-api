@@ -366,7 +366,7 @@ async def create_task(
             await notification_service.notify_task_assigned(
                 client_id=client.id,
                 task_id=task.id,
-                task_title=task.title,
+                task_title=task.title[:255],
                 assignee_id=assignee_id,
                 assigner_name=assigner_name or current_user.email,
                 db=db,
@@ -534,7 +534,7 @@ async def update_task(
                 await notification_service.notify_task_assigned(
                     client_id=client.id,
                     task_id=task.id,
-                    task_title=task.title,
+                    task_title=task.title[:255],
                     assignee_id=assignee_id,
                     assigner_name=assigner_name or current_user.email,
                     db=db,
@@ -560,7 +560,7 @@ async def update_task(
             await notify_task_completed(
                 client_id=task.client_id,
                 task_id=task.id,
-                task_title=task.title,
+                task_title=task.title[:255],
                 completed_by_name=_completer_name,
                 db=db,
             )
@@ -665,7 +665,7 @@ async def complete_task(
         await notify_task_completed(
             client_id=task.client_id,
             task_id=task.id,
-            task_title=task.title,
+            task_title=task.title[:255],
             completed_by_name=_completer_name,
             db=db,
         )
@@ -1119,6 +1119,50 @@ async def _check_auto_close_parent(
         )
 
 
+async def _notify_subtask_assignee(
+    db: AsyncSessionDep,
+    *,
+    task: Task,
+    subtask: Subtask,
+    current_user: CurrentUser,
+) -> None:
+    """Notify a subtask's assignee that this checklist item is now theirs.
+
+    Reuses the ``task_assigned`` event so it lands in the same inbox and obeys
+    the same per-user preference as a whole-task assignment; the notification
+    links to the parent task, which is where the subtask is actually opened.
+    Self-assignment is skipped, and — like the task-level notifications above —
+    a delivery failure must not abort the edit that triggered it.
+    """
+    assignee_id = subtask.assignee_id
+    if assignee_id is None or assignee_id == current_user.id:
+        return
+
+    assigner_name = (
+        f"{current_user.first_name} {current_user.last_name or ''}".strip()
+        or current_user.email
+    )
+    # Both titles allow 500 chars but land in a VARCHAR(255) ``entity_name``,
+    # so cap the composed label before it reaches the insert.
+    label = f"{subtask.title} ({task.title})"[:255]
+    try:
+        await notification_service.notify_task_assigned(
+            client_id=task.client_id,
+            task_id=task.id,
+            task_title=label,
+            assignee_id=assignee_id,
+            assigner_name=assigner_name,
+            db=db,
+        )
+    except Exception:
+        logger.exception(
+            "notify_subtask_assigned_failed",
+            task_id=task.id,
+            subtask_id=subtask.id,
+            assignee_id=assignee_id,
+        )
+
+
 @router.get(
     "/{task_id}/subtasks",
     response_model=list[SubtaskRead],
@@ -1200,6 +1244,11 @@ async def create_subtask(
         client_id=task.client_id,
         metadata={"subtask_id": subtask.id, "subtask_title": subtask.title},
     )
+
+    await _notify_subtask_assignee(
+        db, task=task, subtask=subtask, current_user=current_user
+    )
+
     await db.commit()
 
     return subtask
@@ -1224,6 +1273,7 @@ async def update_subtask(
     update_data = body.model_dump(exclude_unset=True)
 
     old_completed = subtask.is_completed
+    prior_assignee_id = subtask.assignee_id
 
     for field, value in update_data.items():
         setattr(subtask, field, value)
@@ -1251,6 +1301,11 @@ async def update_subtask(
             "changes": update_data,
         },
     )
+
+    if subtask.assignee_id != prior_assignee_id:
+        await _notify_subtask_assignee(
+            db, task=task, subtask=subtask, current_user=current_user
+        )
 
     # Check if all subtasks done → auto-close parent
     if subtask.is_completed and not old_completed:

@@ -65,6 +65,7 @@ from fleetmule_core.services import (
     carrier_memory_service,
     driver_service,
     hiring_service,
+    notification_service,
 )
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -1058,6 +1059,28 @@ class ConversationAnalysisService:
                 message=message,
                 attachment_ref=att.attachment_ref,
             )
+
+        # Molly picked the owner — without this the assignee has no way of
+        # learning the task exists short of opening the board.
+        if assignee_id is not None:
+            try:
+                await notification_service.notify_task_assigned(
+                    client_id=carrier_id,
+                    task_id=task.id,
+                    # ``entity_name`` is VARCHAR(255); task titles allow 500.
+                    task_title=task.title[:255],
+                    assignee_id=assignee_id,
+                    assigner_name=_AI_ACTOR_NAME,
+                    db=self.db,
+                )
+                await self.db.commit()
+            except Exception:
+                logger.warning(
+                    "conversation_analysis_task_assigned_notify_failed",
+                    task_id=task.id,
+                    assignee_id=assignee_id,
+                    exc_info=True,
+                )
 
         return task
 
