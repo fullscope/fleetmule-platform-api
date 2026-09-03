@@ -2588,7 +2588,24 @@ async def refresh_mvr_status(
 
     from fleetmule_core.services.mvr_service import get_mvr_service
 
-    mvr_service = get_mvr_service(candidate.mvr_provider)
+    provider = (candidate.mvr_provider or "").strip().lower()
+    if provider == "accusource":
+        from fleetmule_core.integrations.accusource import (
+            AccuSourceCredentialsError,
+            build_accusource_client,
+        )
+        from fleetmule_core.services.mvr_service.accusource_provider import (
+            AccuSourceMVRService,
+        )
+
+        try:
+            mvr_service = AccuSourceMVRService(
+                client=await build_accusource_client(db, candidate.client_id)
+            )
+        except AccuSourceCredentialsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        mvr_service = get_mvr_service(candidate.mvr_provider)
     try:
         status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
     except (ValueError, NotImplementedError):
@@ -2687,13 +2704,11 @@ async def refresh_mvr_status(
     # Guard against re-delivery: skip if a document is already attached.
     if is_complete and not candidate.mvr_report_document_id:
         try:
-            from fleetmule_core.services.mvr_service import get_mvr_service as _get_mvr
             from fleetmule_core.services.screening_report_service import (
                 attach_screening_report,
             )
 
-            _mvr_service = _get_mvr(candidate.mvr_provider)
-            pdf_bytes = await _mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
             if pdf_bytes:
                 filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
                 _, doc_id = await attach_screening_report(
@@ -4791,7 +4806,9 @@ async def backfill_mvr_pdf(
         service_label = "MVRCheck.com"
     elif provider == "accusource":
         try:
-            mvr_service = AccuSourceMVRService(client=build_accusource_client())
+            mvr_service = AccuSourceMVRService(
+                client=await build_accusource_client(db, client.id)
+            )
         except AccuSourceCredentialsError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         unavailable_detail = "AccuSource report not available yet — try again shortly."
@@ -4903,7 +4920,7 @@ async def backfill_drug_pdf(
         )
 
     try:
-        as_client = build_accusource_client()
+        as_client = await build_accusource_client(db, client.id)
     except AccuSourceCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     pdf_bytes = None

@@ -305,7 +305,7 @@ class TestIntegrationsHubEndpointFullyConnected:
 
         assert response.status_code == 200
         connectors = {c["key"]: c for c in response.json()["connectors"]}
-        # APP_ACCUSOURCE__CLIENT_ID/SECRET are unset in the test environment.
+        # No AccuSource vault row for this carrier.
         assert connectors["accusource"]["status"] == "needs_attention"
         assert connectors["accusource"]["meta"]["selected_for"] == ["mvr"]
 
@@ -378,10 +378,13 @@ class TestIntegrationsHubEndpointFlagsOn:
 
 
 class TestIntegrationsHubEndpointAutoConnectedAmendment:
-    """Platform-managed connectors (mvrcheck/accusource) are auto_connected
-    the moment their env credentials are configured — regardless of whether
-    the carrier has selected that vendor in default_providers. Selection only
-    affects ``meta.selected_for``, never the status itself."""
+    """Platform-managed connectors (mvrcheck) are auto_connected the moment
+    their env credentials are configured — regardless of whether the carrier
+    has selected that vendor in default_providers. Selection only affects
+    ``meta.selected_for``, never the status itself.
+
+    AccuSource is per-carrier vault and is never auto_connected.
+    """
 
     @pytest.mark.asyncio
     async def test_get_hub_status_mvrcheck_auto_connected_when_env_set_but_unselected(
@@ -418,30 +421,26 @@ class TestIntegrationsHubEndpointAutoConnectedAmendment:
         assert connectors["mvrcheck"]["meta"]["selected_for"] == []
 
     @pytest.mark.asyncio
-    async def test_get_hub_status_accusource_auto_connected_when_env_set_but_unselected(
+    async def test_get_hub_status_accusource_vault_unselected_is_not_connected(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
-        monkeypatch,
     ):
-        import src.services.integrations_hub_service as hub_service
-
-        # AccuSource's credential resolution reaches into fleetmule-core's own
-        # settings singleton (not this repo's `src.settings`), so pin the
-        # behavior at the hub-service's own import site rather than plumbing
-        # env vars through a second settings object.
-        monkeypatch.setattr(
-            hub_service, "resolve_accusource_credentials", lambda: object()
-        )
-
         carrier = await _make_carrier(db, admin_user, usdot="9700002")
-        # Neither MVR nor drug-test selection points at accusource.
         carrier.settings = {
             "default_providers": {"mvr": "tazworks", "drug_test": "medstop"}
         }
         await carrier.save(db)
+        credential = ClientCredential(
+            client_id=carrier.id,
+            portal_name="accusource",
+            username="vault-id",
+            password="vault-secret",
+            status=CredentialStatus.verified,
+        )
+        await credential.save(db)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
@@ -450,8 +449,38 @@ class TestIntegrationsHubEndpointAutoConnectedAmendment:
 
         assert response.status_code == 200
         connectors = {c["key"]: c for c in response.json()["connectors"]}
-        assert connectors["accusource"]["status"] == "auto_connected"
+        assert connectors["accusource"]["status"] == "not_connected"
         assert connectors["accusource"]["meta"]["selected_for"] == []
+
+    @pytest.mark.asyncio
+    async def test_get_hub_status_accusource_vault_selected_is_connected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="9700003")
+        carrier.settings = {"default_providers": {"mvr": "accusource"}}
+        await carrier.save(db)
+        credential = ClientCredential(
+            client_id=carrier.id,
+            portal_name="accusource",
+            username="vault-id",
+            password="vault-secret",
+            status=CredentialStatus.verified,
+        )
+        await credential.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        connectors = {c["key"]: c for c in response.json()["connectors"]}
+        assert connectors["accusource"]["status"] == "connected"
+        assert connectors["accusource"]["meta"]["selected_for"] == ["mvr"]
 
 
 class TestIntegrationsHubEndpointDegradation:

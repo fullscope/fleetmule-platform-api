@@ -1916,6 +1916,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -1978,6 +1979,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2065,6 +2067,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
         ):
@@ -2121,6 +2124,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2195,6 +2199,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2380,6 +2385,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ) as mock_build_client,
             patch(
@@ -2410,5 +2416,7 @@ class TestAccusourceWebhook:
         assert driver_b.mvr_status == "pending"
         assert driver_b.mvr_report_document_id is None
 
-        # Platform AccuSource client used once for the hinted driver only.
-        mock_build_client.assert_called_once_with()
+        # Per-carrier AccuSource client used once for the hinted driver's carrier.
+        mock_build_client.assert_called_once()
+        _args, _kwargs = mock_build_client.call_args
+        assert _args[1] == test_carrier.id

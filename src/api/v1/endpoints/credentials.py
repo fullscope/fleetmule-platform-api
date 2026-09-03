@@ -76,13 +76,14 @@ async def get_medstop_credentials_status(
     operation_id="get_accusource_credentials_status",
 )
 async def get_accusource_credentials_status(
+    db: AsyncSessionDep,
     client: ClientDep,
 ) -> AccuSourceCredentialsStatusResponse:
-    """Return platform AccuSource OAuth status and resolved service/accounting ids.
+    """Return this carrier's AccuSource vault status and catalog ids.
 
-    AccuSource credentials are platform-wide (env). When configured, calls
-    ``company/details`` and ``company/accountingCodes`` so the frontend can
-    confirm MVR / drug service ids are resolvable.
+    Credentials come from Settings → Integrations → Credentials. When
+    present, calls ``company/details`` and ``company/accountingCodes`` so
+    the frontend can confirm MVR / drug service ids are resolvable.
     """
     from fleetmule_core.integrations.accusource import AccuSourceClient
     from fleetmule_core.integrations.accusource.credentials import (
@@ -91,7 +92,7 @@ async def get_accusource_credentials_status(
     )
 
     try:
-        creds = resolve_accusource_credentials()
+        creds = await resolve_accusource_credentials(db, client.id)
     except AccuSourceCredentialsError:
         return AccuSourceCredentialsStatusResponse(configured=False)
 
