@@ -2613,7 +2613,6 @@ async def refresh_mvr_status(
             status_code=502, detail="Unable to fetch status from MVR provider"
         ) from None
 
-    provider = (candidate.mvr_provider or "").strip().lower()
     report_url: str | None = None
 
     if provider == "accusource":

@@ -1,9 +1,11 @@
+from __future__ import annotations
+
 import hashlib
 import hmac
 import json
 import re
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
@@ -17,6 +19,9 @@ from src.api.v1.endpoints.auth import limiter
 from src.services import subscription_webhook
 from src.settings import get_settings
 from src.utils.svix_sig import verify_svix_signature
+
+if TYPE_CHECKING:
+    from fleetmule_core.integrations.accusource.client import AccuSourceClient
 
 logger = structlog.get_logger()
 
@@ -263,7 +268,18 @@ async def _process_tazworks_order_completed(
                 )
                 return
 
-        # Fetch the real order status from the provider API.
+        # AccuSource is carrier-scoped and raises from get_mvr_service.
+        # This handler is TazWorks-only (lookup is by TazWorks order GUID).
+        provider = (driver.mvr_provider or "").strip().lower()
+        if provider == "accusource":
+            logger.warning(
+                "tazworks_bg_skipped_accusource_provider",
+                driver_id=driver.id,
+                order_guid=order_guid,
+                provider=provider,
+            )
+            return
+
         mvr_service = get_mvr_service(driver.mvr_provider)
         try:
             status_response = await mvr_service.get_order_status(order_guid)
@@ -678,6 +694,11 @@ async def _find_drivers_by_accusource_profile(
         (e.g. colliding profile_id with no usable hint), that channel is
         treated as ambiguous: it is logged and excluded from the returned
         matches — never mutated.
+      - If the remaining matches span more than one ``client_id`` and there
+        is no usable client_id hint, the whole set is treated as ambiguous
+        (cross-channel collisions are realistic now that each carrier has
+        its own AccuSource account and profile ids restart from small
+        integers).
     """
     pid = str(profile_id)
 
@@ -733,6 +754,19 @@ async def _find_drivers_by_accusource_profile(
         )
     elif drug_drivers:
         matches.append((drug_drivers[0], "drug"))
+
+    if matches and hinted_driver_id is None:
+        client_ids = {d.client_id for d, _ in matches}
+        if len(client_ids) > 1:
+            logger.warning(
+                "accusource_webhook_ambiguous_profile",
+                profile_id=pid,
+                channel="cross_tenant",
+                match_count=len(matches),
+                client_ids=sorted(client_ids),
+                client_id_hint=client_id_hint,
+            )
+            return []
 
     return matches
 
@@ -922,7 +956,7 @@ async def _process_accusource_webhook(
             )
             return
 
-        clients_by_carrier: dict[int, object] = {}
+        clients_by_carrier: dict[int, AccuSourceClient] = {}
 
         async def _client_for(driver):
             carrier_id = driver.client_id

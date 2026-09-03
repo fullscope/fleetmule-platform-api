@@ -106,3 +106,28 @@ class TestAccusourceOrderRequiresVaultCredentials:
 
         assert resp.status_code == 400
         assert _MISSING in _detail(resp)
+
+    @pytest.mark.asyncio
+    async def test_refresh_mvr_without_vault_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(
+            db, admin_user, usdot="ASMISS03", mvr="accusource", drug_test="medstop"
+        )
+        candidate = await _make_candidate(db, carrier.id)
+        candidate.mvr_provider = "accusource"
+        candidate.mvr_order_id = "5001"
+        candidate.mvr_status = "pending"
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 400
+        assert _MISSING in _detail(resp)
