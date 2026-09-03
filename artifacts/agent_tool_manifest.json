@@ -17820,7 +17820,7 @@
           "body": {
             "anyOf": [
               {
-                "description": "Collection-site search filters. Blank fields fall back to the candidate.",
+                "description": "Collection-site search filters.\n\nA blank ZIP falls back to the candidate, then the carrier. An explicit\nZIP is ZIP-only unless street/city/state are also sent — omitted address\nfields are not filled from the candidate.",
                 "properties": {
                   "address": {
                     "anyOf": [

@@ -5,7 +5,7 @@ The i3screen HTTP client is patched so no outbound call is ever made.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from fleetmule_core.integrations.i3screen.client import (
@@ -16,10 +16,15 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from fleetmule_core.models.driver_application import DriverApplication
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -66,6 +71,35 @@ async def _make_candidate(db: AsyncSession, client_id: int) -> Driver:
     )
     await app.save(db)
     return driver
+
+
+async def _viewer_token(
+    db: AsyncSession, carrier: Client, admin_user: User, *, suffix: str
+) -> str:
+    """Carrier member with the viewer role — lacks hiring.manage."""
+    user = User(
+        email=f"i3viewer{suffix}@test.com",
+        first_name="Viewer",
+        last_name="Only",
+        hashed_password=get_password_hash("viewer_password"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name="viewer",
+        actor=admin_user,
+    )
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
 
 
 @pytest.fixture
@@ -128,27 +162,20 @@ class TestI3ScreenPrefill:
         assert "email" in body
 
     @pytest.mark.asyncio
-    async def test_403_for_unpermissioned_role(
+    async def test_403_for_viewer_without_hiring_manage(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
-        test_user: User,
-        test_token: str,
         i3screen_credentials,
     ):
         carrier = await _make_carrier(db, admin_user, usdot="I3ORD02")
-        membership = UserClientMembership(
-            user_id=test_user.id,
-            client_id=carrier.id,
-            access_scope="full",
-        )
-        await membership.save(db)
         candidate = await _make_candidate(db, carrier.id)
+        viewer_token = await _viewer_token(db, carrier, admin_user, suffix="02")
 
         resp = await client.get(
             _prefill_url(carrier.id, candidate.id),
-            headers=_auth(test_token),
+            headers=_auth(viewer_token),
         )
 
         assert resp.status_code == 403
@@ -218,27 +245,20 @@ class TestI3ScreenOrder:
         assert notes["scheduling_mode"] == "client_api"
 
     @pytest.mark.asyncio
-    async def test_403_for_unpermissioned_role(
+    async def test_403_for_viewer_without_hiring_manage(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
-        test_user: User,
-        test_token: str,
         i3screen_credentials,
     ):
         carrier = await _make_carrier(db, admin_user, usdot="I3ORD04")
-        membership = UserClientMembership(
-            user_id=test_user.id,
-            client_id=carrier.id,
-            access_scope="full",
-        )
-        await membership.save(db)
         candidate = await _make_candidate(db, carrier.id)
+        viewer_token = await _viewer_token(db, carrier, admin_user, suffix="04")
 
         resp = await client.post(
             _order_url(carrier.id, candidate.id),
-            headers=_auth(test_token),
+            headers=_auth(viewer_token),
             json={
                 "address": "9501 Northfield Blvd",
                 "city": "Denver",

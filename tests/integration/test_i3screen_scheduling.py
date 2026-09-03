@@ -11,7 +11,7 @@ outbound call is ever made; a real network call would surface as a failure.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from fleetmule_core.integrations.i3screen.client import I3ScreenClient, I3ScreenError
@@ -20,11 +20,17 @@ from fleetmule_core.integrations.i3screen.scheduling import (
     parse_sites_response,
 )
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import Driver, LifecycleStage
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 CASE_NUMBER = "2018012210021"
 
@@ -91,10 +97,39 @@ def _ordered_notes(**overrides) -> dict:
         "provider": "i3screen",
         "case_number": CASE_NUMBER,
         "cases": [CASE_NUMBER],
+        "i3screen_cases": {CASE_NUMBER: {}},
         "scheduling_mode": "client_api",
         "i3screen_status": "Ordered, Not Scheduled",
     }
     return {**base, **overrides}
+
+
+async def _viewer_token(
+    db: AsyncSession, carrier: Client, admin_user: User, *, suffix: str
+) -> str:
+    user = User(
+        email=f"i3sched-viewer{suffix}@test.com",
+        first_name="Viewer",
+        last_name="Only",
+        hashed_password=get_password_hash("viewer_password"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name="viewer",
+        actor=admin_user,
+    )
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
 
 
 @pytest.fixture
@@ -158,6 +193,26 @@ class TestI3ScreenCollectionSites:
 
         assert resp.status_code == 400
         assert "order" in resp.text.lower()
+
+    @pytest.mark.asyncio
+    async def test_403_for_viewer_without_hiring_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        i3screen_credentials,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="I3SCHED01B")
+        candidate = await _make_candidate(db, carrier.id, notes=_ordered_notes())
+        viewer_token = await _viewer_token(db, carrier, admin_user, suffix="01B")
+
+        resp = await client.post(
+            _sites_url(carrier.id, candidate.id),
+            headers=_auth(viewer_token),
+            json={"postal_code": "80204"},
+        )
+
+        assert resp.status_code == 403
 
     @pytest.mark.asyncio
     async def test_returns_sites_nearest_first(
@@ -310,6 +365,26 @@ class TestI3ScreenCollectionSites:
 
 
 class TestI3ScreenSchedule:
+    @pytest.mark.asyncio
+    async def test_403_for_viewer_without_hiring_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        i3screen_credentials,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="I3SCHED07B")
+        candidate = await _make_candidate(db, carrier.id, notes=_ordered_notes())
+        viewer_token = await _viewer_token(db, carrier, admin_user, suffix="07B")
+
+        resp = await client.post(
+            _schedule_url(carrier.id, candidate.id),
+            headers=_auth(viewer_token),
+            json={"collection_site_link_id": "8679"},
+        )
+
+        assert resp.status_code == 403
+
     @pytest.mark.asyncio
     async def test_schedules_and_stamps_the_site(
         self,
