@@ -66,8 +66,8 @@ class SecuritySettings(BaseSettings):
     # False both endpoints return 404 so the feature appears absent, mirroring
     # ``require_unifiedchat_enabled`` / ``require_chat_enabled``.
     #
-    # TODO: flip to True later on.
-    PASSWORD_RESET_ENABLED: bool = False
+    # Enabled by default; set APP_PASSWORD_RESET_ENABLED=false to hide the flow.
+    PASSWORD_RESET_ENABLED: bool = True
 
     # Lifetime of the signed reset token emailed to the user.  Kept short to
     # limit exposure if the reset email is intercepted.
