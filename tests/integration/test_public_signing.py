@@ -3071,9 +3071,7 @@ class TestDateSignedAutofillScope:
         assert after_second["date_signed_2"] == today
 
     @pytest.mark.asyncio
-    async def test_overlay_pdf_stamps_value_key_date(
-        self, client: AsyncClient, db
-    ):
+    async def test_overlay_pdf_stamps_value_key_date(self, client: AsyncClient, db):
         """Completion overlay reads value_key; client-supplied dates do not win."""
         from datetime import UTC, datetime
 
@@ -3159,7 +3157,9 @@ class TestDateSignedAutofillScope:
         mock_s3 = MagicMock()
         mock_s3.object_exists.return_value = False
         mock_s3.upload_file.return_value = True
-        mock_s3.get_presigned_download_url.return_value = "https://s3.example.com/signed"
+        mock_s3.get_presigned_download_url.return_value = (
+            "https://s3.example.com/signed"
+        )
         mock_s3.download_file.return_value = base_pdf
 
         today = datetime.now(UTC).strftime("%m/%d/%Y")
