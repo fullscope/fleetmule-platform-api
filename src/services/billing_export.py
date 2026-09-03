@@ -13,6 +13,7 @@ plain decimal that re-imports cleanly, and the PDF gets ``$1,234.56``.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import io
 from dataclasses import dataclass
@@ -326,6 +327,24 @@ def render_statement_html(
 </html>"""
 
 
+def _statement_pdf_bytes(html: str) -> bytes:
+    """Lay the statement out with xhtml2pdf. Blocking — call off the event loop.
+
+    The markup is ours (``render_statement_html`` escapes every value it
+    interpolates), so it goes straight to pisa the way a receipt does, rather
+    than through the sandboxed uploaded-document renderer — that one sanitizes
+    away the statement's own stylesheet and inline wordmark.
+    """
+    from xhtml2pdf import pisa  # noqa: PLC0415 — heavy import, export-only
+
+    buffer = io.BytesIO()
+    result = pisa.CreatePDF(src=html, dest=buffer)
+    payload = buffer.getvalue()
+    if result.err or not payload.startswith(b"%PDF"):
+        raise RuntimeError("Failed to render the statement PDF")
+    return payload
+
+
 async def build_pdf(
     columns: list[ExportColumn],
     rows: list[dict[str, Any]],
@@ -336,10 +355,6 @@ async def build_pdf(
     truncated: bool = False,
 ) -> bytes:
     """Render the table as a branded PDF statement."""
-    from fleetmule_core.services.docs.pdf.html_pdf import (  # noqa: PLC0415
-        generate_pdf_from_html,
-    )
-
     html = render_statement_html(
         columns,
         rows,
@@ -348,7 +363,9 @@ async def build_pdf(
         meta=meta,
         truncated=truncated,
     )
-    return await generate_pdf_from_html(html)
+    # Laying out up to PDF_MAX_ROWS is CPU-bound and blocking; keep it off the
+    # event loop so one big statement does not stall the worker.
+    return await asyncio.to_thread(_statement_pdf_bytes, html)
 
 
 def period_label(start: datetime | None, end: datetime | None) -> str:
