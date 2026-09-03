@@ -12,6 +12,7 @@ Two halves, and the second is the one that matters most:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fleetmule_core.models.binder import BinderShareLink
@@ -36,11 +37,14 @@ from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
+from fleetmule_core.schemas.truck_binder import SETTINGS_KEY
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.core.security import create_access_token
+from src.middleware.logging_middleware import access_logger
+from src.services import binder_service
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -456,6 +460,105 @@ class TestPublicBinder:
         documents = [d for s in body["sections"] for d in s["documents"]]
         assert documents, "the pending_review lease should still be shown"
         assert all("is_pending_review" not in d for d in documents)
+
+    @pytest.mark.asyncio
+    async def test_gaps_are_withheld_from_the_inspector(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The officer gets a document index, not a list of the carrier's misses.
+
+        The carrier is still told — the manager route below reports the same
+        binder's gaps in full, and the driver portal shows them. What changes is
+        who the page announces them to.
+        """
+        carrier, tractor, share = await self._share(
+            client, db, admin_user, admin_token, "BD000026"
+        )
+
+        public = (await client.get(f"/api/v1/public/binder/{share['token']}")).json()
+        assert "gaps" not in public
+        assert "gap_count" not in public
+        assert "status" not in public, (
+            "a binder that grades itself 'complete' with gaps withheld is worse "
+            "than one that declines to grade itself"
+        )
+        assert all("gaps" not in section for section in public["sections"])
+
+        # Same unit, manager surface: the gaps are all there.
+        managed = (
+            await client.get(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}",
+                headers=_auth(admin_token),
+            )
+        ).json()
+        assert managed["gap_count"] > 0
+        assert managed["status"] == "gaps"
+
+    @pytest.mark.asyncio
+    async def test_a_document_may_be_framed_by_the_inspector_page_and_nobody_else(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The card previews each document in an iframe pointed at this route.
+
+        A blanket ``X-Frame-Options: DENY`` blocked that, so the previews came
+        up blank and the officer was left tapping through to raw files. The
+        policy has to name the web app's origin, which only CSP can express.
+        """
+        _, _, share = await self._share(client, db, admin_user, admin_token, "BD000027")
+        body = (await client.get(f"/api/v1/public/binder/{share['token']}")).json()
+        doc = [d for s in body["sections"] for d in s["documents"]][0]
+
+        async def _bytes(_file):
+            return b"%PDF-1.4 stub"
+
+        monkeypatch.setattr(binder_service, "fetch_document_file", _bytes)
+
+        r = await client.get(
+            f"/api/v1/public/binder/{share['token']}"
+            f"/documents/{doc['document_id']}/files/{doc['files'][0]['file_id']}"
+        )
+        assert r.status_code == 200, r.text
+
+        csp = r.headers["content-security-policy"]
+        assert "frame-ancestors" in csp
+        assert "'self'" in csp
+        # Named origins only. A binder document embeddable by any site is a
+        # clickjacking target.
+        assert "*" not in csp
+
+        # The blanket DENY must be gone, not merely accompanied — a header that
+        # only works because clients disregard it is not a policy.
+        assert "x-frame-options" not in r.headers
+
+        # The rest of the hardening is untouched.
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["cache-control"] == "private, no-store"
+
+    @pytest.mark.asyncio
+    async def test_the_share_token_is_kept_out_of_the_access_log(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The path is a live credential. Logging it verbatim stores a working link."""
+        _, _, share = await self._share(client, db, admin_user, admin_token, "BD000028")
+
+        logged: list[dict] = []
+
+        def _capture(_event, **kw):
+            logged.append(kw)
+
+        with patch.object(access_logger, "info", _capture):
+            r = await client.get(f"/api/v1/public/binder/{share['token']}")
+        assert r.status_code == 200
+
+        paths = [entry.get("path", "") for entry in logged]
+        assert paths, "the request should have been access-logged"
+        assert all(share["token"] not in p for p in paths)
+        assert any(p == "/api/v1/public/binder/<redacted>" for p in paths), paths
 
     @pytest.mark.asyncio
     async def test_unknown_expired_and_revoked_are_indistinguishable(
@@ -1087,15 +1190,31 @@ class TestAgentSurfaceContract:
             "download_binder_qr_card",
             "download_vehicle_binder_document_file",
             "get_binder_cover_logo",
-            # Multipart, not binary-returning — but the JSON REST transport
-            # cannot drive a multipart body, so a tool built from it is a tool
-            # the model can only fail to call.
-            "upload_binder_document_bulk",
         ):
             assert op_id not in exposed, (
                 f"{op_id} streams binary; as an agent tool it would decode "
                 "the bytes as text into the model's context. Mount it on "
                 "binder.internal_router."
+            )
+
+    def test_the_upload_routes_are_agent_tools(self):
+        """Both ways a file gets into a binder stay reachable from Molly.
+
+        Multipart is not the obstacle it was once taken for: the agent
+        transport resolves a file field through the surface's own file store,
+        so these are callable and the bytes never pass through a model. They
+        were off the surface while that was misunderstood, which made "here's
+        a photo of the new cab card for 7943" — the request the per-truck
+        route exists for — something Molly could not actually do.
+        """
+        exposed = self._agent_ops()
+        for op_id in (
+            "upload_vehicle_binder_document",
+            "upload_binder_document_bulk",
+        ):
+            assert exposed.get(op_id) == ["agent:fleet"], (
+                f"{op_id} must stay on binder.router: it is how a document "
+                "gets into a binder from chat or Telegram."
             )
 
     def test_destructive_binder_routes_are_not_agent_tools(self):
@@ -1248,6 +1367,75 @@ class TestBinderDocumentConfiguration:
         assert rows["IRP apportioned registration cab card"]["is_overridden"] is False
 
     @pytest.mark.asyncio
+    async def test_vehicle_documents_list_omits_fleet_disabled_types(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A fleet decision is not a per-truck switch."""
+        carrier = await _make_carrier(db, admin_user, "BD000112")
+        tractor = await _make_vehicle(db, carrier.id, "9012")
+
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/settings",
+            headers=_auth(admin_token),
+            json={
+                "documents": [
+                    {
+                        "document_type": "Lease agreement",
+                        "layer": "truck",
+                        "enabled": False,
+                    }
+                ]
+            },
+        )
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200
+        types = {d["document_type"] for d in r.json()["documents"]}
+
+        assert "Lease agreement" not in types
+        # Everything the fleet still carries is untouched.
+        assert "IRP apportioned registration cab card" in types
+
+    @pytest.mark.asyncio
+    async def test_a_truck_that_re_enabled_a_fleet_disabled_type_still_lists_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The one truck carrying it must be able to stop carrying it."""
+        carrier = await _make_carrier(db, admin_user, "BD000113")
+        tractor = await _make_vehicle(db, carrier.id, "9013")
+
+        await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/settings",
+            headers=_auth(admin_token),
+            json={
+                "documents": [
+                    {
+                        "document_type": "Lease agreement",
+                        "layer": "truck",
+                        "enabled": False,
+                    }
+                ]
+            },
+        )
+        patched = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            json={
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": True,
+            },
+        )
+        assert patched.status_code == 200
+
+        rows = {d["document_type"]: d for d in patched.json()["documents"]}
+        assert rows["Lease agreement"]["enabled"] is True
+        assert rows["Lease agreement"]["is_overridden"] is True
+
+    @pytest.mark.asyncio
     async def test_a_per_truck_toggle_leaves_other_trucks_alone(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -1364,11 +1552,8 @@ class TestBinderDocumentConfiguration:
         r = await client.post(
             f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
             headers=_auth(admin_token),
-            json={
-                "document_type": "Interstellar hauling permit",
-                "filename": "x.pdf",
-                "file_base64": "cGRm",
-            },
+            files={"file": ("x.pdf", b"pdf", "application/pdf")},
+            data={"document_type": "Interstellar hauling permit"},
         )
         assert r.status_code == 422
         assert "not a document type" in r.json()["detail"]
@@ -1400,6 +1585,267 @@ class TestBinderDocumentConfiguration:
             },
         )
         assert denied.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Which entity a binder upload is filed against
+# ---------------------------------------------------------------------------
+
+
+class TestBinderUploadLayers:
+    """A binder is four layers deep and only one of them is the tractor.
+
+    The read path (``binder_slots``) looks for the carrier's operating authority
+    on the carrier, the annual inspection on the trailer, and the CDL on the
+    driver. A write path that filed all four against the tractor would store
+    documents the read path can never find — the slot would still show a gap
+    after an upload the manager watched succeed.
+    """
+
+    @staticmethod
+    def _s3():
+        stub = MagicMock()
+        stub.upload_file.return_value = True
+        return stub
+
+    @pytest.mark.asyncio
+    async def test_carrier_layer_files_against_the_carrier(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Operating authority is the carrier's paper, not unit 9020's."""
+        carrier = await _make_carrier(db, admin_user, "BD000120")
+        tractor = await _make_vehicle(db, carrier.id, "9020")
+
+        stub = self._s3()
+        with patch("src.api.v1.endpoints.binder.get_s3_service", return_value=stub):
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+                headers=_auth(admin_token),
+                files={"file": ("authority.pdf", b"pdf", "application/pdf")},
+                data={
+                    "document_type": "FMCSA operating authority (MC and USDOT)",
+                    "layer": "carrier",
+                },
+            )
+        assert r.status_code == 201, r.text
+
+        stored = await EntityDocument.find(db, r.json()["document_id"])
+        assert stored.entity_type == EntityType.carrier
+        assert stored.entity_id == carrier.id
+
+        # And the truck's slot reads it back — the whole point.
+        slots = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+        )
+        row = next(
+            d
+            for d in slots.json()["documents"]
+            if d["document_type"] == "FMCSA operating authority (MC and USDOT)"
+        )
+        assert row["layer"] == "carrier"
+        assert row["document_id"] == stored.id
+
+    @pytest.mark.asyncio
+    async def test_carrier_type_on_the_truck_layer_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The layer decides the list, and the refusal names which list."""
+        carrier = await _make_carrier(db, admin_user, "BD000121")
+        tractor = await _make_vehicle(db, carrier.id, "9021")
+
+        r = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            files={"file": ("authority.pdf", b"pdf", "application/pdf")},
+            data={
+                "document_type": "FMCSA operating authority (MC and USDOT)",
+                "layer": "truck",
+            },
+        )
+        assert r.status_code == 422
+        assert "carrier's trucks" in r.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_trailer_layer_files_against_the_linked_trailer(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The annual inspection belongs to the trailer that was inspected."""
+        carrier = await _make_carrier(db, admin_user, "BD000122")
+        trailer = await _make_vehicle(db, carrier.id, "T-9022", vtype="trailer")
+        tractor = await _make_vehicle(db, carrier.id, "9022")
+        tractor.linked_trailer_id = trailer.id
+        await tractor.save(db)
+
+        stub = self._s3()
+        with patch("src.api.v1.endpoints.binder.get_s3_service", return_value=stub):
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+                headers=_auth(admin_token),
+                files={"file": ("inspection.pdf", b"pdf", "application/pdf")},
+                data={
+                    "document_type": "Annual vehicle inspection certificate",
+                    "layer": "trailer",
+                },
+            )
+        assert r.status_code == 201, r.text
+
+        stored = await EntityDocument.find(db, r.json()["document_id"])
+        assert stored.entity_type == EntityType.vehicle
+        assert stored.entity_id == trailer.id
+
+    @pytest.mark.asyncio
+    async def test_trailer_layer_without_a_linked_trailer_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Better a named refusal than a trailer document on a tractor."""
+        carrier = await _make_carrier(db, admin_user, "BD000123")
+        tractor = await _make_vehicle(db, carrier.id, "9023")
+
+        r = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            files={"file": ("inspection.pdf", b"pdf", "application/pdf")},
+            data={
+                "document_type": "Annual vehicle inspection certificate",
+                "layer": "trailer",
+            },
+        )
+        assert r.status_code == 422
+        assert "no linked trailer" in r.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_bulk_carrier_upload_files_one_document_for_the_fleet(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Forty trucks name one carrier, and a carrier has one authority.
+
+        Filing a copy per truck would stack forty rows in a single slot on the
+        Documents tab, so the second truck reads the first one's document — and
+        that is not a failure, which is why ``failed`` is counted from the
+        outcomes rather than subtracted from the request.
+        """
+        carrier = await _make_carrier(db, admin_user, "BD000124")
+        first = await _make_vehicle(db, carrier.id, "9024")
+        second = await _make_vehicle(db, carrier.id, "9025")
+
+        stub = self._s3()
+        with patch("src.api.v1.endpoints.binder.get_s3_service", return_value=stub):
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/binder/documents/upload",
+                headers=_auth(admin_token),
+                files={"file": ("authority.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "document_type": "FMCSA operating authority (MC and USDOT)",
+                    "vehicle_ids": f"{first.id},{second.id}",
+                    "layer": "carrier",
+                },
+            )
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert body["uploaded"] == 1
+        assert body["failed"] == 0
+        assert [o["status"] for o in body["results"]] == ["uploaded", "shared"]
+        assert body["results"][0]["document_id"] == body["results"][1]["document_id"]
+        assert stub.upload_file.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_bulk_truck_upload_still_files_one_per_truck(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The dedupe keys on the owning entity, so the truck layer is untouched."""
+        carrier = await _make_carrier(db, admin_user, "BD000125")
+        first = await _make_vehicle(db, carrier.id, "9026")
+        second = await _make_vehicle(db, carrier.id, "9027")
+
+        stub = self._s3()
+        with patch("src.api.v1.endpoints.binder.get_s3_service", return_value=stub):
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/binder/documents/upload",
+                headers=_auth(admin_token),
+                files={"file": ("lease.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "document_type": "Lease agreement",
+                    "vehicle_ids": f"{first.id},{second.id}",
+                    "layer": "truck",
+                },
+            )
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert body["uploaded"] == 2
+        assert body["failed"] == 0
+        ids = {o["document_id"] for o in body["results"]}
+        assert len(ids) == 2
+
+    @pytest.mark.asyncio
+    async def test_driver_layer_without_an_assigned_driver_is_refused(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A CDL is somebody's. With nobody in the seat there is nobody to file it to."""
+        carrier = await _make_carrier(db, admin_user, "BD000126")
+        carrier.settings = {
+            **(carrier.settings or {}),
+            "required_documents": {
+                **(carrier.settings or {}).get("required_documents", {}),
+                "driver": ["CDL front"],
+            },
+            SETTINGS_KEY: {"include_driver_documents": True},
+        }
+        await carrier.save(db)
+        tractor = await _make_vehicle(db, carrier.id, "9028")
+
+        r = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            files={"file": ("cdl.pdf", b"pdf", "application/pdf")},
+            data={"document_type": "CDL front", "layer": "driver"},
+        )
+        assert r.status_code == 422
+        assert "No driver is assigned" in r.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_driver_layer_files_against_the_assigned_driver(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The CDL lands on the driver, where the binder reads it from."""
+        carrier = await _make_carrier(db, admin_user, "BD000127")
+        carrier.settings = {
+            **(carrier.settings or {}),
+            "required_documents": {
+                **(carrier.settings or {}).get("required_documents", {}),
+                "driver": ["CDL front"],
+            },
+            SETTINGS_KEY: {"include_driver_documents": True},
+        }
+        await carrier.save(db)
+        tractor = await _make_vehicle(db, carrier.id, "9029")
+        driver = Driver(
+            client_id=carrier.id,
+            first_name="Rosa",
+            last_name="Ramirez",
+        )
+        await driver.save(db)
+        await VehicleAssignment(
+            vehicle_id=tractor.id,
+            driver_id=driver.id,
+            client_id=carrier.id,
+            role=AssignmentRole.primary,
+            status=AssignmentStatus.active,
+        ).save(db)
+
+        stub = self._s3()
+        with patch("src.api.v1.endpoints.binder.get_s3_service", return_value=stub):
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+                headers=_auth(admin_token),
+                files={"file": ("cdl.pdf", b"pdf", "application/pdf")},
+                data={"document_type": "CDL front", "layer": "driver"},
+            )
+        assert r.status_code == 201, r.text
+
+        stored = await EntityDocument.find(db, r.json()["document_id"])
+        assert stored.entity_type == EntityType.driver
+        assert stored.entity_id == driver.id
 
 
 # ---------------------------------------------------------------------------
@@ -1518,6 +1964,85 @@ class TestCoverPageAndQrCard:
         assert first.json()["share"]["token"] == second.json()["share"]["token"]
         assert first.json()["share_url"].endswith(first.json()["share"]["token"])
         assert first.json()["unit_number"] == "U-504"
+
+    @pytest.mark.asyncio
+    async def test_the_in_cab_card_follows_a_type_switched_off_after_printing(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The card is laminated to a dash; the binder behind it is not frozen.
+
+        This is the bug the split exists for: a manager switches a document off,
+        and the token already in the cab must stop carrying it — otherwise every
+        scan for the next six months shows the binder as it stood the day the
+        card was printed.
+        """
+        carrier = await _make_carrier(db, admin_user, "BD000115")
+        tractor = await _make_vehicle(db, carrier.id, "U-506")
+        await _make_doc(
+            db,
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=tractor.id,
+            document_type="Lease agreement",
+            status=DocumentStatus.valid,
+        )
+
+        card = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/qr",
+            headers=_auth(admin_token),
+        )
+        assert card.status_code == 200, card.text
+        token = card.json()["share"]["token"]
+
+        def names(body: dict) -> set[str]:
+            return {d["display_name"] for s in body["sections"] for d in s["documents"]}
+
+        before = (await client.get(f"/api/v1/public/binder/{token}")).json()
+        assert "Lease agreement" in names(before)
+
+        off = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+            json={
+                "document_type": "Lease agreement",
+                "layer": "truck",
+                "enabled": False,
+            },
+        )
+        assert off.status_code == 200, off.text
+
+        # Same token, same laminated card, current binder.
+        after = (await client.get(f"/api/v1/public/binder/{token}")).json()
+        assert "Lease agreement" not in names(after)
+        assert after["document_count"] == before["document_count"] - 1
+
+    @pytest.mark.asyncio
+    async def test_qr_card_does_not_reuse_a_drivers_hand_off_link(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Reuse is scoped to the card's own channel.
+
+        A hand-off link is a frozen snapshot of one stop. Serving it as the
+        permanent card would pin the cab to the binder as it stood when that
+        link was minted.
+        """
+        carrier = await _make_carrier(db, admin_user, "BD000116")
+        tractor = await _make_vehicle(db, carrier.id, "U-507")
+
+        handoff = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/share",
+            headers=_auth(admin_token),
+            json={},
+        )
+        assert handoff.status_code in (200, 201), handoff.text
+
+        card = await client.post(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/qr",
+            headers=_auth(admin_token),
+        )
+        assert card.status_code == 200, card.text
+        assert card.json()["share"]["token"] != handoff.json()["token"]
+        assert card.json()["share"]["channel"] == "qr_card"
 
     @pytest.mark.asyncio
     async def test_qr_card_pdf_downloads(

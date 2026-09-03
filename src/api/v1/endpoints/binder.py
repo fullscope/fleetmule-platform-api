@@ -8,7 +8,7 @@ Mounted at ``/carriers/{client_id}/binder``.  Seven things live here:
 * the fleet readiness view a manager works from
 * the per-carrier settings block: which types form a binder, and the cover page
 * per-truck document management — switch a type on or off for one unit or
-  forty, and upload the file that fills it
+  forty, and upload the file that fills it, for one truck or for a batch
 * ``deliver_driver_binder`` — the one call behind the 3 a.m. Molly flow
 
 That last one is the reason several of these carry ``agent:*`` tags.  Molly's
@@ -29,8 +29,7 @@ permission gate alone would not stop a model from *attempting* them.
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
+from dataclasses import dataclass
 from io import BytesIO
 from typing import Any
 
@@ -51,6 +50,7 @@ from fleetmule_core.constants.required_documents import (
     is_global_doc_type,
     match_document_type,
     normalize_doc_type,
+    resolve_effective_required_types,
 )
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.binder import BinderShareChannel, BinderShareLink
@@ -73,15 +73,18 @@ from fleetmule_core.schemas.truck_binder import (
 )
 from fleetmule_core.services.binder import (
     ShareLinksDisabled,
+    binder_for_link,
     binder_payload,
     binder_slots,
     build_qr_card_pdf,
+    carrier_required_types,
     compose_binder,
     configurable_types_by_layer,
     cover_logo_key,
     cover_payload,
     create_share_link,
     delivery_summary,
+    driver_binder_types,
     ensure_binder_pdf_stored,
     fetch_cover_logo,
     fleet_readiness,
@@ -91,12 +94,12 @@ from fleetmule_core.services.binder import (
     notify_binder_gaps,
     resolve_binder_settings,
     resolve_driver_vehicles,
+    resolve_primary_driver,
     revoke_all_for_vehicle,
     revoke_share_link,
     seed_rules,
     set_toggle,
     set_toggles_bulk,
-    snapshot_binder,
     store_qr_card,
     store_share_qr,
     vehicle_required_types,
@@ -113,7 +116,6 @@ from src.schemas.binder import (
     BinderDocumentDeliveryRead,
     BinderDocumentToggleBulkUpdate,
     BinderDocumentToggleUpdate,
-    BinderDocumentUpload,
     BinderDocumentUploadResult,
     BinderQrCardRead,
     BinderRead,
@@ -372,42 +374,28 @@ async def _store_binder_document(
     vehicle: Vehicle,
     document_type: str,
     filename: str,
-    file_base64: str | None = None,
-    raw: bytes | None = None,
+    raw: bytes,
+    layer: str = "truck",
     content_type: str | None = None,
     notes: str | None = None,
     uploaded_by_id: int | None = None,
+    target: _BinderTarget | None = None,
 ) -> EntityDocument:
     """Write one file into a truck's binder as a document + file pair.
 
-    Shared by the JSON route (Molly's) and the bulk multipart one so both file a
-    document the same way — the type is matched against the carrier's configured
+    Shared by the per-truck route and the bulk one so both file a document the
+    same way — the type is matched against the carrier's configured
     list before anything is stored, because a file saved under a type nobody
     configured is indistinguishable, on the Documents tab, from one that was
     never uploaded.
-    """
-    matched = _match_binder_type(client, vehicle, document_type)
 
-    if raw is None:
-        try:
-            raw = await asyncio.to_thread(base64.b64decode, file_base64 or "")
-        except (binascii.Error, ValueError):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="file_base64 is not valid base64.",
-            ) from None
-        if not raw:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="file_base64 decoded to empty bytes.",
-            )
-        if len(raw) > _MAX_DOCUMENT_BYTES:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=(
-                    f"File exceeds the {_MAX_DOCUMENT_BYTES // (1024 * 1024)}MB limit."
-                ),
-            )
+    ``target`` is an already-resolved destination, so the bulk route can resolve
+    once per truck and file against whatever entity the layer names.
+    """
+    resolved_target = target or await _resolve_binder_target(
+        db, client=client, vehicle=vehicle, layer=layer, requested=document_type
+    )
+    matched = resolved_target.document_type
 
     safe_name = sanitize_filename(filename or "document")
     resolved = resolve_content_type(
@@ -416,9 +404,12 @@ async def _store_binder_document(
     storage_type, storage_disposition = storage_headers(resolved)
 
     segment = sanitize_s3_segment(matched, fallback="Other")
-    # The vehicle id is in the key, so two trucks filed from one bulk upload get
-    # two objects. Deleting the original must not empty forty binders.
-    s3_key = f"clients/{client.id}/vehicle/{vehicle.id}/{segment}/{safe_name}"
+    # The owning entity is in the key, so two trucks filed from one bulk upload
+    # get two objects. Deleting the original must not empty forty binders.
+    s3_key = (
+        f"clients/{client.id}/{resolved_target.entity_type.value}"
+        f"/{resolved_target.entity_id}/{segment}/{safe_name}"
+    )
 
     stored = await asyncio.to_thread(
         get_s3_service().upload_file,
@@ -435,8 +426,8 @@ async def _store_binder_document(
 
     document = EntityDocument(
         client_id=client.id,
-        entity_type=EntityType.vehicle,
-        entity_id=vehicle.id,
+        entity_type=resolved_target.entity_type,
+        entity_id=resolved_target.entity_id,
         document_type=matched,
         status=DocumentStatus.pending_review,
         notes=notes or f"Uploaded: {safe_name}",
@@ -457,14 +448,70 @@ async def _store_binder_document(
         "binder_document_uploaded",
         client_id=client.id,
         vehicle_id=vehicle.id,
+        entity_type=resolved_target.entity_type.value,
+        entity_id=resolved_target.entity_id,
         document_id=document.id,
         document_type=matched,
     )
     return document
 
 
-def _match_binder_type(client: Carrier, vehicle: Vehicle, requested: str) -> str:
-    """Resolve ``requested`` to the carrier's canonical spelling of that type.
+@dataclass(frozen=True)
+class _BinderTarget:
+    """The entity a binder slot's file actually belongs to.
+
+    A binder is four layers deep and only one of them is the tractor.  The
+    carrier's operating authority lives on the carrier, the trailer's annual
+    inspection on the trailer, the CDL on the driver — which is exactly where
+    ``binder_slots`` looks for them when it reads the binder back.  A write path
+    that filed all four against the tractor would store documents the read path
+    can never find, so the slot would still show a gap after a successful
+    upload.
+    """
+
+    entity_type: EntityType
+    entity_id: int
+    #: The carrier's canonical spelling of the requested type.
+    document_type: str
+    #: What the upload is filed against, for the log and the failure detail.
+    subject: str
+
+
+#: Which slice of the carrier's configured types each layer is allowed to fill,
+#: named in the refusal so a caller sending a driver type on the truck layer is
+#: told which list it was checked against.
+_LAYER_LIST_NAMES: dict[str, str] = {
+    "truck": "carrier's trucks",
+    "trailer": "carrier's trailers",
+    "carrier": "carrier itself",
+    "driver": "carrier's drivers",
+}
+
+
+async def _linked_trailer(db: AsyncSessionDep, vehicle: Vehicle) -> Vehicle | None:
+    """The trailer this tractor is pulling, tenant-checked.
+
+    Same rule ``binder_slots`` applies: a linked unit belonging to another
+    carrier is a data fault, and reading it here would file one carrier's paper
+    against another's trailer.
+    """
+    if not vehicle.linked_trailer_id:
+        return None
+    candidate = await Vehicle.find(db, vehicle.linked_trailer_id)
+    if candidate is None or candidate.client_id != vehicle.client_id:
+        return None
+    return candidate
+
+
+async def _resolve_binder_target(
+    db: AsyncSessionDep,
+    *,
+    client: Carrier,
+    vehicle: Vehicle,
+    layer: str,
+    requested: str,
+) -> _BinderTarget:
+    """Where ``requested`` goes, and the carrier's spelling of it.
 
     Stored as the carrier spells it, not as the caller sent it: the Documents
     tab and the binder both group by the exact string, so a near-duplicate
@@ -477,28 +524,88 @@ def _match_binder_type(client: Carrier, vehicle: Vehicle, requested: str) -> str
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="document_type is required.",
         )
-    if is_global_doc_type(wanted):
-        # Global documents live on the carrier entity and are surfaced onto
-        # every truck; filing one against a single vehicle would produce a
-        # document that reads as fleet-wide and is not.
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                "Global documents are uploaded once at carrier level, not per truck."
-            ),
-        )
 
-    available = vehicle_required_types(client.settings, vehicle)
+    folded = _require_layer(layer)
+    settings = resolve_binder_settings(client.settings)
+
+    if folded == "carrier":
+        # The one layer where a global type is not a mistake: this *is* the
+        # carrier entity, which is where the global-document mechanism files
+        # them and where every truck's binder reads them from.
+        trailer = await _linked_trailer(db, vehicle)
+        available = carrier_required_types(
+            client.settings, vehicle=vehicle, trailer=trailer
+        )
+        target_type, target_id, subject = EntityType.carrier, client.id, client.name
+    else:
+        if is_global_doc_type(wanted):
+            # A global document surfaced onto every truck cannot also be filed
+            # against one of them: the per-entity copy is never surfaced
+            # anywhere, so it reads as fleet-wide and is not.
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "Global documents are uploaded once at carrier level, "
+                    "not per truck."
+                ),
+            )
+
+        if folded == "trailer":
+            trailer = await _linked_trailer(db, vehicle)
+            if trailer is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "This unit has no linked trailer, so there is no "
+                        "trailer layer to file against."
+                    ),
+                )
+            available = vehicle_required_types(client.settings, trailer)
+            target_type, target_id = EntityType.vehicle, trailer.id
+            subject = f"Trailer {trailer.unit_number}"
+        elif folded == "driver":
+            if not settings.include_driver_documents:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "This carrier's binders do not carry driver documents. "
+                        "Turn that on in binder settings first."
+                    ),
+                )
+            driver = await resolve_primary_driver(db, vehicle=vehicle)
+            if driver is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "No driver is assigned to this unit, so there is no "
+                        "driver layer to file against."
+                    ),
+                )
+            available = driver_binder_types(
+                resolve_effective_required_types(client.settings, "driver")
+            )
+            target_type, target_id = EntityType.driver, driver.id
+            subject = f"{driver.first_name or ''} {driver.last_name or ''}".strip()
+        else:
+            available = vehicle_required_types(client.settings, vehicle)
+            target_type, target_id = EntityType.vehicle, vehicle.id
+            subject = f"Unit {vehicle.unit_number}"
+
     matched = match_document_type(available, wanted)
     if matched is None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=(
-                f"{wanted!r} is not a document type configured for this "
-                "carrier's trucks."
+                f"{wanted!r} is not a document type configured for the "
+                f"{_LAYER_LIST_NAMES[folded]}."
             ),
         )
-    return matched
+    return _BinderTarget(
+        entity_type=target_type,
+        entity_id=target_id,
+        document_type=matched,
+        subject=subject or f"Unit {vehicle.unit_number}",
+    )
 
 
 def _require_layer(layer: str) -> str:
@@ -862,6 +969,10 @@ async def list_vehicle_binder_documents(
     which makes it useless as the screen you do the switching on: you cannot
     turn back on what the list no longer mentions.
 
+    "Off" means off *for this truck*.  Types the carrier switched off in its
+    binder settings are not listed: that is a fleet decision, unmade on the
+    fleet's screen.
+
     The rows are produced by the same selection rules the binder uses, so a slot
     reading "on file" here cannot be a gap there.
     """
@@ -1010,25 +1121,56 @@ async def upload_vehicle_binder_document(
     current_user: CurrentUser,
     client: ClientDep,
     vehicle: VehicleDep,
-    payload: BinderDocumentUpload,
+    file: UploadFile = File(..., description="The document to file in the binder."),
+    document_type: str = Form(...),
+    layer: str = Form(
+        default="truck",
+        description=(
+            "Binder layer the type belongs to: truck, trailer, carrier, or "
+            "driver. Decides which entity the file is filed against."
+        ),
+    ),
+    notes: str | None = Form(default=None),
 ) -> Any:
-    """Upload one document into this truck's binder, as JSON.
+    """Upload one document into this truck's binder.
 
-    The multipart route on the documents router is the one a browser uses.  This
-    one exists because the agent REST transport speaks JSON and cannot drive
-    multipart, and "here's a photo of the new cab card for 7943" is a request
-    drivers make from the road — a capability that is invisible to Molly is a
-    capability drivers do not have at the hour they need it.
+    Multipart, like every other upload here, and that is what makes it reachable
+    from Molly: the agent transport resolves a file field through the surface's
+    own file store, so the bytes travel surface → API without passing through a
+    model.  It briefly took base64 in a JSON body instead, on the belief that
+    the agent transport could not drive multipart; it can, and the JSON shape
+    cost more than it bought — a model cannot produce the base64 of a photo it
+    was shown, so the one request this route exists for ("here's a photo of the
+    new cab card for 7943") could not actually be made.
+
+    ``layer`` decides which entity the file is filed against — see
+    ``_resolve_binder_target``.  A caller that omits it means the tractor, which
+    is what every caller predating the other three layers meant.
     """
     _require_tractor(vehicle)
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="The uploaded file is empty.",
+        )
+    if len(raw) > _MAX_DOCUMENT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=(
+                f"File exceeds the {_MAX_DOCUMENT_BYTES // (1024 * 1024)}MB limit."
+            ),
+        )
     document = await _store_binder_document(
         db,
         client=client,
         vehicle=vehicle,
-        document_type=payload.document_type,
-        filename=payload.filename,
-        file_base64=payload.file_base64,
-        notes=payload.notes,
+        document_type=document_type,
+        filename=file.filename or "document",
+        layer=layer,
+        raw=raw,
+        content_type=file.content_type,
+        notes=notes,
         uploaded_by_id=current_user.id,
     )
     return {
@@ -1045,7 +1187,7 @@ async def upload_vehicle_binder_document(
     }
 
 
-@internal_router.post(
+@router.post(
     "/documents/upload",
     response_model=BinderBulkUploadResult,
     status_code=status.HTTP_201_CREATED,
@@ -1062,6 +1204,13 @@ async def upload_binder_document_bulk(
         ...,
         description="Comma-separated vehicle ids the file is filed against.",
     ),
+    layer: str = Form(
+        default="truck",
+        description=(
+            "Binder layer the type belongs to: truck, trailer, carrier, or "
+            "driver. Decides which entity the file is filed against."
+        ),
+    ),
     notes: str | None = Form(default=None),
 ) -> Any:
     """File one document against many trucks at once.
@@ -1077,8 +1226,13 @@ async def upload_binder_document_bulk(
     may include a unit archived this morning.  Every truck gets a row saying
     what happened to it.
 
-    Off the agent surface — a multipart route is not one the JSON REST transport
-    can drive, and Molly has the per-truck JSON route above.
+    On the agent surface, because "the shop sent the annual inspections for the
+    whole batch" is the same request whether it is typed into Fleet > Binders or
+    said to Molly, and the per-truck route called forty times is forty chances
+    to stop halfway.  The multipart body is no obstacle: the agent transport
+    resolves file fields through the surface's file store.  The caller still
+    names every unit, so this widens no scope by itself — see the confirmation
+    rule in the fleet prompt.
     """
     parsed = _parse_id_list(vehicle_ids)
     tractors = await _carrier_tractors(db, client=client, vehicle_ids=parsed)
@@ -1100,6 +1254,12 @@ async def upload_binder_document_bulk(
 
     results: list[dict] = []
     uploaded = 0
+    # One document per *owning entity*, not per truck. Forty trucks on the
+    # carrier layer name one carrier, and filing forty copies of an operating
+    # authority against it would put forty rows in one slot on the Documents
+    # tab. On the truck layer every unit resolves to itself, so this maps
+    # one-to-one and the fleet-wide case is unchanged.
+    filed: dict[tuple[str, int], tuple[int, str]] = {}
     for vehicle_id in parsed:
         if vehicle_id not in found:
             results.append(
@@ -1115,16 +1275,53 @@ async def upload_binder_document_bulk(
 
         vehicle = next(v for v in tractors if v.id == vehicle_id)
         try:
+            target = await _resolve_binder_target(
+                db,
+                client=client,
+                vehicle=vehicle,
+                layer=layer,
+                requested=document_type,
+            )
+        except HTTPException as exc:
+            results.append(
+                {
+                    "vehicle_id": vehicle_id,
+                    "unit_number": vehicle.unit_number,
+                    "document_id": None,
+                    "status": "failed",
+                    "detail": str(exc.detail),
+                }
+            )
+            continue
+
+        key = (target.entity_type.value, target.entity_id)
+        already = filed.get(key)
+        if already is not None:
+            document_id, subject = already
+            results.append(
+                {
+                    "vehicle_id": vehicle_id,
+                    "unit_number": vehicle.unit_number,
+                    "document_id": document_id,
+                    "status": "shared",
+                    "detail": f"Reads the document already filed against {subject}.",
+                }
+            )
+            continue
+
+        try:
             document = await _store_binder_document(
                 db,
                 client=client,
                 vehicle=vehicle,
                 document_type=document_type,
                 filename=file.filename or "document",
+                layer=layer,
                 raw=payload,
                 content_type=file.content_type,
                 notes=notes,
                 uploaded_by_id=current_user.id,
+                target=target,
             )
         except HTTPException as exc:
             results.append(
@@ -1139,6 +1336,7 @@ async def upload_binder_document_bulk(
             continue
 
         uploaded += 1
+        filed[key] = (document.id, target.subject)
         results.append(
             {
                 "vehicle_id": vehicle_id,
@@ -1149,18 +1347,21 @@ async def upload_binder_document_bulk(
             }
         )
 
+    failed = sum(1 for r in results if r["status"] in ("failed", "skipped"))
     logger.info(
         "binder_document_bulk_uploaded",
         client_id=client.id,
         user_id=current_user.id,
         document_type=document_type,
+        layer=layer,
         uploaded=uploaded,
+        failed=failed,
         requested=len(parsed),
     )
     return {
         "document_type": document_type,
         "uploaded": uploaded,
-        "failed": len(parsed) - uploaded,
+        "failed": failed,
         "results": results,
     }
 
@@ -1489,16 +1690,26 @@ async def _live_or_fresh_link(
     vehicle: Vehicle,
     current_user: CurrentUser,
 ) -> BinderShareLink:
-    """The newest live link for this unit, or a fresh one.
+    """The newest live in-cab card link for this unit, or a fresh one.
 
     Reuse is the point.  A manager viewing a QR is looking at a card they intend
     to print and laminate to a dash, and minting a new token on every look would
     invalidate the card in the cab the moment somebody opened the screen.  The
     share route below still mints unconditionally — that one exists to hand a
     *specific* frozen snapshot to a *specific* inspector.
+
+    Scoped to the ``qr_card`` channel for that same reason.  A driver's portal
+    link is a frozen snapshot of one stop; handing it back as the permanent card
+    would pin the cab to whatever the binder looked like the day that driver
+    generated it, which is the staleness ``binder_for_link`` exists to undo.
     """
     existing = await list_share_links(
-        db, client_id=client.id, vehicle_id=vehicle.id, live_only=True, limit=1
+        db,
+        client_id=client.id,
+        vehicle_id=vehicle.id,
+        channel=BinderShareChannel.qr_card,
+        live_only=True,
+        limit=1,
     )
     if existing:
         return existing[0]
@@ -1547,7 +1758,7 @@ async def get_vehicle_binder_qr_card(
         db, client=client, vehicle=vehicle, current_user=current_user
     )
 
-    binder = snapshot_binder(link)
+    binder = await binder_for_link(db, link=link)
     settings = resolve_binder_settings(client.settings)
     cover = cover_payload(binder, carrier=client, settings=settings)
     share_url = binder_service.share_url(link.token)
@@ -1610,7 +1821,7 @@ async def download_binder_qr_card(
     live.
     """
     link = await _get_link(db, client_id=client.id, share_id=share_id)
-    binder = snapshot_binder(link)
+    binder = await binder_for_link(db, link=link)
     settings = resolve_binder_settings(client.settings)
 
     payload, filename = await build_qr_card_pdf(

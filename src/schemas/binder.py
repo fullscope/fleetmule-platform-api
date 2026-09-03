@@ -336,23 +336,6 @@ class BinderBulkToggleResult(BaseModel):
     updated: int
 
 
-class BinderDocumentUpload(BaseModel):
-    """A JSON document upload, for callers that cannot drive multipart.
-
-    Molly is the reason this exists: the agent REST transport speaks JSON, so a
-    multipart-only upload route is invisible to her, and "upload this photo of
-    the new cab card to unit 7943" is a request drivers make from the road.
-    """
-
-    model_config = ConfigDict(extra="ignore")
-
-    document_type: str = Field(min_length=1, max_length=255)
-    filename: str = Field(min_length=1, max_length=255)
-    #: Base64, capped upstream of the decode — see the endpoint.
-    file_base64: str = Field(min_length=1)
-    notes: str | None = Field(default=None, max_length=1000)
-
-
 class BinderDocumentUploadResult(BaseModel):
     """One document filed against one truck."""
 
@@ -369,7 +352,9 @@ class BinderBulkUploadOutcome(BaseModel):
     vehicle_id: int
     unit_number: str | None = None
     document_id: int | None = None
-    #: ``uploaded`` or the reason it was not.
+    #: ``uploaded``, ``shared`` (this truck reads the document another truck in
+    #: the same batch filed — a carrier-layer type is one piece of paper for the
+    #: whole fleet), or the reason it was not filed.
     status: str
     detail: str | None = None
 
@@ -383,7 +368,12 @@ class BinderBulkUploadResult(BaseModel):
     """
 
     document_type: str
+    #: Documents created. A carrier-layer upload across forty trucks creates
+    #: one, because the carrier has one operating authority.
     uploaded: int
+    #: Trucks the file did not reach. Counted from the outcomes rather than
+    #: subtracted from the request, so a truck sharing another's document does
+    #: not read as a failure.
     failed: int
     results: list[BinderBulkUploadOutcome] = Field(default_factory=list)
 

@@ -4,11 +4,12 @@ Mounted at ``/public/binder``.  Everything here is reachable by anyone holding
 the token and nothing here is reachable without it.  Four rules govern the
 whole module:
 
-**Read the snapshot, never the database.**  Every response is built from the
-frozen ``snapshot`` on the share link.  The live binder is deliberately not
-consulted: what the inspector sees must be what the driver showed them, and a
-document Safety swaps an hour later must not retroactively rewrite the record
-of the stop.
+**Read the snapshot, never the database.**  A link minted for one stop is built
+from the frozen ``snapshot`` on the share link.  The live binder is deliberately
+not consulted: what the inspector sees must be what the driver showed them, and
+a document Safety swaps an hour later must not retroactively rewrite the record
+of the stop.  ``binder_for_link`` makes the one exception — the permanent in-cab
+QR card, whose token outlives any one stop and so composes live.
 
 **Say nothing on failure.**  Expired, revoked, and never-existed all collapse to
 one 404 with one neutral message.  Distinguishing them would let a caller
@@ -19,9 +20,15 @@ three cases: ask for a new link.
 authorized it.  Files are streamed through this app so that access dies exactly
 when the link does.
 
-**Only what was frozen.**  A file is served only if the snapshot lists it under
-the document the caller named, so the token cannot be walked sideways into a
-document the driver never showed.
+**Only what the binder lists.**  A file is served only if the binder this token
+resolves to lists it under the document the caller named, so the token cannot be
+walked sideways into a document it was never meant to reach.
+
+**Report documents, not violations.**  The payload is built with
+``include_gaps=False``.  What the binder is missing is the carrier's business
+and its fleet manager's — both are told, on the driver portal and by
+``notify_binder_gaps`` — and a page handed to an officer is a document index,
+not a self-reported list of the carrier's own shortfalls.
 
 The cover page is the one deliberate exception to the first rule: it reads the
 carrier record live.  The snapshot exists so the *documents* an inspector saw
@@ -33,12 +40,14 @@ from __future__ import annotations
 
 from io import BytesIO
 from typing import Any
+from urllib.parse import urlsplit
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.services.binder import (
     ShareResolution,
+    binder_for_link,
     binder_payload,
     cover_payload,
     fetch_cover_logo,
@@ -46,7 +55,6 @@ from fleetmule_core.services.binder import (
     record_view,
     resolve_binder_settings,
     resolve_share_link,
-    snapshot_binder,
 )
 from starlette.responses import StreamingResponse
 
@@ -75,6 +83,32 @@ _INLINE_SAFE = frozenset(
         "image/webp",
     }
 )
+
+
+def _frame_ancestors() -> str:
+    """Who may frame a binder document: us, and the app that renders the page.
+
+    The inspector page previews each document in an ``<iframe>`` pointed
+    straight at this router, and the web app is a *different* origin from the
+    API.  ``X-Frame-Options`` cannot express that — ``ALLOW-FROM`` was removed
+    from the spec and no current browser implements it — so the policy has to be
+    stated in CSP, and ``SecurityHeadersMiddleware`` stands its blanket ``DENY``
+    down when it sees one.
+
+    Still a closed list, not ``*``: a binder document framed by an arbitrary site
+    is a clickjacking target, and the fix for a broken preview is not to let
+    anyone embed a carrier's papers.
+    """
+    origins = ["'self'"]
+    base = (get_settings().FRONTEND_BASE_URL or "").strip()
+    if base:
+        parts = urlsplit(base)
+        # Scheme and host only. A path is meaningless in ``frame-ancestors``
+        # and a trailing slash makes the source expression invalid.
+        if parts.scheme and parts.netloc:
+            origins.append(f"{parts.scheme}://{parts.netloc}")
+
+    return "frame-ancestors " + " ".join(origins)
 
 
 async def _resolve_or_404(db: AsyncSessionDep, token: str):
@@ -123,7 +157,7 @@ async def get_public_binder_cover(
     exactly the number the feature is measured on.
     """
     link = await _resolve_or_404(db, token)
-    binder = snapshot_binder(link)
+    binder = await binder_for_link(db, link=link)
 
     carrier = await Carrier.find(db, link.client_id)
     if carrier is None:
@@ -209,11 +243,13 @@ async def get_public_binder(
     """The inspector's document list.
 
     Returns the carrier identity header, the documents grouped Truck / Trailer
-    / Carrier, and when the snapshot was taken — everything the mobile page
-    needs, with review state stripped.
+    / Carrier, and when the binder was current — everything the mobile page
+    needs, with review state and the gap list stripped.  No ``status`` or
+    ``gap_count`` either: a binder that declines to grade itself is a better
+    answer to an officer than one grading itself ``complete``.
     """
     link = await _resolve_or_404(db, token)
-    binder = snapshot_binder(link)
+    binder = await binder_for_link(db, link=link)
 
     await record_view(
         db,
@@ -223,7 +259,7 @@ async def get_public_binder(
         user_agent=request.headers.get("user-agent"),
     )
 
-    payload = binder_payload(binder, include_internal=False)
+    payload = binder_payload(binder, include_internal=False, include_gaps=False)
     return {
         **payload,
         "expires_at": link.expires_at,
@@ -254,7 +290,7 @@ async def get_public_binder_file(
     Proxied rather than presigned so access ends when the link does.
     """
     link = await _resolve_or_404(db, token)
-    binder = snapshot_binder(link)
+    binder = await binder_for_link(db, link=link)
 
     if not file_is_in_snapshot(binder, document_id=document_id, file_id=file_id):
         # Same neutral answer: a caller probing ids learns nothing about what
@@ -303,6 +339,8 @@ async def get_public_binder_file(
             # Never let a shared cache hold a document past the token's life.
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
+            # Framed by the inspector page's own preview, and by nobody else.
+            "Content-Security-Policy": _frame_ancestors(),
         },
     )
 
@@ -320,7 +358,7 @@ async def get_public_binder_pdf(
 ) -> Any:
     """The whole snapshot as one merged PDF — the "download all" button."""
     link = await _resolve_or_404(db, token)
-    binder = snapshot_binder(link)
+    binder = await binder_for_link(db, link=link)
 
     payload, filename = await binder_service.snapshot_pdf(link, binder)
 
