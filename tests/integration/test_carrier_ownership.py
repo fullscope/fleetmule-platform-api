@@ -8,6 +8,8 @@ Covers:
 - Post-transfer billing access flips: the new owner gains
   ``/users/me/billing/balance`` access and the old owner (demoted to
   ``carrier_admin``) loses it.
+- The carrier's paid subscription follows the transfer, so the new owner is not
+  sent back through the "choose a plan" onboarding step.
 - ``members/invite`` and ``members/{user_id}/roles`` reject the
   ``carrier_owner`` role name with a clean 400 (ownership is transfer-only).
 """
@@ -17,13 +19,15 @@ from datetime import timedelta
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.onboarding import CarrierOnboardingState, OnboardingStep
+from fleetmule_core.models.subscription import CarrierSubscription, SubscriptionStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_admin_service import create_custom_carrier_role
 from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
-from fleetmule_core.services.billing import balance_service
+from fleetmule_core.services.billing import balance_service, subscription_service
 from httpx import AsyncClient
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -31,6 +35,22 @@ from src.core.security import create_access_token, get_password_hash
 from tests.conftest import give_carrier_access
 
 pytestmark = pytest.mark.asyncio
+
+# Guard: the subscription/pricing hand-off runs inside core's
+# ``transfer_carrier_owner``, and lands in core before the pin here is bumped.
+# Same shape as the usage guards in test_usage.py — the test starts running by
+# itself once the installed core carries the helpers.
+_SUBSCRIPTION_TRANSFER_AVAILABLE = hasattr(
+    subscription_service, "transfer_subscription"
+)
+
+_skip_if_no_subscription_transfer = pytest.mark.skipif(
+    not _SUBSCRIPTION_TRANSFER_AVAILABLE,
+    reason=(
+        "subscription_service.transfer_subscription not available in the "
+        "installed core version"
+    ),
+)
 
 _usdot_counter = 20000000  # incremented per carrier to keep usdot_number unique
 
@@ -478,3 +498,67 @@ class TestOwnerRoleAssignmentRejected:
             headers={"Authorization": f"Bearer {_token_for(test_user)}"},
         )
         assert resp.status_code == 400
+
+
+@_skip_if_no_subscription_transfer
+class TestTransferOwnershipCarriesSubscription:
+    """The plan someone else set the carrier up on stays with the carrier.
+
+    Reproduces the reported flow: a safety manager creates the carrier and pays
+    for the subscription, then hands ownership to the real owner — who used to
+    be met by the onboarding wizard demanding they pick a tier and pay again,
+    because the subscription is keyed on the owner *user*.
+    """
+
+    async def test_subscription_and_plan_step_survive_the_transfer(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        new_owner = await _make_user(db, email="carrier_real_owner@example.com")
+        carrier = await _make_carrier(db, name="Subscription Transfer Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await _give_membership(db, new_owner, carrier)
+        await assign_carrier_role(db, new_owner, carrier.id, "viewer", actor=test_user)
+
+        # The safety manager subscribed and finished the plan step.
+        await CarrierSubscription(
+            user_id=test_user.id,
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_transfer_test",
+        ).save(db)
+        await CarrierOnboardingState(
+            client_id=carrier.id,
+            completed_steps=[OnboardingStep.select_plan],
+            skipped_steps=[],
+            current_step=None,
+        ).save(db)
+        await db.commit()
+
+        # Ids read before expiring the session below — an expired ORM attribute
+        # would try to lazy-load synchronously and blow up on the async session.
+        carrier_id, old_owner_id = carrier.id, test_user.id
+        new_owner_id, new_owner_token = new_owner.id, _token_for(new_owner)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier_id}/transfer-ownership",
+            json={"new_owner_user_id": new_owner_id},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 200
+
+        db.expire_all()
+        assert await subscription_service.get_subscription(db, old_owner_id) is None
+        moved = await subscription_service.get_subscription(db, new_owner_id)
+        assert moved is not None
+        assert moved.status == SubscriptionStatus.active
+        assert moved.stripe_subscription_id == "sub_transfer_test"
+
+        # The new owner is not asked to choose a plan: onboarding's self-heal
+        # finds their (inherited) live subscription and leaves the step done.
+        onboarding_resp = await client.get(
+            f"/api/v1/carriers/{carrier_id}/onboarding",
+            headers={"Authorization": f"Bearer {new_owner_token}"},
+        )
+        assert onboarding_resp.status_code == 200
+        body = onboarding_resp.json()
+        assert OnboardingStep.select_plan in body["completed_steps"]
+        assert OnboardingStep.select_plan not in body["remaining_steps"]

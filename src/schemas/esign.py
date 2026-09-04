@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fleetmule_core.models.document import EntityType
@@ -15,7 +15,7 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     RendererType,
 )
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -774,3 +774,19 @@ class OverlayAIConfigResponse(SQLModel):
 
     max_ai_detect_pages: int
     ai_detect_pages_per_batch: int | None = None
+
+
+class TemplatePdfPagesRequest(SQLModel):
+    """Insert or delete a page in a template base PDF stored in S3."""
+
+    s3_key: str
+    action: Literal["insert", "delete"]
+    page_index: int = Field(ge=0)
+
+
+class TemplatePdfPagesResponse(SQLModel):
+    """Updated PDF location after a page insert/delete."""
+
+    s3_key: str
+    page_count: int
+    url: str
