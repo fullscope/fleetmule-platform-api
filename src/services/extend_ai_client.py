@@ -648,6 +648,16 @@ class ExtendAiClient:
                 failure_message=run.failure_message,
             )
 
+        if (run.status or "").upper() != "PROCESSED":
+            # The sync endpoint is documented to return only terminal runs, so
+            # anything else means the contract moved. Surface it loudly rather
+            # than letting an empty schema look like "no fields found".
+            logger.warning(
+                "extend_ai_run_not_processed",
+                run_id=run.id,
+                status=run.status,
+            )
+
         logger.info(
             "extend_ai_detect_form_complete",
             run_id=run.id,

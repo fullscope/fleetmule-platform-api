@@ -42,10 +42,24 @@ CropBox offsets
 ---------------
 
 Extend rasterizes the page it is given, so on the common ``MediaBox ==
-CropBox`` document its origin already matches ours and the offset below is
-zero. When the two differ we shift into CropBox space using the offsets from
-``extract_pdf_page_geometries`` — the defensive path for the historical 7.92 pt
-lease-form offset (see ``_rasterize_page_to_ai_png``).
+CropBox`` document its origin already matches ours and no shift is needed.
+When the two differ we subtract ``origin_x`` from
+``extract_pdf_page_geometries`` — the defensive path for the historical
+7.92 pt lease-form offset (see ``_rasterize_page_to_ai_png``).
+
+The **vertical** inset is deliberately left alone. That helper's ``origin_y``
+is ``crop.bottom - media.bottom``, a *bottom-left* inset; subtracting it from
+a top-left ``bbox.top`` is only correct on a symmetrically-cropped page, and
+the true top inset (``media.top - crop.top``) is not derivable from what the
+helper returns. So this adapter honours an explicit ``origin_y_top`` key when
+a caller supplies one and otherwise leaves y unshifted.
+
+Two open questions for ticket 2/3, both no-ops on ``MediaBox == CropBox``
+documents and therefore untestable until a real asymmetric-CropBox PDF is run
+through the live API: whether Extend reports MediaBox- or CropBox-relative
+coordinates at all (if CropBox, the correct offset is zero on *both* axes and
+the ``origin_x`` subtraction should go), and what the true ``origin_y_top``
+should be. Validate against the lease form before wiring this in.
 
 Scope: geometry only. Signer roles, auto-fill mapping and human labels stay
 with the Claude semantic pass (ticket 2/3); this module only seeds ``label``
@@ -55,6 +69,7 @@ and ``description``.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -84,6 +99,9 @@ _FALLBACK_FIELD_ID = "field"
 
 # Sub-point boxes are noise, not fields.
 _MIN_BOX_SIDE_PT = 0.5
+
+# (base_id, page) -> deduped id, reserving it against later collisions.
+_ClaimId = Callable[[str, int], str]
 
 _TEXT_LIKE = (
     ExtendFieldType.TEXT,
@@ -300,7 +318,7 @@ def _expand_radio(
     page: int,
     geometry: dict[str, float],
     checkboxes: dict[str, DetectedCheckboxFieldPixel],
-    claim: Any,
+    claim: _ClaimId,
     stats: ExtendAdapterStats,
 ) -> None:
     """Radio group -> one checkbox per option, id ``group::option``.
@@ -353,7 +371,7 @@ def _expand_table(
     geometry: dict[str, float],
     fields: dict[str, DetectedTextFieldPixel],
     checkboxes: dict[str, DetectedCheckboxFieldPixel],
-    claim: Any,
+    claim: _ClaimId,
     stats: ExtendAdapterStats,
 ) -> None:
     """Expand a table bbox into one entry per cell.
@@ -498,15 +516,25 @@ def _rect_from_field(
         logger.debug("extend_adapter_field_without_bbox", field=detected_field.name)
         return None
 
-    # Shift MediaBox-relative coordinates into CropBox space. Zero whenever
-    # MediaBox == CropBox, which is the common case.
+    # Shift MediaBox-relative coordinates into CropBox space. Both are zero
+    # whenever MediaBox == CropBox, which is the common case.
+    #
+    # ``origin_x`` is frame-independent (x grows rightward in both), so it
+    # applies directly. ``origin_y`` from ``extract_pdf_page_geometries`` is
+    # NOT usable here: it is ``crop.bottom - media.bottom``, a *bottom-left*
+    # inset, and subtracting it from a top-left ``bbox.top`` is only correct
+    # when the page is cropped symmetrically. The true top inset is
+    # ``media.top - crop.top``, which that helper does not expose (it returns
+    # no MediaBox height). So we honour an explicit ``origin_y_top`` when a
+    # caller supplies one and otherwise leave y unshifted — see the module
+    # docstring.
     origin_x = float(geometry.get("origin_x") or 0.0)
-    origin_y = float(geometry.get("origin_y") or 0.0)
+    origin_y_top = float(geometry.get("origin_y_top") or 0.0)
 
     return _clamp_rect(
         _Rect(
             x=bbox.left - origin_x,
-            y=bbox.top - origin_y,
+            y=bbox.top - origin_y_top,
             width=bbox.width,
             height=bbox.height,
         ),

@@ -209,8 +209,8 @@ class TestCoordinateConversion:
         # No raster is supplied, so ink-snapping correctly no-ops.
         assert meta["geometry_snap"]["max_dx"] == 0
 
-    def test_cropbox_offset_is_subtracted(self):
-        """A CropBox inset from the MediaBox shifts every box by its origin."""
+    def test_cropbox_origin_x_is_subtracted(self):
+        """A CropBox inset from the MediaBox shifts x by origin_x."""
         geometry = [
             {"width": 612.0, "height": 792.0, "origin_x": 7.92, "origin_y": 5.0},
         ]
@@ -226,8 +226,33 @@ class TestCoordinateConversion:
         detected, _ = extend_run_to_detected_overlay(_run(properties), geometry)
         field = detected.fields["shifted"]
         assert field.x == pytest.approx(100.0)
-        assert field.y == pytest.approx(95.0)
         assert field.width == pytest.approx(100.0)
+        # origin_y is a *bottom-left* inset and must NOT be applied to a
+        # top-left y — doing so is only correct on a symmetric crop.
+        assert field.y == pytest.approx(100.0)
+
+    def test_explicit_origin_y_top_shifts_y(self):
+        """Callers that know the true top inset can supply origin_y_top."""
+        geometry = [
+            {
+                "width": 612.0,
+                "height": 792.0,
+                "origin_x": 0.0,
+                "origin_y": 5.0,
+                "origin_y_top": 12.0,
+            },
+        ]
+        properties = {
+            "shifted": {
+                "extend_edit:field_type": "text",
+                "extend_edit:page_index": 0,
+                "extend_edit:bbox": _bbox(
+                    top=112.0, left=100.0, right=200.0, bottom=132.0
+                ),
+            }
+        }
+        detected, _ = extend_run_to_detected_overlay(_run(properties), geometry)
+        assert detected.fields["shifted"].y == pytest.approx(100.0)
 
     def test_boxes_are_clamped_to_page_bounds(self):
         properties = {
