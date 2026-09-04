@@ -35238,7 +35238,7 @@
         "type": "object"
       },
       "path": "/api/v1/users/me/notification-preferences",
-      "summary": "Bulk-update notification preferences for the current user."
+      "summary": "Bulk-update notification preferences for the current user. Event and channel keys must be ones list_notification_events or get_notification_preferences returned; an unrecognised key is rejected with a 422 naming it, and nothing in the request is written."
     },
     {
       "agent_domains": [

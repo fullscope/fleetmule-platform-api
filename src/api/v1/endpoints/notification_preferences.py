@@ -65,7 +65,16 @@ async def update_notification_preferences(
     current_user: CurrentUser,
     body: NotificationPreferencesUpdate,
 ) -> Any:
-    """Bulk-update notification preferences for the current user."""
+    """Bulk-update notification preferences for the current user. Event and
+    channel keys must be ones list_notification_events or
+    get_notification_preferences returned; an unrecognised key is rejected
+    with a 422 naming it, and nothing in the request is written.
+
+    The lead paragraph above is what the generated manifest publishes as this
+    tool's summary, so the key constraint is stated there rather than here —
+    a caller reading only the summary is the caller that would guess a key.
+    See ``NotificationPreferencesUpdate`` for why guessing has to be an error.
+    """
     logger.debug("notification_preferences.update", user_id=current_user.id)
     await bulk_set_preferences(db, current_user.id, body.preferences)
     await db.commit()
