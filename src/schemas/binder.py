@@ -28,6 +28,14 @@ class BinderFileRead(BaseModel):
 
 
 class BinderDocumentRead(BaseModel):
+    """One document in a binder.
+
+    A section may carry several of these under one ``document_type`` — four
+    state permits, this year's inspection certificate beside last year's.
+    Clients group a section's documents by ``document_type`` and lead with the
+    one flagged ``is_current``.
+    """
+
     document_id: int
     document_type: str
     display_name: str
@@ -38,6 +46,9 @@ class BinderDocumentRead(BaseModel):
     days_to_expiry: int | None = None
     is_expiring_soon: bool = False
     is_pending_review: bool = False
+    #: The newest live document of this type. ``True`` on a snapshot frozen
+    #: before a type could hold more than one.
+    is_current: bool = True
     files: list[BinderFileRead] = Field(default_factory=list)
 
 
@@ -284,6 +295,21 @@ class BinderSettingsUpdate(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class BinderSlotDocumentRead(BaseModel):
+    """One document filling a slot on the manager screen."""
+
+    document_id: int
+    status: str
+    issue_date: datetime | None = None
+    expiry_date: datetime | None = None
+    days_to_expiry: int | None = None
+    is_expiring_soon: bool = False
+    is_pending_review: bool = False
+    #: The newest of the slot's documents — the one the row's summary reads.
+    is_current: bool = True
+    files: list[BinderFileRead] = Field(default_factory=list)
+
+
 class BinderVehicleDocumentRead(BaseModel):
     """One row of a truck's binder, as the manager screen renders it.
 
@@ -291,6 +317,11 @@ class BinderVehicleDocumentRead(BaseModel):
     that exists, and half of what a manager works from here is the slots that
     do not — the enabled type with nothing behind it, which is the row they are
     about to upload against.
+
+    A row is a *type*, and a type can hold several documents. ``documents``
+    carries all of them, newest first; the flat ``document_id`` / ``files`` /
+    expiry fields describe the newest one, so a client that only ever shows one
+    document per row keeps working unchanged.
     """
 
     document_type: str
@@ -300,7 +331,10 @@ class BinderVehicleDocumentRead(BaseModel):
     #: True when this truck carries an explicit decision rather than inheriting
     #: the fleet default. Lets the UI mark the row as overridden.
     is_overridden: bool = False
-    #: Absent when the slot is empty.
+    #: Every live document of this type, newest first. Empty when the slot is a
+    #: gap.
+    documents: list[BinderSlotDocumentRead] = Field(default_factory=list)
+    #: The newest document in the slot, flattened. Absent when the slot is empty.
     document_id: int | None = None
     status: str | None = None
     issue_date: datetime | None = None

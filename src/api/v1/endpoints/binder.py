@@ -974,7 +974,9 @@ async def list_vehicle_binder_documents(
     fleet's screen.
 
     The rows are produced by the same selection rules the binder uses, so a slot
-    reading "on file" here cannot be a gap there.
+    reading "on file" here cannot be a gap there.  A type holding several live
+    documents reports all of them in ``documents``; the flat fields beside that
+    list describe the newest, which is what the row summarizes.
     """
     _require_tractor(vehicle)
     slots = await binder_slots(db, vehicle=vehicle, carrier=client)
@@ -982,48 +984,68 @@ async def list_vehicle_binder_documents(
     return {
         "vehicle_id": vehicle.id,
         "unit_number": vehicle.unit_number,
-        "documents": [
-            {
-                "document_type": slot.document_type,
-                "display_name": slot.display_name,
-                "layer": slot.layer.value,
-                "enabled": slot.enabled,
-                "is_overridden": slot.is_overridden,
-                "document_id": slot.document.document_id if slot.document else None,
-                "status": (
-                    slot.document.status.value
-                    if slot.document and hasattr(slot.document.status, "value")
-                    else (str(slot.document.status) if slot.document else None)
-                ),
-                "issue_date": slot.document.issue_date if slot.document else None,
-                "expiry_date": (
-                    slot.document.expiry_date
-                    if slot.document
-                    else (slot.gap.expired_on if slot.gap else None)
-                ),
-                "days_to_expiry": (
-                    slot.document.days_to_expiry() if slot.document else None
-                ),
-                "is_expiring_soon": (
-                    slot.document.is_expiring_soon() if slot.document else False
-                ),
-                "is_pending_review": (
-                    slot.document.is_pending_review if slot.document else False
-                ),
-                "files": [
-                    {
-                        "file_id": f.file_id,
-                        "filename": f.filename,
-                        "mime_type": f.mime_type,
-                        "size_bytes": f.size_bytes,
-                        "page_count": f.page_count,
-                    }
-                    for f in (slot.document.files if slot.document else ())
-                ],
-                "gap_reason": slot.gap.reason.value if slot.gap else None,
-            }
-            for slot in slots
-        ],
+        "documents": [_slot_payload(slot) for slot in slots],
+    }
+
+
+def _slot_payload(slot) -> dict:
+    """One manager row: the type, its state, and every document behind it."""
+    newest = slot.document
+    return {
+        "document_type": slot.document_type,
+        "display_name": slot.display_name,
+        "layer": slot.layer.value,
+        "enabled": slot.enabled,
+        "is_overridden": slot.is_overridden,
+        "documents": [_slot_document_payload(d) for d in slot.documents],
+        # The newest document, flattened onto the row. Kept beside the list so
+        # the row's own status line — and any client that never learned about
+        # multiplicity — reads one document without picking through it.
+        "document_id": newest.document_id if newest else None,
+        "status": (
+            newest.status.value
+            if newest and hasattr(newest.status, "value")
+            else (str(newest.status) if newest else None)
+        ),
+        "issue_date": newest.issue_date if newest else None,
+        "expiry_date": (
+            newest.expiry_date
+            if newest
+            else (slot.gap.expired_on if slot.gap else None)
+        ),
+        "days_to_expiry": newest.days_to_expiry() if newest else None,
+        "is_expiring_soon": newest.is_expiring_soon() if newest else False,
+        "is_pending_review": newest.is_pending_review if newest else False,
+        "files": [_binder_file_payload(f) for f in (newest.files if newest else ())],
+        "gap_reason": slot.gap.reason.value if slot.gap else None,
+    }
+
+
+def _slot_document_payload(document) -> dict:
+    return {
+        "document_id": document.document_id,
+        "status": (
+            document.status.value
+            if hasattr(document.status, "value")
+            else str(document.status)
+        ),
+        "issue_date": document.issue_date,
+        "expiry_date": document.expiry_date,
+        "days_to_expiry": document.days_to_expiry(),
+        "is_expiring_soon": document.is_expiring_soon(),
+        "is_pending_review": document.is_pending_review,
+        "is_current": document.is_current,
+        "files": [_binder_file_payload(f) for f in document.files],
+    }
+
+
+def _binder_file_payload(f) -> dict:
+    return {
+        "file_id": f.file_id,
+        "filename": f.filename,
+        "mime_type": f.mime_type,
+        "size_bytes": f.size_bytes,
+        "page_count": f.page_count,
     }
 
 
@@ -1437,16 +1459,24 @@ async def download_vehicle_binder_document_file(
     """Stream one binder document to a manager's browser.
 
     Proxied rather than presigned so the bytes are governed by the same session
-    that fetched the page, and scoped through the binder for the same reason the
-    delivery route is.
+    that fetched the page, and scoped so a caller cannot walk the id space to a
+    document this truck's binder does not carry.
+
+    Scoped through ``binder_slots`` rather than ``compose_binder``: this route
+    backs the manager's binder-documents dialog, and that dialog lists the slots
+    a truck has switched *off* as well as the ones it shows an inspector.  A
+    manager looking at "is this the right cab card" before turning the type back
+    on has to be able to open it, and a composed binder — which by definition
+    omits what was switched off — would 404 the row the screen just drew.
     """
     _require_tractor(vehicle)
-    binder = await compose_binder(db, vehicle=vehicle, carrier=client)
+    slots = await binder_slots(db, vehicle=vehicle, carrier=client)
 
     binder_file = next(
         (
             f
-            for d in binder.documents
+            for slot in slots
+            for d in slot.documents
             if d.document_id == document_id
             for f in d.files
             if f.file_id == file_id

@@ -12,7 +12,7 @@ Two halves, and the second is the one that matters most:
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.binder import BinderShareLink
@@ -1365,6 +1365,101 @@ class TestBinderDocumentConfiguration:
         assert rows["Lease agreement"]["is_overridden"] is True
         assert rows["IRP apportioned registration cab card"]["enabled"] is True
         assert rows["IRP apportioned registration cab card"]["is_overridden"] is False
+
+    @pytest.mark.asyncio
+    async def test_vehicle_documents_row_carries_every_document_of_its_type(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """One row, several documents — and one row, not three.
+
+        A tractor apportioned in several states files several permits under one
+        required type.  The manager screen has to show all of them, and still
+        read as one requirement.
+        """
+        carrier = await _make_carrier(db, admin_user, "BD000119")
+        tractor = await _make_vehicle(db, carrier.id, "9019")
+
+        filed = [
+            await _make_doc(
+                db,
+                client_id=carrier.id,
+                entity_type=EntityType.vehicle,
+                entity_id=tractor.id,
+                document_type="IRP apportioned registration cab card",
+                expiry=datetime.now(UTC) + timedelta(days=days),
+            )
+            for days in (200, 400, 600)
+        ]
+
+        r = await client.get(
+            f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}/documents",
+            headers=_auth(admin_token),
+        )
+        assert r.status_code == 200
+        rows = [
+            d
+            for d in r.json()["documents"]
+            if d["document_type"] == "IRP apportioned registration cab card"
+        ]
+        assert len(rows) == 1, "a type is one row however many documents fill it"
+
+        row = rows[0]
+        assert {d["document_id"] for d in row["documents"]} == {d.id for d in filed}
+        assert [d["is_current"] for d in row["documents"]] == [True, False, False]
+        # The flat fields still describe one document — the newest — so a
+        # client that never learned about multiplicity reads the same row.
+        assert row["document_id"] == row["documents"][0]["document_id"]
+        assert row["gap_reason"] is None
+
+    @pytest.mark.asyncio
+    async def test_every_document_of_a_type_is_downloadable(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A row that offers three documents must open all three.
+
+        The dialog draws a View button per document; a route that only admitted
+        the newest would 404 two of the rows it just drew.
+        """
+        carrier = await _make_carrier(db, admin_user, "BD000120")
+        tractor = await _make_vehicle(db, carrier.id, "9020")
+
+        older = await _make_doc(
+            db,
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=tractor.id,
+            document_type="IRP apportioned registration cab card",
+            expiry=datetime.now(UTC) + timedelta(days=200),
+        )
+        await _make_doc(
+            db,
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=tractor.id,
+            document_type="IRP apportioned registration cab card",
+            expiry=datetime.now(UTC) + timedelta(days=600),
+        )
+
+        file_id = (
+            await db.exec(
+                select(EntityDocumentFile.id).where(
+                    EntityDocumentFile.document_id == older.id
+                )
+            )
+        ).first()
+
+        with patch(
+            "src.services.binder_service.fetch_document_file",
+            new=AsyncMock(return_value=b"%PDF-1.4 older"),
+        ):
+            r = await client.get(
+                f"/api/v1/carriers/{carrier.id}/binder/vehicles/{tractor.id}"
+                f"/documents/{older.id}/files/{file_id}",
+                headers=_auth(admin_token),
+            )
+
+        assert r.status_code == 200
+        assert r.content == b"%PDF-1.4 older"
 
     @pytest.mark.asyncio
     async def test_vehicle_documents_list_omits_fleet_disabled_types(
