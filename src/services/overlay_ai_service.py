@@ -133,11 +133,17 @@ def _coerce_positive_int(
     return parsed
 
 
-def get_detect_engine() -> str:
-    """Return the configured detection engine ("claude" or "extend_hybrid")."""
-    from src.settings import get_settings
+def get_detect_engine(settings: Any = None) -> str:
+    """Return the configured detection engine ("claude" or "extend_hybrid").
 
-    engine = getattr(get_settings(), "ESIGN_DETECT_ENGINE", ENGINE_CLAUDE)
+    Unknown values clamp to ``claude`` so a typo in the env can never route
+    real traffic at an engine that does not exist.
+    """
+    if settings is None:
+        from src.settings import get_settings
+
+        settings = get_settings()
+    engine = getattr(settings, "ESIGN_DETECT_ENGINE", ENGINE_CLAUDE)
     return (
         str(engine)
         if engine in (ENGINE_CLAUDE, ENGINE_EXTEND_HYBRID)
@@ -1512,7 +1518,7 @@ async def detect_overlay_fields(
     from src.settings import get_settings
 
     settings = get_settings()
-    resolved_engine = engine or getattr(settings, "ESIGN_DETECT_ENGINE", ENGINE_CLAUDE)
+    resolved_engine = engine or get_detect_engine(settings)
     fallback_reason: str | None = None
 
     if resolved_engine == ENGINE_EXTEND_HYBRID:
@@ -1835,15 +1841,38 @@ async def _run_extend_detect(pdf_bytes: bytes) -> Any:
 def _adapt_extend_run(
     run: Any,
     page_geometries: list[dict[str, float]],
+    page_renders: list[PageRender],
 ) -> tuple[DetectedOverlayConfig, dict]:
-    """Convert an Extend run to pixel-space boxes via the ENG-634 adapter."""
+    """Convert an Extend run to pixel-space boxes via the ENG-634 adapter.
+
+    **Space contract:** the returned boxes must be in each page's *AI render*
+    pixel space — the same ``PageRender.width_px`` × ``height_px`` the vision
+    pipeline's boxes live in, i.e. after the Anthropic vision downscale, not
+    ``points × DPI/72``. Everything downstream (``normalize_detected_overlay``
+    with ``snap=False``, and the prompt's points listing) converts using those
+    dimensions, so a box in any other space is silently mis-placed.
+
+    The per-page pixel dimensions are therefore passed to the adapter as extra
+    ``width_px`` / ``height_px`` keys on each geometry dict — they cannot be
+    derived from PDF points alone. :func:`_validate_extend_space` then checks
+    the result actually landed in that space and falls back rather than
+    emitting a page of wrong boxes.
+    """
     try:
         from src.services.overlay_extend_adapter import extend_run_to_detected_overlay
     except ImportError as exc:
         raise ExtendGeometryUnavailable("extend_adapter_unavailable") from exc
 
+    px_by_page = {r.page_index: (r.width_px, r.height_px) for r in page_renders}
+    enriched: list[dict[str, float]] = []
+    for index, geom in enumerate(page_geometries):
+        width_px, height_px = px_by_page.get(index, (0, 0))
+        enriched.append(
+            {**geom, "width_px": float(width_px), "height_px": float(height_px)}
+        )
+
     try:
-        adapted = extend_run_to_detected_overlay(run, page_geometries)
+        adapted = extend_run_to_detected_overlay(run, enriched)
     except Exception as exc:
         raise ExtendGeometryUnavailable(
             f"extend_adapter_error:{type(exc).__name__}"
@@ -1853,10 +1882,57 @@ def _adapt_extend_run(
         detected, stats = adapted
     else:
         detected, stats = adapted, None
+    if not isinstance(detected, DetectedOverlayConfig):
+        raise ExtendGeometryUnavailable("extend_adapter_bad_output")
+
+    _validate_extend_space(detected, page_renders)
+
     stats_dict = stats.as_dict() if hasattr(stats, "as_dict") else (stats or {})
     if not isinstance(stats_dict, dict):
         stats_dict = {}
     return detected, stats_dict
+
+
+# A box may legitimately touch the page edge; anything well beyond it means the
+# adapter handed back a different coordinate space (points, or native DPI).
+_EXTEND_SPACE_TOLERANCE = 1.05
+
+
+def _validate_extend_space(
+    detected: DetectedOverlayConfig,
+    page_renders: list[PageRender],
+) -> None:
+    """Reject adapter output that is not in AI-render pixel space.
+
+    Cheap insurance against the one failure mode that would otherwise be
+    invisible: every box off by the render's downscale factor, producing a
+    plausible-looking but entirely mis-placed overlay.
+    """
+    if not page_renders:
+        return
+    px_by_page = {r.page_index: (r.width_px, r.height_px) for r in page_renders}
+
+    for section in (detected.fields, detected.checkboxes, detected.signatures):
+        for field_id, raw_cfg in section.items():
+            cfg = _cfg_to_dict(raw_cfg)
+            page_idx = int(cfg.get("page") or 0)
+            width_px, height_px = px_by_page.get(page_idx, px_by_page[min(px_by_page)])
+            right = float(cfg.get("x") or 0) + float(cfg.get("width") or 0)
+            bottom = float(cfg.get("y") or 0) + float(cfg.get("height") or 0)
+            if (
+                right > width_px * _EXTEND_SPACE_TOLERANCE
+                or bottom > height_px * _EXTEND_SPACE_TOLERANCE
+            ):
+                logger.error(
+                    "overlay_ai_extend_space_mismatch",
+                    field_id=field_id,
+                    page_index=page_idx,
+                    box_right=round(right, 1),
+                    box_bottom=round(bottom, 1),
+                    render_width_px=width_px,
+                    render_height_px=height_px,
+                )
+                raise ExtendGeometryUnavailable("extend_adapter_space_mismatch")
 
 
 def _extend_run_attr(run: Any, *names: str) -> Any:
@@ -1975,8 +2051,22 @@ async def _detect_overlay_fields_hybrid(
         for r in page_renders
     ]
 
-    geometry, adapter_stats = _adapt_extend_run(run, page_geometries)
-    items = semantic.build_geometry_items(geometry)
+    geometry, adapter_stats = _adapt_extend_run(run, page_geometries, page_renders)
+
+    try:
+        items = semantic.build_geometry_items(geometry)
+    except Exception as exc:
+        raise ExtendGeometryUnavailable(
+            f"extend_geometry_error:{type(exc).__name__}"
+        ) from exc
+
+    if not items:
+        # Extend found nothing. On a real form that is far more likely to be a
+        # detection miss than a genuinely field-less PDF, and silently handing
+        # the designer an empty template is the worst outcome — let the Claude
+        # pipeline have a go instead.
+        logger.warning("overlay_ai_extend_returned_no_fields")
+        raise ExtendGeometryUnavailable("extend_no_fields")
 
     (
         labelled,
@@ -1999,16 +2089,27 @@ async def _detect_overlay_fields_hybrid(
         {"stage": "reviewing", "message": "Combining detected fields…"},
     )
 
-    detected, required_by_id, merge_stats = semantic.merge_semantics(items, labelled)
+    try:
+        detected, required_by_id, merge_stats = semantic.merge_semantics(
+            items, labelled
+        )
+        overlay_config, meta = await asyncio.to_thread(
+            normalize_detected_overlay,
+            detected,
+            page_renders,
+            page_geometries=page_geometries,
+            snap=False,
+        )
+    except Exception as exc:
+        # Extend answered but our own merge/normalise broke. Fallback is still
+        # the better outcome than failing the job outright — the Extend pages
+        # are already billed either way (see usage["extend_pages"] above).
+        logger.exception("overlay_ai_hybrid_merge_failed")
+        raise ExtendGeometryUnavailable(
+            f"hybrid_merge_error:{type(exc).__name__}"
+        ) from exc
 
     raw_sample = _raw_ai_sample(detected)
-    overlay_config, meta = await asyncio.to_thread(
-        normalize_detected_overlay,
-        detected,
-        page_renders,
-        page_geometries=page_geometries,
-        snap=False,
-    )
     overlay_config = enrich_overlay_from_field_defs(overlay_config, fields_definition)
 
     field_metadata = build_field_metadata_from_detected(detected, fields_definition)

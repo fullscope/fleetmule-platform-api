@@ -1676,3 +1676,128 @@ class TestDetectOverlayFieldsHybrid:
 
         assert calls["detect"] == 1
         assert meta["engine"] == "extend_hybrid"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_extend_finds_nothing(self, monkeypatch) -> None:
+        """An empty Extend result is likelier a miss than a field-less PDF."""
+        import sys
+        import types
+
+        adapter_mod = types.ModuleType("src.services.overlay_extend_adapter")
+        adapter_mod.extend_run_to_detected_overlay = lambda run, geoms: (
+            DetectedOverlayConfig(page_count=1),
+            {},
+        )
+        _install_fake_extend(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "src.services.overlay_extend_adapter", adapter_mod
+        )
+
+        claude_agent = AsyncMock()
+        claude_agent.run = AsyncMock(
+            return_value=MagicMock(
+                output=DetectedOverlayConfig(page_count=1),
+                usage=MagicMock(
+                    return_value=MagicMock(input_tokens=1, output_tokens=1)
+                ),
+            )
+        )
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=claude_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert meta["engine"] == "claude"
+        assert meta["fallback_reason"] == "extend_no_fields"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_adapter_uses_the_wrong_pixel_space(
+        self, monkeypatch
+    ) -> None:
+        """Boxes in PDF points (not render pixels) must not be stored as-is."""
+        import sys
+        import types
+
+        def _point_space_adapter(run, geoms):
+            # 612x792 points on a page rendered ~1130x1462 px: a plausible box
+            # in the WRONG space would land near the top-left instead. Use an
+            # obviously-oversized box to prove the guard trips.
+            return (
+                DetectedOverlayConfig(
+                    page_count=1,
+                    fields={
+                        "bad": DetectedTextFieldPixel(
+                            page=0, x=10, y=10, width=99999, height=20
+                        )
+                    },
+                ),
+                {},
+            )
+
+        adapter_mod = types.ModuleType("src.services.overlay_extend_adapter")
+        adapter_mod.extend_run_to_detected_overlay = _point_space_adapter
+        _install_fake_extend(monkeypatch)
+        monkeypatch.setitem(
+            sys.modules, "src.services.overlay_extend_adapter", adapter_mod
+        )
+
+        claude_agent = AsyncMock()
+        claude_agent.run = AsyncMock(
+            return_value=MagicMock(
+                output=DetectedOverlayConfig(page_count=1),
+                usage=MagicMock(
+                    return_value=MagicMock(input_tokens=1, output_tokens=1)
+                ),
+            )
+        )
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=claude_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert meta["engine"] == "claude"
+        assert meta["fallback_reason"] == "extend_adapter_space_mismatch"
+
+    @pytest.mark.asyncio
+    async def test_adapter_receives_render_pixel_dimensions(self, monkeypatch) -> None:
+        """The adapter cannot derive the vision downscale from points alone."""
+        calls = _install_fake_extend(monkeypatch)
+        renders = _letter_page_renders(1)
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_semantic_service._get_semantic_agent",
+                return_value=_semantic_agent(),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1))
+
+        geom = calls["page_geometries"][0]
+        assert geom["width_px"] == renders[0].width_px
+        assert geom["height_px"] == renders[0].height_px
+        assert geom["width"] == 612.0
