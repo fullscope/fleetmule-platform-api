@@ -20,6 +20,7 @@ from src.schemas.notification_automation import (
     NotificationAutomationRead,
     NotificationAutomationUpdate,
 )
+from src.services.telegram_destination_service import partition_chat_ids
 
 router = APIRouter()
 
@@ -32,6 +33,41 @@ def _build_actions(emails: list[str], telegram_chat_ids: list[str]) -> dict:
         "emails": emails,
         "telegram_chat_ids": telegram_chat_ids,
     }
+
+
+async def _refuse_unconnected_chat_ids(
+    db, carrier_id: int, chat_ids: list[str]
+) -> None:
+    """422 on any chat id this carrier has not connected.
+
+    Without this a rule can name any chat the bot can reach — another
+    carrier's group, or a stranger's DM — and the ``safety_event_created``
+    path would ship the event text and its dashcam footage there. Delivery
+    drops such an id too (see ``services/telegram_destination_service``);
+    this is the half that gives the caller something to act on, which matters
+    most on the agent surface, where the destination is chosen by a model
+    from conversational input.
+    """
+    if not chat_ids:
+        return
+
+    _connected, unconnected = await partition_chat_ids(db, carrier_id, chat_ids)
+    if not unconnected:
+        return
+
+    logger.warning(
+        "notification_automation_telegram_destination_refused",
+        carrier_id=carrier_id,
+        unconnected_chat_ids=unconnected,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=(
+            "Telegram chat IDs not connected to this carrier: "
+            f"{', '.join(unconnected)}. Connect the chat to this carrier "
+            "before using it in an automation."
+        ),
+    )
 
 
 @router.get(
@@ -95,6 +131,8 @@ async def create_notification_automation(
             detail="At least one of emails or telegram_chat_ids is required",
         )
 
+    await _refuse_unconnected_chat_ids(db, client.id, automation_in.telegram_chat_ids)
+
     rule = UcAutomationRule(
         carrier_id=client.id,
         name=automation_in.name,
@@ -151,7 +189,8 @@ async def update_notification_automation(
         update_data["event_names"] = event_names
         update_data["event_name"] = event_names[0]
 
-    channels_changed = "emails" in update_data or "telegram_chat_ids" in update_data
+    telegram_supplied = "telegram_chat_ids" in update_data
+    channels_changed = "emails" in update_data or telegram_supplied
     emails = update_data.pop(
         "emails", rule.actions.get("emails", []) if rule.actions else []
     )
@@ -165,6 +204,13 @@ async def update_notification_automation(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="At least one of emails or telegram_chat_ids is required",
         )
+
+    # Only ids the caller actually sent are checked. Re-checking the stored
+    # list would make an unrelated edit (a rename, a toggle) fail on a
+    # destination that predates this check — those are dropped at delivery
+    # instead, which is where they can be logged against a real event.
+    if telegram_supplied:
+        await _refuse_unconnected_chat_ids(db, client.id, telegram_chat_ids)
 
     for field, value in update_data.items():
         setattr(rule, field, value)

@@ -6553,7 +6553,9 @@
           },
           "telegram_chat_ids": {
             "default": [],
+            "description": "Telegram chat IDs to notify. Only chats this carrier has connected are accepted — a group Molly has been connected to, or a whitelisted DM user. Any other ID is refused, and the error names it. Never guess an ID: a wrong one would send this carrier's data to a chat nobody here can see.",
             "items": {
+              "maxLength": 50,
               "type": "string"
             },
             "maxItems": 50,
@@ -35012,7 +35014,9 @@
           "telegram_chat_ids": {
             "anyOf": [
               {
+                "description": "Telegram chat IDs to notify. Only chats this carrier has connected are accepted — a group Molly has been connected to, or a whitelisted DM user. Any other ID is refused, and the error names it. Never guess an ID: a wrong one would send this carrier's data to a chat nobody here can see.",
                 "items": {
+                  "maxLength": 50,
                   "type": "string"
                 },
                 "maxItems": 50,

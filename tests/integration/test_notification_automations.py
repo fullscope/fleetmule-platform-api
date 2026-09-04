@@ -4,11 +4,14 @@ Base URL pattern: /api/v1/carriers/{client_id}/notification-automations
 """
 
 import pytest
+from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
+from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule
 from fleetmule_core.models.user import User
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 from tests.conftest import give_carrier_access
 
@@ -26,6 +29,46 @@ async def _make_carrier(db: AsyncSession, usdot: str = "9990001") -> Client:
     )
     await carrier.save(db)
     return carrier
+
+
+async def _connect_group(
+    db: AsyncSession,
+    carrier: Client,
+    telegram_group_id: str,
+    *,
+    is_active: bool = True,
+) -> BotAllowedGroup:
+    """Connect a Telegram group to *carrier* — the create-time allow-list.
+
+    Rules may only name chats the carrier has connected, so any test that
+    posts ``telegram_chat_ids`` has to build the same rows the Molly
+    settings flow writes.
+    """
+    group = BotAllowedGroup(
+        telegram_group_id=telegram_group_id,
+        telegram_group_title="Ops Group",
+        client_id=carrier.id,
+        is_active=is_active,
+    )
+    await group.save(db)
+    return group
+
+
+async def _connect_dm(
+    db: AsyncSession,
+    carrier: Client,
+    telegram_user_id: str,
+    *,
+    is_active: bool = True,
+) -> BotAllowedDM:
+    dm = BotAllowedDM(
+        telegram_user_id=telegram_user_id,
+        display_name="Dispatcher",
+        client_id=carrier.id,
+        is_active=is_active,
+    )
+    await dm.save(db)
+    return dm
 
 
 def _base_url(carrier_id: int) -> str:
@@ -75,6 +118,8 @@ class TestNotificationAutomationsCreate:
     ):
         carrier = await _make_carrier(db, "9990002")
         await give_carrier_access(db, admin_user, carrier)
+        await _connect_group(db, carrier, "chat_1")
+        await _connect_group(db, carrier, "chat_2")
 
         response = await client.post(
             f"{_base_url(carrier.id)}/",
@@ -356,6 +401,259 @@ class TestNotificationAutomationsCreate:
 
 
 # ---------------------------------------------------------------------------
+# Telegram destination allow-list
+# ---------------------------------------------------------------------------
+
+
+class TestNotificationAutomationsTelegramDestinations:
+    """A rule may only name Telegram chats its carrier has connected.
+
+    Without this, a ``carrier_owner`` on carrier A could point a
+    ``safety_event_created`` rule at carrier B's group and ship B's room the
+    event text and its dashcam video.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_with_unconnected_chat_id_returns_422_naming_it(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "9996001")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Point At A Stranger",
+                "event_names": ["safety_event_created"],
+                "telegram_chat_ids": ["-1009999999"],
+            },
+        )
+
+        assert response.status_code == 422
+        # The caller has to be able to act on this, so the id is named.
+        assert "-1009999999" in response.json()["detail"]
+
+        # Nothing was persisted.
+        result = await db.exec(
+            select(UcAutomationRule).where(UcAutomationRule.carrier_id == carrier.id)
+        )
+        assert result.all() == []
+
+    @pytest.mark.asyncio
+    async def test_create_with_another_carriers_group_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The repro from the report: a group the bot can reach, connected to
+        a different carrier."""
+        carrier_a = await _make_carrier(db, "9996002")
+        carrier_b = await _make_carrier(db, "9996003")
+        await give_carrier_access(db, admin_user, carrier_a)
+        await _connect_group(db, carrier_b, "-100carrier_b_group")
+
+        response = await client.post(
+            f"{_base_url(carrier_a.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Cross-Carrier Leak",
+                "event_names": ["safety_event_created"],
+                "telegram_chat_ids": ["-100carrier_b_group"],
+            },
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_with_disconnected_group_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """``is_active=False`` is a disconnected group, not a destination."""
+        carrier = await _make_carrier(db, "9996004")
+        await give_carrier_access(db, admin_user, carrier)
+        await _connect_group(db, carrier, "-100stale", is_active=False)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Stale Group",
+                "event_names": ["vehicle_pm_due"],
+                "telegram_chat_ids": ["-100stale"],
+            },
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_with_connected_dm_returns_201(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "9996005")
+        await give_carrier_access(db, admin_user, carrier)
+        await _connect_dm(db, carrier, "555dispatcher")
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "DM The Dispatcher",
+                "event_names": ["vehicle_pm_due"],
+                "telegram_chat_ids": ["555dispatcher"],
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["telegram_chat_ids"] == ["555dispatcher"]
+
+    @pytest.mark.asyncio
+    async def test_create_with_own_self_set_chat_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Pointing your own profile at a chat does not connect it.
+
+        ``users.telegram_chat_id`` is written straight from the body of
+        ``PATCH /api/v1/users/me``, so if it counted as a connection one
+        ``automations.manage`` holder could name any chat on earth by first
+        setting it on themselves. Being a member of the carrier is not the
+        same as the carrier having connected the chat.
+        """
+        carrier = await _make_carrier(db, "9996006")
+        await give_carrier_access(db, admin_user, carrier)
+        admin_user.telegram_chat_id = "-100i_set_this_myself"
+        await admin_user.save(db)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Notify Me",
+                "event_names": ["safety_event_created"],
+                "telegram_chat_ids": ["-100i_set_this_myself"],
+            },
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_with_member_on_the_dm_whitelist_returns_201(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The supported way to notify a person: the carrier whitelists them.
+
+        Deliberately the same setup as the test above — a member whose
+        profile names the chat — with one thing added: the carrier's own DM
+        whitelist row. That row is the only difference between 422 and 201,
+        which is the point.
+        """
+        carrier = await _make_carrier(db, "9996010")
+        await give_carrier_access(db, admin_user, carrier)
+        admin_user.telegram_chat_id = "-100i_set_this_myself"
+        await admin_user.save(db)
+        await _connect_dm(db, carrier, "-100i_set_this_myself")
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Notify Me",
+                "event_names": ["safety_event_created"],
+                "telegram_chat_ids": ["-100i_set_this_myself"],
+            },
+        )
+
+        assert response.status_code == 201
+
+    @pytest.mark.asyncio
+    async def test_update_to_unconnected_chat_id_returns_422_and_keeps_stored(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, "9996007")
+        await give_carrier_access(db, admin_user, carrier)
+        await _connect_group(db, carrier, "-100ok")
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        created = (
+            await client.post(
+                f"{_base_url(carrier.id)}/",
+                headers=headers,
+                json={
+                    "name": "Repoint Me",
+                    "event_names": ["safety_event_created"],
+                    "telegram_chat_ids": ["-100ok"],
+                },
+            )
+        ).json()
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{created['id']}",
+            headers=headers,
+            json={"telegram_chat_ids": ["-100somewhere_else"]},
+        )
+
+        assert response.status_code == 422
+        rule = await UcAutomationRule.find(db, created["id"])
+        assert rule.actions["telegram_chat_ids"] == ["-100ok"]
+
+    @pytest.mark.asyncio
+    async def test_update_of_other_fields_does_not_recheck_stored_chat_ids(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A rename must not fail on a destination that predates the check —
+        those are dropped at delivery, not surfaced on an unrelated edit."""
+        carrier = await _make_carrier(db, "9996008")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        # Written straight to the DB — the endpoint would refuse it today.
+        rule = UcAutomationRule(
+            carrier_id=carrier.id,
+            name="Legacy Rule",
+            event_name="safety_event_created",
+            event_names=["safety_event_created"],
+            conditions={},
+            actions={
+                "type": "notify_channels",
+                "emails": [],
+                "telegram_chat_ids": ["-100legacy"],
+            },
+            active=True,
+        )
+        await rule.save(db)
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{rule.id}",
+            headers=headers,
+            json={"name": "Legacy Rule Renamed"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_chat_ids"] == ["-100legacy"]
+
+    @pytest.mark.asyncio
+    async def test_create_with_whitespace_padded_connected_id_returns_201(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Ids are stripped before storage, so a padded id is the same
+        destination — and is stored in the form delivery will compare."""
+        carrier = await _make_carrier(db, "9996009")
+        await give_carrier_access(db, admin_user, carrier)
+        await _connect_group(db, carrier, "-100padded")
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Padded Id",
+                "event_names": ["vehicle_pm_due"],
+                "telegram_chat_ids": ["  -100padded  "],
+            },
+        )
+
+        assert response.status_code == 201
+        assert response.json()["telegram_chat_ids"] == ["-100padded"]
+
+
+# ---------------------------------------------------------------------------
 # List
 # ---------------------------------------------------------------------------
 
@@ -463,6 +761,7 @@ class TestNotificationAutomationsUpdate:
     ):
         carrier = await _make_carrier(db, "9992002")
         await give_carrier_access(db, admin_user, carrier)
+        await _connect_group(db, carrier, "chat_9")
         headers = {"Authorization": f"Bearer {admin_token}"}
 
         created = (
@@ -970,6 +1269,8 @@ class TestNotificationAutomationsReviewFollowups:
     ):
         carrier = await _make_carrier(db, "9995002")
         await give_carrier_access(db, admin_user, carrier)
+        await _connect_group(db, carrier, "chat_1")
+        await _connect_group(db, carrier, "chat_2")
 
         response = await client.post(
             f"{_base_url(carrier.id)}/",
@@ -1018,3 +1319,48 @@ class TestNotificationAutomationsReviewFollowups:
         assert data["active"] is True
         assert data["name"] == "Null Active"
         assert data["description"] == "kept"
+
+
+class TestNotificationAutomationsChatIdBounds:
+    @pytest.mark.asyncio
+    async def test_create_with_overlong_chat_id_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """An id longer than the connected-chat columns allow can never be a
+        destination, so it is refused rather than stored and echoed back."""
+        carrier = await _make_carrier(db, "9997001")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Overlong Chat Id",
+                "event_names": ["vehicle_pm_due"],
+                "telegram_chat_ids": ["-" + "9" * 60],
+            },
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_create_with_blank_chat_id_only_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A blank entry is not a destination — it is dropped, which leaves
+        the rule with no recipients at all."""
+        carrier = await _make_carrier(db, "9997002")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.post(
+            f"{_base_url(carrier.id)}/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Blank Chat Id",
+                "event_names": ["vehicle_pm_due"],
+                "telegram_chat_ids": ["   "],
+            },
+        )
+
+        assert response.status_code == 422
+        assert "At least one" in response.json()["detail"]

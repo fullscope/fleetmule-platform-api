@@ -50,6 +50,14 @@ async def add_bot_group(
     group_in: BotAllowedGroupCreate,
 ) -> Any:
     """Add a Telegram group to the whitelist for this client."""
+    # A row here is now load-bearing beyond bot access: notification
+    # automations may only name a chat this carrier has connected, and this
+    # is one of the two tables that answers "connected"
+    # (``services/telegram_destination_service``). Loosening what lands here
+    # widens where a carrier's safety-event text and dashcam video can be
+    # sent — the in-chat connect flow checks the bot is present and refuses a
+    # group another carrier holds, and this endpoint still checks neither.
+
     # Check for duplicates
     stmt = select(BotAllowedGroup).where(
         BotAllowedGroup.client_id == client.id,

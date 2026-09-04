@@ -25,6 +25,7 @@ from fleetmule_core.services.telegram_share_service import (
     TelegramShareService,
 )
 
+from src.services.telegram_destination_service import drop_unconnected_chat_ids
 from src.settings import settings
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -431,11 +432,16 @@ async def _execute_automation_rule(
     - ``{"type": "notify_channels", "emails": [...], "telegram_chat_ids": [...]}``
       — deliver the notification payload to arbitrary email addresses and/or
       Telegram chat ids via ``deliver_to_custom_channels`` (Phase 1,
-      fleetmule-core#150).
+      fleetmule-core#150). Chat ids are first checked against the chats the
+      rule's carrier has connected (``services/telegram_destination_service``);
+      an unconnected one is dropped and logged.
 
-    ``db`` is an optional open ``AsyncSession`` (supplied by the dispatcher)
-    used only to resolve the carrier's display name for the ``notify_channels``
-    action; carrier-name resolution is best-effort and never blocks delivery.
+    ``db`` is an optional open ``AsyncSession`` (supplied by the dispatcher).
+    The ``notify_channels`` action uses it for two things: resolving the
+    carrier's display name, which is best-effort and never blocks delivery;
+    and reading the carrier's connected Telegram chats, which is not — with
+    no session a destination cannot be verified, so every chat id is dropped
+    rather than sent unverified. Emails are unaffected either way.
 
     # TODO(task-34-followup): Extend _execute_automation_rule to support the
     # full automation action vocabulary from automation_runner.py (e.g.
@@ -469,14 +475,26 @@ async def _execute_automation_rule(
         )
     elif action_type == "notify_channels":
         emails = actions.get("emails", [])
-        telegram_chat_ids = actions.get("telegram_chat_ids", [])
+
+        # Read off the rule, not the payload: the rule's carrier is what
+        # authorises its destinations and names it in an email. The
+        # dispatcher only pairs a rule with its own carrier's payload, so the
+        # two agree today — taking it from the rule keeps that so.
+        carrier_id = rule.carrier_id
+
+        telegram_chat_ids = await drop_unconnected_chat_ids(
+            db,
+            carrier_id,
+            actions.get("telegram_chat_ids", []),
+            rule_id=rule.id,
+            event_type=payload.get("event_type"),
+        )
 
         carrier_name = None
-        client_id = payload.get("client_id")
-        if db is not None and client_id is not None:
+        if db is not None:
             from fleetmule_core.models.carrier import Carrier as Client
 
-            carrier = await db.get(Client, client_id)
+            carrier = await db.get(Client, carrier_id)
             carrier_name = carrier.name if carrier else None
 
         result = await deliver_to_custom_channels(
