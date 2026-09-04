@@ -108,7 +108,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "New",
                 "last_name": "User",
                 "password": "SecurePassword123!",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -130,7 +130,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "Another",
                 "last_name": "User",
                 "password": "Password123!",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -166,7 +166,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "Weak",
                 "last_name": "Password",
                 "password": "123",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -195,7 +195,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "Dupe",
                 "last_name": "User",
                 "password": "SecurePassword123!",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -305,7 +305,7 @@ class TestUsersUpdateEndpoint:
         response = await client.patch(
             f"/api/v1/admin/users/{admin_user.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"role": "manager"},
+            json={"role": "user"},
         )
 
         assert response.status_code == 403

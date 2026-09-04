@@ -973,7 +973,9 @@ class TestInviteCustomPrice:
             json={
                 "email": "manager-custom@example.com",
                 "first_name": "Manager",
-                "role": "manager",
+                # "manager" is retired and rejected outright; "admin" exercises
+                # the same "non-user role ignores custom price" behavior.
+                "role": "admin",
                 "custom_price_cents": 90_000,
             },
         )
