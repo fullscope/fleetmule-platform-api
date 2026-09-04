@@ -630,21 +630,7 @@ class TestNotificationAutomationsTelegramDestinations:
         await give_carrier_access(db, admin_user, carrier)
         headers = {"Authorization": f"Bearer {admin_token}"}
 
-        # Written straight to the DB — the endpoint would refuse it today.
-        rule = UcAutomationRule(
-            carrier_id=carrier.id,
-            name="Legacy Rule",
-            event_name="safety_event_created",
-            event_names=["safety_event_created"],
-            conditions={},
-            actions={
-                "type": "notify_channels",
-                "emails": [],
-                "telegram_chat_ids": ["-100legacy"],
-            },
-            active=True,
-        )
-        await rule.save(db)
+        rule = await _legacy_rule_with_stale_destination(db, carrier)
 
         response = await client.patch(
             f"{_base_url(carrier.id)}/{rule.id}",
