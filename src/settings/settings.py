@@ -41,6 +41,22 @@ class Settings(
     # Output token budget per batch (dense checkbox pages need headroom).
     AI_DETECT_MAX_OUTPUT_TOKENS: int = Field(default=16384, ge=4096, le=64000)
 
+    # Which engine detect_overlay_fields() uses.
+    #   "claude"        — the pure-vision pipeline (Claude regresses bboxes).
+    #   "extend_hybrid" — Extend.ai detect_form supplies geometry, Claude only
+    #                     supplies e-sign semantics (labels, signer roles,
+    #                     auto-fill, required).
+    # Default stays "claude" until the hybrid is validated in staging.
+    ESIGN_DETECT_ENGINE: Literal["claude", "extend_hybrid"] = "claude"
+    # When the hybrid engine cannot reach Extend (unconfigured, API error), fall
+    # back to the Claude pipeline instead of failing the job.
+    ESIGN_DETECT_FALLBACK_TO_CLAUDE: bool = True
+    # Page guard for Extend detect_form specifically (billed per page, 2 credits
+    # each), independent of MAX_AI_DETECT_PAGES.
+    EXTENDAI_MAX_DETECT_PAGES: int = Field(default=50, ge=1, le=500)
+    # USD per Extend credit, used to price detect_form usage records.
+    EXTENDAI_CREDIT_USD: float = Field(default=0.0125, ge=0.0)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

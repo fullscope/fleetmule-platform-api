@@ -249,6 +249,12 @@ def _overlay_result(
         "page_dimensions": detect_meta.get("page_dimensions"),
         "field_metadata": detect_meta.get("field_metadata"),
         "geometry_snap": detect_meta.get("geometry_snap"),
+        # Partial-result diagnostics: pages the run gave up on. The detector has
+        # always produced these; they were dropped here so the editor could not
+        # tell a complete run from a truncated one.
+        "timed_out_pages": detect_meta.get("timed_out_pages") or [],
+        "skipped_pages": detect_meta.get("skipped_pages") or [],
+        "engine": detect_meta.get("engine"),
     }
 
 
@@ -293,6 +299,74 @@ async def _record_usage(
     except Exception:
         logger.warning(
             "esign_overlay_usage_record_failed",
+            carrier_id=client_id,
+            exc_info=True,
+        )
+
+
+EXTEND_MODEL_SPEC = "extend:detect_form"
+EXTEND_CREDITS_PER_PAGE = 2
+
+
+async def _record_extend_usage(
+    *,
+    client_id: int,
+    user_id: int,
+    page_count: int,
+) -> None:
+    """Record Extend detect_form spend alongside the Claude token record.
+
+    ``record_usage`` derives its carrier-facing ``credits`` from token counts,
+    and Extend bills per page, not per token. There is no non-token quantity
+    unit to write to, so this records the real USD cost via ``cost_usd`` and
+    carries the page/credit counts in ``metadata``; the carrier-visible
+    ``credits`` value for this record is therefore 0.
+    """
+    if client_id <= 0 or page_count <= 0:
+        return
+    try:
+        from decimal import Decimal  # noqa: PLC0415
+
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_DOCUMENT_AI,
+            SOURCE_DOC_EXTRACTION,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            record_usage,
+        )
+
+        from src.workers.async_bridge import get_async_db
+    except ImportError:
+        return
+
+    credits = page_count * EXTEND_CREDITS_PER_PAGE
+    credit_usd = float(getattr(get_settings(), "EXTENDAI_CREDIT_USD", 0.0125) or 0.0)
+    cost_usd = Decimal(str(round(credits * credit_usd, 6)))
+
+    try:
+        async with get_async_db() as db:
+            await record_usage(
+                db=db,
+                carrier_id=client_id,
+                user_id=user_id,
+                category=CATEGORY_DOCUMENT_AI,
+                source=SOURCE_DOC_EXTRACTION,
+                input_tokens=0,
+                output_tokens=0,
+                model_spec=EXTEND_MODEL_SPEC,
+                metadata={
+                    "provider": "extend",
+                    "operation": "detect_form",
+                    "pages": page_count,
+                    "credits": credits,
+                    "credit_usd": credit_usd,
+                },
+                cost_usd=cost_usd,
+            )
+            await db.commit()
+    except Exception:
+        logger.warning(
+            "esign_overlay_extend_usage_record_failed",
             carrier_id=client_id,
             exc_info=True,
         )
@@ -390,6 +464,11 @@ async def run_overlay_ai_detect_job(job_id: str) -> None:
             user_id=user_id,
             input_tokens=int(usage.get("input_tokens") or 0),
             output_tokens=int(usage.get("output_tokens") or 0),
+        )
+        await _record_extend_usage(
+            client_id=client_id,
+            user_id=user_id,
+            page_count=int(usage.get("extend_pages") or 0),
         )
         await redis.aclose()
 

@@ -58,6 +58,10 @@ PDF_COORD_DECIMALS = 2
 
 _PROMPT_VERSION = 19  # Y ruler on page PNG; underline_y / y_ratio from ticks
 
+# Detection engines (settings.ESIGN_DETECT_ENGINE).
+ENGINE_CLAUDE = "claude"
+ENGINE_EXTEND_HYBRID = "extend_hybrid"
+
 MIN_TEXT_BBOX_HEIGHT_PX = 20.0
 MIN_SIGNATURE_BBOX_HEIGHT_PX = 36.0
 # Typing-line height relative to detected/min bbox and font size.
@@ -129,11 +133,24 @@ def _coerce_positive_int(
     return parsed
 
 
-def get_overlay_ai_config() -> dict[str, int]:
+def get_detect_engine() -> str:
+    """Return the configured detection engine ("claude" or "extend_hybrid")."""
+    from src.settings import get_settings
+
+    engine = getattr(get_settings(), "ESIGN_DETECT_ENGINE", ENGINE_CLAUDE)
+    return (
+        str(engine)
+        if engine in (ENGINE_CLAUDE, ENGINE_EXTEND_HYBRID)
+        else ENGINE_CLAUDE
+    )
+
+
+def get_overlay_ai_config() -> dict[str, Any]:
     """Return overlay AI runtime limits for API clients."""
     return {
         "max_ai_detect_pages": get_max_ai_detect_pages(),
         "ai_detect_pages_per_batch": get_ai_detect_pages_per_batch(),
+        "engine": get_detect_engine(),
     }
 
 
@@ -653,12 +670,17 @@ def _rasterize_page_to_ai_png(
     dpi: int,
     ai_width_px: int,
     ai_height_px: int,
+    draw_ruler: bool = True,
 ) -> tuple[bytes, int, int, bytes, int, int]:
     """Rasterize one PDF page at native DPI, plus a Claude-sized PNG.
 
     Native pixels are used to snap AI boxes onto printed underlines. The
     downscaled PNG (with a red Y ruler) is what Claude sees, so returned
     boxes stay 1:1 with ``ai_width_px`` × ``ai_height_px``.
+
+    ``draw_ruler=False`` omits the red Y ruler. The hybrid engine's semantic
+    pass never reports coordinates — Extend supplies those — so the ruler is
+    pure noise there (and it paints over ink near the page edges).
 
     pypdfium2 ``page.render()`` already paints the CropBox (``get_size()`` is
     the visible page). Passing CropBox coordinates as extra ``crop`` margins
@@ -697,7 +719,8 @@ def _rasterize_page_to_ai_png(
             )
         else:
             ai_image = native_image
-        ai_image = draw_y_ruler_on_page_image(ai_image)
+        if draw_ruler:
+            ai_image = draw_y_ruler_on_page_image(ai_image)
         return (
             _png_bytes_from_image(ai_image),
             ai_width_px,
@@ -715,6 +738,7 @@ def render_pdf_pages_to_png(
     *,
     dpi: int = OVERLAY_AI_RENDER_DPI,
     max_pages: int | None = None,
+    draw_ruler: bool = True,
 ) -> list[PageRender]:
     """Rasterize each PDF page to PNG sized for Claude vision (1:1 with AI bboxes).
 
@@ -759,6 +783,7 @@ def render_pdf_pages_to_png(
                 dpi=dpi,
                 ai_width_px=ai_width_px,
                 ai_height_px=ai_height_px,
+                draw_ruler=draw_ruler,
             )
             if native_w > 0 and native_h > 0:
                 native_width_px = native_w
@@ -1065,13 +1090,43 @@ def _geometry_snap_detected(
     return out_fields, out_chk, out_sig, dims, stats
 
 
+def _passthrough_detected(
+    detected: DetectedOverlayConfig,
+    page_count: int,
+) -> tuple[
+    dict[str, dict], dict[str, dict], dict[str, dict], dict[int, tuple[int, int]], dict
+]:
+    """Return detected boxes verbatim in AI pixel space (no ink snapping).
+
+    Mirrors ``_geometry_snap_detected``'s return shape so ``normalize_detected_
+    overlay`` can use either. Empty ``snap_dims`` keeps the caller working in
+    each page render's own pixel space, i.e. no rescale to native DPI either.
+    """
+    out: list[dict[str, dict]] = []
+    for section in (detected.fields, detected.checkboxes, detected.signatures):
+        converted: dict[str, dict] = {}
+        for field_id, raw_cfg in section.items():
+            cfg = _cfg_to_dict(raw_cfg)
+            cfg["page"] = normalize_page_index(cfg.get("page"), page_count)
+            converted[field_id] = cfg
+        out.append(converted)
+    stats = {"skipped": True, "reason": "snap_disabled"}
+    return out[0], out[1], out[2], {}, stats
+
+
 def normalize_detected_overlay(
     detected: DetectedOverlayConfig,
     page_renders: list[PageRender],
     *,
     page_geometries: list[dict[str, float]] | None = None,
+    snap: bool = True,
 ) -> tuple[dict, dict]:
-    """Convert pixel-space AI output to stored PDF-point overlay_config."""
+    """Convert pixel-space AI output to stored PDF-point overlay_config.
+
+    ``snap=False`` skips the ink-snapping pass. The hybrid engine's boxes come
+    from Extend and are already pixel-exact, so nudging them onto detected ink
+    can only move them off target.
+    """
     page_count = max(len(page_renders), detected.page_count, 1)
     if page_geometries is None:
         page_geometries = [
@@ -1092,9 +1147,14 @@ def normalize_detected_overlay(
 
     from src.services.overlay_ai_geometry import INK_TOP_Y_KEY, sit_bbox_on_ink_top
 
-    snapped_fields, snapped_chk, snapped_sig, snap_dims, snap_stats = (
-        _geometry_snap_detected(detected, page_renders, page_count)
-    )
+    if snap:
+        snapped_fields, snapped_chk, snapped_sig, snap_dims, snap_stats = (
+            _geometry_snap_detected(detected, page_renders, page_count)
+        )
+    else:
+        snapped_fields, snapped_chk, snapped_sig, snap_dims, snap_stats = (
+            _passthrough_detected(detected, page_count)
+        )
 
     def _space_for(page_idx: int, render: PageRender) -> tuple[int, int]:
         if page_idx in snap_dims:
@@ -1409,17 +1469,32 @@ async def _fail_detect_pages(
     )
 
 
+class ExtendGeometryUnavailable(Exception):
+    """Extend could not supply geometry for this PDF.
+
+    Carries the machine-readable reason recorded as ``detect_meta.
+    fallback_reason`` when the engine falls back to the Claude pipeline.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
 async def detect_overlay_fields(
     pdf_bytes: bytes,
     fields_definition: dict | None = None,
     *,
     on_progress: OverlayAiProgressCallback | None = None,
     usage: dict[str, int] | None = None,
+    engine: str | None = None,
 ) -> tuple[dict, int, int, dict]:
-    """Analyze a PDF and detect form fields using vision-grounded AI.
+    """Analyze a PDF and detect form fields, dispatching on the configured engine.
 
-    Large PDFs are processed in page batches inside this function; callers still
-    receive one merged overlay_config (same API workflow as before).
+    ``claude`` runs the pure-vision pipeline. ``extend_hybrid`` takes geometry
+    from Extend.ai and asks Claude only for e-sign semantics, falling back to
+    the Claude pipeline when Extend is unavailable and
+    ``ESIGN_DETECT_FALLBACK_TO_CLAUDE`` is set.
 
     Args:
         pdf_bytes: Raw PDF file bytes
@@ -1428,9 +1503,63 @@ async def detect_overlay_fields(
         usage: Optional dict updated with running ``input_tokens`` /
             ``output_tokens`` after each batch (so failed jobs still record
             partial usage)
+        engine: Explicit engine override (bypasses ``ESIGN_DETECT_ENGINE``);
+            used by the A/B eval script.
 
     Returns:
         A 4-tuple of overlay_config, input_tokens, output_tokens, metadata
+    """
+    from src.settings import get_settings
+
+    settings = get_settings()
+    resolved_engine = engine or getattr(settings, "ESIGN_DETECT_ENGINE", ENGINE_CLAUDE)
+    fallback_reason: str | None = None
+
+    if resolved_engine == ENGINE_EXTEND_HYBRID:
+        try:
+            return await _detect_overlay_fields_hybrid(
+                pdf_bytes,
+                fields_definition,
+                on_progress=on_progress,
+                usage=usage,
+            )
+        except ExtendGeometryUnavailable as exc:
+            if not getattr(settings, "ESIGN_DETECT_FALLBACK_TO_CLAUDE", True):
+                raise
+            fallback_reason = exc.reason
+            logger.warning(
+                "overlay_ai_extend_fallback_to_claude",
+                reason=exc.reason,
+            )
+
+    (
+        overlay_config,
+        input_tokens,
+        output_tokens,
+        meta,
+    ) = await _detect_overlay_fields_claude(
+        pdf_bytes,
+        fields_definition,
+        on_progress=on_progress,
+        usage=usage,
+    )
+    meta["engine"] = ENGINE_CLAUDE
+    if fallback_reason:
+        meta["fallback_reason"] = fallback_reason
+    return overlay_config, input_tokens, output_tokens, meta
+
+
+async def _detect_overlay_fields_claude(
+    pdf_bytes: bytes,
+    fields_definition: dict | None = None,
+    *,
+    on_progress: OverlayAiProgressCallback | None = None,
+    usage: dict[str, int] | None = None,
+) -> tuple[dict, int, int, dict]:
+    """Pure-vision pipeline: Claude regresses pixel bboxes from page images.
+
+    Large PDFs are processed in page batches inside this function; callers still
+    receive one merged overlay_config (same API workflow as before).
     """
     import asyncio
 
@@ -1675,6 +1804,256 @@ async def detect_overlay_fields(
     )
 
     _publish_usage()
+    return overlay_config, input_tokens, output_tokens, meta
+
+
+async def _run_extend_detect(pdf_bytes: bytes) -> Any:
+    """Call Extend's detect_form for the whole PDF.
+
+    Every reason Extend cannot answer — module missing, no API key, API error —
+    is normalised to :class:`ExtendGeometryUnavailable` so the caller has a
+    single fallback branch. ``table_parsing`` / ``radio_enums`` are on by
+    default in the client (tables expand to per-cell boxes, radio groups come
+    back per option), which is what the hybrid engine wants.
+    """
+    try:
+        from src.services.extend_ai_client import ExtendAiClient, ExtendAiError
+    except ImportError as exc:
+        # ENG-634 not deployed yet: behave exactly like an unconfigured client.
+        raise ExtendGeometryUnavailable("extend_client_unavailable") from exc
+
+    client = ExtendAiClient()
+    if not client.is_configured():
+        raise ExtendGeometryUnavailable("extend_not_configured")
+
+    try:
+        return await client.detect_form_from_bytes(pdf_bytes, "template.pdf")
+    except ExtendAiError as exc:
+        raise ExtendGeometryUnavailable(f"extend_error:{type(exc).__name__}") from exc
+
+
+def _adapt_extend_run(
+    run: Any,
+    page_geometries: list[dict[str, float]],
+) -> tuple[DetectedOverlayConfig, dict]:
+    """Convert an Extend run to pixel-space boxes via the ENG-634 adapter."""
+    try:
+        from src.services.overlay_extend_adapter import extend_run_to_detected_overlay
+    except ImportError as exc:
+        raise ExtendGeometryUnavailable("extend_adapter_unavailable") from exc
+
+    try:
+        adapted = extend_run_to_detected_overlay(run, page_geometries)
+    except Exception as exc:
+        raise ExtendGeometryUnavailable(
+            f"extend_adapter_error:{type(exc).__name__}"
+        ) from exc
+
+    if isinstance(adapted, tuple):
+        detected, stats = adapted
+    else:
+        detected, stats = adapted, None
+    stats_dict = stats.as_dict() if hasattr(stats, "as_dict") else (stats or {})
+    if not isinstance(stats_dict, dict):
+        stats_dict = {}
+    return detected, stats_dict
+
+
+def _extend_run_attr(run: Any, *names: str) -> Any:
+    """Read the first present attribute/key from an Extend run object."""
+    for name in names:
+        if isinstance(run, dict) and name in run:
+            return run[name]
+        value = getattr(run, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+async def _detect_overlay_fields_hybrid(
+    pdf_bytes: bytes,
+    fields_definition: dict | None = None,
+    *,
+    on_progress: OverlayAiProgressCallback | None = None,
+    usage: dict[str, int] | None = None,
+) -> tuple[dict, int, int, dict]:
+    """Extend supplies geometry; Claude supplies e-sign semantics.
+
+    Raises :class:`ExtendGeometryUnavailable` when Extend cannot answer, which
+    the caller turns into a Claude fallback (or re-raises when fallback is
+    disabled). ``OverlayAiPageLimitExceeded`` deliberately propagates — a PDF
+    over the page guard is a user-facing error, not an engine failure.
+    """
+    import asyncio
+
+    from src.services import overlay_semantic_service as semantic
+    from src.settings import get_settings
+
+    settings = get_settings()
+
+    anthropic_api_key = _resolve_anthropic_api_key(settings)
+    if not anthropic_api_key:
+        raise RuntimeError(
+            "Anthropic API key is not configured. "
+            "Set APP_ANTHROPIC_API_KEY or include anthropic_api_key in APP_AGENTS_CONFIG."
+        )
+
+    max_pages = settings.MAX_AI_DETECT_PAGES
+    extend_max_pages = _coerce_positive_int(
+        getattr(settings, "EXTENDAI_MAX_DETECT_PAGES", None),
+        DEFAULT_MAX_AI_DETECT_PAGES,
+    )
+    pages_per_batch = _coerce_positive_int(
+        getattr(settings, "AI_DETECT_PAGES_PER_BATCH", None),
+        DEFAULT_AI_DETECT_PAGES_PER_BATCH,
+    )
+
+    pdf_page_count = count_pdf_pages(pdf_bytes)
+    if pdf_page_count > max_pages:
+        raise OverlayAiPageLimitExceeded(pdf_page_count, max_pages)
+    if pdf_page_count > extend_max_pages:
+        logger.warning(
+            "overlay_ai_extend_page_limit_exceeded",
+            page_count=pdf_page_count,
+            max_pages=extend_max_pages,
+        )
+        raise OverlayAiPageLimitExceeded(pdf_page_count, extend_max_pages)
+
+    all_page_indexes = list(range(pdf_page_count))
+    deadline = time.monotonic() + AI_DETECT_DEADLINE_SECONDS
+
+    logger.info(
+        "overlay_ai_hybrid_start",
+        pdf_size_bytes=len(pdf_bytes),
+        pdf_page_count=pdf_page_count,
+        pages_per_batch=pages_per_batch,
+    )
+
+    await _emit_progress(
+        on_progress,
+        {
+            "stage": "detecting",
+            "message": "Locating fields (Extend)…",
+            "page_indexes": all_page_indexes,
+            "page_status": "detecting",
+            "page_count": pdf_page_count,
+        },
+    )
+
+    run = await _run_extend_detect(pdf_bytes)
+    # Extend has billed these pages by now; publish immediately so a job that
+    # dies later in the semantic pass still records what it spent.
+    if usage is not None:
+        usage["extend_pages"] = pdf_page_count
+
+    await _emit_progress(
+        on_progress,
+        {
+            "stage": "rendering",
+            "message": "Preparing page images…",
+            "page_indexes": all_page_indexes,
+            "page_status": "rendering",
+        },
+    )
+
+    # No Y ruler: the semantic pass never reports coordinates, so the ruler is
+    # noise that also paints over ink at the page edges.
+    page_renders = await asyncio.to_thread(
+        render_pdf_pages_to_png,
+        pdf_bytes,
+        dpi=OVERLAY_AI_RENDER_DPI,
+        max_pages=max_pages,
+        draw_ruler=False,
+    )
+    page_geometries = [
+        {
+            "width": r.width_pt,
+            "height": r.height_pt,
+            "origin_x": r.origin_x_pt,
+            "origin_y": r.origin_y_pt,
+        }
+        for r in page_renders
+    ]
+
+    geometry, adapter_stats = _adapt_extend_run(run, page_geometries)
+    items = semantic.build_geometry_items(geometry)
+
+    (
+        labelled,
+        input_tokens,
+        output_tokens,
+        timed_out_pages,
+    ) = await semantic.run_semantic_pass(
+        page_renders,
+        items,
+        api_key=anthropic_api_key,
+        fields_definition=fields_definition,
+        pages_per_batch=pages_per_batch,
+        deadline=deadline,
+        on_progress=on_progress,
+        usage=usage,
+    )
+
+    await _emit_progress(
+        on_progress,
+        {"stage": "reviewing", "message": "Combining detected fields…"},
+    )
+
+    detected, required_by_id, merge_stats = semantic.merge_semantics(items, labelled)
+
+    raw_sample = _raw_ai_sample(detected)
+    overlay_config, meta = await asyncio.to_thread(
+        normalize_detected_overlay,
+        detected,
+        page_renders,
+        page_geometries=page_geometries,
+        snap=False,
+    )
+    overlay_config = enrich_overlay_from_field_defs(overlay_config, fields_definition)
+
+    field_metadata = build_field_metadata_from_detected(detected, fields_definition)
+    meta["field_metadata"] = semantic.apply_required_to_field_metadata(
+        field_metadata,
+        required_by_id,
+    )
+    meta["raw_ai_sample"] = raw_sample
+    meta["pages_per_batch"] = pages_per_batch
+    meta["batch_count"] = len(_chunk_page_renders(page_renders, pages_per_batch))
+    meta["timed_out_pages"] = timed_out_pages
+    meta["skipped_pages"] = []
+    meta["engine"] = ENGINE_EXTEND_HYBRID
+    meta["extend_run_id"] = _extend_run_attr(run, "id", "run_id")
+    meta["extend_metrics"] = _extend_run_attr(run, "metrics")
+    meta["extend_adapter_stats"] = adapter_stats
+    meta["extend_page_count"] = pdf_page_count
+    meta["semantic_prompt_version"] = semantic.SEMANTIC_PROMPT_VERSION
+    meta["semantic_merge"] = merge_stats.as_dict()
+
+    overlay_config["page_count"] = max(
+        pdf_page_count,
+        overlay_config.get("page_count", 1),
+        detected.page_count,
+    )
+
+    logger.info(
+        "overlay_ai_hybrid_complete",
+        page_count=overlay_config["page_count"],
+        fields_count=len(overlay_config.get("fields", {})),
+        checkboxes_count=len(overlay_config.get("checkboxes", {})),
+        signatures_count=len(overlay_config.get("signatures", {})),
+        geometry_count=merge_stats.geometry_count,
+        labelled_count=merge_stats.labelled_count,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+    )
+
+    await _emit_progress(
+        on_progress, {"stage": "done", "message": "Detection complete"}
+    )
+
+    if usage is not None:
+        usage["input_tokens"] = input_tokens
+        usage["output_tokens"] = output_tokens
     return overlay_config, input_tokens, output_tokens, meta
 
 

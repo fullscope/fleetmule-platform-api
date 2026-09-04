@@ -774,3 +774,5 @@ class OverlayAIConfigResponse(SQLModel):
 
     max_ai_detect_pages: int
     ai_detect_pages_per_batch: int | None = None
+    # "claude" or "extend_hybrid" — which detection engine the backend runs.
+    engine: str | None = None

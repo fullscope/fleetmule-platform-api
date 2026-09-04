@@ -791,3 +791,93 @@ class TestAIDetectOverlayEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["max_ai_detect_pages"] >= 1
+
+    @pytest.mark.asyncio
+    async def test_get_overlay_ai_config_exposes_engine(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ) -> None:
+        """The editor can see which detection engine the backend runs."""
+        carrier = Client(
+            name="CarrierAiConfigEngine",
+            usdot_number="9990016",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/esign/templates/overlay-ai-config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["engine"] in ("claude", "extend_hybrid")
+
+    @pytest.mark.asyncio
+    async def test_hybrid_engine_keeps_the_endpoint_contract(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ) -> None:
+        """Flipping APP_ESIGN_DETECT_ENGINE does not change the job contract."""
+        from src.settings import get_settings
+
+        settings = get_settings()
+        monkeypatch.setattr(settings, "ESIGN_DETECT_ENGINE", "extend_hybrid", False)
+
+        carrier = Client(
+            name="CarrierHybrid",
+            usdot_number="9990017",
+            driver_count=5,
+            vehicle_count=5,
+        )
+        await carrier.save(db)
+        await give_carrier_access(db, admin_user, carrier)
+
+        mock_s3 = MagicMock()
+        mock_s3.download_file.return_value = b"%PDF-1.4 fake pdf content"
+
+        hybrid_meta = {
+            **_DETECT_META,
+            "engine": "extend_hybrid",
+            "extend_run_id": "sgr_test",
+            "timed_out_pages": [],
+            "skipped_pages": [],
+        }
+
+        with (
+            patch(_PATCH_S3, return_value=mock_s3),
+            patch(
+                _PATCH_DETECT,
+                new=AsyncMock(
+                    return_value=(_SAMPLE_OVERLAY_CONFIG, 100, 50, hybrid_meta)
+                ),
+            ),
+        ):
+            response = await client.post(
+                _detect_url(carrier.id),
+                json={"s3_key": f"esign/{carrier.id}/templates/test.pdf"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert response.status_code == 200
+            queued = response.json()
+            job = await _wait_for_job(client, carrier.id, queued["job_id"], admin_token)
+
+        assert job["status"] == "succeeded"
+        result = job["result"]
+        # Identical shape to the Claude engine's result.
+        assert result["overlay_config"] == _SAMPLE_OVERLAY_CONFIG
+        assert result["detected_fields_count"] == 4
+        assert result["pages_analyzed"] == 1
+        assert result["engine"] == "extend_hybrid"
+        assert result["timed_out_pages"] == []
+        assert result["skipped_pages"] == []

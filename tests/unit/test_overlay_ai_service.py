@@ -1204,3 +1204,475 @@ class TestExtractPdfPageDimensions:
         dims = extract_pdf_page_dimensions(pdf)
         assert len(dims) == 2
         assert dims[0] == (612.0, 792.0)
+
+
+def _hybrid_settings(
+    *,
+    engine: str = "extend_hybrid",
+    fallback: bool = True,
+    max_pages: int = 50,
+    extend_max_pages: int = 50,
+) -> MagicMock:
+    settings = MagicMock()
+    secret_mock = MagicMock()
+    secret_mock.get_secret_value.return_value = "test-key"
+    settings.ANTHROPIC_API_KEY = secret_mock
+    settings.AGENTS_CONFIG = None
+    settings.MAX_AI_DETECT_PAGES = max_pages
+    settings.AI_DETECT_PAGES_PER_BATCH = 10
+    settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+    settings.ESIGN_DETECT_ENGINE = engine
+    settings.ESIGN_DETECT_FALLBACK_TO_CLAUDE = fallback
+    settings.EXTENDAI_MAX_DETECT_PAGES = extend_max_pages
+    return settings
+
+
+def _extend_geometry() -> DetectedOverlayConfig:
+    """Adapter output: boxes already in the page render's pixel space."""
+    return DetectedOverlayConfig(
+        page_count=1,
+        fields={
+            "driver_full_name_1": DetectedTextFieldPixel(
+                page=0, x=120, y=240, width=300, height=26
+            ),
+        },
+        checkboxes={
+            "consent_yes": DetectedCheckboxFieldPixel(
+                page=0, x=60, y=420, width=14, height=14
+            ),
+        },
+        signatures={
+            "examiner_signature_1": DetectedSignatureFieldPixel(
+                page=0, x=90, y=610, width=260, height=44
+            ),
+        },
+    )
+
+
+class _FakeExtendError(Exception):
+    """Stands in for ENG-634's ExtendAiError."""
+
+
+def _install_fake_extend(
+    monkeypatch,
+    *,
+    configured: bool = True,
+    raises: Exception | None = None,
+    run: object | None = None,
+    adapter_error: Exception | None = None,
+) -> dict:
+    """Install stub extend_ai_client / overlay_extend_adapter modules.
+
+    ENG-634 owns the real modules; stubbing them at the import seam exercises
+    _run_extend_detect / _adapt_extend_run for real (is_configured gating,
+    ExtendAiError handling, adapter tuple unpacking) rather than patching them
+    away.
+    """
+    import sys
+    import types
+
+    calls: dict = {"detect": 0, "adapt": 0}
+    fake_run = (
+        run if run is not None else MagicMock(id="sgr_test", metrics={"pageCount": 1})
+    )
+
+    class FakeExtendAiClient:
+        def is_configured(self) -> bool:
+            return configured
+
+        async def detect_form_from_bytes(self, pdf_bytes, filename):
+            calls["detect"] += 1
+            calls["filename"] = filename
+            if raises is not None:
+                raise raises
+            return fake_run
+
+    client_mod = types.ModuleType("src.services.extend_ai_client")
+    client_mod.ExtendAiClient = FakeExtendAiClient
+    client_mod.ExtendAiError = _FakeExtendError
+
+    def fake_adapter(run_arg, page_geometries):
+        calls["adapt"] += 1
+        calls["page_geometries"] = page_geometries
+        if adapter_error is not None:
+            raise adapter_error
+        return _extend_geometry(), {"text": 1, "checkbox": 1, "signature": 1}
+
+    adapter_mod = types.ModuleType("src.services.overlay_extend_adapter")
+    adapter_mod.extend_run_to_detected_overlay = fake_adapter
+
+    monkeypatch.setitem(sys.modules, "src.services.extend_ai_client", client_mod)
+    monkeypatch.setitem(sys.modules, "src.services.overlay_extend_adapter", adapter_mod)
+    calls["run"] = fake_run
+    return calls
+
+
+def _semantic_agent(fields: list | None = None, tokens: tuple[int, int] = (40, 20)):
+    from src.services.overlay_semantic_service import SemanticOverlay
+
+    result = MagicMock()
+    result.output = SemanticOverlay(fields=fields or [])
+    result.usage = MagicMock(
+        return_value=MagicMock(input_tokens=tokens[0], output_tokens=tokens[1])
+    )
+    agent = AsyncMock()
+    agent.run = AsyncMock(return_value=result)
+    return agent
+
+
+class TestDetectOverlayFieldsHybrid:
+    @pytest.mark.asyncio
+    async def test_uses_extend_geometry_and_claude_semantics(self, monkeypatch) -> None:
+        from src.services.overlay_semantic_service import SemanticField
+
+        calls = _install_fake_extend(monkeypatch)
+        renders = _letter_page_renders(1)
+        agent = _semantic_agent(
+            [
+                SemanticField(
+                    ref=0,
+                    field_id="driver_full_name",
+                    label="Driver Full Name",
+                    kind="text",
+                    signer_role="driver",
+                    auto_fill="driver.fullName",
+                    required=True,
+                ),
+            ]
+        )
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_semantic_service._get_semantic_agent",
+                return_value=agent,
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            overlay, in_tok, out_tok, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert calls["detect"] == 1
+        assert calls["adapt"] == 1
+        assert meta["engine"] == "extend_hybrid"
+        assert meta["extend_run_id"] == "sgr_test"
+        assert meta["extend_adapter_stats"] == {
+            "text": 1,
+            "checkbox": 1,
+            "signature": 1,
+        }
+        assert meta["semantic_prompt_version"] == 1
+        assert "fallback_reason" not in meta
+        assert (in_tok, out_tok) == (40, 20)
+
+        # Output contract is byte-compatible with the Claude engine's.
+        assert overlay["geometry_version"] == 2
+        assert overlay["page_count"] == 1
+        assert set(overlay) >= {
+            "page_count",
+            "geometry_version",
+            "fields",
+            "checkboxes",
+            "signatures",
+        }
+        assert "driver_full_name" in overlay["fields"]
+        assert set(overlay["fields"]["driver_full_name"]) >= {
+            "page",
+            "x",
+            "y",
+            "font_size",
+            "max_width",
+            "max_lines",
+            "line_height",
+            "bbox_height",
+        }
+        assert meta["field_metadata"]["driver_full_name"]["required"] is True
+        assert meta["field_metadata"]["driver_full_name"]["signer_role"] == "driver"
+
+    @pytest.mark.asyncio
+    async def test_boxes_are_not_ink_snapped(self, monkeypatch) -> None:
+        """Extend boxes are pixel-exact — normalize must not move them."""
+        _install_fake_extend(monkeypatch)
+        renders = _letter_page_renders(1)
+        snap_calls: list = []
+
+        def _explode(*args, **kwargs):
+            snap_calls.append(args)
+            raise AssertionError("ink snapping must not run for Extend geometry")
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_semantic_service._get_semantic_agent",
+                return_value=_semantic_agent(),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+            patch(
+                "src.services.overlay_ai_service._geometry_snap_detected",
+                side_effect=_explode,
+            ),
+        ):
+            overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert snap_calls == []
+        assert meta["geometry_snap"]["skipped"] is True
+
+        # The stored box is the adapter's box converted straight to PDF points.
+        render = renders[0]
+        source = _extend_geometry().fields["driver_full_name_1"]
+        expected_x = round(source.x * render.width_pt / render.width_px, 2)
+        stored = overlay["fields"]["driver_full_name_1"]
+        assert stored["x"] == pytest.approx(expected_x, abs=0.02)
+
+    @pytest.mark.asyncio
+    async def test_semantic_pass_sees_pages_without_the_ruler(
+        self, monkeypatch
+    ) -> None:
+        _install_fake_extend(monkeypatch)
+        render_kwargs: dict = {}
+
+        def _capture(pdf_bytes, **kwargs):
+            render_kwargs.update(kwargs)
+            return _letter_page_renders(1)
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_semantic_service._get_semantic_agent",
+                return_value=_semantic_agent(),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                side_effect=_capture,
+            ),
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1))
+
+        assert render_kwargs["draw_ruler"] is False
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_claude_on_extend_error(self, monkeypatch) -> None:
+        _install_fake_extend(monkeypatch, raises=_FakeExtendError("boom"))
+        renders = _letter_page_renders(1)
+        claude_agent = _semantic_agent()
+        claude_agent.run = AsyncMock(
+            return_value=MagicMock(
+                output=DetectedOverlayConfig(page_count=1),
+                usage=MagicMock(
+                    return_value=MagicMock(input_tokens=7, output_tokens=3)
+                ),
+            )
+        )
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=claude_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert meta["engine"] == "claude"
+        assert meta["fallback_reason"] == "extend_error:_FakeExtendError"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_extend_is_unconfigured(self, monkeypatch) -> None:
+        _install_fake_extend(monkeypatch, configured=False)
+        renders = _letter_page_renders(1)
+        claude_agent = AsyncMock()
+        claude_agent.run = AsyncMock(
+            return_value=MagicMock(
+                output=DetectedOverlayConfig(page_count=1),
+                usage=MagicMock(
+                    return_value=MagicMock(input_tokens=1, output_tokens=1)
+                ),
+            )
+        )
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=claude_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert meta["engine"] == "claude"
+        assert meta["fallback_reason"] == "extend_not_configured"
+
+    @pytest.mark.asyncio
+    async def test_falls_back_when_extend_modules_are_absent(self, monkeypatch) -> None:
+        """ENG-634 not deployed yet behaves exactly like an unconfigured client."""
+        import sys
+
+        monkeypatch.setitem(sys.modules, "src.services.extend_ai_client", None)
+        renders = _letter_page_renders(1)
+        claude_agent = AsyncMock()
+        claude_agent.run = AsyncMock(
+            return_value=MagicMock(
+                output=DetectedOverlayConfig(page_count=1),
+                usage=MagicMock(
+                    return_value=MagicMock(input_tokens=1, output_tokens=1)
+                ),
+            )
+        )
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=claude_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert meta["engine"] == "claude"
+        assert meta["fallback_reason"] == "extend_client_unavailable"
+
+    @pytest.mark.asyncio
+    async def test_raises_when_fallback_is_disabled(self, monkeypatch) -> None:
+        _install_fake_extend(monkeypatch, raises=_FakeExtendError("boom"))
+
+        with (
+            patch(
+                "src.settings.get_settings",
+                return_value=_hybrid_settings(fallback=False),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+            pytest.raises(svc_module.ExtendGeometryUnavailable),
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1))
+
+    @pytest.mark.asyncio
+    async def test_page_limit_is_not_swallowed_by_the_fallback(
+        self, monkeypatch
+    ) -> None:
+        """A too-long PDF is a user error, not an engine failure."""
+        _install_fake_extend(monkeypatch)
+
+        with (
+            patch(
+                "src.settings.get_settings",
+                return_value=_hybrid_settings(extend_max_pages=1),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(3),
+            ),
+            pytest.raises(OverlayAiPageLimitExceeded),
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(3))
+
+    @pytest.mark.asyncio
+    async def test_publishes_extend_pages_for_usage_accounting(
+        self, monkeypatch
+    ) -> None:
+        _install_fake_extend(monkeypatch)
+        usage: dict = {}
+
+        with (
+            patch("src.settings.get_settings", return_value=_hybrid_settings()),
+            patch(
+                "src.services.overlay_semantic_service._get_semantic_agent",
+                return_value=_semantic_agent(),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(2),
+            ),
+        ):
+            await detect_overlay_fields(pdf_bytes=_make_blank_pdf(2), usage=usage)
+
+        assert usage["extend_pages"] == 2
+        assert usage["input_tokens"] > 0
+        assert usage["output_tokens"] > 0
+
+    @pytest.mark.asyncio
+    async def test_claude_engine_never_touches_extend(self, monkeypatch) -> None:
+        calls = _install_fake_extend(monkeypatch)
+        claude_agent = AsyncMock()
+        claude_agent.run = AsyncMock(
+            return_value=MagicMock(
+                output=DetectedOverlayConfig(page_count=1),
+                usage=MagicMock(
+                    return_value=MagicMock(input_tokens=5, output_tokens=2)
+                ),
+            )
+        )
+
+        with (
+            patch(
+                "src.settings.get_settings",
+                return_value=_hybrid_settings(engine="claude"),
+            ),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=claude_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1)
+            )
+
+        assert calls["detect"] == 0
+        assert meta["engine"] == "claude"
+        assert "fallback_reason" not in meta
+
+    @pytest.mark.asyncio
+    async def test_engine_kwarg_overrides_the_setting(self, monkeypatch) -> None:
+        """The 3/3 A/B eval script drives both engines from one process."""
+        calls = _install_fake_extend(monkeypatch)
+
+        with (
+            patch(
+                "src.settings.get_settings",
+                return_value=_hybrid_settings(engine="claude"),
+            ),
+            patch(
+                "src.services.overlay_semantic_service._get_semantic_agent",
+                return_value=_semantic_agent(),
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=_letter_page_renders(1),
+            ),
+        ):
+            _overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=_make_blank_pdf(1),
+                engine="extend_hybrid",
+            )
+
+        assert calls["detect"] == 1
+        assert meta["engine"] == "extend_hybrid"
