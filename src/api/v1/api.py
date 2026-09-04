@@ -82,6 +82,7 @@ from src.api.v1.endpoints import (
     webhooks,
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
+from src.api.v1.endpoints.esign import pages_router as esign_pages_router
 from src.api.v1.endpoints.search import global_router as search_global_router
 from src.deps.feature_flags import (
     require_subscription_enabled,
@@ -319,6 +320,14 @@ api_router.include_router(
 api_router.include_router(
     esign_global_router,
     prefix="/esign",
+    tags=["esign"],
+)
+# Designer PDF page insert/delete: same prefix as esign.router but no agent:*
+# tag. Overlay remapping is browser-only; exposing this as a Molly tool would
+# let a model rewrite s3_key and silently shift every later placement.
+api_router.include_router(
+    esign_pages_router,
+    prefix="/carriers/{client_id}/esign",
     tags=["esign"],
 )
 # esign: the e-sign 9-step workflow, owned by docs_esign

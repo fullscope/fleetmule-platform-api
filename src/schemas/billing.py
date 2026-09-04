@@ -8,6 +8,32 @@ from pydantic import BaseModel, Field, field_validator
 from sqlmodel import SQLModel
 
 
+class BillingAccountCarrierRead(BaseModel):
+    """A carrier covered by a billing account, for the account switcher label."""
+
+    carrier_id: int
+    carrier_name: str
+
+
+class BillingAccountRead(BaseModel):
+    """One billing account the caller may act on.
+
+    A billing manager delegated by several carrier owners has one of these per
+    owner — each with its own balance, subscription and permit-card pool.  The
+    settings UI lists them so the person can see *whose* account is on screen
+    and switch, instead of silently getting whichever one the API resolved.
+    """
+
+    owner_id: int
+    owner_name: str
+    owner_email: str
+    # True for the caller's own account (carriers they fund themselves).
+    is_self: bool
+    # The non-deleted carriers this account covers for the caller. Named in the
+    # UI so "which carrier am I looking at?" is answerable at a glance.
+    carriers: list[BillingAccountCarrierRead]
+
+
 class BalanceRead(BaseModel):
     balance_cents: int
     currency: str = "usd"

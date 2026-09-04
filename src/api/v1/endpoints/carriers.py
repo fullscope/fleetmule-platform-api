@@ -1220,7 +1220,12 @@ async def transfer_carrier_ownership(
     On success, every other ``carrier_owner`` on the carrier is demoted to
     ``carrier_admin`` and loses billing access. The outgoing owner's prepaid
     balance follows the carrier to the new owner (full signed amount, funds or
-    debt), so billing continuity is preserved.
+    debt), so billing continuity is preserved, and — when this was the outgoing
+    owner's last carrier — so do their platform subscription and negotiated
+    pricing, so the new owner isn't asked to choose a tier and pay for a plan
+    the carrier already has. The recurring Stripe charge stays on the outgoing
+    owner's card (Stripe can't move a subscription between customers) until the
+    new owner changes the plan themselves.
 
     Returns 400 if the target user is not a carrier member, 403 if the actor
     is not the sitting owner, and 409 if the outgoing owner's balance is
