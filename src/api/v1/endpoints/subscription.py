@@ -450,8 +450,11 @@ async def create_checkout(
         success_url = f"{base}/onboarding/{payload.carrier_id}?checkout=success"
         cancel_url = f"{base}/onboarding/{payload.carrier_id}?checkout=cancel"
     else:
-        success_url = f"{base}/settings/billing?checkout=success"
-        cancel_url = f"{base}/settings/billing?checkout=cancel"
+        # `owner` is carried back so a delegated Billing Manager who manages
+        # several owners' accounts returns to the one they just paid for,
+        # instead of whichever account the settings tab defaults to.
+        success_url = f"{base}/settings/billing?checkout=success&owner={owner.id}"
+        cancel_url = f"{base}/settings/billing?checkout=cancel&owner={owner.id}"
 
     try:
         session = await asyncio.to_thread(
@@ -507,8 +510,8 @@ async def update_payment_method(
         session = await asyncio.to_thread(
             lambda: svc.create_setup_checkout_session(
                 customer_id=account.stripe_customer_id,
-                success_url=f"{base}/settings/billing?setup=success",
-                cancel_url=f"{base}/settings/billing?setup=cancel",
+                success_url=(f"{base}/settings/billing?setup=success&owner={owner.id}"),
+                cancel_url=f"{base}/settings/billing?setup=cancel&owner={owner.id}",
                 metadata={"user_id": str(owner.id)},
             )
         )
