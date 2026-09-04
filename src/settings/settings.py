@@ -41,6 +41,22 @@ class Settings(
     # Output token budget per batch (dense checkbox pages need headroom).
     AI_DETECT_MAX_OUTPUT_TOKENS: int = Field(default=16384, ge=4096, le=64000)
 
+    # Extend.ai Detect Form — form *geometry* provider for the hybrid AI Detect
+    # pipeline (Extend for bbox/type/page, Claude for e-sign semantics).
+    # Unset key => the integration reports itself unconfigured and callers fall
+    # back to the pure-vision pipeline; nothing here is wired up yet (ENG-634
+    # ships the client + adapter only).
+    EXTENDAI_API_KEY: str | None = None
+    EXTENDAI_BASE_URL: str = "https://api.extend.ai"
+    # Sent as the x-extend-api-version header; Extend dates its API versions.
+    EXTENDAI_API_VERSION: str = "2026-02-09"
+    # Always pin an explicit engine version — never send "latest" from prod
+    # code, or a silent upstream model swap changes detected geometry.
+    EXTENDAI_ENGINE_VERSION: str = "1.0.0"
+    # The synchronous /detect_form endpoint has a 5-minute server-side timeout;
+    # match it so the client does not give up before the server does.
+    EXTENDAI_TIMEOUT_SECONDS: float = 300.0
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
