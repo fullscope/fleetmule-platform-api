@@ -36,6 +36,22 @@ from tests.conftest import give_carrier_access
 
 pytestmark = pytest.mark.asyncio
 
+# Guard: the subscription/pricing hand-off runs inside core's
+# ``transfer_carrier_owner``, and lands in core before the pin here is bumped.
+# Same shape as the usage guards in test_usage.py — the test starts running by
+# itself once the installed core carries the helpers.
+_SUBSCRIPTION_TRANSFER_AVAILABLE = hasattr(
+    subscription_service, "transfer_subscription"
+)
+
+_skip_if_no_subscription_transfer = pytest.mark.skipif(
+    not _SUBSCRIPTION_TRANSFER_AVAILABLE,
+    reason=(
+        "subscription_service.transfer_subscription not available in the "
+        "installed core version"
+    ),
+)
+
 _usdot_counter = 20000000  # incremented per carrier to keep usdot_number unique
 
 
@@ -484,6 +500,7 @@ class TestOwnerRoleAssignmentRejected:
         assert resp.status_code == 400
 
 
+@_skip_if_no_subscription_transfer
 class TestTransferOwnershipCarriesSubscription:
     """The plan someone else set the carrier up on stays with the carrier.
 
