@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import re
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
+from fastapi.responses import JSONResponse
 from fleetmule_core.constants.required_documents import MVR_REPORT_DOC_TYPE
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.driver import Driver
@@ -1711,3 +1713,141 @@ async def samsara_webhook(
     )
 
     return {"status": "received"}
+
+
+# ---------------------------------------------------------------------------
+# i3screen outbound status / result (HTTP Basic Auth we issue to i3screen)
+# ---------------------------------------------------------------------------
+_I3SCREEN_WEBHOOK_REALM = "i3screen"
+
+
+def _i3screen_error(
+    status_code: int, message: str, *, headers: dict[str, str] | None = None
+) -> JSONResponse:
+    return JSONResponse(
+        status_code=status_code,
+        content={"success": False, "errorMessage": message},
+        headers=headers or None,
+    )
+
+
+def _verify_i3screen_basic_auth(
+    authorization: str | None, username: str, password: str
+) -> bool:
+    if not authorization or not authorization.startswith("Basic "):
+        return False
+    try:
+        decoded = base64.b64decode(authorization[6:].strip(), validate=True).decode(
+            "utf-8"
+        )
+    except Exception:
+        return False
+    if ":" not in decoded:
+        return False
+    user, pwd = decoded.split(":", 1)
+    user_ok = hmac.compare_digest(user.encode(), username.encode())
+    pass_ok = hmac.compare_digest(pwd.encode(), password.encode())
+    return user_ok and pass_ok
+
+
+async def _process_i3screen_webhook(
+    kind: Literal["status", "result"],
+    payload: dict[str, Any],
+) -> None:
+    from fleetmule_core.db.session import async_session_factory
+    from fleetmule_core.services.i3screen_webhook_service import (
+        process_i3screen_webhook,
+    )
+
+    try:
+        async with async_session_factory() as db:
+            await process_i3screen_webhook(db, kind, payload)
+    except Exception:
+        logger.exception("i3screen_webhook_processing_failed", kind=kind)
+
+
+async def _i3screen_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    kind: Literal["status", "result"],
+) -> JSONResponse:
+    """ACK quickly with ``{success: true}``; apply the payload in a background task.
+
+    Guide: 401 is not retried. Other non-200 are retried (6× / 5 min) so the
+    handler must be idempotent. Unparseable JSON is 400 so they retry. Unmatched
+    / orphan results (null ``customerReferenceId``) ACK 200 and are logged.
+    """
+    cfg = get_settings().i3screen
+    username = (cfg.webhook_username or "").strip()
+    password = cfg.webhook_password.get_secret_value()
+    if username and password:
+        if not _verify_i3screen_basic_auth(
+            request.headers.get("Authorization"), username, password
+        ):
+            logger.warning("i3screen_webhook_invalid_basic_auth", kind=kind)
+            return _i3screen_error(
+                401,
+                "Invalid credentials",
+                headers={
+                    "WWW-Authenticate": f'Basic realm="{_I3SCREEN_WEBHOOK_REALM}"'
+                },
+            )
+    else:
+        env = get_settings().ENV
+        if env in ("prod", "staging"):
+            logger.error(
+                "i3screen_webhook_auth_not_configured_in_strict_env",
+                env=env,
+                kind=kind,
+                hint="Set APP_I3SCREEN__WEBHOOK_USERNAME and APP_I3SCREEN__WEBHOOK_PASSWORD",
+            )
+            return _i3screen_error(503, "Webhook authentication not configured")
+        logger.warning(
+            "i3screen_webhook_no_auth_configured",
+            kind=kind,
+            hint="Set APP_I3SCREEN__WEBHOOK_USERNAME and APP_I3SCREEN__WEBHOOK_PASSWORD",
+        )
+
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        logger.warning("i3screen_webhook_invalid_json", kind=kind)
+        return _i3screen_error(400, "Invalid JSON")
+    if not isinstance(payload, dict):
+        return _i3screen_error(400, "JSON object required")
+
+    from fleetmule_core.integrations.i3screen.outbound import normalize_case_number
+
+    if not normalize_case_number(payload.get("caseNumber")):
+        logger.warning("i3screen_webhook_missing_case_number", kind=kind)
+        return _i3screen_error(400, "caseNumber is required")
+
+    logger.info(
+        "i3screen_webhook_received",
+        kind=kind,
+        case_number=str(payload.get("caseNumber") or ""),
+        customer_reference_id=payload.get("customerReferenceId"),
+    )
+    background_tasks.add_task(_process_i3screen_webhook, kind, payload)
+    return JSONResponse(status_code=200, content={"success": True})
+
+
+@router.post("/i3screen/status")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def i3screen_status_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    """i3screen outbound Order Status. Full URL is configured at i3screen onboarding."""
+    return await _i3screen_webhook(request, background_tasks, "status")
+
+
+@router.post("/i3screen/result")
+@limiter.limit(lambda: get_settings().WEBHOOK_RATE_LIMIT)
+async def i3screen_result_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+) -> JSONResponse:
+    """i3screen outbound Result. Body ``{success: true}`` ACK; PDF attach is async."""
+    return await _i3screen_webhook(request, background_tasks, "result")

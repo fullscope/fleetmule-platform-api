@@ -106,6 +106,15 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    I3ScreenDrugOrderBody,
+    I3ScreenDrugOrderResponse,
+    I3ScreenDrugPrefillResponse,
+    I3ScreenScheduleBody,
+    I3ScreenScheduleResponse,
+    I3ScreenSiteHoursItem,
+    I3ScreenSiteItem,
+    I3ScreenSiteListResponse,
+    I3ScreenSiteSearchBody,
     InsuranceNotificationRead,
     InsuranceNotificationResponseRequest,
     InsuranceResponseRead,
@@ -3966,6 +3975,290 @@ async def order_quest_drug_test(
         candidate=result,
         quest_order_id=notes.get("quest_order_id"),
         reference_test_id=notes.get("reference_test_id"),
+    )
+
+
+@router.get(
+    "/{candidate_id}/drug-test/i3screen/prefill",
+    response_model=I3ScreenDrugPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_i3screen_drug_prefill",
+)
+async def get_i3screen_drug_prefill(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return i3screen admin order form defaults for a candidate."""
+    from dataclasses import asdict
+
+    from fleetmule_core.services.i3screen_drug_service import (
+        build_i3screen_drug_prefill,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="i3screen",
+        )
+        prefill = await build_i3screen_drug_prefill(db, candidate)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    return I3ScreenDrugPrefillResponse(**asdict(prefill))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/order",
+    response_model=I3ScreenDrugOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_i3screen_drug_test",
+)
+async def order_i3screen_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenDrugOrderBody | None = Body(default=None),
+) -> Any:
+    """Create an i3screen drug order. Values are normalized to the Ordering API spec."""
+    from datetime import date as date_cls
+    from datetime import datetime as datetime_cls
+
+    from fleetmule_core.services.i3screen_drug_service import I3ScreenDrugOrderOptions
+
+    options = I3ScreenDrugOrderOptions()
+    save_to_fleetmule = False
+    if body is not None:
+        save_to_fleetmule = bool(body.save_to_fleetmule)
+        dob = None
+        if body.dob:
+            try:
+                dob = date_cls.fromisoformat(body.dob.strip()[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dob must be YYYY-MM-DD",
+                ) from exc
+        end_dt: datetime_cls | str | None = None
+        if body.expiration_date_time:
+            end_dt = body.expiration_date_time.strip()
+        options = I3ScreenDrugOrderOptions(
+            org_id=body.org_id,
+            location_code=body.location_code,
+            package_code=body.package_code,
+            first_name=body.first_name,
+            last_name=body.last_name,
+            license_state=body.license_state,
+            license_number=body.license_number,
+            dob=dob,
+            phone=body.phone,
+            email=body.email,
+            address=body.address,
+            city=body.city,
+            region=body.region,
+            postal_code=body.postal_code,
+            order_reason=body.order_reason,
+            expiration=end_dt,
+            dot_agency=body.dot_agency,
+            report_message=body.report_message,
+            lab_location_code=body.lab_location_code,
+            observed_collection=body.observed_collection,
+            scheduling_mode=(body.scheduling_mode or "participant").strip(),
+        )
+    try:
+        result = await hiring_service.order_i3screen_drug_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            options=options,
+            save_to_fleetmule=save_to_fleetmule,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = result.drug_test_notes or {}
+    cases = notes.get("cases") if isinstance(notes.get("cases"), list) else []
+    return I3ScreenDrugOrderResponse(
+        candidate=result,
+        case_number=notes.get("case_number"),
+        cases=[str(c) for c in cases],
+        scheduling_url=notes.get("scheduling_url"),
+        expiration=notes.get("expiration"),
+        order_reference_number=notes.get("order_reference_number"),
+    )
+
+
+def _i3screen_site_item(site: Any) -> I3ScreenSiteItem:
+    return I3ScreenSiteItem(
+        collection_site_link_id=site.collection_site_link_id,
+        collection_site_id=site.collection_site_id,
+        name=site.name,
+        address=site.address,
+        address2=site.address2,
+        city=site.city,
+        state=site.state,
+        postal_code=site.postal_code,
+        phone=site.phone,
+        latitude=site.latitude,
+        longitude=site.longitude,
+        distance_miles=site.distance_miles,
+        resulting_vendor_name=site.resulting_vendor_name,
+        collection_type_name=site.collection_type_name,
+        is_electronic_ordering=site.is_electronic_ordering,
+        dot_collection=site.dot_collection,
+        contract_price=site.contract_price,
+        hours=[
+            I3ScreenSiteHoursItem(
+                day=h.day,
+                opens=h.opens,
+                closes=h.closes,
+                closed_for_lunch=h.closed_for_lunch,
+                open_24_hours=h.open_24_hours,
+            )
+            for h in site.hours
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/collection-sites",
+    response_model=I3ScreenSiteListResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="list_i3screen_collection_sites",
+)
+async def list_i3screen_collection_sites(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenSiteSearchBody | None = Body(default=None),
+) -> Any:
+    """Search i3screen collection sites for this candidate's open case.
+
+    POST rather than GET because the search carries a full street address, and
+    it mirrors i3screen's own verb. Blank filters fall back to the candidate's
+    address, then the carrier's.
+    """
+    from fleetmule_core.integrations.i3screen.scheduling import (
+        normalize_search_radius,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        list_i3screen_collection_sites as _list_sites,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        resolve_case_number,
+    )
+
+    filters = body or I3ScreenSiteSearchBody()
+    try:
+        case_number = resolve_case_number(candidate)
+        result = await _list_sites(
+            db,
+            client_id=client.id,
+            candidate=candidate,
+            postal_code=filters.postal_code,
+            search_radius=filters.search_radius,
+            address=filters.address,
+            municipality=filters.municipality,
+            province=filters.province,
+            show_price=filters.show_price,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    return I3ScreenSiteListResponse(
+        success=result.success,
+        message=result.message,
+        reason=result.reason,
+        case_number=case_number,
+        search_radius=normalize_search_radius(filters.search_radius),
+        sites=[_i3screen_site_item(s) for s in result.sites],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/schedule",
+    response_model=I3ScreenScheduleResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_i3screen_drug_test",
+)
+async def schedule_i3screen_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenScheduleBody = Body(...),
+) -> Any:
+    """Book the candidate's i3screen case at the chosen collection site.
+
+    Takes ``collection_site_link_id`` from the site search — the site/vendor
+    pairing, not the site id. The picked row is echoed back in ``site`` so the
+    booking can be displayed without re-querying a case that is no longer
+    schedulable.
+    """
+    from fleetmule_core.integrations.i3screen.scheduling import (
+        I3ScreenSite,
+        I3ScreenSiteHours,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        resolve_case_number,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        schedule_i3screen_drug_test as _schedule,
+    )
+
+    picked = None
+    if body.site is not None:
+        picked = I3ScreenSite(
+            collection_site_link_id=body.site.collection_site_link_id,
+            collection_site_id=body.site.collection_site_id,
+            name=body.site.name,
+            address=body.site.address,
+            address2=body.site.address2,
+            city=body.site.city,
+            state=body.site.state,
+            postal_code=body.site.postal_code,
+            phone=body.site.phone,
+            latitude=body.site.latitude,
+            longitude=body.site.longitude,
+            distance_miles=body.site.distance_miles,
+            resulting_vendor_name=body.site.resulting_vendor_name,
+            collection_type_name=body.site.collection_type_name,
+            is_electronic_ordering=body.site.is_electronic_ordering,
+            dot_collection=body.site.dot_collection,
+            contract_price=body.site.contract_price,
+            hours=[
+                I3ScreenSiteHours(
+                    day=h.day,
+                    opens=h.opens,
+                    closes=h.closes,
+                    closed_for_lunch=h.closed_for_lunch,
+                    open_24_hours=h.open_24_hours,
+                )
+                for h in body.site.hours
+            ],
+        )
+
+    try:
+        case_number = resolve_case_number(candidate)
+        result = await _schedule(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            collection_site_link_id=body.collection_site_link_id,
+            site=picked,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    return I3ScreenScheduleResponse(
+        candidate=result,
+        case_number=case_number,
+        collection_site_link_id=body.collection_site_link_id,
     )
 
 
