@@ -112,9 +112,17 @@ class ShareLinkCreate(BaseModel):
 
 
 class ShareLinkRead(BaseModel):
+    """A share link as it appears on the audit lists.
+
+    Deliberately without ``token`` and ``url``. The lists are gated on
+    ``binder.view``, which every viewer holds, and a live token is a bearer
+    credential for the whole binder: publishing it here would let the one role
+    denied ``binder.share`` hand an inspector a link by reading somebody
+    else's. Minting a link stays a separate permission and returns the token
+    once, on :class:`ShareLinkMintRead`.
+    """
+
     id: int
-    token: str
-    url: str
     vehicle_id: int
     unit_number: str | None = None
     channel: str
@@ -129,6 +137,18 @@ class ShareLinkRead(BaseModel):
     #: opening the link and adding a view to its own audit trail.
     document_count: int
     gap_count: int
+
+
+class ShareLinkMintRead(ShareLinkRead):
+    """The one response that carries the credential: what minting returns.
+
+    Gated on ``binder.share`` (or the delivery routes that mint on the
+    caller's behalf), so the token reaches the caller that just created it and
+    nowhere else.
+    """
+
+    token: str
+    url: str
 
 
 class ShareLinkViewRead(BaseModel):
@@ -152,7 +172,8 @@ class BinderDeliveryRead(BaseModel):
     """
 
     binder: BinderRead
-    share: ShareLinkRead
+    #: Minted by this call, so it carries the token and URL.
+    share: ShareLinkMintRead
 
     #: S3 keys, not URLs. The agent's file-delivery tool signs an existing
     #: object under the caller's tenant prefix — it cannot fetch a URL, and a
@@ -441,7 +462,9 @@ class BinderQrCardRead(BaseModel):
     about a phone number.
     """
 
-    share: ShareLinkRead
+    #: Minted or reused by this call, which is gated on ``binder.share`` — and
+    #: ``share_url`` below carries the same token anyway.
+    share: ShareLinkMintRead
     cover: BinderCoverPageRead
     unit_number: str
     usdot_number: str | None = None

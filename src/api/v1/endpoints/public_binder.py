@@ -211,7 +211,7 @@ async def get_public_binder_logo(
 
     settings = resolve_binder_settings(carrier.settings)
     key = settings.cover_page.logo_s3_key
-    payload = await fetch_cover_logo(key)
+    payload = await fetch_cover_logo(key, client_id=link.client_id)
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="No logo configured."

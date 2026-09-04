@@ -125,6 +125,7 @@ from src.schemas.binder import (
     FleetReadinessRead,
     ShareLinkCreate,
     ShareLinkDetailRead,
+    ShareLinkMintRead,
     ShareLinkRead,
 )
 from src.services import binder_service
@@ -175,11 +176,16 @@ def _user_label(user: CurrentUser) -> str:
 
 
 def _share_payload(link: BinderShareLink, *, unit_number: str | None = None) -> dict:
+    """The audit view of a link — no token, no URL.
+
+    The token is a bearer credential for the whole binder, so it is added by
+    :func:`_mint_payload` on the responses that are allowed to carry it rather
+    than emitted here and trimmed off again by a response model. A route that
+    forgets its schema then leaks nothing.
+    """
     snapshot = link.snapshot or {}
     return {
         "id": link.id,
-        "token": link.token,
-        "url": binder_service.share_url(link.token),
         "vehicle_id": link.vehicle_id,
         "unit_number": unit_number
         or (snapshot.get("identity") or {}).get("unit_number"),
@@ -197,6 +203,15 @@ def _share_payload(link: BinderShareLink, *, unit_number: str | None = None) -> 
             [d for s in snapshot.get("sections", []) for d in s.get("documents", [])]
         ),
         "gap_count": len(snapshot.get("gaps", [])),
+    }
+
+
+def _mint_payload(link: BinderShareLink, *, unit_number: str | None = None) -> dict:
+    """The audit view plus the credential, for the caller that just minted it."""
+    return {
+        **_share_payload(link, unit_number=unit_number),
+        "token": link.token,
+        "url": binder_service.share_url(link.token),
     }
 
 
@@ -873,7 +888,9 @@ async def get_binder_cover_logo(
     behind the carrier's own auth.
     """
     settings = resolve_binder_settings(client.settings)
-    payload = await fetch_cover_logo(settings.cover_page.logo_s3_key)
+    payload = await fetch_cover_logo(
+        settings.cover_page.logo_s3_key, client_id=client.id
+    )
     if not payload:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="No logo uploaded."
@@ -1518,7 +1535,7 @@ async def download_vehicle_binder_document_file(
 
 @router.post(
     "/vehicles/{vehicle_id}/share",
-    response_model=ShareLinkRead,
+    response_model=ShareLinkMintRead,
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="create_vehicle_binder_share_link",
@@ -1557,7 +1574,7 @@ async def create_vehicle_binder_share_link(
         ) from None
 
     await notify_binder_gaps(db, binder=binder, carrier=client)
-    return _share_payload(link, unit_number=vehicle.unit_number)
+    return _mint_payload(link, unit_number=vehicle.unit_number)
 
 
 @router.get(
@@ -1603,7 +1620,11 @@ async def list_carrier_binder_share_links(
 @router.get(
     "/shares/{share_id}",
     response_model=ShareLinkDetailRead,
-    dependencies=[Depends(require_carrier_permission("binder.view"))],
+    # ``binder.revoke``, not ``binder.view``: this is the row an operator opens
+    # to decide whether to kill a link, and it carries the viewer audit — who
+    # scanned it, from where, on what. The roles trusted to end a share are the
+    # ones trusted to read who used it.
+    dependencies=[Depends(require_carrier_permission("binder.revoke"))],
     operation_id="get_binder_share_link",
 )
 async def get_binder_share_link(
@@ -1614,7 +1635,7 @@ async def get_binder_share_link(
 ) -> Any:
     """One share link with its full view history."""
     link = await _get_link(db, client_id=client.id, share_id=share_id)
-    views = await list_views(db, share_link_id=link.id)
+    views = await list_views(db, client_id=client.id, share_link_id=link.id)
     return {
         **_share_payload(link),
         "views": [
@@ -1806,7 +1827,7 @@ async def get_vehicle_binder_qr_card(
 
     base = f"/api/v1/carriers/{client.id}/binder"
     return {
-        "share": _share_payload(link, unit_number=vehicle.unit_number),
+        "share": _mint_payload(link, unit_number=vehicle.unit_number),
         "cover": {
             **settings.cover_page.model_dump(exclude={"logo_s3_key"}),
             "has_logo": bool(settings.cover_page.logo_s3_key),
@@ -1913,7 +1934,14 @@ async def deliver_driver_binder(
         )
 
     vehicles = await resolve_driver_vehicles(db, driver_ids=[driver.id])
-    tractors = [v for v in vehicles if v.type != VehicleType.trailer]
+    # The assignment join does not carry a tenant predicate, so a stale row
+    # pointing at another carrier's unit would otherwise compose that carrier's
+    # binder — or name its unit number in the 409. Filter here.
+    tractors = [
+        v
+        for v in vehicles
+        if v.type != VehicleType.trailer and v.client_id == client.id
+    ]
 
     if not tractors:
         raise HTTPException(
@@ -2042,7 +2070,7 @@ async def _deliver(
     base = f"/api/v1/carriers/{client.id}/binder"
     return {
         "binder": binder_payload(binder),
-        "share": _share_payload(link, unit_number=vehicle.unit_number),
+        "share": _mint_payload(link, unit_number=vehicle.unit_number),
         # ``None`` when the object did not land in storage. Absent is honest;
         # a key pointing at nothing would be attached, tapped, and 404 at the
         # roadside. The share URL and summary carry the reply either way.
