@@ -32,8 +32,9 @@ repos:
         name: forbid AI co-author trailers (Claude Code, Cursor, Copilot, ...)
         description: >-
           Rejects commit messages carrying Co-authored-by / Generated-by trailers that
-          name an AI coding tool. Commits are authored by people.
+          name an AI coding tool, any Claude-*/Cursor-*/Copilot-* trailer, and any
+          session-id trailer. Commits are authored by people.
         language: pygrep
-        entry: '(?i)^(co-authored-by|co-authored by|generated-by|assisted-by|authored-by):.*\b(claude|anthropic|cursor|cursoragent|copilot|chatgpt|openai|gemini|jules|codex|aider|devin|windsurf|sweep)\b|generated with \[?claude code|noreply@anthropic\.com|cursor\.(com|sh)'
+        entry: '(?i)^(co-authored-by|co-authored by|generated-by|assisted-by|authored-by|reviewed-by|signed-off-by):.*\b(claude|anthropic|cursor|cursoragent|copilot|chatgpt|openai|gemini|jules|codex|aider|devin|windsurf|sweep)\b|^[a-z-]*(claude|cursor|copilot|anthropic|codex|aider|devin|windsurf)[a-z-]*:|^[a-z-]*session[-_ ]?id[a-z-]*:|generated with \[?claude code|noreply@anthropic\.com|cursor\.(com|sh)'
         args: [--ignore-case]
         stages: [commit-msg]
