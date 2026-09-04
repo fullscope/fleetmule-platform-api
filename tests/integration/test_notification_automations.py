@@ -54,6 +54,32 @@ async def _connect_group(
     return group
 
 
+async def _legacy_rule_with_stale_destination(
+    db: AsyncSession, carrier: Client
+) -> UcAutomationRule:
+    """A rule holding a destination the carrier is not connected to.
+
+    Written straight to the DB because the endpoint refuses one today — this
+    is the shape of a row created before the check existed, or one whose group
+    was disconnected afterwards.
+    """
+    rule = UcAutomationRule(
+        carrier_id=carrier.id,
+        name="Legacy Rule",
+        event_name="safety_event_created",
+        event_names=["safety_event_created"],
+        conditions={},
+        actions={
+            "type": "notify_channels",
+            "emails": [],
+            "telegram_chat_ids": ["-100legacy"],
+        },
+        active=True,
+    )
+    await rule.save(db)
+    return rule
+
+
 async def _connect_dm(
     db: AsyncSession,
     carrier: Client,
@@ -624,6 +650,113 @@ class TestNotificationAutomationsTelegramDestinations:
             f"{_base_url(carrier.id)}/{rule.id}",
             headers=headers,
             json={"name": "Legacy Rule Renamed"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_chat_ids"] == ["-100legacy"]
+
+    @pytest.mark.asyncio
+    async def test_update_resending_the_stored_list_unchanged_is_allowed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The settings form resends the stored list on every save.
+
+        ``NotificationAutomationFormDialog`` seeds ``telegram_chat_ids`` from
+        the rule and sends it whenever it is non-empty, so a rename arrives
+        carrying the stored destinations. Gating on "was the field supplied"
+        would 422 here — the rename this branch of the check exists to allow.
+        """
+        carrier = await _make_carrier(db, "9996020")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        rule = await _legacy_rule_with_stale_destination(db, carrier)
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{rule.id}",
+            headers=headers,
+            json={"name": "Renamed", "telegram_chat_ids": ["-100legacy"]},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["telegram_chat_ids"] == ["-100legacy"]
+
+    @pytest.mark.asyncio
+    async def test_active_toggle_on_a_rule_with_a_stale_destination_is_allowed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Turning a bad rule off must not be the edit that cannot be saved.
+
+        The list view toggles ``{"active": ...}`` alone, so the stored list is
+        what a merged-list check would see — and refusing it would leave the
+        rule firing with no way to stop it short of deleting the rule.
+        """
+        carrier = await _make_carrier(db, "9996021")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        rule = await _legacy_rule_with_stale_destination(db, carrier)
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{rule.id}",
+            headers=headers,
+            json={"active": False},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["active"] is False
+
+    @pytest.mark.asyncio
+    async def test_update_adding_an_unconnected_id_beside_a_stored_one_returns_422(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Grandfathering the stored id must not grandfather a new one with it.
+
+        This is the property the leniency is traded against: a rule can keep a
+        destination that predates the check, but it can never *gain* one.
+        """
+        carrier = await _make_carrier(db, "9996022")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        rule = await _legacy_rule_with_stale_destination(db, carrier)
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{rule.id}",
+            headers=headers,
+            json={"telegram_chat_ids": ["-100legacy", "-100somebody_elses"]},
+        )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "-100somebody_elses" in detail
+        # Only the newly added id is named — the stored one is not the caller's
+        # problem on this edit, and naming it would send them to fix the wrong id.
+        assert "-100legacy" not in detail
+
+        await db.refresh(rule)
+        assert rule.actions["telegram_chat_ids"] == ["-100legacy"]
+
+    @pytest.mark.asyncio
+    async def test_update_resending_a_stored_id_with_padding_is_allowed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """ "Already stored" is compared the way delivery compares.
+
+        A stored list can hold a padded string or a bare number, so matching
+        raw values would read ``" -100legacy"`` as a new destination and 422
+        an edit that changes nothing.
+        """
+        carrier = await _make_carrier(db, "9996023")
+        await give_carrier_access(db, admin_user, carrier)
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        rule = await _legacy_rule_with_stale_destination(db, carrier)
+
+        response = await client.patch(
+            f"{_base_url(carrier.id)}/{rule.id}",
+            headers=headers,
+            json={"telegram_chat_ids": ["  -100legacy  "]},
         )
 
         assert response.status_code == 200

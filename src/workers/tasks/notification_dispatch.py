@@ -25,7 +25,10 @@ from fleetmule_core.services.telegram_share_service import (
     TelegramShareService,
 )
 
-from src.services.telegram_destination_service import drop_unconnected_chat_ids
+from src.services.telegram_destination_service import (
+    drop_unconnected_chat_ids,
+    get_connected_chat_ids,
+)
 from src.settings import settings
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -398,9 +401,18 @@ async def _dispatch_notification_automations_async(payload: dict) -> None:
             )
             return
 
+        # Resolved once and shared across the rules, keyed by carrier so a
+        # rule whose carrier differs from the dispatched one cannot be
+        # filtered against the wrong carrier's chats. Every rule here belongs
+        # to ``client_id`` today, so this holds one entry — but the key is
+        # what keeps that an observation rather than something to remember.
+        connected_by_carrier: dict[int, set[str]] = {}
+
         for rule in rules:
             try:
-                await _execute_automation_rule(rule, payload, db=db)
+                await _execute_automation_rule(
+                    rule, payload, db=db, connected_by_carrier=connected_by_carrier
+                )
             except Exception as exc:
                 logger.exception(
                     "notification_automations_rule_error",
@@ -419,7 +431,11 @@ async def _dispatch_notification_automations_async(payload: dict) -> None:
 
 
 async def _execute_automation_rule(
-    rule: UcAutomationRule, payload: dict, *, db=None
+    rule: UcAutomationRule,
+    payload: dict,
+    *,
+    db=None,
+    connected_by_carrier: dict[int, set[str]] | None = None,
 ) -> None:
     """Evaluate rule conditions and execute rule actions against the event payload.
 
@@ -442,6 +458,12 @@ async def _execute_automation_rule(
     and reading the carrier's connected Telegram chats, which is not — with
     no session a destination cannot be verified, so every chat id is dropped
     rather than sent unverified. Emails are unaffected either way.
+
+    ``connected_by_carrier`` is the dispatcher's per-event scratch cache for
+    that second read, keyed by carrier id and filled here on first use. It is
+    an optimisation only: omitted, this reads the set itself, which is what a
+    caller invoking one rule should do. It must never be shared across events
+    — a disconnect between them has to be seen.
 
     # TODO(task-34-followup): Extend _execute_automation_rule to support the
     # full automation action vocabulary from automation_runner.py (e.g.
@@ -482,10 +504,19 @@ async def _execute_automation_rule(
         # two agree today — taking it from the rule keeps that so.
         carrier_id = rule.carrier_id
 
+        connected_ids = None
+        if db is not None and connected_by_carrier is not None:
+            if carrier_id not in connected_by_carrier:
+                connected_by_carrier[carrier_id] = await get_connected_chat_ids(
+                    db, carrier_id
+                )
+            connected_ids = connected_by_carrier[carrier_id]
+
         telegram_chat_ids = await drop_unconnected_chat_ids(
             db,
             carrier_id,
             actions.get("telegram_chat_ids", []),
+            connected_ids=connected_ids,
             rule_id=rule.id,
             event_type=payload.get("event_type"),
         )

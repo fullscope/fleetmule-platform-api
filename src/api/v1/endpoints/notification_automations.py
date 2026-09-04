@@ -20,7 +20,11 @@ from src.schemas.notification_automation import (
     NotificationAutomationRead,
     NotificationAutomationUpdate,
 )
-from src.services.telegram_destination_service import partition_chat_ids
+from src.services.telegram_destination_service import (
+    normalize_chat_ids,
+    partition_chat_ids,
+    split_connected,
+)
 
 router = APIRouter()
 
@@ -205,12 +209,26 @@ async def update_notification_automation(
             detail="At least one of emails or telegram_chat_ids is required",
         )
 
-    # Only ids the caller actually sent are checked. Re-checking the stored
-    # list would make an unrelated edit (a rename, a toggle) fail on a
-    # destination that predates this check — those are dropped at delivery
-    # instead, which is where they can be logged against a real event.
-    if telegram_supplied:
-        await _refuse_unconnected_chat_ids(db, client.id, telegram_chat_ids)
+    # Only ids this update would *add* are checked, not every id it sends.
+    # Gating on whether the field was supplied does not survive either real
+    # caller: the settings form seeds the list from the stored rule and
+    # resends it on every save (fleetmule-platform-web,
+    # ``AutomationsPage.tsx`` → ``NotificationAutomationFormDialog``), so a
+    # rename arrives carrying the stored ids, and that page's list-view
+    # active toggle PATCHes ``{"active": ...}`` alone, so
+    # checking the merged list instead would 422 the one edit that turns a
+    # bad rule off. Both would fail on a destination that predates this
+    # check, which is the case create-time validation cannot have seen.
+    #
+    # Introducing an unconnected id is still refused, which is the property
+    # that matters: a rule cannot gain a destination outside the carrier.
+    # Ones already stored stay until the caller removes them and are dropped
+    # at delivery, where they are logged against a real event.
+    stored_chat_ids = normalize_chat_ids(
+        rule.actions.get("telegram_chat_ids", []) if rule.actions else []
+    )
+    _already_stored, newly_added = split_connected(telegram_chat_ids, stored_chat_ids)
+    await _refuse_unconnected_chat_ids(db, client.id, newly_added)
 
     for field, value in update_data.items():
         setattr(rule, field, value)

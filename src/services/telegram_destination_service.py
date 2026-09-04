@@ -68,6 +68,20 @@ def _normalize(chat_id: object) -> str:
     return str(chat_id).strip()
 
 
+def normalize_chat_ids(chat_ids: list[Any]) -> set[str]:
+    """Canonicalize *chat_ids* into a set for comparison, dropping blanks.
+
+    The set counterpart to :func:`split_connected`'s left-hand side, for a
+    caller holding a list it wants to compare *against* rather than filter —
+    the update endpoint asking which supplied ids are not already on the rule.
+    Public for the same reason ``split_connected`` is: a stored list can carry
+    a padded string or a bare number (see :func:`_normalize`), and a caller
+    that compares raw values would read ``-100123`` and ``"-100123"`` as two
+    different destinations.
+    """
+    return {normalized for raw in chat_ids if (normalized := _normalize(raw))}
+
+
 async def get_connected_chat_ids(db, carrier_id: int) -> set[str]:
     """Return every Telegram chat id *carrier_id* has connected.
 
@@ -92,9 +106,7 @@ async def get_connected_chat_ids(db, carrier_id: int) -> set[str]:
         )
     ).all()
 
-    return {
-        normalized for raw in (*group_ids, *dm_ids) if (normalized := _normalize(raw))
-    }
+    return normalize_chat_ids([*group_ids, *dm_ids])
 
 
 def split_connected(
@@ -115,6 +127,12 @@ def split_connected(
     Public so a caller checking many rules for one carrier (the audit script)
     can resolve the set once without re-implementing the comparison — a second
     copy of that rule is how an audit drifts from what delivery actually does.
+
+    The set is whatever the caller resolved, which is not always the connected
+    chats: the update endpoint passes the ids already stored on the rule, to
+    separate the ones an edit would newly add from the ones it is only
+    resending. Same comparison, different question — and comparing raw values
+    there would answer it wrongly for a padded or numeric stored id.
     """
     connected: list[Any] = []
     unconnected: list[Any] = []
@@ -141,6 +159,8 @@ async def drop_unconnected_chat_ids(
     db,
     carrier_id: int,
     chat_ids: list[Any],
+    *,
+    connected_ids: set[str] | None = None,
     **log_fields,
 ) -> list[Any]:
     """Delivery-time filter: return only the chat ids *carrier_id* connected.
@@ -148,6 +168,14 @@ async def drop_unconnected_chat_ids(
     Fails closed. Without a session the set cannot be read, so every id is
     dropped rather than sent unverified — the premise of this path is that a
     stored id may name a chat outside the carrier.
+
+    *connected_ids* lets a caller filtering several rules for one carrier
+    resolve the set once and still get the drop logging, rather than two
+    SELECTs per rule against the same two tables. It must be the set for
+    *carrier_id*: passing another carrier's would silently authorise that
+    carrier's chats, which is the hole this module exists to close. ``None``
+    means "read it here"; an empty set is a carrier with no connections and
+    is honoured as such.
 
     A drop is logged as one line per delivery naming every id dropped, not one
     line per id: a stale rule fires once per event, and a carrier mid-burst
@@ -158,17 +186,19 @@ async def drop_unconnected_chat_ids(
     if not chat_ids:
         return []
 
-    if db is None:
-        logger.error(
-            "notification_automation_telegram_destination_unverifiable",
-            carrier_id=carrier_id,
-            dropped_chat_ids=list(chat_ids),
-            reason="no db session",
-            **log_fields,
-        )
-        return []
+    if connected_ids is None:
+        if db is None:
+            logger.error(
+                "notification_automation_telegram_destination_unverifiable",
+                carrier_id=carrier_id,
+                dropped_chat_ids=list(chat_ids),
+                reason="no db session",
+                **log_fields,
+            )
+            return []
+        connected_ids = await get_connected_chat_ids(db, carrier_id)
 
-    connected, unconnected = await partition_chat_ids(db, carrier_id, chat_ids)
+    connected, unconnected = split_connected(chat_ids, connected_ids)
 
     if unconnected:
         logger.error(
