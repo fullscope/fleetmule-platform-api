@@ -24,6 +24,7 @@ from fastapi import (
 from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
@@ -561,6 +562,32 @@ async def delete_carrier(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
+
+    is_platform_staff = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    is_owner_by_id = carrier.owner_id == current_user.id
+    owner_role_result = await db.exec(
+        select(UserCarrierRole)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == current_user.id,
+            UserCarrierRole.carrier_id == carrier_id,
+            CarrierRole.name == "carrier_owner",
+        )
+        .limit(1)
+    )
+    is_owner_by_role = owner_role_result.first() is not None
+    if not (is_platform_staff or is_owner_by_id or is_owner_by_role):
+        log.warning(
+            "carrier_delete_denied", carrier_id=carrier_id, user_id=current_user.id
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the carrier owner can delete this carrier",
+        )
+
     owner_id = carrier.owner_id
     carrier.deleted_at = datetime.now(UTC)
     await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)

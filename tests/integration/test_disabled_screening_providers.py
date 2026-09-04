@@ -194,6 +194,30 @@ class TestDisabledProviderSettings:
         assert resp.status_code == 200
         assert resp.json()["default_providers"]["mvr"] == "tazworks"
 
+    @pytest.mark.asyncio
+    async def test_can_select_i3screen_drug_test(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="I3SCREEN01")
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers=_auth(admin_token),
+            json={"default_providers": {"drug_test": "i3screen"}},
+        )
+
+        assert resp.status_code == 200
+        providers = resp.json()["default_providers"]
+        assert providers["drug_test"] == "i3screen"
+        assert providers["mvr"] == "tazworks"
+
+        read = await client.get(
+            f"/api/v1/carriers/{carrier.id}/settings",
+            headers=_auth(admin_token),
+        )
+        assert read.status_code == 200
+        assert read.json()["default_providers"]["drug_test"] == "i3screen"
+
 
 # ---------------------------------------------------------------------------
 # MVR — every ordering path is blocked

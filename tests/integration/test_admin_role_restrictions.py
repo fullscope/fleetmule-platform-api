@@ -135,7 +135,7 @@ class TestAdminCreateUserRoleRestrictions:
         assert "super_admin" in response.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_admin_can_create_manager_user(
+    async def test_admin_can_create_non_admin_role_user(
         self,
         client: AsyncClient,
         admin_user: User,
@@ -149,7 +149,7 @@ class TestAdminCreateUserRoleRestrictions:
                 "email": "newmanager@example.com",
                 "first_name": "New",
                 "last_name": "Manager",
-                "role": "manager",
+                "role": "user",
                 "password": "SecurePassword123!",
             },
         )
@@ -157,7 +157,7 @@ class TestAdminCreateUserRoleRestrictions:
         assert response.status_code == 200
         data = response.json()
         assert data["email"] == "newmanager@example.com"
-        assert data["role"] == "manager"
+        assert data["role"] == "user"
 
     @pytest.mark.asyncio
     async def test_super_admin_can_create_admin_user(

@@ -95,6 +95,15 @@ async def create_user(
             detail="A user with this email already exists",
         )
 
+    # RBV2: 'manager' is retired and can no longer be assigned to new/existing
+    # users via the API. Existing rows with role == manager are grandfathered
+    # until an admin downgrades them via PATCH.
+    if user_in.role == SystemRoleEnum.manager:
+        raise HTTPException(
+            status_code=400,
+            detail="The 'manager' role is retired and can no longer be assigned",
+        )
+
     # Prevent admin from creating admin or super_admin users
     if current_user.role != SystemRoleEnum.super_admin and user_in.role in {
         SystemRoleEnum.super_admin,
@@ -174,6 +183,16 @@ async def update_user(
     user = await db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+
+    # RBV2: 'manager' is retired and can no longer be assigned. Existing rows
+    # with role == manager are grandfathered until downgraded to another role
+    # (that downgrade path itself must keep working, hence checked here rather
+    # than on `user.role`).
+    if user_in.role == SystemRoleEnum.manager:
+        raise HTTPException(
+            status_code=400,
+            detail="The 'manager' role is retired and can no longer be assigned",
+        )
 
     current_user_is_super_admin = current_user.role == SystemRoleEnum.super_admin
     current_user_is_admin = current_user.role in (
