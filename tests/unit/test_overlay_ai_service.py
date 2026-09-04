@@ -1228,22 +1228,22 @@ def _hybrid_settings(
 
 
 def _extend_geometry() -> DetectedOverlayConfig:
-    """Adapter output: boxes already in the page render's pixel space."""
+    """Adapter output: top-left PDF-POINT boxes, as ENG-634's adapter returns."""
     return DetectedOverlayConfig(
         page_count=1,
         fields={
             "driver_full_name_1": DetectedTextFieldPixel(
-                page=0, x=120, y=240, width=300, height=26
+                page=0, x=72, y=144, width=200, height=18
             ),
         },
         checkboxes={
             "consent_yes": DetectedCheckboxFieldPixel(
-                page=0, x=60, y=420, width=14, height=14
+                page=0, x=40, y=300, width=10, height=10
             ),
         },
         signatures={
             "examiner_signature_1": DetectedSignatureFieldPixel(
-                page=0, x=90, y=610, width=260, height=44
+                page=0, x=60, y=500, width=180, height=30
             ),
         },
     )
@@ -1426,12 +1426,12 @@ class TestDetectOverlayFieldsHybrid:
         assert snap_calls == []
         assert meta["geometry_snap"]["skipped"] is True
 
-        # The stored box is the adapter's box converted straight to PDF points.
-        render = renders[0]
+        # points -> render pixels -> points is lossless, so the stored box is
+        # the adapter's box unchanged.
         source = _extend_geometry().fields["driver_full_name_1"]
-        expected_x = round(source.x * render.width_pt / render.width_px, 2)
         stored = overlay["fields"]["driver_full_name_1"]
-        assert stored["x"] == pytest.approx(expected_x, abs=0.02)
+        assert stored["x"] == pytest.approx(source.x, abs=0.05)
+        assert stored["max_width"] == pytest.approx(source.width, abs=0.05)
 
     @pytest.mark.asyncio
     async def test_semantic_pass_sees_pages_without_the_ruler(
@@ -1779,10 +1779,11 @@ class TestDetectOverlayFieldsHybrid:
         assert meta["fallback_reason"] == "extend_adapter_space_mismatch"
 
     @pytest.mark.asyncio
-    async def test_adapter_receives_render_pixel_dimensions(self, monkeypatch) -> None:
-        """The adapter cannot derive the vision downscale from points alone."""
+    async def test_adapter_gets_the_documented_two_argument_call(
+        self, monkeypatch
+    ) -> None:
+        """ENG-634's adapter takes (run, page_geometries) in PDF points."""
         calls = _install_fake_extend(monkeypatch)
-        renders = _letter_page_renders(1)
 
         with (
             patch("src.settings.get_settings", return_value=_hybrid_settings()),
@@ -1792,12 +1793,27 @@ class TestDetectOverlayFieldsHybrid:
             ),
             patch(
                 "src.services.overlay_ai_service.render_pdf_pages_to_png",
-                return_value=renders,
+                return_value=_letter_page_renders(1),
             ),
         ):
             await detect_overlay_fields(pdf_bytes=_make_blank_pdf(1))
 
         geom = calls["page_geometries"][0]
-        assert geom["width_px"] == renders[0].width_px
-        assert geom["height_px"] == renders[0].height_px
-        assert geom["width"] == 612.0
+        assert set(geom) == {"width", "height", "origin_x", "origin_y"}
+        assert (geom["width"], geom["height"]) == (612.0, 792.0)
+
+    def test_point_boxes_are_scaled_into_render_pixel_space(self) -> None:
+        render = _letter_page_renders(1)[0]
+        scaled = svc_module._extend_points_to_render_pixels(
+            _extend_geometry(), [render]
+        )
+
+        source = _extend_geometry().fields["driver_full_name_1"]
+        box = scaled.fields["driver_full_name_1"]
+        assert box.x == pytest.approx(source.x * render.width_px / render.width_pt)
+        assert box.y == pytest.approx(source.y * render.height_px / render.height_pt)
+        # Scaled up, because the render is larger than 612x792 points.
+        assert box.width > source.width
+        # And it now fits the render, which is what normalize_detected_overlay
+        # and the space guard require.
+        assert box.x + box.width <= render.width_px

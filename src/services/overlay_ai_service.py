@@ -1843,36 +1843,28 @@ def _adapt_extend_run(
     page_geometries: list[dict[str, float]],
     page_renders: list[PageRender],
 ) -> tuple[DetectedOverlayConfig, dict]:
-    """Convert an Extend run to pixel-space boxes via the ENG-634 adapter.
+    """Convert an Extend run to render-pixel boxes via the ENG-634 adapter.
 
-    **Space contract:** the returned boxes must be in each page's *AI render*
-    pixel space — the same ``PageRender.width_px`` × ``height_px`` the vision
-    pipeline's boxes live in, i.e. after the Anthropic vision downscale, not
-    ``points × DPI/72``. Everything downstream (``normalize_detected_overlay``
-    with ``snap=False``, and the prompt's points listing) converts using those
-    dimensions, so a box in any other space is silently mis-placed.
+    **Space contract:** ``extend_run_to_detected_overlay`` returns boxes in
+    **top-left PDF-point** space. ``normalize_detected_overlay`` expects
+    **top-left AI-render pixel** space (``PageRender.width_px`` ×
+    ``height_px``, i.e. after the Anthropic vision downscale), so the two are
+    bridged here by :func:`_extend_points_to_render_pixels`. Both spaces share
+    a top-left origin, making this a pure per-axis scale — and since normalize
+    converts straight back with the same factors, the round trip is lossless
+    and Extend's boxes are never actually moved.
 
-    The per-page pixel dimensions are therefore passed to the adapter as extra
-    ``width_px`` / ``height_px`` keys on each geometry dict — they cannot be
-    derived from PDF points alone. :func:`_validate_extend_space` then checks
-    the result actually landed in that space and falls back rather than
-    emitting a page of wrong boxes.
+    :func:`_validate_extend_space` then checks the result really did land in
+    render-pixel space, so a future change to either side falls back to Claude
+    instead of silently emitting a page of mis-placed fields.
     """
     try:
         from src.services.overlay_extend_adapter import extend_run_to_detected_overlay
     except ImportError as exc:
         raise ExtendGeometryUnavailable("extend_adapter_unavailable") from exc
 
-    px_by_page = {r.page_index: (r.width_px, r.height_px) for r in page_renders}
-    enriched: list[dict[str, float]] = []
-    for index, geom in enumerate(page_geometries):
-        width_px, height_px = px_by_page.get(index, (0, 0))
-        enriched.append(
-            {**geom, "width_px": float(width_px), "height_px": float(height_px)}
-        )
-
     try:
-        adapted = extend_run_to_detected_overlay(run, enriched)
+        adapted = extend_run_to_detected_overlay(run, page_geometries)
     except Exception as exc:
         raise ExtendGeometryUnavailable(
             f"extend_adapter_error:{type(exc).__name__}"
@@ -1885,12 +1877,57 @@ def _adapt_extend_run(
     if not isinstance(detected, DetectedOverlayConfig):
         raise ExtendGeometryUnavailable("extend_adapter_bad_output")
 
+    detected = _extend_points_to_render_pixels(detected, page_renders)
     _validate_extend_space(detected, page_renders)
 
     stats_dict = stats.as_dict() if hasattr(stats, "as_dict") else (stats or {})
     if not isinstance(stats_dict, dict):
         stats_dict = {}
     return detected, stats_dict
+
+
+def _extend_points_to_render_pixels(
+    detected: DetectedOverlayConfig,
+    page_renders: list[PageRender],
+) -> DetectedOverlayConfig:
+    """Scale top-left PDF-point boxes into top-left AI-render pixel space.
+
+    Both spaces have their origin at the page's top-left corner, so this is a
+    per-axis scale with no flip. Page metadata (label, description, …) is
+    carried through untouched.
+    """
+    if not page_renders:
+        return detected
+
+    scale_by_page: dict[int, tuple[float, float]] = {}
+    for render in page_renders:
+        if render.width_pt > 0 and render.height_pt > 0:
+            scale_by_page[render.page_index] = (
+                render.width_px / render.width_pt,
+                render.height_px / render.height_pt,
+            )
+    if not scale_by_page:
+        return detected
+
+    default_scale = scale_by_page[min(scale_by_page)]
+    scaled = DetectedOverlayConfig(page_count=detected.page_count)
+
+    for section_name, model_cls in (
+        ("fields", DetectedTextFieldPixel),
+        ("checkboxes", DetectedCheckboxFieldPixel),
+        ("signatures", DetectedSignatureFieldPixel),
+    ):
+        dest: dict = getattr(scaled, section_name)
+        for field_id, raw_cfg in getattr(detected, section_name).items():
+            cfg = _cfg_to_dict(raw_cfg)
+            sx, sy = scale_by_page.get(int(cfg.get("page") or 0), default_scale)
+            cfg["x"] = float(cfg.get("x") or 0) * sx
+            cfg["y"] = float(cfg.get("y") or 0) * sy
+            cfg["width"] = max(float(cfg.get("width") or 0) * sx, 0.01)
+            cfg["height"] = max(float(cfg.get("height") or 0) * sy, 0.01)
+            dest[field_id] = model_cls(**cfg)
+
+    return scaled
 
 
 # A box may legitimately touch the page edge; anything well beyond it means the
