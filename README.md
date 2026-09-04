@@ -64,3 +64,16 @@ All settings use the `APP_` prefix (Pydantic Settings, `APP__` nested
 delimiter). Copy `.env.example` to `.env` and fill in your values. Required
 fields: `APP_DATABASE_URL`, `APP_SECRET_KEY`, `APP_GOOGLE_CLIENT_ID`,
 `APP_GOOGLE_CLIENT_SECRET`.
+
+## Pre-commit hooks
+
+This repo uses [pre-commit](https://pre-commit.com). Install once per clone:
+
+```bash
+uv tool install pre-commit   # or: pipx install pre-commit
+pre-commit install           # installs the pre-commit AND commit-msg hooks
+```
+
+The commit-msg hook rejects AI co-author trailers (`Co-authored-by: Claude …`, Cursor,
+Copilot, etc.) — commits are authored by people. Run `pre-commit run --all-files` to
+check everything manually.
