@@ -358,8 +358,12 @@ async def get_document_counts(
     `document_count` still counts every document they hold, and `file_count`
     says how many of those carry a file.
 
-    `entity_name` is null for entity types that have no display name
-    (inspections) and for a row pointing at a record outside this carrier.
+    `entity_name` is null in three cases, and they are not the same answer:
+    the entity type has no display name (inspections); the row points at a
+    record outside this carrier; or the caller may see documents but not the
+    entity itself — vehicle names need fleet access. A null is never evidence
+    that a record is unnamed, so report the tally and say the name was not
+    available rather than describing the entity as having none.
     """
     file_count = func.count(EntityDocumentFile.id)
     document_count = func.count(distinct(EntityDocument.id))
