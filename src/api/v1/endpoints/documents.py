@@ -24,10 +24,11 @@ from fleetmule_core.models.document_request import (
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.services.telegram_share_service import TelegramShareService
+from sqlalchemy import distinct, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
-from sqlmodel import select
+from sqlmodel import col, select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -44,6 +45,7 @@ from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
     DocumentLabelAdd,
     DocumentLinkRequest,
+    EntityDocumentCountRead,
     EntityDocumentCreate,
     EntityDocumentFileCreate,
     EntityDocumentFileRead,
@@ -319,6 +321,127 @@ async def list_unlinked_documents(
         default_column=EntityDocument.created_at,
     )
     return await paginate(db, stmt)
+
+
+@router.get(
+    "/counts",
+    response_model=FleetPage[EntityDocumentCountRead],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="get_document_counts",
+)
+async def get_document_counts(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    entity_type: EntityType,
+    has_files: bool = False,
+) -> Any:
+    """How many documents each entity of one type holds, one row per entity.
+
+    Answers "who has documents" in a single call: page 1's `total` is how many
+    entities have at least one, and the rows name them busiest first. Prefer
+    this over calling `list_documents` once per record — on a carrier with a
+    few hundred drivers that is a few hundred calls returning whole document
+    rows, and it is what this endpoint exists to replace.
+
+    Entities with no documents are absent rather than listed with zero.
+    `has_files=true` narrows to entities holding at least one document with a
+    file attached, which is the stricter reading of "has documents"; their
+    `document_count` still counts every document they hold, and `file_count`
+    says how many of those carry a file.
+
+    `entity_name` is null for entity types that have no display name
+    (inspections) and for a row pointing at a record outside this carrier.
+    """
+    file_count = func.count(EntityDocumentFile.id)
+    document_count = func.count(distinct(EntityDocument.id))
+
+    stmt = (
+        select(
+            EntityDocument.entity_id.label("entity_id"),  # type: ignore[union-attr]
+            document_count.label("document_count"),
+            file_count.label("file_count"),
+        )
+        .outerjoin(
+            EntityDocumentFile,
+            EntityDocumentFile.document_id == EntityDocument.id,  # type: ignore[arg-type]
+        )
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_id.is_not(None),  # type: ignore[union-attr]
+        )
+        .group_by(EntityDocument.entity_id)  # type: ignore[arg-type]
+    )
+    if has_files:
+        stmt = stmt.having(file_count > 0)
+    # Busiest first, then by id so a page boundary is stable across calls.
+    stmt = stmt.order_by(document_count.desc(), EntityDocument.entity_id)
+
+    page = await paginate(db, stmt)
+
+    # One lookup for the whole page rather than one per row: the answer is
+    # per entity_type, and the page is already bounded by the page size.
+    names = await _entity_names(
+        db, client, entity_type, [row.entity_id for row in page.items]
+    )
+    page.items = [
+        EntityDocumentCountRead(
+            entity_id=row.entity_id,
+            entity_name=names.get(row.entity_id),
+            document_count=row.document_count,
+            file_count=row.file_count,
+        )
+        for row in page.items
+    ]
+    return page
+
+
+async def _entity_names(
+    db: AsyncSession,
+    client: Client,
+    entity_type: EntityType,
+    entity_ids: list[int],
+) -> dict[int, str]:
+    """Display names for *entity_ids*, or ``{}`` where the type has none.
+
+    Tenant-scoped on the name table too, not only on the documents it was
+    reached from: ``entity_id`` is a polymorphic column with no foreign key,
+    so a row pointing at another carrier's driver is a shape the schema
+    permits. Filtering here means such a row comes back nameless rather than
+    naming someone the caller may not see.
+
+    An inspection has no display name, so it is not in the mapping and its
+    rows keep ``entity_name=None`` — which the schema allows, and which reads
+    as "this type has no name" rather than as a lookup that failed.
+    """
+    if not entity_ids:
+        return {}
+
+    if entity_type in (EntityType.driver, EntityType.candidate):
+        # Candidates are Driver rows in an earlier lifecycle stage — the same
+        # table, so the same lookup answers both.
+        rows = await db.exec(
+            select(Driver.id, Driver.first_name, Driver.last_name).where(
+                Driver.client_id == client.id,
+                col(Driver.id).in_(entity_ids),
+            )
+        )
+        return {r.id: f"{r.first_name} {r.last_name}".strip() for r in rows}
+
+    if entity_type == EntityType.vehicle:
+        rows = await db.exec(
+            select(Vehicle.id, Vehicle.unit_number).where(
+                Vehicle.client_id == client.id,
+                col(Vehicle.id).in_(entity_ids),
+            )
+        )
+        return {r.id: r.unit_number for r in rows}
+
+    if entity_type == EntityType.carrier:
+        return {client.id: client.name} if client.id in entity_ids else {}
+
+    return {}
 
 
 @router.post(

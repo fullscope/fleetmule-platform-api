@@ -187,10 +187,22 @@ async def _execute_background_agent_async(job_id: str):
 
             outcome = None
             error_message: str | None = None
+            # Whether re-running this job unchanged could plausibly do better.
+            # False for a failure whose cause is the task itself, where the
+            # standing "you can ask me to run it again" sends the user to
+            # spend the same budget reaching the same point.
+            retryable = True
             turn_note: dict = {}
             turn_trace: str | None = None
             cost_bucket = None
             run_model_spec: str | None = None
+
+            # Bound before the try rather than beside the agent imports
+            # inside it: an `except` clause is evaluated whenever the body
+            # raises, including on the lines that run before those imports,
+            # and an unbound name there would turn any early failure into a
+            # NameError raised while handling it.
+            from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
 
             try:
                 ensure_worker_agents_configured()
@@ -305,6 +317,30 @@ async def _execute_background_agent_async(job_id: str):
                 )
                 error_message = str(exc)
                 await db.rollback()
+            except UsageLimitExceeded as exc:
+                # A budget outcome, not a fault: the task was too broad to
+                # finish inside one run's token limit. Ahead of the broad
+                # handler below because that one calls everything it catches
+                # an internal error and appends "you can ask me to run it
+                # again" — advice that is wrong here, since the same task
+                # spends the same budget and fails at the same point. The
+                # interactive surfaces already separate this case
+                # (``routes/chat.py``, and fm-tgbot's handler); the
+                # unattended path was the one still reporting it as a crash.
+                logger.warning(
+                    "bg_agent_usage_limit_exceeded",
+                    job_id=job_id,
+                    client_id=client_id,
+                    user_id=user_id,
+                    detail=str(exc)[:200],
+                )
+                retryable = False
+                error_message = (
+                    "it needed more analysis than one run's budget allows. "
+                    "Narrowing it — one driver, a single document type, or a "
+                    "date range — will let it finish."
+                )
+                await db.rollback()
             except Exception:
                 # Operators get the trace; the user gets a neutral sentence,
                 # because everything here (a provider outage, a bug, agents
@@ -325,6 +361,7 @@ async def _execute_background_agent_async(job_id: str):
                 conv_client_id=conv_client_id,
                 outcome=outcome,
                 error_message=error_message,
+                retryable=retryable,
                 model_spec=run_model_spec,
             )
             await _record_run_usage(
@@ -429,6 +466,7 @@ async def _deliver_outcome(
     outcome,
     error_message: str | None,
     model_spec: str | None,
+    retryable: bool = True,
 ) -> bool:
     """Post the result — or a plain-language failure notice — into the
     originating conversation, then notify the user.
@@ -458,10 +496,9 @@ async def _deliver_outcome(
         notif_title = f"Background task complete: {title}"
         notif_message = outcome.output[:500]
     else:
-        content = (
-            f"⚠️ Background task **{title}** failed: {error_message} "
-            "You can ask me to run it again."
-        )
+        content = f"⚠️ Background task **{title}** failed: {error_message}"
+        if retryable:
+            content += " You can ask me to run it again."
         notif_title = f"Background task failed: {title}"
         notif_message = error_message or ""
 

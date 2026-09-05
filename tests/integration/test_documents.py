@@ -2087,3 +2087,353 @@ class TestHtmlDocumentUpload:
         upload_kwargs = mock_s3.upload_file.call_args.kwargs
         assert upload_kwargs["content_type"] == "application/pdf"
         assert upload_kwargs["content_disposition"] is None
+
+
+# ---------------------------------------------------------------------------
+# GET /counts  (ENG-640)
+# ---------------------------------------------------------------------------
+
+
+class TestDocumentCounts:
+    """GET /api/v1/carriers/{client_id}/documents/counts
+
+    Exists so "which drivers have documents" is one call. Without it the only
+    way to answer is `list_documents` once per driver, which on a carrier with
+    a couple of hundred drivers is a couple of hundred calls returning whole
+    document rows — the sweep that spent a background run's whole token budget.
+    """
+
+    async def _driver(self, db: AsyncSession, client_id: int, name: str) -> Driver:
+        d = Driver(
+            client_id=client_id,
+            first_name=name,
+            last_name="Tester",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await d.save(db)
+        return d
+
+    @pytest.mark.asyncio
+    async def test_counts_one_row_per_entity_with_documents(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100001"
+        )
+        has_two = await self._driver(db, c.id, "Ada")
+        has_one = await self._driver(db, c.id, "Grace")
+        await self._driver(db, c.id, "Nobody")  # no documents at all
+
+        await _make_linked_doc(db, c.id, has_two.id)
+        await _make_linked_doc(db, c.id, has_two.id)
+        await _make_linked_doc(db, c.id, has_one.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        # The aggregate answer the caller came for, available from page 1
+        # without reading a single document row.
+        assert data["total"] == 2
+        by_id = {r["entity_id"]: r for r in data["items"]}
+        assert by_id[has_two.id]["document_count"] == 2
+        assert by_id[has_one.id]["document_count"] == 1
+        # A driver with no documents is absent rather than present with zero.
+        assert len(data["items"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_rows_name_the_entity(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Without the name the answer is a page of ids, and resolving those
+        means paging the drivers list too — the call this replaces."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100002"
+        )
+        driver = await self._driver(db, c.id, "Ada")
+        await _make_linked_doc(db, c.id, driver.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["entity_name"] == "Ada Tester"
+
+    @pytest.mark.asyncio
+    async def test_file_count_is_separate_from_document_count(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100003"
+        )
+        driver = await self._driver(db, c.id, "Ada")
+        doc = await _make_linked_doc(db, c.id, driver.id)
+        for n in range(3):
+            f = EntityDocumentFile(
+                document_id=doc.id,
+                s3_key=f"clients/{c.id}/d/{doc.id}/{n}.pdf",
+                filename=f"{n}.pdf",
+                mime_type="application/pdf",
+                size_bytes=10,
+            )
+            await f.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        # The join must not multiply the document count by its files.
+        assert row["document_count"] == 1
+        assert row["file_count"] == 3
+
+    @pytest.mark.asyncio
+    async def test_has_files_excludes_documents_with_no_file(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ "Has at least one file in their docs" is the stricter reading, and
+        it is the question that prompted this endpoint."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100004"
+        )
+        with_file = await self._driver(db, c.id, "Ada")
+        without = await self._driver(db, c.id, "Grace")
+
+        doc = await _make_linked_doc(db, c.id, with_file.id)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/d/{doc.id}/a.pdf",
+            filename="a.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await f.save(db)
+        await _make_linked_doc(db, c.id, without.id)  # row, but no file
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver", "has_files": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["items"][0]["entity_id"] == with_file.id
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_documents_are_not_counted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100005"
+        )
+        other = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100006"
+        )
+        mine = await self._driver(db, c.id, "Ada")
+        theirs = await self._driver(db, other.id, "Grace")
+        await _make_linked_doc(db, c.id, mine.id)
+        await _make_linked_doc(db, other.id, theirs.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["items"][0]["entity_id"] == mine.id
+
+    @pytest.mark.asyncio
+    async def test_a_document_pointing_at_another_carriers_driver_is_nameless(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``entity_id`` is polymorphic with no foreign key, so a row pointing
+        outside the carrier is a shape the schema permits. It must not
+        resolve to a name the caller is not entitled to see."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100007"
+        )
+        other = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100008"
+        )
+        foreign = await self._driver(db, other.id, "Grace")
+        await _make_linked_doc(db, c.id, foreign.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        assert row["entity_id"] == foreign.id
+        assert row["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_unlinked_documents_are_not_a_row(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100009"
+        )
+        await _make_unlinked_doc(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_vehicles_are_named_by_unit_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100010"
+        )
+        v = Vehicle(client_id=c.id, unit_number="TRK-42")
+        await v.save(db)
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.vehicle,
+            entity_id=v.id,
+            document_type="Registration",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "vehicle"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["entity_name"] == "TRK-42"
+
+    @pytest.mark.asyncio
+    async def test_counts_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        c = await _make_client_with_membership(db, test_user, usdot="2100011")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_entity_type_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Refused in the schema rather than silently returning nothing — an
+        empty page reads to a model as "nobody has documents"."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100012"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "spaceship"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_has_files_keeps_the_entitys_full_document_count(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``has_files`` narrows which entities appear, not which of their
+        documents are counted — the docstring promises exactly that, and a
+        reader who assumed otherwise would misreport the tally."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100013"
+        )
+        driver = await self._driver(db, c.id, "Ada")
+        with_file = await _make_linked_doc(db, c.id, driver.id)
+        await _make_linked_doc(db, c.id, driver.id)  # same driver, no file
+        f = EntityDocumentFile(
+            document_id=with_file.id,
+            s3_key=f"clients/{c.id}/d/{with_file.id}/a.pdf",
+            filename="a.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await f.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver", "has_files": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        assert row["document_count"] == 2
+        assert row["file_count"] == 1
