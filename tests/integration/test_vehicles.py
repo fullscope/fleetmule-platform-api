@@ -1431,6 +1431,75 @@ class TestScanRegistration:
         assert response.json()["license_plate_state"] is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("misread", ["XX", "ZZ", "Q1"])
+    async def test_scan_registration_drops_a_two_letter_non_state(
+        self,
+        misread: str,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Two characters is not the test — being a real code is.
+
+        ``normalize_permit_state`` returns the *cleaned* input when it
+        recognises nothing, so a misread "XX" comes back the right length and
+        would prefill the form looking every bit as authoritative as "IL".
+        """
+        tc = await _make_client(db, f"SR2233{misread}", f"Scan Bad State {misread}")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(
+                return_value=_extracted_registration(license_plate_state=misread)
+            )
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["license_plate_state"] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("read", "expected"),
+        [("Illinois", "IL"), ("il", "IL"), ("N.Y.", "NY"), ("Ontario", "ON")],
+    )
+    async def test_scan_registration_keeps_a_resolvable_plate_state(
+        self,
+        read: str,
+        expected: str,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The other direction — tightening the gate must not drop real ones.
+
+        Canadian provinces included: the permit portals accept them, so the
+        code set this checks against is not the 50 states.
+        """
+        tc = await _make_client(db, f"SR2244{expected}", f"Scan Good State {expected}")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(
+                return_value=_extracted_registration(license_plate_state=read)
+            )
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["license_plate_state"] == expected
+
+    @pytest.mark.asyncio
     async def test_scan_registration_drops_an_impossible_year(
         self,
         client: AsyncClient,

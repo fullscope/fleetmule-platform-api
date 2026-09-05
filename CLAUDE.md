@@ -76,13 +76,13 @@ The lifespan is composed inside `_mcp_http_app.lifespan(app)` so FastMCP's `Stre
 
 ### Route Hierarchy (src/api/v1/api.py)
 
-Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vehicles/vin-decode`, `/esign` (global), `/twilio`
+Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vin-decode`, `/esign` (global), `/twilio`
 Carrier-nested: `/carriers/{client_id}/{drivers,candidates,documents,esign,vehicles,tasks,compliance,credentials,insurance-contacts,scheduled-tasks,search,users,bot-groups,bot-dms}`
 Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carriers/{client_id}/candidates/{driver_id}/pev`
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
-VIN decode really is served at `/api/v1/vehicles/vehicles/vin-decode`: `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment. The doubled path is what the committed agent tool manifest carries, so a client that calls the tidier `/api/v1/vehicles/vin-decode` gets a 404 — and straightening it would break the pinned manifest until `fleetmule-agents` is re-released.
+VIN decode answers on two URLs. `/api/v1/vehicles/vin-decode` is the one to call. `/api/v1/vehicles/vehicles/vin-decode` also works — `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment — and it is the spelling the committed manifest carries, which a Molly running the *pinned* `fleetmule-agents` release is calling right now. So the doubled route cannot simply move: it would 404 every agent VIN decode until the pin bumps and ships. `vin_alias_router` serves the un-doubled path instead, untagged so it adds no manifest entry and no second MCP tool. Guessing the tidy URL is what ENG-637 was: a browser 404 that surfaced as "Failed to decode VIN".
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 

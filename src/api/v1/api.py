@@ -535,11 +535,23 @@ api_router.include_router(
     prefix="/carriers/{client_id}",
     tags=["fleet-maintenance", "agent:fleet"],
 )
-# VIN Decode — top-level, any authenticated user
+# VIN Decode — top-level, any authenticated user.
+# Two URLs, one handler. ``vin_router``'s own path repeats "vehicles", so this
+# mount serves ``/api/v1/vehicles/vehicles/vin-decode`` — the spelling the
+# committed manifest carries, which a Molly running the pinned
+# ``fleetmule-agents`` release is calling right now. ``vin_alias_router`` adds
+# the un-doubled ``/api/v1/vehicles/vin-decode`` for everyone else, untagged so
+# it stays off the agent/MCP surface and out of the manifest: one operation,
+# one tool. See the comment above ``vin_decode``.
 api_router.include_router(
     fleet_maintenance.vin_router,
     prefix="/vehicles",
     tags=["fleet-maintenance", "agent:fleet"],
+)
+api_router.include_router(
+    fleet_maintenance.vin_alias_router,
+    prefix="/vehicles",
+    tags=["fleet-maintenance"],
 )
 
 # Document Templates (top-level, admin)

@@ -1966,11 +1966,128 @@ def _mock_vpic_client(payload: dict) -> AsyncMock:
     return client
 
 
+class TestVINDecodeAliasPath:
+    """The un-doubled `/api/v1/vehicles/vin-decode` answers the same way.
+
+    ENG-637 was a browser calling the tidy URL and getting a 404, surfaced to
+    the user as "Failed to decode VIN". The doubled path stays because the
+    committed manifest carries it and a pinned Molly is calling it, so both
+    have to keep working — and the alias has to stay off the agent surface, or
+    the model gets two tools for one operation.
+    """
+
+    ALIAS_URL = "/api/v1/vehicles/vin-decode"
+    MANIFEST_URL = "/api/v1/vehicles/vehicles/vin-decode"
+
+    @pytest.mark.asyncio
+    async def test_both_paths_decode_identically(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """One handler, two URLs — same body from each."""
+        payload = {
+            "Results": [
+                {
+                    "ErrorCode": "0",
+                    "ErrorText": "",
+                    "Make": "FORD",
+                    "Model": "F-150",
+                    "ModelYear": "2020",
+                }
+            ]
+        }
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+        bodies = []
+        for url in (self.ALIAS_URL, self.MANIFEST_URL):
+            with patch(
+                "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+                return_value=_mock_vpic_client(payload),
+            ):
+                fm_module._vin_cache.clear()
+                response = await client.get(
+                    url, params={"vin": "1FTFW1ET0EKE12345"}, headers=headers
+                )
+            assert response.status_code == 200, f"{url} returned {response.status_code}"
+            bodies.append(response.json())
+
+        assert bodies[0] == bodies[1]
+        assert bodies[0]["year"] == 2020
+
+    @pytest.mark.asyncio
+    async def test_alias_rejects_a_malformed_vin_the_same_way(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        """Delegation, not a copy — the alias inherits the VIN shape check."""
+        response = await client.get(
+            self.ALIAS_URL,
+            params={"vin": "not a vin!"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_alias_requires_auth(self, client: AsyncClient):
+        """The tidy URL is not a way around the auth the doubled one has."""
+        response = await client.get(self.ALIAS_URL, params={"vin": "1FTFW1ET0EKE12345"})
+        assert response.status_code == 401
+
+    def test_alias_is_not_a_second_agent_tool(self):
+        """Untagged on purpose: two tools for one operation is worse than none.
+
+        The manifest and the MCP surface are both keyed on `agent:*`, so the
+        alias carrying one would publish a duplicate of `vin_decode` under a
+        different name and path.
+        """
+        from fastapi.routing import APIRoute
+
+        from src.main import app
+
+        by_path = {
+            route.path: route
+            for route in app.routes
+            if isinstance(route, APIRoute) and "vin-decode" in route.path
+        }
+        assert set(by_path) == {self.ALIAS_URL, self.MANIFEST_URL}
+
+        alias_tags = [str(t) for t in (by_path[self.ALIAS_URL].tags or [])]
+        assert not [t for t in alias_tags if t.startswith("agent:")]
+        assert "agent:fleet" in [
+            str(t) for t in (by_path[self.MANIFEST_URL].tags or [])
+        ], "the manifest path must keep its tag — a pinned Molly calls it"
+
+    def test_the_two_routes_do_not_share_an_operation_id(self):
+        """A second mount of the same router would — and that is invalid OpenAPI.
+
+        FastAPI warns ("Duplicate Operation ID") and the schema ends up with
+        two operations of one name, which is why the alias is its own route
+        rather than `include_router` a second time.
+        """
+        from src.main import app
+
+        schema = app.openapi()
+        ids = [
+            op["operationId"]
+            for path, item in schema["paths"].items()
+            if "vin-decode" in path
+            for op in item.values()
+            if "operationId" in op
+        ]
+        assert sorted(ids) == ["vin_decode", "vin_decode_alias"]
+
+
 class TestVINDecode:
     """GET /api/v1/vehicles/vehicles/vin-decode
 
     Note: the vin_router is mounted at prefix=/vehicles and the route path is
     /vehicles/vin-decode, so the effective URL is /api/v1/vehicles/vehicles/vin-decode.
+    The un-doubled alias is covered by TestVINDecodeAliasPath above.
     """
 
     @pytest.mark.asyncio

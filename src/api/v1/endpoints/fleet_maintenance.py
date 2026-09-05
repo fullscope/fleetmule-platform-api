@@ -76,6 +76,7 @@ client_router = APIRouter()
 
 # Top-level routes (no client nesting)
 vin_router = APIRouter()
+vin_alias_router = APIRouter()
 
 # In-memory VIN decode cache: {vin: (result, cached_at)}
 _vin_cache: dict[str, tuple[VINDecodeResult, datetime]] = {}
@@ -1269,6 +1270,13 @@ def _evict_expired_vins(now: datetime) -> None:
         _vin_cache.clear()
 
 
+# ``vin_router`` is mounted at prefix ``/vehicles`` and this path repeats the
+# segment, so the served URL is ``/api/v1/vehicles/vehicles/vin-decode``. The
+# doubling is a mistake, but it is the path the committed agent tool manifest
+# carries, and a deployed Molly reads that manifest out of the *pinned*
+# ``fleetmule-agents`` release — so moving this route would 404 every agent
+# VIN decode until the pin bumps and ships. It stays where it is; the alias
+# below is the URL anything else should call.
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
@@ -1366,3 +1374,22 @@ async def vin_decode(
         _evict_expired_vins(now)
     _vin_cache[vin] = (result, now)
     return result
+
+
+@vin_alias_router.get(
+    "/vin-decode",
+    response_model=VINDecodeResult,
+    operation_id="vin_decode_alias",
+)
+async def vin_decode_alias(
+    current_user: CurrentUser,
+    vin: str,
+):
+    """Decode a VIN using the NHTSA vPIC API. Results are cached for 24 h."""
+    # The un-doubled spelling of the route above, for callers that are not the
+    # agent manifest — which is every caller that has to write the URL by hand.
+    # The web client guessed this one and got a 404 for it (ENG-637), and the
+    # next person to guess will guess the same. Kept off the agent surface: its
+    # router carries no ``agent:*`` tag, so it is not a second tool describing
+    # the same operation, and the manifest does not change.
+    return await vin_decode(current_user=current_user, vin=vin)

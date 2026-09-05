@@ -703,6 +703,9 @@ async def scan_registration(
     file: UploadFile = File(..., description="Registration / cab card image or PDF"),
 ):
     """Read vehicle fields off a registration or cab card. No DB writes."""
+    from fleetmule_core.integrations.permits.us_states import (
+        _VALID_CODES as VALID_STATE_CODES,  # noqa: PLC2701
+    )
     from fleetmule_core.integrations.permits.us_states import normalize_permit_state
     from fleetmule_core.services.docs.documents import (
         extract_vehicle_registration_data,
@@ -752,6 +755,15 @@ async def scan_registration(
     # the user has no reason to doubt is worse than an empty field. Hence
     # "Illinois" resolving to IL but "Baja California" to nothing, rather than
     # a truncated "BA", and a year outside the range a vehicle can hold.
+    #
+    # Membership, not length: ``normalize_permit_state`` returns the *cleaned*
+    # input when it recognises nothing (us_states.py, "no worse than passing
+    # the raw value through"), so a misread "XX" comes back two characters
+    # long and would otherwise sail into the form looking authoritative.
+    # ``_VALID_CODES`` is private, and imported anyway rather than copied: the
+    # 66 codes it holds are the ones the permit portals accept, and a second
+    # copy here drifts in silence, where a rename upstream is an ImportError
+    # at startup.
     plate_state = normalize_permit_state(data.license_plate_state)
     this_year = datetime.now(UTC).year
     year = data.year if data.year and 1900 <= data.year <= this_year + 2 else None
@@ -763,7 +775,7 @@ async def scan_registration(
         model=_read_text(data.model),
         year=year,
         license_plate=_read_text(data.license_plate),
-        license_plate_state=plate_state if len(plate_state) == 2 else None,
+        license_plate_state=plate_state if plate_state in VALID_STATE_CODES else None,
         vehicle_type=_read_text(data.vehicle_type),
         gvwr=_read_text(data.gross_vehicle_weight),
         confidence_score=data.confidence_score,
