@@ -2,6 +2,8 @@
 Integration tests for ClientCredential CRUD endpoints.
 """
 
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -931,3 +933,77 @@ class TestCredentialSecondaryIdentifier:
         )
         assert response.status_code == 200
         assert response.json()["secondary_identifier"] == "55-5555555"
+
+
+class TestAccusourceCredentialsStatus:
+    """GET /api/v1/carriers/{client_id}/credentials/accusource-status"""
+
+    @pytest.mark.asyncio
+    async def test_unconfigured_when_vault_empty_even_if_env_has_oauth(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_client_with_membership(db, admin_user, "9800001")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/credentials/accusource-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["configured"] is False
+
+    @pytest.mark.asyncio
+    async def test_configured_from_this_carrier_vault_only(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _create_client_with_membership(db, admin_user, "9800002")
+        other = await _create_client_with_membership(db, admin_user, "9800003")
+        await _create_credential(
+            db,
+            other.id,
+            admin_user.id,
+            portal_name="accusource",
+            username="other-id",
+            password="other-secret",
+            status=CredentialStatus.verified,
+        )
+        await _create_credential(
+            db,
+            carrier.id,
+            admin_user.id,
+            portal_name="accusource",
+            username="vault-id",
+            password="vault-secret",
+            status=CredentialStatus.verified,
+        )
+
+        mock_as = MagicMock()
+        mock_as.is_configured.return_value = True
+        mock_as.get_service_ids = AsyncMock(
+            return_value={"mvr": 2560, "drug_screen": 2561}
+        )
+        mock_as.resolve_accounting = AsyncMock(return_value=("Acct1", 9))
+
+        with patch(
+            "fleetmule_core.integrations.accusource.AccuSourceClient.from_credentials",
+            return_value=mock_as,
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/credentials/accusource-status",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["configured"] is True
+        assert body["mvr_service_id"] == 2560
+        assert body["drug_service_id"] == 2561
+        assert body["accounting_code"] == "Acct1"

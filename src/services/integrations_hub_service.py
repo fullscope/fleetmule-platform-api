@@ -22,8 +22,7 @@ from typing import Any
 
 import structlog
 from fleetmule_core.integrations.accusource.credentials import (
-    AccuSourceCredentialsError,
-    resolve_accusource_credentials,
+    accusource_credentials_configured,
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
     get_socrata_service,
@@ -274,28 +273,29 @@ async def _mvrcheck_status(carrier_settings: dict | None) -> HubConnectorStatus:
     return HubConnectorStatus(key="mvrcheck", status="not_connected", meta=meta)
 
 
-async def _accusource_status(carrier_settings: dict | None) -> HubConnectorStatus:
-    """AccuSource — platform env OAuth credentials, zero carrier config."""
+async def _accusource_status(
+    db: AsyncSession, client_id: int, carrier_settings: dict | None
+) -> HubConnectorStatus:
+    """AccuSource — carrier-vaulted OAuth, never auto-connected."""
     selection = _screening_selection(carrier_settings)
     selected_for = [k for k in ("mvr", "drug_test") if selection.get(k) == "accusource"]
     meta = {"selected_for": selected_for}
 
-    try:
-        resolve_accusource_credentials()
-        env_configured = True
-    except AccuSourceCredentialsError:
-        env_configured = False
+    if not selected_for:
+        return HubConnectorStatus(key="accusource", status="not_connected", meta=meta)
 
-    if env_configured:
-        return HubConnectorStatus(key="accusource", status="auto_connected", meta=meta)
-    if selected_for:
-        return HubConnectorStatus(
-            key="accusource",
-            status="needs_attention",
-            detail="AccuSource is not configured on this platform",
-            meta=meta,
-        )
-    return HubConnectorStatus(key="accusource", status="not_connected", meta=meta)
+    configured = await accusource_credentials_configured(db, client_id)
+    if configured:
+        return HubConnectorStatus(key="accusource", status="connected", meta=meta)
+    return HubConnectorStatus(
+        key="accusource",
+        status="needs_attention",
+        detail=(
+            "No AccuSource credentials for this carrier. Add a Client ID and "
+            "Client Secret under Settings → Integrations → Credentials."
+        ),
+        meta=meta,
+    )
 
 
 async def _quest_status(
@@ -611,7 +611,10 @@ async def collect_hub_status(db: AsyncSession, client: Carrier) -> HubStatusRead
         await _safe("mvrcheck", lambda: _mvrcheck_status(client.settings))
     )
     connectors.append(
-        await _safe("accusource", lambda: _accusource_status(client.settings))
+        await _safe(
+            "accusource",
+            lambda: _accusource_status(db, client.id, client.settings),
+        )
     )
     connectors.append(
         await _safe("quest", lambda: _quest_status(db, client.id, client.settings))

@@ -1,10 +1,12 @@
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
 import json
 import re
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request, status
@@ -19,6 +21,9 @@ from src.api.v1.endpoints.auth import limiter
 from src.services import subscription_webhook
 from src.settings import get_settings
 from src.utils.svix_sig import verify_svix_signature
+
+if TYPE_CHECKING:
+    from fleetmule_core.integrations.accusource.client import AccuSourceClient
 
 logger = structlog.get_logger()
 
@@ -265,7 +270,18 @@ async def _process_tazworks_order_completed(
                 )
                 return
 
-        # Fetch the real order status from the provider API.
+        # AccuSource is carrier-scoped and raises from get_mvr_service.
+        # This handler is TazWorks-only (lookup is by TazWorks order GUID).
+        provider = (driver.mvr_provider or "").strip().lower()
+        if provider == "accusource":
+            logger.warning(
+                "tazworks_bg_skipped_accusource_provider",
+                driver_id=driver.id,
+                order_guid=order_guid,
+                provider=provider,
+            )
+            return
+
         mvr_service = get_mvr_service(driver.mvr_provider)
         try:
             status_response = await mvr_service.get_order_status(order_guid)
@@ -666,7 +682,7 @@ async def _find_drivers_by_accusource_profile(
     """Return list of (driver, channel) for a profile_id — tenant-safe.
 
     AccuSource ``profile_id`` values are small sequential integers scoped
-    *per AccuSource account* (platform-wide OAuth). Never fan out and mutate
+    *per AccuSource account* (per-carrier OAuth). Never fan out and mutate
     more than one driver per channel:
 
       - MVR lookups are scoped to ``Driver.mvr_provider == "accusource"``.
@@ -680,6 +696,11 @@ async def _find_drivers_by_accusource_profile(
         (e.g. colliding profile_id with no usable hint), that channel is
         treated as ambiguous: it is logged and excluded from the returned
         matches — never mutated.
+      - If the remaining matches span more than one ``client_id`` and there
+        is no usable client_id hint, the whole set is treated as ambiguous
+        (cross-channel collisions are realistic now that each carrier has
+        its own AccuSource account and profile ids restart from small
+        integers).
     """
     pid = str(profile_id)
 
@@ -735,6 +756,19 @@ async def _find_drivers_by_accusource_profile(
         )
     elif drug_drivers:
         matches.append((drug_drivers[0], "drug"))
+
+    if matches and hinted_driver_id is None:
+        client_ids = {d.client_id for d, _ in matches}
+        if len(client_ids) > 1:
+            logger.warning(
+                "accusource_webhook_ambiguous_profile",
+                profile_id=pid,
+                channel="cross_tenant",
+                match_count=len(matches),
+                client_ids=sorted(client_ids),
+                client_id_hint=client_id_hint,
+            )
+            return []
 
     return matches
 
@@ -894,7 +928,8 @@ async def _process_accusource_webhook(
         ``scheduled`` when the status text implies collection is underway
       - Adjudication (AI / manual) sets clear|consider / passed|failed
 
-    AccuSource OAuth is platform-wide (env). PDF fetches use a fresh client.
+    AccuSource OAuth is per-carrier. PDF fetches use that carrier's vault
+    credentials.
     """
     from fleetmule_core.db.session import async_session_factory
     from fleetmule_core.integrations.accusource import (
@@ -923,22 +958,26 @@ async def _process_accusource_webhook(
             )
             return
 
+        clients_by_carrier: dict[int, AccuSourceClient] = {}
+
+        async def _client_for(driver):
+            carrier_id = driver.client_id
+            if carrier_id not in clients_by_carrier:
+                clients_by_carrier[carrier_id] = await build_accusource_client(
+                    db, carrier_id
+                )
+            return clients_by_carrier[carrier_id]
+
         channel_client = None
         try:
-            channel_client = build_accusource_client()
+            channel_client = await _client_for(matches[0][0])
         except AccuSourceCredentialsError as exc:
             logger.warning(
                 "accusource_webhook_credentials_missing",
                 profile_id=pid,
+                client_id=matches[0][0].client_id,
                 error=str(exc),
             )
-
-        def _client_for(_driver):
-            if channel_client is None:
-                raise AccuSourceCredentialsError(
-                    "AccuSource is not configured on this server."
-                )
-            return channel_client
 
         service_channel = await _resolve_service_channel(payload, client=channel_client)
 
@@ -1017,11 +1056,12 @@ async def _process_accusource_webhook(
                 await _mark_mvr_report_ready(driver, report_url)
                 await driver.save(db)
                 try:
-                    as_client = _client_for(driver)
+                    as_client = await _client_for(driver)
                 except AccuSourceCredentialsError as exc:
                     logger.warning(
                         "accusource_webhook_pdf_skipped_no_creds",
                         driver_id=driver.id,
+                        client_id=driver.client_id,
                         error=str(exc),
                     )
                 else:
@@ -1055,11 +1095,12 @@ async def _process_accusource_webhook(
                 notes = await _mark_drug_results_ready(driver, notes, pid, report_url)
                 await driver.save(db)
                 try:
-                    as_client = _client_for(driver)
+                    as_client = await _client_for(driver)
                 except AccuSourceCredentialsError as exc:
                     logger.warning(
                         "accusource_webhook_pdf_skipped_no_creds",
                         driver_id=driver.id,
+                        client_id=driver.client_id,
                         error=str(exc),
                     )
                 else:

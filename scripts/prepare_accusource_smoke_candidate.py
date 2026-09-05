@@ -9,6 +9,10 @@ Usage (from fleetmule-platform-api, with Postgres up)::
 Sets DL / DOB / address / SSN / drug+FCRA consents, completes prior pipeline
 screening steps so Drug Test is unlocked, and sets carrier drug provider to
 AccuSource.
+
+Also add this carrier's AccuSource Client ID / Client Secret under
+Settings → Integrations → Credentials (portal name ``accusource``).
+Env ``APP_ACCUSOURCE__CLIENT_ID`` / ``CLIENT_SECRET`` are unused.
 """
 
 from __future__ import annotations

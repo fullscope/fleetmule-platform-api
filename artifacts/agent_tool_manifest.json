@@ -10504,7 +10504,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/credentials/accusource-status",
-      "summary": "Return platform AccuSource OAuth status and resolved service/accounting ids."
+      "summary": "Return this carrier's AccuSource vault status and catalog ids."
     },
     {
       "agent_domains": [
