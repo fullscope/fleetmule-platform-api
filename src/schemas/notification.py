@@ -1,8 +1,26 @@
 from datetime import datetime
+from difflib import get_close_matches
 
 from fleetmule_core.models.notification import NotificationPriority, NotificationType
+from fleetmule_core.models.notification_preferences import (
+    NotificationChannel,
+    NotificationEventType,
+)
 from pydantic import ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
+
+_MAX_REPORTED_KEY_PROBLEMS = 5
+
+
+def _did_you_mean(key: str, valid: set[str]) -> str:
+    """Return a "; did you mean ..." suffix for *key*, or "" when nothing is close.
+
+    The event catalog runs to a few dozen keys, so listing all of them in a
+    validation error is worse than useless to the model that has to read it.
+    A near-miss is the case worth spending words on.
+    """
+    matches = get_close_matches(key, sorted(valid), n=3, cutoff=0.6)
+    return f" (did you mean {', '.join(repr(m) for m in matches)}?)" if matches else ""
 
 
 class NotificationRead(SQLModel):
@@ -86,11 +104,63 @@ class NotificationEventCatalogItem(SQLModel):
 
 
 class NotificationPreferencesUpdate(SQLModel):
-    """Bulk-update notification preferences."""
+    """Bulk-update notification preferences.
+
+    Unknown event types and channels are rejected here rather than passed on.
+    ``bulk_set_preferences`` (fleetmule-core v0.54.1) checks each key against
+    ``NotificationEventType`` / ``NotificationChannel``, logs a warning and
+    ``continue``s, then returns ``None`` — so an unrecognised key produces a
+    200 carrying the *unchanged* preferences. The settings UI only ever sends
+    keys it read back from the catalog and never sees that; Molly reaches this
+    route as an agent tool with no such guarantee, and a near-miss key would
+    read to her as a change successfully applied.
+
+    The accepted set mirrors that function's own check exactly — the literal
+    ``.value`` of each enum member, not the case-insensitive form ``CIEnum``
+    would accept — because a key this schema lets through and core then skips
+    is the same silent no-op wearing a 200.
+    """
 
     model_config = ConfigDict(extra="ignore")
 
     preferences: dict[str, dict[str, bool]]
+
+    @field_validator("preferences")
+    @classmethod
+    def _reject_keys_core_would_skip(
+        cls, value: dict[str, dict[str, bool]]
+    ) -> dict[str, dict[str, bool]]:
+        valid_events = {event.value for event in NotificationEventType}
+        valid_channels = {channel.value for channel in NotificationChannel}
+
+        problems: list[str] = []
+        for event_key, channel_map in value.items():
+            if event_key not in valid_events:
+                problems.append(
+                    f"unknown event type {event_key!r}"
+                    + _did_you_mean(event_key, valid_events)
+                )
+                continue
+            problems.extend(
+                f"unknown channel {channel_key!r} for event {event_key!r}"
+                for channel_key in channel_map
+                if channel_key not in valid_channels
+            )
+
+        if problems:
+            # Capped: the payload is a map the caller controls, so a body of
+            # nothing but bad keys would otherwise put one line per key into
+            # the response and the request log. The first few are enough to
+            # fix the call.
+            shown = problems[:_MAX_REPORTED_KEY_PROBLEMS]
+            overflow = len(problems) - len(shown)
+            raise ValueError(
+                "; ".join(shown)
+                + (f" (and {overflow} more)" if overflow else "")
+                + f". Valid channels: {sorted(valid_channels)}. "
+                "GET /api/v1/notification-events lists every event type."
+            )
+        return value
 
 
 class InboxChannelNotifications(SQLModel):

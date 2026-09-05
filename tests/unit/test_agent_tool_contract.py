@@ -198,6 +198,11 @@ class TestAgentToolContract:
             "safety",
             "settings",
             "inbox",
+            # Personal, per-user notification settings. Deliberately its own
+            # domain rather than "settings": the orchestrator refuses it in
+            # group conversations, and that gate is per-delegation, so the
+            # tools have to sit behind a delegation of their own.
+            "user_prefs",
         }
         unknown_domains: list[str] = []
         for op in agent_operations:
