@@ -36,16 +36,24 @@ async def list_users(
     current_user: AdminUser,
     sort: SortParams = Depends(),
     search: str | None = Query(None, max_length=200),
+    role: list[SystemRoleEnum] | None = Query(None),
 ) -> Any:
     """List all users (admin only).
 
     ``search`` filters case-insensitively across email, first_name, and
     last_name using an ILIKE pattern (wildcard-escaped).
+
+    ``role`` restricts results to the given system roles (repeatable, e.g.
+    ``?role=admin&role=super_admin``). The super_admin visibility rule below
+    still applies on top of it.
     """
     stmt = select(User)
     # Non-super-admins cannot see super_admin users (RBV2.7: filter via users.role column).
     if current_user.role != SystemRoleEnum.super_admin:
         stmt = stmt.where(User.role != SystemRoleEnum.super_admin)
+
+    if role:
+        stmt = stmt.where(col(User.role).in_(role))
 
     if search:
         search_term = f"%{escape_ilike(search)}%"
@@ -63,6 +71,8 @@ async def list_users(
             "email": User.email,
             "first_name": User.first_name,
             "last_active_at": User.last_active_at,
+            "role": User.role,
+            "is_active": User.is_active,
         },
         default_column=User.created_at,
     )
@@ -73,6 +83,7 @@ async def list_users(
         for u in items:
             u_dict = u.model_dump()
             u_dict["has_google_login"] = u.google_id is not None
+            u_dict["has_telegram"] = u.telegram_chat_id is not None
             ret.append(UserAdminRead(**u_dict))
         return ret
 
@@ -104,14 +115,14 @@ async def create_user(
             detail="The 'manager' role is retired and can no longer be assigned",
         )
 
-    # Prevent admin from creating admin or super_admin users
-    if current_user.role != SystemRoleEnum.super_admin and user_in.role in {
-        SystemRoleEnum.super_admin,
-        SystemRoleEnum.admin,
-    }:
+    # An admin may invite another admin (or a user) but never a super_admin.
+    if (
+        user_in.role == SystemRoleEnum.super_admin
+        and current_user.role != SystemRoleEnum.super_admin
+    ):
         raise HTTPException(
             status_code=403,
-            detail="Only super_admin can create admin-level users",
+            detail="Only super_admin can create super_admin users",
         )
 
     raw_password = user_in.password or generate_password()
@@ -166,6 +177,7 @@ async def create_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
+    u_dict["has_telegram"] = user.telegram_chat_id is not None
     # RBAC v2: system role is authoritative on users.system_role (user.role attr).
     u_dict["role"] = user.role.value if user.role else user_in.role.value
     return UserAdminRead(**u_dict)
@@ -251,6 +263,7 @@ async def update_user(
 
     u_dict = user.model_dump()
     u_dict["has_google_login"] = user.google_id is not None
+    u_dict["has_telegram"] = user.telegram_chat_id is not None
     # RBAC v2: system role is authoritative on users.system_role (user.role attr).
     u_dict["role"] = user.role.value if user.role else None
     return UserAdminRead(**u_dict)
