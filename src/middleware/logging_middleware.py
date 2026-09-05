@@ -8,6 +8,59 @@ from src.settings import settings
 
 access_logger = structlog.get_logger(settings.LOG_ACCESS_LOGGER_NAME)
 
+#: What replaces a credential in a logged path.  Kept visible rather than
+#: dropped so a log line still reads as the route it was.
+_REDACTED = "<redacted>"
+
+#: Path prefixes whose URL carries a bearer credential, and which segment after
+#: the prefix that credential is.
+#:
+#: Several public surfaces authenticate with an unguessable token *in the path*
+#: — that is the whole access-control model for a binder link handed to a
+#: roadside inspector, an application link emailed to a driver applicant, and an
+#: e-signature link sent to a signer.  Logging the raw path therefore writes a
+#: working credential into the log store in plaintext, where it stays valid
+#: until the link expires and is readable by anyone with log access.  The route
+#: shape is what makes a log line useful; the secret is not.
+#:
+#: Longest prefix first — ``sign/package`` has to be tested before ``sign``, or
+#: the shorter rule redacts the package UUID and leaves the signer token.
+_SECRET_PATH_SEGMENTS: tuple[tuple[tuple[str, ...], int], ...] = (
+    (("api", "v1", "public", "binder"), 0),
+    (("api", "v1", "public", "apply"), 0),
+    (("api", "v1", "public", "sign", "package"), 1),
+    (("api", "v1", "public", "sign"), 1),
+)
+
+
+def redact_path(path: str) -> str:
+    """A logged path with any URL-borne credential replaced.
+
+    Structural only: the route, the method and the trailing segments survive, so
+    ``/api/v1/public/binder/<redacted>/documents/1/files/1`` still tells you
+    which surface was hit and how long it took.  Nothing else about the request
+    is altered — this is about what lands in the log, not what the app does.
+    """
+    segments = path.split("/")
+    # A leading "/" gives an empty first element; drop it for indexing and put
+    # it back by joining the original list.
+    parts = [s for s in segments if s]
+
+    for prefix, offset in _SECRET_PATH_SEGMENTS:
+        if tuple(parts[: len(prefix)]) != prefix:
+            continue
+        index = len(prefix) + offset
+        if index >= len(parts):
+            # The prefix matched but the credential segment is not there — a
+            # bare ``/api/v1/public/binder``. Nothing to redact.
+            return path
+        parts[index] = _REDACTED
+        leading = "/" if path.startswith("/") else ""
+        trailing = "/" if path.endswith("/") and len(path) > 1 else ""
+        return leading + "/".join(parts) + trailing
+
+    return path
+
 
 class RequestIDMiddleware:
     """
@@ -95,7 +148,7 @@ class AccessLogMiddleware:
 
             log_data = {
                 "method": method,
-                "path": path,
+                "path": redact_path(path),
                 "status_code": status_code,
                 "duration_ms": duration_ms,
                 "client_ip": client_ip,

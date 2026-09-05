@@ -53,6 +53,12 @@ from sqlmodel import select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
+from src.services.chat.attachments import (
+    ChatFileOffer,
+    build_attached_file_resolver,
+    note_block,
+    offer_chat_files,
+)
 from src.utils.extractors import (
     ExtractBudget,
     Extracted,
@@ -195,14 +201,21 @@ async def _attach_extraction_metadata(
     db: AsyncSession,
     user_message_id: UUID,
     per_file_metadata: list[dict[str, Any] | None],
+    offers: list[ChatFileOffer | None] | None = None,
 ) -> None:
-    """Merge per-file extraction outcomes into the persisted user message.
+    """Merge per-file extraction outcomes and file offers into the user message.
 
-    Index correspondence with ``attachments`` is by construction: both are
-    built from the same request-side ``files`` list. No-op when nothing was
-    extracted or the message has no attachments.
+    Index correspondence with ``attachments`` is by construction: all three are
+    built from the same request-side ``files`` list. No-op when there is
+    nothing to merge or the message has no attachments.
+
+    The offer's reference and S3 key are written here, before the agent runs,
+    because this row is how a *later* turn resolves the same file — the model
+    is allowed to act on an attachment several messages after it arrived, and
+    by then the bytes this request holds are gone.
     """
-    if not any(m is not None for m in per_file_metadata):
+    offers = offers or [None] * len(per_file_metadata)
+    if not any(m is not None for m in per_file_metadata) and not any(offers):
         return
 
     msg = await ChatMessage.find(db, user_message_id)
@@ -220,11 +233,33 @@ async def _attach_extraction_metadata(
         )
         return
 
+    if len(offers) != len(msg.attachments):
+        # Same invariant as above, for the same reason — a mismatch here would
+        # attach one file's reference to another file's row.
+        logger.warning(
+            "chat_offer_metadata_length_mismatch",
+            user_message_id=str(user_message_id),
+            attachments_len=len(msg.attachments),
+            offers_len=len(offers),
+        )
+        offers = [None] * len(msg.attachments)
+
     updated: list[dict[str, Any]] = []
-    for att, extraction in zip(msg.attachments, per_file_metadata, strict=True):
+    for att, extraction, offer in zip(
+        msg.attachments, per_file_metadata, offers, strict=True
+    ):
         merged = dict(att)
         if extraction is not None:
             merged["extraction"] = extraction
+        if offer is not None:
+            # Under their own keys: ``filename`` and ``mediaType`` are what the
+            # browser renders the attachment chip from, and the stored copy has
+            # been sanitized for an S3 key. Overwriting them would rename the
+            # user's file in the transcript to make a storage detail fit.
+            merged["reference"] = offer.reference
+            merged["s3_key"] = offer.s3_key
+            merged["stored_filename"] = offer.filename
+            merged["stored_mime"] = offer.mime
         updated.append(merged)
 
     msg.attachments = updated
@@ -239,11 +274,19 @@ async def _build_submit_message(
     db: AsyncSession | None = None,
     client_id: int | None = None,
     user_id: int | None = None,
-) -> tuple[SubmitMessage, list[dict[str, Any] | None]]:
+) -> tuple[SubmitMessage, list[dict[str, Any] | None], list[ChatFileOffer | None]]:
     """Build a Vercel AI ``SubmitMessage`` carrying the user prompt + files.
 
-    Returns the message and a parallel list of per-file extraction metadata
-    dicts (``None`` when the file was passed through as a ``FileUIPart``).
+    Returns the message, a parallel list of per-file extraction metadata dicts
+    (``None`` when the file was passed through as a ``FileUIPart``), and a
+    parallel list of file offers — the references the agent's upload tools
+    resolve back to bytes.
+
+    Reading a file and *sending* it are two different capabilities and both are
+    served here: the extraction below puts a file's text in front of the model,
+    while the offer gives it a handle it can pass to a tool. A model that has
+    read a scanned cab card still cannot reproduce the file, which is why the
+    note matters even for an attachment that extracted cleanly.
 
     ``db`` / ``client_id`` / ``user_id`` are forwarded to ``extract_for_chat``
     so the big-file summarizer's LLM tokens land in ``usage_records`` under
@@ -271,7 +314,13 @@ async def _build_submit_message(
         parts.append(TextUIPart(text=run.iter_message))
 
     per_file_metadata: list[dict[str, Any] | None] = []
+    offers: list[ChatFileOffer | None] = []
     if file_parts:
+        offers = await offer_chat_files(
+            file_parts,
+            client_id=client_id,
+            conversation_id=run.conversation_id,
+        )
         extract_sem = asyncio.Semaphore(_EXTRACT_CONCURRENCY)
 
         async def _run_one(fp: FilePartInput) -> ExtractOutcome | None:
@@ -294,8 +343,12 @@ async def _build_submit_message(
 
         outcomes = await asyncio.gather(*(_run_one(fp) for fp in file_parts))
 
-        for fp, outcome in zip(file_parts, outcomes, strict=True):
+        for fp, outcome, offer in zip(file_parts, outcomes, offers, strict=True):
             fname = fp.filename or "file"
+            if offer is not None:
+                # Before the file's own part, so the reference reads as
+                # belonging to what follows it.
+                parts.append(TextUIPart(text=note_block(offer)))
             if outcome is None:
                 parts.append(
                     FileUIPart(
@@ -325,7 +378,7 @@ async def _build_submit_message(
             )
         ],
     )
-    return submit, per_file_metadata
+    return submit, per_file_metadata, offers
 
 
 # ── Feature-gate dependency ───────────────────────────────────────────────────
@@ -1221,7 +1274,7 @@ def _build_streaming_response(
             # EventSourceParserStream.
             await queue.put(_INSTANT_ACK_FRAME)
 
-            submit_msg, extraction_metadata = await _build_submit_message(
+            submit_msg, extraction_metadata, file_offers = await _build_submit_message(
                 run,
                 file_parts,
                 on_progress=_emit_narration,
@@ -1229,6 +1282,17 @@ def _build_streaming_response(
                 client_id=client_id,
                 user_id=user_id,
             )
+            # The other half of the offer. Without a resolver on deps the
+            # orchestrator hides every file-carrying tool
+            # (``build_file_upload_tools`` filters on exactly this), so a model
+            # told to file a document would have nothing to file it with.
+            # Installed even when this turn carried no files: the model may act
+            # on one from an earlier turn, which the resolver reads back out of
+            # the conversation.
+            if run.platform_deps.attached_file_resolver is None:
+                run.platform_deps.attached_file_resolver = build_attached_file_resolver(
+                    file_offers, conversation_id=conversation_id
+                )
             # Persist extraction outcomes onto the user message's attachments
             # column. Best-effort — a failure here must not sink the stream.
             # On commit failure the async session is left in a faulted state,
@@ -1246,7 +1310,7 @@ def _build_streaming_response(
                         "fleetmule-core version is missing the field"
                     )
                 await _attach_extraction_metadata(
-                    db, user_message_id, extraction_metadata
+                    db, user_message_id, extraction_metadata, file_offers
                 )
             except Exception:
                 logger.warning(
