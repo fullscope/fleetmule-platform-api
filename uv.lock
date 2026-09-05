@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.55.0" }]
+overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.56.0" }]
 
 [[package]]
 name = "agentmail"
@@ -1257,8 +1257,8 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.30.7"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.7#a11329869fbef8254c141264f0614b5175bb91dc" }
+version = "0.30.8"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.8#7d07e5c7705d4e5993c51ecdc1ccb42bc97d3368" }
 dependencies = [
     { name = "fleetmule-core" },
     { name = "genai-prices" },
@@ -1307,6 +1307,7 @@ dependencies = [
     { name = "redis" },
     { name = "reportlab" },
     { name = "resend" },
+    { name = "segno" },
     { name = "slowapi" },
     { name = "sqlmodel" },
     { name = "stripe" },
@@ -1357,8 +1358,8 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.7" },
-    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.55.0" },
+    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.8" },
+    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.56.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
     { name = "mammoth", specifier = ">=1.8.0" },
@@ -1376,6 +1377,7 @@ requires-dist = [
     { name = "redis", specifier = ">=5.0.0" },
     { name = "reportlab", specifier = ">=4.4.10" },
     { name = "resend", specifier = ">=2.0.0" },
+    { name = "segno", specifier = ">=1.6.6" },
     { name = "slowapi", specifier = ">=0.1.9" },
     { name = "sqlmodel", specifier = ">=0.0.34" },
     { name = "stripe", specifier = ">=11.0" },
@@ -1400,8 +1402,8 @@ dev = [
 
 [[package]]
 name = "fleetmule-core"
-version = "0.55.0"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.55.0#b25322208286a82d765a3195ef8fd861d4721790" }
+version = "0.56.0"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.56.0#7124ba92eb57b3cb193fe018cec62518235916c7" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
@@ -1421,6 +1423,7 @@ dependencies = [
     { name = "pypdf" },
     { name = "reportlab" },
     { name = "resend" },
+    { name = "segno" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "sqlmodel" },
     { name = "stripe" },
@@ -3985,6 +3988,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/1c/03/e834bcd866f2f8a49a85eaff47340affa3bfa391ee9912a952a1faa68c7b/secretstorage-3.5.0.tar.gz", hash = "sha256:f04b8e4689cbce351744d5537bf6b1329c6fc68f91fa666f60a380edddcd11be", size = 19884, upload-time = "2025-11-23T19:02:53.191Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b7/46/f5af3402b579fd5e11573ce652019a67074317e18c1935cc0b4ba9b35552/secretstorage-3.5.0-py3-none-any.whl", hash = "sha256:0ce65888c0725fcb2c5bc0fdb8e5438eece02c523557ea40ce0703c266248137", size = 15554, upload-time = "2025-11-23T19:02:51.545Z" },
+]
+
+[[package]]
+name = "segno"
+version = "1.6.6"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/1c/2e/b396f750c53f570055bf5a9fc1ace09bed2dff013c73b7afec5702a581ba/segno-1.6.6.tar.gz", hash = "sha256:e60933afc4b52137d323a4434c8340e0ce1e58cec71439e46680d4db188f11b3", size = 1628586, upload-time = "2025-03-12T22:12:53.324Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d6/02/12c73fd423eb9577b97fc1924966b929eff7074ae6b2e15dd3d30cb9e4ae/segno-1.6.6-py3-none-any.whl", hash = "sha256:28c7d081ed0cf935e0411293a465efd4d500704072cdb039778a2ab8736190c7", size = 76503, upload-time = "2025-03-12T22:12:48.106Z" },
 ]
 
 [[package]]
