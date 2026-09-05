@@ -1708,7 +1708,7 @@ async def revoke_all_binder_share_links(
 
 @internal_router.get(
     "/shares/{share_id}/qr.png",
-    dependencies=[Depends(require_carrier_permission("binder.view"))],
+    dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="get_binder_share_qr",
     response_class=Response,
 )
@@ -1854,7 +1854,7 @@ async def get_vehicle_binder_qr_card(
 
 @internal_router.get(
     "/shares/{share_id}/qr-card.pdf",
-    dependencies=[Depends(require_carrier_permission("binder.view"))],
+    dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="download_binder_qr_card",
     response_class=StreamingResponse,
 )
