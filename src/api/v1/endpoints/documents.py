@@ -420,17 +420,21 @@ async def _entity_names(
     entity_type: EntityType,
     entity_ids: list[int],
 ) -> dict[int, str]:
-    """Display names for *entity_ids*, or ``{}`` where the type has none.
+    """Display names for *entity_ids*; ids with no name are simply absent.
 
-    Tenant-scoped on the name table too, not only on the documents it was
-    reached from: ``entity_id`` is a polymorphic column with no foreign key,
-    so a row pointing at another carrier's driver is a shape the schema
-    permits. Filtering here means such a row comes back nameless rather than
-    naming someone the caller may not see.
+    An id can be missing from the result for three unrelated reasons, and the
+    caller cannot tell them apart — the endpoint's own docstring says so,
+    because a model that reads a null as "this record has no name" reports it
+    that way to the user:
 
-    An inspection has no display name, so it is not in the mapping and its
-    rows keep ``entity_name=None`` — which the schema allows, and which reads
-    as "this type has no name" rather than as a lookup that failed.
+    1. The type has no display name at all (an inspection).
+    2. The row points outside this carrier. ``entity_id`` is a polymorphic
+       column with no foreign key, so that is a shape the schema permits;
+       every lookup here is tenant-scoped on the name table as well as on the
+       documents it was reached from, which turns such a row into a nameless
+       one rather than into someone the caller may not see.
+    3. The caller may read documents but not the entity — see the vehicle
+       branch.
     """
     if not entity_ids:
         return {}
@@ -458,7 +462,8 @@ async def _entity_names(
         # the same set: `recruiter` and `driver_ops` hold the second and not
         # the first. Returning the name unconditionally would hand them fleet
         # identity no other call gives them, so the counts come back and the
-        # name does not. Not symmetrical with drivers below, deliberately.
+        # name does not. Deliberately not symmetrical with the driver branch
+        # above, for the reason given there.
         if not await has_carrier_permission(db, current_user, client.id, "fleet.view"):
             return {}
         rows = await db.exec(
