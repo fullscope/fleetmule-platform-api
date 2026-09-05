@@ -14,6 +14,15 @@ LOCK_TTL_SECONDS = 800  # ~13 min — must be > time_limit (600s) and < schedule
 
 STALE_THRESHOLD_DAYS = 7
 
+# Stored on the driver the first time an unrecognised card state is seen, and
+# used to make the ERROR log (which drives the clearinghouse-consent-stuck
+# CloudWatch alarm) fire ONCE per driver instead of on every ~8-minute cycle.
+INDETERMINATE_NOTICE = (
+    "The FMCSA Clearinghouse portal returned a query state we do not yet "
+    "recognise, so the result could not be recorded automatically. "
+    "Support has been notified."
+)
+
 
 @app.task(
     name="src.workers.tasks.clearinghouse_consent_poll.poll_clearinghouse_consents",
@@ -175,6 +184,7 @@ async def _poll_clearinghouse_consents() -> None:
 
                 resolved_count = 0
                 still_pending_count = 0
+                terminal_no_result_count = 0
                 # SMS temporarily disabled — uncomment when ready to enable
                 # sms_service = get_sms_service()
 
@@ -204,6 +214,25 @@ async def _poll_clearinghouse_consents() -> None:
                         if pending_result and getattr(
                             pending_result, "indeterminate", False
                         ):
+                            # Only the FIRST sighting escalates. Re-alarming
+                            # (and re-uploading the same screenshot) on every
+                            # cycle is what turned one refused consent into 129
+                            # alarm firings; a state we still cannot parse after
+                            # the first cycle is the same single incident, and
+                            # the 7-day stale sweep below is its backstop.
+                            already_flagged = (
+                                driver.clearinghouse_error_message
+                                == INDETERMINATE_NOTICE
+                            )
+
+                            if already_flagged:
+                                logger.warning(
+                                    "clearinghouse_consent_poll_indeterminate_state_repeat",
+                                    driver_id=driver.id,
+                                    query_id=query_id,
+                                )
+                                continue
+
                             screenshot_s3_key = None
                             if pending_result.screenshot_bytes:
                                 try:
@@ -225,6 +254,21 @@ async def _poll_clearinghouse_consents() -> None:
                                         query_id=query_id,
                                         error=str(exc),
                                     )
+
+                            try:
+                                driver.clearinghouse_error_message = (
+                                    INDETERMINATE_NOTICE
+                                )
+                                await driver.save(db)
+                            except Exception:
+                                # Best-effort dedupe marker — never let it stop
+                                # the escalation below.
+                                logger.warning(
+                                    "clearinghouse_consent_poll_indeterminate_flag_failed",
+                                    driver_id=driver.id,
+                                    exc_info=True,
+                                )
+
                             logger.error(
                                 "clearinghouse_consent_poll_indeterminate_state",
                                 driver_id=driver.id,
@@ -238,6 +282,106 @@ async def _poll_clearinghouse_consents() -> None:
                     # ----------------------------------------------------------
                     try:
                         result_str = pending_result.result
+
+                        # Terminal FMCSA outcomes that carry NO compliance
+                        # result: the query ended without ever running. These
+                        # MUST resolve the driver out of consent_requested —
+                        # leaving them pending is what made driver 8941 retry
+                        # 129 times over ~18h and re-fire the
+                        # clearinghouse-consent-stuck alarm every cycle.
+                        _terminal_no_result_map = {
+                            ClearinghouseResult.consent_refused.value: (
+                                ClearinghouseResult.consent_refused,
+                                ClearinghouseStatus.consent_refused,
+                                ClearinghouseSubmissionStatus.consent_refused,
+                                "clearinghouse_consent_refused",
+                                (
+                                    "Driver refused consent on the FMCSA "
+                                    "Clearinghouse portal — the query was closed "
+                                    "without a result."
+                                ),
+                            ),
+                            ClearinghouseResult.cancelled.value: (
+                                ClearinghouseResult.cancelled,
+                                ClearinghouseStatus.cancelled,
+                                ClearinghouseSubmissionStatus.cancelled,
+                                "clearinghouse_query_cancelled_on_portal",
+                                (
+                                    "The consent request was cancelled on the "
+                                    "FMCSA Clearinghouse portal — the query was "
+                                    "closed without a result."
+                                ),
+                            ),
+                        }
+
+                        if result_str in _terminal_no_result_map:
+                            (
+                                ch_result,
+                                ch_status,
+                                ch_submission_status,
+                                activity_type,
+                                explanation,
+                            ) = _terminal_no_result_map[result_str]
+
+                            driver.clearinghouse_result = ch_result
+                            driver.clearinghouse_status = ch_status
+                            driver.clearinghouse_submission_status = (
+                                ch_submission_status
+                            )
+                            driver.clearinghouse_completed_at = now
+                            driver.clearinghouse_queried_at = now
+                            # User-visible explanation of why the check stopped;
+                            # the recruiter can re-run once it is addressed.
+                            driver.clearinghouse_error_message = explanation[:500]
+                            await driver.save(db)
+
+                            if pending_result.screenshot_bytes:
+                                try:
+                                    s3_key = await upload_clearinghouse_screenshot(
+                                        db=db,
+                                        driver=driver,
+                                        screenshot_bytes=(
+                                            pending_result.screenshot_bytes
+                                        ),
+                                        uploaded_by_id=None,
+                                        document_type="clearinghouse_full_query",
+                                    )
+                                    driver.clearinghouse_screenshot_s3_key = s3_key
+                                    await driver.save(db)
+                                except Exception as exc:
+                                    logger.warning(
+                                        "clearinghouse_consent_poll_screenshot_upload_failed",
+                                        driver_id=driver.id,
+                                        query_id=query_id,
+                                        error=str(exc),
+                                    )
+
+                            activity = CandidateActivity(
+                                driver_id=driver.id,
+                                type=activity_type,
+                                description=explanation,
+                                metadata_={
+                                    "result": result_str,
+                                    "method": "consent_poll",
+                                    "query_id": query_id,
+                                },
+                            )
+                            await activity.save(db)
+
+                            # Deliberately NOT done here, unlike a real result:
+                            #  - no stage auto-advance (nothing was cleared)
+                            #  - no AI screening review (there is no report)
+                            # Logged at INFO: this is a normal, expected FMCSA
+                            # outcome, not an operations failure, so it must not
+                            # feed the consent-stuck alarm.
+                            terminal_no_result_count += 1
+                            logger.info(
+                                "clearinghouse_consent_terminal_no_result",
+                                driver_id=driver.id,
+                                query_id=query_id,
+                                result=result_str,
+                            )
+                            continue
 
                         _result_map = {
                             ClearinghouseResult.not_prohibited.value: (
@@ -277,6 +421,9 @@ async def _poll_clearinghouse_consents() -> None:
                         driver.clearinghouse_completed_at = now
                         driver.clearinghouse_status = ch_status
                         driver.clearinghouse_queried_at = now
+                        # Clear any earlier "state we could not parse" notice —
+                        # the query did resolve in the end.
+                        driver.clearinghouse_error_message = None
                         await driver.save(db)
 
                         # Upload screenshot if available
@@ -408,6 +555,7 @@ async def _poll_clearinghouse_consents() -> None:
                 logger.info(
                     "clearinghouse_consent_poll_summary",
                     resolved=resolved_count,
+                    terminal_no_result=terminal_no_result_count,
                     still_pending=still_pending_count,
                 )
 

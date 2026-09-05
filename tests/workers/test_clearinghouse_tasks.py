@@ -925,6 +925,262 @@ class TestConsentPollIndeterminate:
 
 
 # ---------------------------------------------------------------------------
+# _poll_clearinghouse_consents — terminal FMCSA outcomes with NO result
+#
+# Regression for the 2026-09-01/02 alarm storm: driver 8941 refused consent on
+# the FMCSA portal, the poller had no branch for it, and the driver stayed in
+# consent_requested — retried 129 times over ~18h, logging an ERROR (and thus
+# re-firing the clearinghouse-consent-stuck alarm) every ~8 minutes.
+#
+# The same stranding happens when a consent request is cancelled from inside the
+# Clearinghouse portal rather than through our own cancel flow.
+# ---------------------------------------------------------------------------
+
+
+class TestConsentPollTerminalNoResult(TestConsentPollIndeterminate):
+    """Reuses the fake db/service/driver builders from the indeterminate suite."""
+
+    async def _run(self, driver, pending, mock_review, mock_upload=None):
+        mock_db_ctx = self._make_db([driver])
+        mock_service = self._make_service([pending])
+        mock_upload = mock_upload or AsyncMock(return_value="s3://ch/terminal.png")
+        mock_auto_advance = AsyncMock()
+        mock_activity = MagicMock()
+        mock_activity.save = AsyncMock()
+
+        with (
+            patch(
+                "src.workers.tasks.clearinghouse_consent_poll.get_async_db",
+                return_value=mock_db_ctx,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.get_clearinghouse_check",
+                return_value=mock_service,
+            ),
+            patch(
+                "fleetmule_core.integrations.clearinghouse.screenshot.upload_clearinghouse_screenshot",
+                new=mock_upload,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review",
+                new=mock_review,
+            ),
+            patch(
+                "fleetmule_core.services.hiring_service.maybe_auto_advance",
+                new=mock_auto_advance,
+            ),
+            patch(
+                "fleetmule_core.models.candidate.CandidateActivity",
+                return_value=mock_activity,
+            ),
+        ):
+            from src.workers.tasks.clearinghouse_consent_poll import (
+                _poll_clearinghouse_consents,
+            )
+
+            await _poll_clearinghouse_consents()
+
+        return mock_auto_advance, mock_activity
+
+    async def test_consent_refused_resolves_driver_out_of_consent_requested(self):
+        from fleetmule_core.models.driver import (
+            ClearinghouseResult,
+            ClearinghouseStatus,
+            ClearinghouseSubmissionStatus,
+        )
+
+        driver = self._make_driver("8cf9079f-f719-4588-b861-fbed96e0ee61")
+        pending = self._pending_result(
+            "8cf9079f-f719-4588-b861-fbed96e0ee61",
+            resolved=True,
+            result=ClearinghouseResult.consent_refused.value,
+            screenshot_bytes=b"png-bytes",
+        )
+        mock_review = MagicMock()
+
+        mock_auto_advance, mock_activity = await self._run(driver, pending, mock_review)
+
+        # The whole point: the driver must NOT stay in consent_requested.
+        assert (
+            driver.clearinghouse_submission_status
+            == ClearinghouseSubmissionStatus.consent_refused
+        )
+        assert (
+            driver.clearinghouse_submission_status
+            != ClearinghouseSubmissionStatus.consent_requested
+        )
+        assert driver.clearinghouse_result == ClearinghouseResult.consent_refused
+        assert driver.clearinghouse_status == ClearinghouseStatus.consent_refused
+        # Never recorded as a pass — this is not a compliance determination.
+        assert driver.clearinghouse_result != ClearinghouseResult.not_prohibited
+        assert (
+            driver.clearinghouse_submission_status
+            != ClearinghouseSubmissionStatus.completed
+        )
+        # A recruiter-visible reason is stored.
+        assert "refused" in (driver.clearinghouse_error_message or "").lower()
+        # No report exists, so no AI review and no stage auto-advance.
+        mock_review.delay.assert_not_called()
+        mock_auto_advance.assert_not_awaited()
+        # Audit trail written.
+        mock_activity.save.assert_awaited()
+
+    async def test_portal_cancellation_resolves_driver(self):
+        from fleetmule_core.models.driver import (
+            ClearinghouseResult,
+            ClearinghouseStatus,
+            ClearinghouseSubmissionStatus,
+        )
+
+        driver = self._make_driver("q-portal-cancelled")
+        pending = self._pending_result(
+            "q-portal-cancelled",
+            resolved=True,
+            result=ClearinghouseResult.cancelled.value,
+            screenshot_bytes=None,
+        )
+        mock_review = MagicMock()
+
+        mock_auto_advance, _ = await self._run(driver, pending, mock_review)
+
+        assert (
+            driver.clearinghouse_submission_status
+            == ClearinghouseSubmissionStatus.cancelled
+        )
+        assert driver.clearinghouse_result == ClearinghouseResult.cancelled
+        assert driver.clearinghouse_status == ClearinghouseStatus.cancelled
+        assert "cancelled" in (driver.clearinghouse_error_message or "").lower()
+        mock_review.delay.assert_not_called()
+        mock_auto_advance.assert_not_awaited()
+
+    async def test_refusal_screenshot_is_persisted_as_evidence(self):
+        from fleetmule_core.models.driver import ClearinghouseResult
+
+        driver = self._make_driver("q-refused-shot")
+        pending = self._pending_result(
+            "q-refused-shot",
+            resolved=True,
+            result=ClearinghouseResult.consent_refused.value,
+            screenshot_bytes=b"png-bytes",
+        )
+        mock_upload = AsyncMock(return_value="s3://ch/refused.png")
+
+        await self._run(driver, pending, MagicMock(), mock_upload=mock_upload)
+
+        mock_upload.assert_awaited_once()
+        assert mock_upload.call_args.kwargs["screenshot_bytes"] == b"png-bytes"
+        assert driver.clearinghouse_screenshot_s3_key == "s3://ch/refused.png"
+
+    async def test_terminal_state_logs_no_error_event(self):
+        """A refusal is a normal FMCSA outcome — it must not feed the alarm.
+
+        The clearinghouse-consent-stuck CloudWatch alarm is driven by ERROR-level
+        poll events. Emitting one per cycle for a permanently refused query is
+        exactly what produced the 129-cycle alarm storm.
+        """
+        from fleetmule_core.models.driver import ClearinghouseResult
+
+        driver = self._make_driver("q-refused-log")
+        pending = self._pending_result(
+            "q-refused-log",
+            resolved=True,
+            result=ClearinghouseResult.consent_refused.value,
+            screenshot_bytes=None,
+        )
+
+        with patch(
+            "src.workers.tasks.clearinghouse_consent_poll.logger"
+        ) as mock_logger:
+            await self._run(driver, pending, MagicMock())
+
+        error_events = [c.args[0] for c in mock_logger.error.call_args_list if c.args]
+        assert error_events == [], f"terminal state logged ERROR events: {error_events}"
+
+        info_events = [c.args[0] for c in mock_logger.info.call_args_list if c.args]
+        assert "clearinghouse_consent_terminal_no_result" in info_events
+
+    async def test_repeat_indeterminate_cycle_does_not_re_fire_the_alarm(self):
+        """An unparseable state must alarm ONCE, not every ~8-minute cycle.
+
+        This is the residual path for a state FMCSA invents in future: the
+        driver still stays pending (and the 7-day stale sweep is the backstop),
+        but the ERROR event that drives the consent-stuck CloudWatch alarm is
+        emitted only on the first sighting.
+        """
+        from src.workers.tasks.clearinghouse_consent_poll import (
+            INDETERMINATE_NOTICE,
+        )
+
+        driver = self._make_driver("q-indeterminate-repeat")
+        # Simulates a driver already flagged on an earlier cycle.
+        driver.clearinghouse_error_message = INDETERMINATE_NOTICE
+        pending = self._pending_result(
+            "q-indeterminate-repeat",
+            resolved=False,
+            result=None,
+            screenshot_bytes=b"png-bytes",
+            indeterminate=True,
+        )
+        mock_upload = AsyncMock(return_value="s3://ch/indeterminate.png")
+
+        with patch(
+            "src.workers.tasks.clearinghouse_consent_poll.logger"
+        ) as mock_logger:
+            await self._run(driver, pending, MagicMock(), mock_upload=mock_upload)
+
+        error_events = [c.args[0] for c in mock_logger.error.call_args_list if c.args]
+        assert "clearinghouse_consent_poll_indeterminate_state" not in error_events
+        # And the identical screenshot is not re-uploaded every cycle either.
+        mock_upload.assert_not_awaited()
+
+    async def test_first_indeterminate_cycle_still_fires_the_alarm(self):
+        from src.workers.tasks.clearinghouse_consent_poll import (
+            INDETERMINATE_NOTICE,
+        )
+
+        driver = self._make_driver("q-indeterminate-first")
+        driver.clearinghouse_error_message = None
+        pending = self._pending_result(
+            "q-indeterminate-first",
+            resolved=False,
+            result=None,
+            screenshot_bytes=b"png-bytes",
+            indeterminate=True,
+        )
+
+        with patch(
+            "src.workers.tasks.clearinghouse_consent_poll.logger"
+        ) as mock_logger:
+            await self._run(driver, pending, MagicMock())
+
+        error_events = [c.args[0] for c in mock_logger.error.call_args_list if c.args]
+        assert "clearinghouse_consent_poll_indeterminate_state" in error_events
+        # Marker persisted so the next cycle stays quiet.
+        assert driver.clearinghouse_error_message == INDETERMINATE_NOTICE
+
+    async def test_unknown_result_string_still_leaves_driver_pending(self):
+        """The new branches must not swallow a genuinely unparseable result."""
+        from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
+
+        driver = self._make_driver("q-unknown-result")
+        pending = self._pending_result(
+            "q-unknown-result",
+            resolved=True,
+            result="some_state_fmcsa_invented_last_week",
+            screenshot_bytes=None,
+        )
+        mock_review = MagicMock()
+
+        await self._run(driver, pending, mock_review)
+
+        assert (
+            driver.clearinghouse_submission_status
+            != ClearinghouseSubmissionStatus.completed
+        )
+        mock_review.delay.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # _sanitize_clearinghouse_error — raw automation errors must never leak into
 # user-visible fields (CandidateActivity, driver.clearinghouse_error_message,
 # the task-status API response).
