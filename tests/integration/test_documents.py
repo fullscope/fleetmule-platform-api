@@ -2495,6 +2495,53 @@ class TestDocumentCounts:
         )
         assert driver_resp.json()["total"] == 0
 
+    @pytest.mark.asyncio
+    async def test_total_answers_how_many_without_paging_the_rows(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The agent prompt tells the model to answer "how many" from page 1's
+        `total` and not to page for it. That is the whole reason this call
+        replaces a per-driver sweep, so it has to hold when the matching set
+        is larger than one page — the reported carrier had 195 drivers.
+        """
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100015"
+        )
+        with_files = 30
+        for n in range(with_files):
+            d = await self._driver(db, c.id, f"Has{n}")
+            doc = await _make_linked_doc(db, c.id, d.id)
+            f = EntityDocumentFile(
+                document_id=doc.id,
+                s3_key=f"clients/{c.id}/d/{doc.id}/a.pdf",
+                filename="a.pdf",
+                mime_type="application/pdf",
+                size_bytes=10,
+            )
+            await f.save(db)
+        # Noise the answer must exclude: a document row carrying no file, and
+        # a driver with nothing at all.
+        no_file = await self._driver(db, c.id, "NoFile")
+        await _make_linked_doc(db, c.id, no_file.id)
+        await self._driver(db, c.id, "Nothing")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver", "has_files": "true", "size": 10},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        # One page of rows, but the count is complete on it.
+        assert len(data["items"]) == 10
+        assert data["total"] == with_files
+        assert data["pages"] == 3
+
 
 class TestDocumentCountsDoesNotWidenFleetVisibility:
     """A unit number is `fleet.view` data; this route is gated on
