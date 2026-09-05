@@ -2444,6 +2444,57 @@ class TestDocumentCounts:
         assert row["document_count"] == 2
         assert row["file_count"] == 1
 
+    @pytest.mark.asyncio
+    async def test_candidates_are_counted_and_named_like_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate is a Driver row in an earlier lifecycle stage, but a
+        separate `entity_type` on the document — so it is its own path through
+        both the tally and the name lookup, and "which candidates are missing
+        paperwork" is the same question the rollup exists for."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100014"
+        )
+        cand = Driver(
+            client_id=c.id,
+            first_name="Nova",
+            last_name="Applicant",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await cand.save(db)
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.candidate,
+            entity_id=cand.id,
+            document_type="Pre-employment verification",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "candidate"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["items"][0]["entity_name"] == "Nova Applicant"
+        # The driver-typed rollup must not pick this row up: the document is
+        # filed against the candidate, and conflating the two would report a
+        # candidate's paperwork as a hired driver's.
+        driver_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert driver_resp.json()["total"] == 0
+
 
 class TestDocumentCountsDoesNotWidenFleetVisibility:
     """A unit number is `fleet.view` data; this route is gated on
