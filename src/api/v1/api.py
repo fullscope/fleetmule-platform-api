@@ -336,6 +336,14 @@ api_router.include_router(
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
 )
+# vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
+# ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
+# swallow /scan-registration as a vehicle id.
+api_router.include_router(
+    vehicles.scan_router,
+    prefix="/carriers/{client_id}/vehicles",
+    tags=["vehicles"],
+)
 # vehicles: fleet owns the fleet; driver_ops handles assignments
 api_router.include_router(
     vehicles.router,

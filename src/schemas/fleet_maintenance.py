@@ -373,8 +373,20 @@ class DVIRReportRead(SQLModel):
 
 
 class VINDecodeResult(SQLModel):
+    """The decoded fields the add-vehicle form and the fleet agent read.
+
+    These names are not vPIC's — it calls the same things ``ModelYear``,
+    ``BodyClass`` and ``FuelTypePrimary`` — so each is mapped by hand.
+    ``extra="forbid"`` keeps that honest: a vPIC key passed straight in used to
+    be dropped in silence, which is how ``model_year`` returned a null year.
+    """
+
+    model_config = ConfigDict(extra="forbid")  # type: ignore[assignment]
+
     vin: str
-    year: str | None = None
+    # An int like every other year in the fleet schema; the handler parses
+    # vPIC's string so callers do not have to.
+    year: int | None = None
     make: str | None = None
     model: str | None = None
     body_class: str | None = None

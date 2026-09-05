@@ -335,6 +335,12 @@ class TestShouldSkip:
 
         assert _should_skip("vehicles/vin-decode") is True
 
+    def test_skips_scan_registration_suffix(self):
+        """The cab card scan reads a document and writes nothing."""
+        from src.middleware.audit_middleware import _should_skip
+
+        assert _should_skip("vehicles/scan-registration") is True
+
     def test_does_not_skip_normal_path(self):
         from src.middleware.audit_middleware import _should_skip
 
