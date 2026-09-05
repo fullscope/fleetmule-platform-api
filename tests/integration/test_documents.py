@@ -2204,10 +2204,16 @@ class TestDocumentCounts:
         )
 
         assert resp.status_code == 200
-        row = resp.json()["items"][0]
+        data = resp.json()
+        row = data["items"][0]
         # The join must not multiply the document count by its files.
         assert row["document_count"] == 1
         assert row["file_count"] == 3
+        # Nor the total: it counts entities, and this is the shape that would
+        # quietly turn one driver into three. The number is reported to the
+        # user as "N drivers have documents", so a total counting joined rows
+        # is a wrong answer delivered confidently rather than a visible error.
+        assert data["total"] == 1
 
     @pytest.mark.asyncio
     async def test_has_files_excludes_documents_with_no_file(
@@ -2437,3 +2443,102 @@ class TestDocumentCounts:
         row = resp.json()["items"][0]
         assert row["document_count"] == 2
         assert row["file_count"] == 1
+
+
+class TestDocumentCountsDoesNotWidenFleetVisibility:
+    """A unit number is `fleet.view` data; this route is gated on
+    `documents.view`, and the two are not the same set.
+
+    `recruiter` and `driver_ops` hold `documents.view` without `fleet.view`,
+    so returning the name unconditionally would hand them fleet identity that
+    `list_vehicles` refuses them. Driver names are deliberately not treated
+    this way — `list_drivers` carries no permission gate, so withholding one
+    here would protect nothing.
+    """
+
+    async def _user_with_role(
+        self, db: AsyncSession, carrier: Client, role_name: str, email: str
+    ) -> str:
+        from datetime import timedelta
+
+        user = User(
+            email=email,
+            first_name="Role",
+            last_name="Tester",
+            hashed_password=get_password_hash("pass123"),
+            is_active=True,
+        )
+        await user.save(db)
+        result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
+            )
+        )
+        await db.commit()
+        return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+
+    async def _carrier_with_documented_vehicle(
+        self, db: AsyncSession, usdot: str
+    ) -> Client:
+        carrier = Client(
+            name="Counts FleetVis Co",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        v = Vehicle(client_id=carrier.id, unit_number="TRK-SECRET")
+        await v.save(db)
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=v.id,
+            document_type="Registration",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_a_role_without_fleet_view_gets_counts_but_no_unit_number(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        carrier = await self._carrier_with_documented_vehicle(db, "2100020")
+        token = await self._user_with_role(
+            db, carrier, "recruiter", "recruiter_counts@example.com"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/documents/counts",
+            params={"entity_type": "vehicle"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        # The tally is documents.view data and is still answered.
+        assert row["document_count"] == 1
+        # The identity is not.
+        assert row["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_role_with_fleet_view_still_gets_the_unit_number(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """The other direction: the gate must not cost the name to a caller
+        who is entitled to it, or the rollup stops answering "which vehicle"."""
+        carrier = await self._carrier_with_documented_vehicle(db, "2100021")
+        token = await self._user_with_role(
+            db, carrier, "carrier_owner", "owner_counts@example.com"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/documents/counts",
+            params={"entity_type": "vehicle"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["entity_name"] == "TRK-SECRET"

@@ -23,6 +23,8 @@ from fleetmule_core.models.document_request import (
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.telegram_share_service import TelegramShareService
 from sqlalchemy import distinct, func
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -323,6 +325,12 @@ async def list_unlinked_documents(
     return await paginate(db, stmt)
 
 
+# Exists because there was no way to answer "which drivers have documents"
+# except one list_documents call per driver. An agent asked exactly that,
+# found no aggregate, said so, and swept anyway until the run hit its token
+# limit. Kept out of the docstring below: that text is this route's MCP tool
+# description in full, read by the model before every call, so it carries
+# what a caller needs to choose and use the tool and nothing else.
 @router.get(
     "/counts",
     response_model=FleetPage[EntityDocumentCountRead],
@@ -339,10 +347,10 @@ async def get_document_counts(
     """How many documents each entity of one type holds, one row per entity.
 
     Answers "who has documents" in a single call: page 1's `total` is how many
-    entities have at least one, and the rows name them busiest first. Prefer
-    this over calling `list_documents` once per record — on a carrier with a
+    entities have at least one, and the rows name them busiest first. Use this
+    rather than calling `list_documents` once per record — on a carrier with a
     few hundred drivers that is a few hundred calls returning whole document
-    rows, and it is what this endpoint exists to replace.
+    rows, and it will not finish.
 
     Entities with no documents are absent rather than listed with zero.
     `has_files=true` narrows to entities holding at least one document with a
@@ -383,7 +391,11 @@ async def get_document_counts(
     # One lookup for the whole page rather than one per row: the answer is
     # per entity_type, and the page is already bounded by the page size.
     names = await _entity_names(
-        db, client, entity_type, [row.entity_id for row in page.items]
+        db,
+        client,
+        current_user,
+        entity_type,
+        [row.entity_id for row in page.items],
     )
     page.items = [
         EntityDocumentCountRead(
@@ -400,6 +412,7 @@ async def get_document_counts(
 async def _entity_names(
     db: AsyncSession,
     client: Client,
+    current_user: User,
     entity_type: EntityType,
     entity_ids: list[int],
 ) -> dict[int, str]:
@@ -419,6 +432,12 @@ async def _entity_names(
         return {}
 
     if entity_type in (EntityType.driver, EntityType.candidate):
+        # No extra permission check, unlike vehicles: `list_drivers` carries
+        # no carrier-permission gate of its own, so any member of this
+        # carrier can already read every driver's name. Withholding it here
+        # would protect nothing while making the rollup less useful. If that
+        # route ever grows a gate, this is the second place that has to know.
+        #
         # Candidates are Driver rows in an earlier lifecycle stage — the same
         # table, so the same lookup answers both.
         rows = await db.exec(
@@ -430,6 +449,14 @@ async def _entity_names(
         return {r.id: f"{r.first_name} {r.last_name}".strip() for r in rows}
 
     if entity_type == EntityType.vehicle:
+        # A unit number is `fleet.view` data — that is what `list_vehicles`
+        # asks for — and this route is gated on `documents.view`, which is not
+        # the same set: `recruiter` and `driver_ops` hold the second and not
+        # the first. Returning the name unconditionally would hand them fleet
+        # identity no other call gives them, so the counts come back and the
+        # name does not. Not symmetrical with drivers below, deliberately.
+        if not await has_carrier_permission(db, current_user, client.id, "fleet.view"):
+            return {}
         rows = await db.exec(
             select(Vehicle.id, Vehicle.unit_number).where(
                 Vehicle.client_id == client.id,

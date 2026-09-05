@@ -338,7 +338,7 @@ async def _execute_background_agent_async(job_id: str):
                 error_message = (
                     "it needed more analysis than one run's budget allows. "
                     "Narrowing it — one driver, a single document type, or a "
-                    "date range — will let it finish."
+                    "date range — should let it finish."
                 )
                 await db.rollback()
             except Exception:
