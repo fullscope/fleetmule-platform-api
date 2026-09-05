@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import structlog
+from fleetmule_core.models.driver import (
+    ClearinghouseResult,
+    ClearinghouseStatus,
+    ClearinghouseSubmissionStatus,
+    Driver,
+)
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -16,12 +22,60 @@ STALE_THRESHOLD_DAYS = 7
 
 # Stored on the driver the first time an unrecognised card state is seen, and
 # used to make the ERROR log (which drives the clearinghouse-consent-stuck
-# CloudWatch alarm) fire ONCE per driver instead of on every ~8-minute cycle.
-INDETERMINATE_NOTICE = (
+# CloudWatch alarm) fire ONCE per incident instead of on every ~8-minute cycle.
+INDETERMINATE_NOTICE_TEMPLATE = (
     "The FMCSA Clearinghouse portal returned a query state we do not yet "
     "recognise, so the result could not be recorded automatically. "
-    "Support has been notified."
+    "Support has been notified. (Query {query_id}.)"
 )
+
+
+def indeterminate_notice(query_id: str) -> str:
+    """Recruiter-visible notice for an unparseable card, keyed to its query.
+
+    The query id is what makes the dedupe marker incident-scoped rather than
+    driver-scoped. Nothing clears ``clearinghouse_error_message`` on re-dispatch
+    (``hiring_service.dispatch_clearinghouse_check`` leaves it alone; only the
+    cancel path clears it), so a driver flagged here, swept to error by the
+    7-day sweep and then re-run by a recruiter would carry the old marker into
+    the new query — and the next unparseable state would be deduped away
+    without ever alarming. A re-dispatch mints a new query id, so the marker
+    stops matching and the new incident escalates.
+    """
+    return INDETERMINATE_NOTICE_TEMPLATE.format(query_id=query_id)[:500]
+
+
+# Terminal FMCSA outcomes that carry NO compliance result: the query ended
+# without ever running. These MUST resolve the driver out of consent_requested —
+# leaving them pending is what made driver 8941 retry 129 times over ~18h and
+# re-fire the clearinghouse-consent-stuck alarm every cycle.
+#
+# Built at module scope on purpose: it is a constant, and a fleetmule-core pin
+# that predates these enum members must fail loudly at import (blocking the
+# deploy) instead of raising AttributeError inside the per-driver try, where the
+# blanket ``except Exception`` would swallow it and fail EVERY resolved consent.
+TERMINAL_NO_RESULT_MAP = {
+    ClearinghouseResult.consent_refused.value: (
+        ClearinghouseResult.consent_refused,
+        ClearinghouseStatus.consent_refused,
+        ClearinghouseSubmissionStatus.consent_refused,
+        "clearinghouse_consent_refused",
+        (
+            "Driver refused consent on the FMCSA Clearinghouse portal — the "
+            "query was closed without a result."
+        ),
+    ),
+    ClearinghouseResult.cancelled.value: (
+        ClearinghouseResult.cancelled,
+        ClearinghouseStatus.cancelled,
+        ClearinghouseSubmissionStatus.cancelled,
+        "clearinghouse_query_cancelled_on_portal",
+        (
+            "The consent request was cancelled on the FMCSA Clearinghouse "
+            "portal — the query was closed without a result."
+        ),
+    ),
+}
 
 
 @app.task(
@@ -76,12 +130,6 @@ async def _poll_clearinghouse_consents() -> None:
         upload_clearinghouse_screenshot,
     )
     from fleetmule_core.models.candidate import CandidateActivity
-    from fleetmule_core.models.driver import (
-        ClearinghouseResult,
-        ClearinghouseStatus,
-        ClearinghouseSubmissionStatus,
-        Driver,
-    )
     from sqlmodel import select
     # SMS temporarily disabled — uncomment when ready to enable
     # from fleetmule_core.integrations.sms import get_sms_service
@@ -220,9 +268,9 @@ async def _poll_clearinghouse_consents() -> None:
                             # alarm firings; a state we still cannot parse after
                             # the first cycle is the same single incident, and
                             # the 7-day stale sweep below is its backstop.
+                            notice = indeterminate_notice(query_id)
                             already_flagged = (
-                                driver.clearinghouse_error_message
-                                == INDETERMINATE_NOTICE
+                                driver.clearinghouse_error_message == notice
                             )
 
                             if already_flagged:
@@ -256,9 +304,7 @@ async def _poll_clearinghouse_consents() -> None:
                                     )
 
                             try:
-                                driver.clearinghouse_error_message = (
-                                    INDETERMINATE_NOTICE
-                                )
+                                driver.clearinghouse_error_message = notice
                                 await driver.save(db)
                             except Exception:
                                 # Best-effort dedupe marker — never let it stop
@@ -283,45 +329,14 @@ async def _poll_clearinghouse_consents() -> None:
                     try:
                         result_str = pending_result.result
 
-                        # Terminal FMCSA outcomes that carry NO compliance
-                        # result: the query ended without ever running. These
-                        # MUST resolve the driver out of consent_requested —
-                        # leaving them pending is what made driver 8941 retry
-                        # 129 times over ~18h and re-fire the
-                        # clearinghouse-consent-stuck alarm every cycle.
-                        _terminal_no_result_map = {
-                            ClearinghouseResult.consent_refused.value: (
-                                ClearinghouseResult.consent_refused,
-                                ClearinghouseStatus.consent_refused,
-                                ClearinghouseSubmissionStatus.consent_refused,
-                                "clearinghouse_consent_refused",
-                                (
-                                    "Driver refused consent on the FMCSA "
-                                    "Clearinghouse portal — the query was closed "
-                                    "without a result."
-                                ),
-                            ),
-                            ClearinghouseResult.cancelled.value: (
-                                ClearinghouseResult.cancelled,
-                                ClearinghouseStatus.cancelled,
-                                ClearinghouseSubmissionStatus.cancelled,
-                                "clearinghouse_query_cancelled_on_portal",
-                                (
-                                    "The consent request was cancelled on the "
-                                    "FMCSA Clearinghouse portal — the query was "
-                                    "closed without a result."
-                                ),
-                            ),
-                        }
-
-                        if result_str in _terminal_no_result_map:
+                        if result_str in TERMINAL_NO_RESULT_MAP:
                             (
                                 ch_result,
                                 ch_status,
                                 ch_submission_status,
                                 activity_type,
                                 explanation,
-                            ) = _terminal_no_result_map[result_str]
+                            ) = TERMINAL_NO_RESULT_MAP[result_str]
 
                             driver.clearinghouse_result = ch_result
                             driver.clearinghouse_status = ch_status

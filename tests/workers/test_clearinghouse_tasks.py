@@ -749,13 +749,12 @@ class TestConsentPollSecurityCheck:
 # ---------------------------------------------------------------------------
 
 
-class TestConsentPollIndeterminate:
-    """The poll must only advance/notify drivers whose consent truly resolved.
+class ConsentPollFakes:
+    """Fake db / service / driver builders shared by the consent-poll suites.
 
-    An indeterminate card (non-warning but no scrapeable result) must NOT mark
-    the driver resolved and must NOT enqueue run_screening_ai_review — but it
-    MUST persist the screenshot artifact. A genuinely mapped result must do the
-    opposite: advance the driver and enqueue the AI review + notification.
+    Deliberately NOT named ``Test*``: pytest collects only ``Test*`` classes, so
+    a mixin keeps the reuse without a second suite re-running the first one's
+    cases.
     """
 
     def _pending_result(
@@ -809,6 +808,16 @@ class TestConsentPollIndeterminate:
         mock_service.is_configured.return_value = True
         mock_service.check_pending_queries = AsyncMock(return_value=pending_results)
         return mock_service
+
+
+class TestConsentPollIndeterminate(ConsentPollFakes):
+    """The poll must only advance/notify drivers whose consent truly resolved.
+
+    An indeterminate card (non-warning but no scrapeable result) must NOT mark
+    the driver resolved and must NOT enqueue run_screening_ai_review — but it
+    MUST persist the screenshot artifact. A genuinely mapped result must do the
+    opposite: advance the driver and enqueue the AI review + notification.
+    """
 
     async def test_indeterminate_does_not_resolve_or_notify(self):
         from fleetmule_core.models.driver import ClearinghouseSubmissionStatus
@@ -937,7 +946,7 @@ class TestConsentPollIndeterminate:
 # ---------------------------------------------------------------------------
 
 
-class TestConsentPollTerminalNoResult(TestConsentPollIndeterminate):
+class TestConsentPollTerminalNoResult(ConsentPollFakes):
     """Reuses the fake db/service/driver builders from the indeterminate suite."""
 
     async def _run(self, driver, pending, mock_review, mock_upload=None):
@@ -1108,12 +1117,15 @@ class TestConsentPollTerminalNoResult(TestConsentPollIndeterminate):
         emitted only on the first sighting.
         """
         from src.workers.tasks.clearinghouse_consent_poll import (
-            INDETERMINATE_NOTICE,
+            indeterminate_notice,
         )
 
         driver = self._make_driver("q-indeterminate-repeat")
-        # Simulates a driver already flagged on an earlier cycle.
-        driver.clearinghouse_error_message = INDETERMINATE_NOTICE
+        # Simulates a driver already flagged on an earlier cycle of the SAME
+        # query — the same incident, so it must stay quiet.
+        driver.clearinghouse_error_message = indeterminate_notice(
+            "q-indeterminate-repeat"
+        )
         pending = self._pending_result(
             "q-indeterminate-repeat",
             resolved=False,
@@ -1135,7 +1147,7 @@ class TestConsentPollTerminalNoResult(TestConsentPollIndeterminate):
 
     async def test_first_indeterminate_cycle_still_fires_the_alarm(self):
         from src.workers.tasks.clearinghouse_consent_poll import (
-            INDETERMINATE_NOTICE,
+            indeterminate_notice,
         )
 
         driver = self._make_driver("q-indeterminate-first")
@@ -1156,7 +1168,45 @@ class TestConsentPollTerminalNoResult(TestConsentPollIndeterminate):
         error_events = [c.args[0] for c in mock_logger.error.call_args_list if c.args]
         assert "clearinghouse_consent_poll_indeterminate_state" in error_events
         # Marker persisted so the next cycle stays quiet.
-        assert driver.clearinghouse_error_message == INDETERMINATE_NOTICE
+        assert driver.clearinghouse_error_message == indeterminate_notice(
+            "q-indeterminate-first"
+        )
+
+    async def test_indeterminate_after_re_dispatch_fires_the_alarm_again(self):
+        """A new query is a new incident, even on a driver flagged before.
+
+        Nothing clears ``clearinghouse_error_message`` when a recruiter re-runs
+        the check, so a driver-scoped marker would silence every future
+        incident: flagged once → swept to error at 7 days → re-dispatched →
+        unparseable again → deduped away, no ERROR, no alarm, no screenshot.
+        """
+        from src.workers.tasks.clearinghouse_consent_poll import (
+            indeterminate_notice,
+        )
+
+        driver = self._make_driver("q-second-dispatch")
+        # Marker left over from the query BEFORE the re-dispatch.
+        driver.clearinghouse_error_message = indeterminate_notice("q-first-dispatch")
+        pending = self._pending_result(
+            "q-second-dispatch",
+            resolved=False,
+            result=None,
+            screenshot_bytes=b"png-bytes",
+            indeterminate=True,
+        )
+        mock_upload = AsyncMock(return_value="s3://ch/indeterminate-2.png")
+
+        with patch(
+            "src.workers.tasks.clearinghouse_consent_poll.logger"
+        ) as mock_logger:
+            await self._run(driver, pending, MagicMock(), mock_upload=mock_upload)
+
+        error_events = [c.args[0] for c in mock_logger.error.call_args_list if c.args]
+        assert "clearinghouse_consent_poll_indeterminate_state" in error_events
+        mock_upload.assert_awaited_once()
+        assert driver.clearinghouse_error_message == indeterminate_notice(
+            "q-second-dispatch"
+        )
 
     async def test_unknown_result_string_still_leaves_driver_pending(self):
         """The new branches must not swallow a genuinely unparseable result."""
