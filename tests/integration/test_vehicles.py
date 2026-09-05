@@ -808,6 +808,31 @@ class TestVehiclesArchiveEndpoint:
         assert data["archived_reason"] == "decommissioned"
         assert data["status"] == "inactive"
 
+    @pytest.mark.asyncio
+    async def test_archive_vehicle_without_a_body(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A body-less archive is a real request, so it must not be a 422.
+
+        ``reason`` is optional, but a bare Pydantic parameter is required
+        regardless — and the generated tool schema lists no required body
+        field, so the agent surface sends no body and used to get
+        ``422 {"loc": ["body"], "msg": "Field required"}``.
+        """
+        tc = await _make_client(db, "VA111222", "Archive No Body")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "ARCH-002")
+
+        response = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/archive",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        data = response.json()
+        assert data["archived_at"] is not None
+        assert data["archived_reason"] is None
+
 
 # ---------------------------------------------------------------------------
 # TestVehiclesRestoreEndpoint

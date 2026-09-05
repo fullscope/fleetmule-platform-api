@@ -1017,6 +1017,35 @@ class TestTriggerSyncEndpoint:
         # says which call does that.
         assert "vehicles can still be listed" in detail
         assert "inventory fetch" in detail
+        # And names the cheap call first: the snapshot answers now on
+        # permits.view, while a fetch takes permits.manage, wakes the browser
+        # worker and 429s if one ran in the last 10 minutes. A model that only
+        # wanted a list should not be sent down that path.
+        assert "get_inventory_snapshot" in detail
+        assert detail.index("get_inventory_snapshot") < detail.index(
+            "start an inventory fetch"
+        )
+
+    async def test_start_inventory_fetch_tool_description_is_for_the_model(self):
+        """The whole docstring becomes the MCP tool description.
+
+        The manifest keeps only the first paragraph, so prose added lower down
+        looks free — but the live MCP surface sends all of it, and the model
+        reads it before every call. Rationale for maintainers belongs in a
+        ``#`` comment, where neither surface picks it up.
+        """
+        from src.main import _mcp_server
+
+        tool = await _mcp_server.get_tool("start_inventory_fetch")
+        description = tool.description or ""
+
+        assert "422" not in description
+        assert "agent surface" not in description
+        # What the model does need: the cheaper call, and the two refusals it
+        # will meet that do not mean anything is broken.
+        assert "get_inventory_snapshot" in description
+        assert "409" in description
+        assert "429" in description
 
     @pytest.mark.asyncio
     async def test_trigger_sync_uninvestigated_portal_is_not_offered_a_listing(

@@ -1460,7 +1460,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/vehicles/{vehicle_id}/archive",
-      "summary": "Archive a vehicle (soft delete)."
+      "summary": "Archive a vehicle (soft delete). The reason is optional."
     },
     {
       "agent_domains": [

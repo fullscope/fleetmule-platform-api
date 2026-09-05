@@ -496,9 +496,13 @@ async def archive_vehicle(
     vehicle: VehicleDep,
     current_user: CurrentUser,
     db: AsyncSessionDep,
-    data: ArchiveReason,
+    # Defaulted because ``reason`` is optional and archiving without one is a
+    # real request. Bare, this parameter made a body-less POST a 422 — which is
+    # exactly what the agent surface sends, since the generated tool schema
+    # lists no required body field. See the note in CLAUDE.md.
+    data: ArchiveReason = ArchiveReason(),
 ):
-    """Archive a vehicle (soft delete)."""
+    """Archive a vehicle (soft delete). The reason is optional."""
     return await fleet_service.archive_vehicle(
         db,
         actor=current_user,

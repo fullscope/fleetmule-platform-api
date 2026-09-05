@@ -377,8 +377,18 @@ async def trigger_sync(
             # portal as unsupported and stopped, when the vehicles it had been
             # asked for were one call away. Name that call — a reconcile being
             # unavailable is not the same as a portal being unreadable.
+            #
+            # Cheapest first, and in that order deliberately. The saved
+            # inventory answers now, needs only ``permits.view``, and carries
+            # the time it was fetched. A fetch takes ``permits.manage``,
+            # creates a job row, wakes the browser worker and is throttled to
+            # one run per portal per 10 minutes — naming it alone sends a
+            # model that only wanted a list down the expensive path, and into
+            # a 429 if someone has run one recently.
             detail += (
-                "; its vehicles can still be listed — start an inventory fetch instead"
+                "; its vehicles can still be listed — read the saved inventory"
+                " (get_inventory_snapshot, which also reports when it was last"
+                " fetched), or start an inventory fetch to refresh it"
             )
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=detail)
 
@@ -509,6 +519,20 @@ async def get_portal_inventory(
     operation_id="start_inventory_fetch",
     tags=["agent:fleet"],
 )
+# Why ``request_body`` has a default: every field on it is optional — it carries
+# only the "alert me when it finishes" flag, which defaults to off for a caller
+# that did not ask for one, and the web confirm modal sends its value
+# explicitly. Required, it made a bare ``POST`` a 422, which is what the agent
+# surface sends: the tool schema generated from this route lists no required
+# body field. No portal's inventory could be fetched from chat, including the
+# two that can otherwise be reconciled. The default here is only read, never
+# mutated.
+#
+# A comment rather than docstring prose on purpose: this whole function
+# docstring becomes the MCP tool description the model reads before every call,
+# so a paragraph about a past 422 would be spending the model's attention on
+# something only a maintainer needs. (The generated manifest takes the first
+# paragraph; MCP takes all of it.)
 async def start_inventory_fetch(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -521,16 +545,9 @@ async def start_inventory_fetch(
     Creates a ``PermitInventoryFetch`` job row and dispatches the Celery worker,
     returning HTTP 202 with the job so the UI can immediately show progress and
     survive a page reload.  404 if the portal cannot list vehicles; 409 if a
-    fetch is already running for this portal.
-
-    The body is optional because every field on it is — it carries only the
-    "alert me when it finishes" flag, which defaults to off for a caller that
-    did not ask for one, and the web confirm modal sends its value explicitly.
-    Required, it made a bare ``POST`` a 422, which is what the agent surface
-    sends: the tool schema generated from this route lists no required body
-    field. No portal's inventory could be fetched from chat, including the two
-    that can otherwise be reconciled. The default here is only read, never
-    mutated.
+    fetch is already running for this portal; 429 if one ran within the last
+    10 minutes. To read what was already fetched, without starting a run, use
+    ``get_inventory_snapshot``.
     """
     if not has_capability(permit_type, PortalCapability.LIST_VEHICLES):
         info = get_portal(permit_type)

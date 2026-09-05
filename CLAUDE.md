@@ -145,10 +145,19 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   a bare Pydantic parameter required even when nothing in it is, and the agent
   surface then cannot call the route at all: its generated tool schema lists no
   required body field, so it sends no body and gets
-  `422 {"loc": ["body"], "msg": "Field required"}` — seen in production on
-  `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
-  should not be allowed, mark the fields that matter `required` instead; do not
-  leave the route uncallable.
+  `422 {"loc": ["body"], "msg": "Field required"}`. Seen in production on
+  `archive_vehicle` and `start_inventory_fetch`; both now carry a default.
+  Where a bare call genuinely should not be allowed, mark the fields that
+  matter `required` instead; do not leave the route uncallable.
+  - The test is whether a *body-less call is a real request*, not whether the
+    schema has a required field. It is for `archive_vehicle` (archive, no
+    reason given) and `start_inventory_fetch` (fetch, don't notify me). It is
+    not for `update_*` / `upload_*`, where an empty body is a no-op and
+    requiring one is the honest contract — which is why the ~55 other
+    agent-tagged routes in that shape are left alone rather than swept.
+    `complete_work_order`, `reopen_alert`, `remove_vehicle_from_portal` and
+    `cancel_medstop_test_request` read like the first kind and have not been
+    checked; that sweep is its own change.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
