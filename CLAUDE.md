@@ -142,6 +142,15 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Partial updates: `model_dump(exclude_unset=True)` then `setattr` loop
 - Nested routes: `/api/v1/carriers/{client_id}/drivers/{driver_id}`
 - Tag each route with `agent:<domain>` where applicable so it appears on the MCP surface for the matching tgbot sub-agent. Routes without any `agent:*` tag are excluded automatically — that is the mechanism for keeping a specific handler off the agent tool surface.
+- **A body whose fields are all optional must itself be optional** — give the
+  parameter a default (`data: ArchiveReason = ArchiveReason()`). FastAPI makes
+  a bare Pydantic parameter required even when nothing in it is, and the agent
+  surface then cannot call the route at all: its generated tool schema lists no
+  required body field, so it sends no body and gets
+  `422 {"loc": ["body"], "msg": "Field required"}` — seen in production on
+  `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
+  should not be allowed, mark the fields that matter `required` instead; do not
+  leave the route uncallable.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
