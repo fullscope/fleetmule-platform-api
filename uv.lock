@@ -8,7 +8,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.55.0" }]
+overrides = [{ name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.56.0" }]
 
 [[package]]
 name = "agentmail"
@@ -1257,8 +1257,8 @@ wheels = [
 
 [[package]]
 name = "fleetmule-agents"
-version = "0.30.7"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.7#a11329869fbef8254c141264f0614b5175bb91dc" }
+version = "0.30.8"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.8#7d07e5c7705d4e5993c51ecdc1ccb42bc97d3368" }
 dependencies = [
     { name = "fleetmule-core" },
     { name = "genai-prices" },
@@ -1358,8 +1358,8 @@ requires-dist = [
     { name = "fastapi", extras = ["standard"], specifier = ">=0.129.0" },
     { name = "fastapi-pagination", extras = ["sqlmodel"], specifier = ">=0.15.0" },
     { name = "fastmcp", specifier = ">=2.0" },
-    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.7" },
-    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.55.0" },
+    { name = "fleetmule-agents", git = "ssh://git@github.com/fleetmule/fleetmule-agents.git?tag=v0.30.8" },
+    { name = "fleetmule-core", git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.56.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "itsdangerous", specifier = ">=2.2.0" },
     { name = "mammoth", specifier = ">=1.8.0" },
@@ -1402,8 +1402,8 @@ dev = [
 
 [[package]]
 name = "fleetmule-core"
-version = "0.55.0"
-source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.55.0#b25322208286a82d765a3195ef8fd861d4721790" }
+version = "0.56.0"
+source = { git = "ssh://git@github.com/fleetmule/fleetmule-core.git?tag=v0.56.0#7124ba92eb57b3cb193fe018cec62518235916c7" }
 dependencies = [
     { name = "agentmail" },
     { name = "agentphone" },
@@ -1423,6 +1423,7 @@ dependencies = [
     { name = "pypdf" },
     { name = "reportlab" },
     { name = "resend" },
+    { name = "segno" },
     { name = "sqlalchemy", extra = ["asyncio"] },
     { name = "sqlmodel" },
     { name = "stripe" },
