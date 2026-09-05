@@ -390,6 +390,7 @@ class TestBackfillMvrPdf:
         with (
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=MagicMock(),
             ),
             patch(

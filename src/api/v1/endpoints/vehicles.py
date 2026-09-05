@@ -1,11 +1,13 @@
+import asyncio
 from datetime import UTC, date, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+import structlog
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import VehicleStatus, VehicleType
 from fleetmule_core.services import fleet_service
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -24,8 +26,15 @@ from src.schemas.vehicle import (
     VehicleUpdate,
 )
 from src.services.permit_document_types import permit_doc_types_for
+from src.utils.filenames import detect_content_type
+
+logger = structlog.get_logger()
 
 router = APIRouter()
+
+# Mounted without an ``agent:*`` tag: a sub-agent cannot be sent an attachment,
+# so a multipart upload advertised there would be a tool nothing could call.
+scan_router = APIRouter()
 
 
 class ArchiveReason(BaseModel):
@@ -625,3 +634,137 @@ async def unassign_driver(
         return VehicleAssignmentRead.model_validate(row)
     except DomainNotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+MAX_REGISTRATION_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
+
+# The vision agent retries three times and carries no deadline of its own.
+REGISTRATION_SCAN_TIMEOUT_SECONDS = 60.0
+
+# Everything ``preprocess_image`` can hand the vision model: it converts each
+# of these rasters to JPEG and passes a PDF through. Refused here rather than
+# sent on, so a wrong file is not reported as a failure of the scan.
+REGISTRATION_MEDIA_TYPES = frozenset(
+    {
+        "image/jpeg",
+        "image/jpg",
+        "image/png",
+        "image/webp",
+        "image/gif",
+        "image/tiff",
+        "image/bmp",
+        "application/pdf",
+    }
+)
+
+
+def _read_text(value: str | None) -> str | None:
+    """Trim what the model read off the card; nothing legible reads as None."""
+    return (value or "").strip() or None
+
+
+class RegistrationScanResult(BaseModel):
+    """Fields read off a registration or cab card, to prefill the add form.
+
+    This is the form's shape, not the extractor's: the colour, owner, address
+    and expiry it also reads are left out, because the form has nowhere to show
+    them and nothing unreviewed should reach a create call. Nothing here is
+    persisted — the user edits every value first.
+
+    ``extra="forbid"`` because the names differ from the extractor's (``gvwr``
+    is its ``gross_vehicle_weight``) and each is mapped by hand: a typo has to
+    fail here rather than return null, which is how the VIN decode next door
+    came to answer with no year.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    vin: str | None = None
+    make: str | None = None
+    model: str | None = None
+    year: int | None = None
+    license_plate: str | None = None
+    license_plate_state: str | None = None
+    vehicle_type: str | None = None
+    gvwr: str | None = None
+    # 0.0 is the extractor's default for "not stated", not for "no confidence".
+    confidence_score: float = 0.0
+
+
+@scan_router.post(
+    "/scan-registration",
+    response_model=RegistrationScanResult,
+    dependencies=[Depends(require_carrier_permission("fleet.manage"))],
+    operation_id="scan_vehicle_registration",
+)
+async def scan_registration(
+    current_user: CurrentUser,
+    client: ClientDep,
+    file: UploadFile = File(..., description="Registration / cab card image or PDF"),
+):
+    """Read vehicle fields off a registration or cab card. No DB writes."""
+    from fleetmule_core.integrations.permits.us_states import normalize_permit_state
+    from fleetmule_core.services.docs.documents import (
+        extract_vehicle_registration_data,
+        preprocess_image,
+    )
+
+    # Starlette has parsed the part already, so this keeps an oversized upload
+    # out of memory; the post-read check below stays the authority.
+    if file.size is not None and file.size > MAX_REGISTRATION_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(content) > MAX_REGISTRATION_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+
+    # What the bytes are beats what the upload claims: a phone sending a JPEG
+    # as application/octet-stream is common, and a renamed file is not. TIFF
+    # has no signature the sniffer knows, so the header is the fallback.
+    declared = (file.content_type or "").split(";")[0].strip().lower()
+    if (detect_content_type(content) or declared) not in REGISTRATION_MEDIA_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a photo, scan or PDF of the registration",
+        )
+
+    try:
+        async with asyncio.timeout(REGISTRATION_SCAN_TIMEOUT_SECONDS):
+            # A 10 MB resize on the event loop stalls every other request here.
+            processed = await asyncio.to_thread(preprocess_image, content)
+            data = await extract_vehicle_registration_data(processed)
+    except Exception as exc:
+        # A cancelled call's str() is empty, so the type has to carry it.
+        logger.warning(
+            "registration_scan_failed",
+            client_id=client.id,
+            error_type=type(exc).__name__,
+            error=str(exc) or None,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Could not read that registration — enter the details by hand",
+        ) from None
+
+    # A value that cannot be right is dropped rather than shown: a wrong one
+    # the user has no reason to doubt is worse than an empty field. Hence
+    # "Illinois" resolving to IL but "Baja California" to nothing, rather than
+    # a truncated "BA", and a year outside the range a vehicle can hold.
+    plate_state = normalize_permit_state(data.license_plate_state)
+    this_year = datetime.now(UTC).year
+    year = data.year if data.year and 1900 <= data.year <= this_year + 2 else None
+
+    return RegistrationScanResult(
+        # Cards print VINs in spaced groups; the form wants 17 unbroken chars.
+        vin="".join((data.vin or "").split()).upper() or None,
+        make=_read_text(data.make),
+        model=_read_text(data.model),
+        year=year,
+        license_plate=_read_text(data.license_plate),
+        license_plate_state=plate_state if len(plate_state) == 2 else None,
+        vehicle_type=_read_text(data.vehicle_type),
+        gvwr=_read_text(data.gross_vehicle_weight),
+        confidence_score=data.confidence_score,
+    )
