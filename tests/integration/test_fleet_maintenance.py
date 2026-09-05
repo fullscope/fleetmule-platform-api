@@ -18,8 +18,10 @@ Routes registered at:
   Top-level:      /api/v1/vehicles/vehicles/vin-decode
 """
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -1947,6 +1949,23 @@ class TestDVIRTemplate:
 # ---------------------------------------------------------------------------
 
 
+def _mock_vpic_client(payload: dict) -> AsyncMock:
+    """An ``httpx.AsyncClient`` stand-in that answers with one vPIC payload.
+
+    Patch it over ``fleet_maintenance.httpx.AsyncClient``. Its ``.get`` records
+    the URL the endpoint built, which is how the VIN normalisation is checked.
+    """
+    response = MagicMock()
+    response.raise_for_status = MagicMock()
+    response.json.return_value = payload
+
+    client = AsyncMock()
+    client.get = AsyncMock(return_value=response)
+    client.__aenter__ = AsyncMock(return_value=client)
+    client.__aexit__ = AsyncMock(return_value=None)
+    return client
+
+
 class TestVINDecode:
     """GET /api/v1/vehicles/vehicles/vin-decode
 
@@ -1963,32 +1982,27 @@ class TestVINDecode:
         admin_token: str,
     ):
         """VIN decode returns decoded vehicle information from mocked NHTSA response."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {
-            "Results": [
-                {
-                    "ErrorCode": "0",
-                    "ErrorText": "",
-                    "Make": "FORD",
-                    "Model": "F-150",
-                    "ModelYear": "2020",
-                    "VehicleType": "TRUCK ",
-                    "BodyClass": "Pickup",
-                    "FuelTypePrimary": "Gasoline",
-                    "GVWR": "Class 2E: 6,001 - 7,000 lb",
-                    "EngineCylinders": "8",
-                    "DisplacementL": "5.0",
-                    "TransmissionStyle": "Automatic",
-                    "PlantCountry": "UNITED STATES (USA)",
-                }
-            ]
-        }
-
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "0",
+                        "ErrorText": "",
+                        "Make": "FORD",
+                        "Model": "F-150",
+                        "ModelYear": "2020",
+                        "VehicleType": "TRUCK ",
+                        "BodyClass": "Pickup",
+                        "FuelTypePrimary": "Gasoline",
+                        "GVWR": "Class 2E: 6,001 - 7,000 lb",
+                        "EngineCylinders": "8",
+                        "DisplacementL": "5.0",
+                        "TransmissionStyle": "Automatic",
+                        "PlantCountry": "UNITED STATES (USA)",
+                    }
+                ]
+            }
+        )
 
         with patch(
             "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
@@ -2010,6 +2024,12 @@ class TestVINDecode:
         assert data["vin"] == "1FTFW1ET0EKE12345"
         assert data["make"] == "FORD"
         assert data["model"] == "F-150"
+        # vPIC's ModelYear/BodyClass/FuelTypePrimary have to land on our own
+        # field names — passing a vPIC key straight through drops it silently.
+        assert data["year"] == 2020
+        assert data["body_class"] == "Pickup"
+        assert data["fuel_type"] == "Gasoline"
+        assert data["gvwr"] == "Class 2E: 6,001 - 7,000 lb"
 
     @pytest.mark.asyncio
     async def test_vin_decode_invalid_vin_returns_400(
@@ -2019,22 +2039,27 @@ class TestVINDecode:
         admin_user: User,
         admin_token: str,
     ):
-        """When NHTSA returns a non-zero error code, endpoint returns 400."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {
-            "Results": [
-                {
-                    "ErrorCode": "1",
-                    "ErrorText": "Invalid VIN - Invalid Character",
-                }
-            ]
-        }
+        """A VIN that decodes to nothing returns 400.
 
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+        The emptiness is the failure signal, not the codes — see
+        ``test_vin_decode_accepts_check_digit_warning``.
+        """
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "1,7,400",
+                        "ErrorText": (
+                            "1 - Check Digit (9th position) does not calculate "
+                            "properly; 7 - Manufacturer is not registered with NHTSA"
+                        ),
+                        "Make": "",
+                        "Model": "",
+                        "ModelYear": "",
+                    }
+                ]
+            }
+        )
 
         with patch(
             "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
@@ -2051,6 +2076,309 @@ class TestVINDecode:
             )
 
         assert response.status_code == 400
+        detail = response.json()["detail"]
+        assert "could not be decoded" in detail
+        # The upstream diagnosis names its data source; that stays in the log.
+        assert "NHTSA" not in detail
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_accepts_check_digit_warning(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A decoded vehicle is returned even when vPIC flags the check digit.
+
+        Codes arrive comma-separated and accompany a full decode; a VIN read
+        off a cab card trips them routinely.
+        """
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "1,4,14",
+                        "ErrorText": (
+                            "1 - Check Digit (9th position) does not calculate "
+                            "properly; 4 - VIN corrected, error in one position only"
+                        ),
+                        "Make": "FREIGHTLINER",
+                        "Model": "Cascadia",
+                        "ModelYear": "2022",
+                        "BodyClass": "Truck-Tractor",
+                        "FuelTypePrimary": "Diesel",
+                    }
+                ]
+            }
+        )
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "3AKJHHDR8NLSU9999"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["make"] == "FREIGHTLINER"
+        assert data["model"] == "Cascadia"
+        assert data["year"] == 2022
+
+    @pytest.mark.parametrize(
+        "bad_vin",
+        [
+            "../../../vehicles/GetAllMakes",
+            "1FTFW1ET0EKE12345?format=xml&x=",
+            "1FTFW1ET0EKE12345EXTRA",
+            "1FTFW1ET0EKE-2345",
+            "1F",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_vin_decode_rejects_a_vin_that_is_not_one(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        bad_vin: str,
+    ):
+        """The VIN lands in the upstream URL, and this route is an agent tool,
+        so nothing reaches vPIC until the value looks like a VIN.
+        """
+        mock_client_instance = AsyncMock()
+        mock_client_instance.get = AsyncMock()
+        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
+        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": bad_vin},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+        mock_client_instance.get.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_accepts_a_vin_written_in_groups(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Cards and scanners space the VIN out; the spaces are not part of it."""
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "0",
+                        "Make": "FORD",
+                        "Model": "F-150",
+                        "ModelYear": "2020",
+                    }
+                ]
+            }
+        )
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "1ftf w1et 0eke 12345"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["vin"] == "1FTFW1ET0EKE12345"
+        # The upstream call carries the collapsed VIN, not the spaced one.
+        assert "1FTFW1ET0EKE12345" in mock_client_instance.get.call_args.args[0]
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_drops_a_model_year_it_cannot_read(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """vPIC's ModelYear is free text; only a plain year becomes a year."""
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "0",
+                        "Make": "FREIGHTLINER",
+                        "Model": "Cascadia",
+                        "ModelYear": "Not Applicable",
+                    }
+                ]
+            }
+        )
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "3AKJHHDR8NLSU1111"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["year"] is None
+        assert data["make"] == "FREIGHTLINER"
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_unreachable_service_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """vPIC being unreachable is a 502, and a connect error carries no
+        message of its own for the log to fall back on.
+        """
+        mock_client_instance = AsyncMock()
+        mock_client_instance.get = AsyncMock(
+            side_effect=httpx.ConnectTimeout("", request=None)
+        )
+        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
+        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "3AKJHHDR8PSLK3917"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+        assert "unavailable" in response.json()["detail"]
+        # A failure is not cached — the next attempt must try again.
+        assert fm_module._vin_cache == {}
+
+    @pytest.mark.asyncio
+    async def test_vin_decode_empty_results_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A response carrying no Results row is the service's problem, not the VIN's."""
+        mock_client_instance = _mock_vpic_client({"Count": 0, "Results": []})
+
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=mock_client_instance,
+        ):
+            import src.api.v1.endpoints.fleet_maintenance as fm_module
+
+            fm_module._vin_cache.clear()
+
+            response = await client.get(
+                "/api/v1/vehicles/vehicles/vin-decode",
+                params={"vin": "1FTFW1ET0EKE54321"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+
+    def test_vin_decode_result_rejects_a_vpic_field_name(self):
+        """The schema refuses vPIC's own key names rather than dropping them.
+
+        ``model_year=`` was accepted and discarded for as long as this endpoint
+        existed, so every decode answered with a null year.
+        """
+        import pydantic
+
+        from src.schemas.fleet_maintenance import VINDecodeResult
+
+        with pytest.raises(pydantic.ValidationError):
+            VINDecodeResult(vin="1FTFW1ET0EKE12345", model_year="2020")
+
+        assert VINDecodeResult(vin="1FTFW1ET0EKE12345", year=2020).year == 2020
+
+    def test_vin_cache_drops_expired_entries_at_the_cap(self):
+        """Nothing else removes an entry — a hit reads, and an expired one is
+        overwritten rather than deleted — so the cap is what bounds the dict.
+        """
+        from datetime import timedelta
+
+        import src.api.v1.endpoints.fleet_maintenance as fm_module
+        from src.schemas.fleet_maintenance import VINDecodeResult
+
+        fm_module._vin_cache.clear()
+        now = datetime.now(UTC)
+        stale_at = now - timedelta(seconds=fm_module._VIN_CACHE_TTL_SECONDS + 1)
+        for i in range(10):
+            key = f"STALE{i:012d}"
+            fm_module._vin_cache[key] = (VINDecodeResult(vin=key), stale_at)
+        fm_module._vin_cache["FRESH00000000000"] = (
+            VINDecodeResult(vin="FRESH00000000000"),
+            now,
+        )
+
+        fm_module._evict_expired_vins(now)
+
+        assert list(fm_module._vin_cache) == ["FRESH00000000000"]
+        fm_module._vin_cache.clear()
+
+    def test_vin_cache_clears_when_nothing_has_expired(self):
+        """A cache full of live entries still gives way at the cap; a lost
+        entry costs one refetch.
+        """
+        import src.api.v1.endpoints.fleet_maintenance as fm_module
+        from src.schemas.fleet_maintenance import VINDecodeResult
+
+        fm_module._vin_cache.clear()
+        now = datetime.now(UTC)
+        for i in range(fm_module._VIN_CACHE_MAX_ENTRIES):
+            key = f"FRESH{i:012d}"
+            fm_module._vin_cache[key] = (VINDecodeResult(vin=key), now)
+
+        fm_module._evict_expired_vins(now)
+
+        assert fm_module._vin_cache == {}
 
     @pytest.mark.asyncio
     async def test_vin_decode_uses_cache(
@@ -2061,24 +2389,19 @@ class TestVINDecode:
         admin_token: str,
     ):
         """A second call for the same VIN uses the cache and does not hit the API again."""
-        mock_response = MagicMock()
-        mock_response.raise_for_status = MagicMock()
-        mock_response.json.return_value = {
-            "Results": [
-                {
-                    "ErrorCode": "0",
-                    "ErrorText": "",
-                    "Make": "CHEVROLET",
-                    "Model": "SILVERADO",
-                    "ModelYear": "2019",
-                }
-            ]
-        }
-
-        mock_client_instance = AsyncMock()
-        mock_client_instance.get = AsyncMock(return_value=mock_response)
-        mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
-        mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+        mock_client_instance = _mock_vpic_client(
+            {
+                "Results": [
+                    {
+                        "ErrorCode": "0",
+                        "ErrorText": "",
+                        "Make": "CHEVROLET",
+                        "Model": "SILVERADO",
+                        "ModelYear": "2019",
+                    }
+                ]
+            }
+        )
 
         import src.api.v1.endpoints.fleet_maintenance as fm_module
 
