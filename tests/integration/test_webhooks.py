@@ -1916,6 +1916,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -1978,6 +1979,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2065,6 +2067,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
         ):
@@ -2121,6 +2124,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2195,6 +2199,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2329,6 +2334,95 @@ class TestAccusourceWebhook:
         )
 
     @pytest.mark.asyncio
+    async def test_cross_channel_profile_id_without_hint_mutates_neither_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        other_carrier: Client,
+    ):
+        """Carrier A's MVR and carrier B's drug share profile_id, no hint.
+
+        Same-channel ambiguity does not fire (one match per channel), but the
+        match set spans two tenants. Treat as ambiguous and mutate neither.
+        """
+        driver_a = Driver(
+            client_id=test_carrier.id,
+            first_name="Carrier",
+            last_name="A-Mvr",
+            email="carrier-a-mvr@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_a.save(db)
+
+        driver_b = Driver(
+            client_id=other_carrier.id,
+            first_name="Carrier",
+            last_name="B-Drug",
+            email="carrier-b-drug@accusource.test",
+            drug_test_status="scheduled",
+            drug_test_notes={
+                "provider": "accusource",
+                "profile_id": _AS_PROFILE_ID,
+            },
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_b.save(db)
+
+        mock_logger = MagicMock()
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch("src.api.v1.endpoints.webhooks.logger", mock_logger),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client",
+            ) as mock_build_client,
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "service_status_change",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "service_name": "MVR",
+                        "status": "Completed",
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+
+        await db.refresh(driver_a)
+        await db.refresh(driver_b)
+        assert driver_a.mvr_status == "pending"
+        assert driver_b.drug_test_status == "scheduled"
+
+        mock_build_client.assert_not_called()
+
+        ambiguous_calls = [
+            call
+            for call in mock_logger.warning.call_args_list
+            if call.args and call.args[0] == "accusource_webhook_ambiguous_profile"
+        ]
+        assert len(ambiguous_calls) == 1
+        assert ambiguous_calls[0].kwargs["profile_id"] == _AS_PROFILE_ID
+        assert ambiguous_calls[0].kwargs["channel"] == "cross_tenant"
+        assert ambiguous_calls[0].kwargs["match_count"] == 2
+        assert sorted(ambiguous_calls[0].kwargs["client_ids"]) == sorted(
+            [test_carrier.id, other_carrier.id]
+        )
+
+    @pytest.mark.asyncio
     async def test_colliding_profile_id_with_client_hint_updates_only_hinted_driver(
         self,
         client: AsyncClient,
@@ -2380,6 +2474,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ) as mock_build_client,
             patch(
@@ -2410,8 +2505,10 @@ class TestAccusourceWebhook:
         assert driver_b.mvr_status == "pending"
         assert driver_b.mvr_report_document_id is None
 
-        # Platform AccuSource client used once for the hinted driver only.
-        mock_build_client.assert_called_once_with()
+        # Per-carrier AccuSource client used once for the hinted driver's carrier.
+        mock_build_client.assert_called_once()
+        _args, _kwargs = mock_build_client.call_args
+        assert _args[1] == test_carrier.id
 
 
 # ---------------------------------------------------------------------------

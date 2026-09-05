@@ -6,7 +6,10 @@ from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from src.middleware.security_headers import _SECURITY_HEADERS, SecurityHeadersMiddleware
+from src.middleware.security_headers import (
+    _SECURITY_HEADERS,
+    SecurityHeadersMiddleware,
+)
 
 
 def _make_app() -> Starlette:
@@ -119,3 +122,71 @@ class TestSecurityHeadersMiddlewareRawASGI:
         )
         assert header_map[b"content-type"] == b"application/json"
         assert b"x-content-type-options" in header_map
+
+
+# ---------------------------------------------------------------------------
+# Defaults, not overrides
+# ---------------------------------------------------------------------------
+
+
+class TestRouteOwnedHeaders:
+    """A route that set one of these headers has decided something specific.
+
+    The middleware used to ``extend`` unconditionally, which cannot override
+    anything — it only appends a second copy. That produced ``nosniff, nosniff``
+    on every file download, and left routes with no way to state a frame policy
+    other than ``DENY``.
+    """
+
+    async def _headers(self, response_headers: list[tuple[bytes, bytes]]) -> dict:
+        captured: list[dict] = []
+
+        async def mock_send(message):
+            captured.append(message)
+
+        async def inner_app(scope, receive, send):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": list(response_headers),
+                }
+            )
+            await send({"type": "http.response.body", "body": b""})
+
+        await SecurityHeadersMiddleware(inner_app)({"type": "http"}, None, mock_send)
+        return captured[0]["headers"]
+
+    async def test_a_header_the_route_set_is_not_duplicated(self):
+        headers = await self._headers([(b"x-content-type-options", b"nosniff")])
+
+        values = [v for k, v in headers if k == b"x-content-type-options"]
+        assert values == [b"nosniff"], "appending a second copy overrides nothing"
+
+    async def test_a_route_may_choose_its_own_frame_policy(self):
+        headers = await self._headers([(b"x-frame-options", b"SAMEORIGIN")])
+
+        values = [v for k, v in headers if k == b"x-frame-options"]
+        assert values == [b"SAMEORIGIN"]
+
+    async def test_frame_ancestors_displaces_x_frame_options(self):
+        """XFO cannot name another origin, so CSP has to carry that policy.
+
+        Leaving a ``DENY`` beside it would put a header on the wire that only
+        works because browsers are expected to disregard it.
+        """
+        headers = await self._headers(
+            [(b"content-security-policy", b"frame-ancestors 'self' https://app.test")]
+        )
+
+        assert not [v for k, v in headers if k == b"x-frame-options"]
+        # The rest of the defaults still apply.
+        assert (b"x-content-type-options", b"nosniff") in headers
+
+    async def test_an_unrelated_csp_still_gets_the_default_deny(self):
+        """Only ``frame-ancestors`` speaks to framing."""
+        headers = await self._headers(
+            [(b"content-security-policy", b"default-src 'none'")]
+        )
+
+        assert (b"x-frame-options", b"DENY") in headers

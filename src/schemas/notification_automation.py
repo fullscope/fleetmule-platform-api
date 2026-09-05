@@ -13,6 +13,24 @@ _MAX_RECIPIENTS = 50
 # guard against pathological payloads rather than a real product limit.
 _MAX_EVENTS = 50
 
+# A chat id longer than this can never be a valid destination: both columns
+# that record a connected chat (``bot_allowed_groups.telegram_group_id`` and
+# ``bot_allowed_dms.telegram_user_id``) are ``max_length=50``. Bounding the
+# item here keeps an unmatchable value out of the rule's ``actions`` blob and
+# out of the refusal message that echoes it back.
+_MAX_CHAT_ID_LENGTH = 50
+
+# Stated on the field so it reaches the agent tool surface: these endpoints
+# carry ``agent:settings``, so the manifest's JSON schema is what a model
+# reads before choosing a destination.
+_TELEGRAM_CHAT_IDS_DESCRIPTION = (
+    "Telegram chat IDs to notify. Only chats this carrier has connected are "
+    "accepted — a group Molly has been connected to, or a whitelisted DM "
+    "user. Any other ID is refused, and the error names it. Never guess an "
+    "ID: a wrong one would send this carrier's data to a chat nobody here "
+    "can see."
+)
+
 
 def _validate_and_dedupe_event_names(v: list[str]) -> list[str]:
     """Validate against ``NotificationEventType`` and canonicalize.
@@ -37,12 +55,23 @@ def _validate_and_dedupe_event_names(v: list[str]) -> list[str]:
 
 
 def _dedupe_preserving_order(v: list[str]) -> list[str]:
+    """Strip, drop blanks, and de-duplicate — preserving first-seen order.
+
+    Runs on both recipient lists. Emails reach it already validated and
+    normalized by ``EmailStr``, so the stripping is there for Telegram chat
+    ids: those are matched as strings against the carrier's connected chats,
+    and ``" -100123 "`` must not become a row that matches nothing. A blank
+    entry is not a recipient at all, so it is dropped rather than stored — a
+    list of only blanks then trips the "at least one recipient" check in the
+    endpoint.
+    """
     seen: set[str] = set()
     deduped: list[str] = []
-    for item in v:
-        if item not in seen:
-            seen.add(item)
-            deduped.append(item)
+    for raw in v:
+        entry = raw.strip()
+        if entry and entry not in seen:
+            seen.add(entry)
+            deduped.append(entry)
     return deduped
 
 
@@ -55,7 +84,10 @@ class NotificationAutomationCreate(SQLModel):
         list[str], Field(min_length=1, max_length=_MAX_EVENTS)
     ]  # NotificationEventType values
     emails: Annotated[list[EmailStr], Field(max_length=_MAX_RECIPIENTS)] = []
-    telegram_chat_ids: Annotated[list[str], Field(max_length=_MAX_RECIPIENTS)] = []
+    telegram_chat_ids: Annotated[
+        list[Annotated[str, Field(max_length=_MAX_CHAT_ID_LENGTH)]],
+        Field(max_length=_MAX_RECIPIENTS, description=_TELEGRAM_CHAT_IDS_DESCRIPTION),
+    ] = []
     active: bool = True
 
     @field_validator("name")
@@ -87,7 +119,14 @@ class NotificationAutomationUpdate(SQLModel):
     ) = None
     emails: Annotated[list[EmailStr], Field(max_length=_MAX_RECIPIENTS)] | None = None
     telegram_chat_ids: (
-        Annotated[list[str], Field(max_length=_MAX_RECIPIENTS)] | None
+        Annotated[
+            list[Annotated[str, Field(max_length=_MAX_CHAT_ID_LENGTH)]],
+            Field(
+                max_length=_MAX_RECIPIENTS,
+                description=_TELEGRAM_CHAT_IDS_DESCRIPTION,
+            ),
+        ]
+        | None
     ) = None
     active: bool | None = None
 

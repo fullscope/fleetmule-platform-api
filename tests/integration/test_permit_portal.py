@@ -1012,6 +1012,32 @@ class TestTriggerSyncEndpoint:
         detail = response.json()["detail"]
         assert "Oregon" in detail
         assert "does not support" in detail
+        # A caller that repeats only the first clause tells the user the whole
+        # portal is unsupported. Oregon can list its vehicles, so the message
+        # says which call does that.
+        assert "vehicles can still be listed" in detail
+        assert "inventory fetch" in detail
+
+    @pytest.mark.asyncio
+    async def test_trigger_sync_uninvestigated_portal_is_not_offered_a_listing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A portal with no listing either must not be pointed at one — the
+        fetch would 404 in turn, and the caller would relay a suggestion that
+        cannot work."""
+        carrier = await _create_carrier(db, admin_user, "9600009")
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/sync?permit_type=irp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
+        detail = response.json()["detail"]
+        assert "not yet investigated" in detail
+        assert "vehicles can still be listed" not in detail
 
     @pytest.mark.asyncio
     async def test_trigger_sync_requires_manage_permission(
@@ -2692,6 +2718,81 @@ class TestStartInventoryFetchEndpoint:
         )
         assert response.status_code == 202
         assert response.json()["notify_on_complete"] is False
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_accepts_no_body_at_all(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A bare POST — no body, not an empty object — starts the fetch.
+
+        This is what the agent surface sends: every field on the body is
+        optional, so the tool schema generated from this route lists no
+        required body field and the caller sends none. Required, the body made
+        that a 422 and put the fetch out of reach from chat entirely.
+        """
+        carrier = await _create_carrier(db, admin_user, "9930012")
+        await _create_active_kentucky_config(db, carrier)
+        _patch_send_task(monkeypatch, [])
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 202
+        assert response.json()["notify_on_complete"] is False
+
+    @pytest.mark.asyncio
+    async def test_start_fetch_allowed_on_a_portal_that_cannot_reconcile(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Listing a portal and reconciling one are separately gated.
+
+        Oregon can list its vehicles and cannot reconcile, so the same carrier
+        gets a 202 here and a 404 from trigger_sync. Reading the second as a
+        verdict on the first is what told a user Oregon was unsupported.
+        """
+        carrier = await _create_carrier(db, admin_user, "9930013")
+        credential = ClientCredential(
+            client_id=carrier.id,
+            portal_name="oregon_permit_portal",
+            username="or_user",
+            password="or_pass",
+        )
+        await credential.save(db)
+        config = CarrierPermitConfig(
+            client_id=carrier.id,
+            permit_type=PermitType.oregon,
+            credential_id=credential.id,
+            is_active=True,
+            config_data={},
+        )
+        await config.save(db)
+        _patch_send_task(monkeypatch, [])
+
+        started = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/fetch"
+            "?permit_type=oregon",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert started.status_code == 202
+        assert started.json()["permit_type"] == "oregon"
+
+        reconcile = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/sync?permit_type=oregon",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert reconcile.status_code == 404
 
     @pytest.mark.asyncio
     async def test_start_fetch_uninvestigated_portal_returns_404(

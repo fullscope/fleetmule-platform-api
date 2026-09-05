@@ -18,6 +18,7 @@ from src.api.v1.endpoints import (
     application_questions,
     auth,
     billing,
+    binder,
     bot_dms,
     bot_groups,
     candidates,
@@ -51,6 +52,7 @@ from src.api.v1.endpoints import (
     permits,
     pev,
     public,
+    public_binder,
     research,
     safety_events,
     scheduled_tasks,
@@ -336,11 +338,40 @@ api_router.include_router(
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
 )
+# vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
+# ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
+# swallow /scan-registration as a vehicle id.
+api_router.include_router(
+    vehicles.scan_router,
+    prefix="/carriers/{client_id}/vehicles",
+    tags=["vehicles"],
+)
 # vehicles: fleet owns the fleet; driver_ops handles assignments
 api_router.include_router(
     vehicles.router,
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
+)
+# truck binder: the per-truck digital permit book.
+#
+# ``agent:fleet`` ONLY, deliberately. A binder is composed for a vehicle, so
+# fleet is its natural home — and every extra domain tag is a second sub-agent
+# prompt that has to teach the same workflow and a second one that goes stale.
+# The orchestrator reaches it the way it reaches every other vehicle capability:
+# delegate_to_fleet.
+api_router.include_router(
+    binder.router,
+    prefix="/carriers/{client_id}/binder",
+    tags=["binder", "agent:fleet"],
+)
+# Binder writes that stay off the agent tool surface: revoking a share link an
+# inspector may be holding, and rewriting the carrier's binder policy. Both are
+# permission-gated too, but carrying no `agent:*` tag is what keeps them out of
+# a model's tool list in the first place.
+api_router.include_router(
+    binder.internal_router,
+    prefix="/carriers/{client_id}/binder",
+    tags=["binder"],
 )
 # tasks: self-evident
 api_router.include_router(
@@ -556,20 +587,31 @@ api_router.include_router(
 )
 
 # Notification preferences (user-scoped, personal settings)
+# agent:user_prefs — a dedicated domain, deliberately not agent:settings.
+# These are one person's settings, and SettingsAgent is carrier-scoped and
+# usable in group chats; the orchestrator's delegate_to_user_prefs refuses in
+# a group conversation, which is the gate that keeps them one-to-one.
+#
+# An agent:* tag also publishes these as MCP tools (main.py filters the MCP
+# surface on that prefix), where the orchestrator's gate does not apply.
+# Checked and intended: an MCP session authenticates as one user and carries
+# that identity into /users/me/*, so a caller reaches only their own settings
+# and there is no audience to leak them to. The group gate answers a question
+# that surface does not have.
 api_router.include_router(
     notification_preferences.catalog_router,
     prefix="/notification-events",
-    tags=["notifications"],
+    tags=["notifications", "agent:user_prefs"],
 )
 api_router.include_router(
     notification_preferences.preferences_router,
     prefix="/users/me/notification-preferences",
-    tags=["notifications"],
+    tags=["notifications", "agent:user_prefs"],
 )
 api_router.include_router(
     notification_preferences.inbox_channels_router,
     prefix="/users/me/inbox-channel-notifications",
-    tags=["notifications"],
+    tags=["notifications", "agent:user_prefs"],
 )
 
 # Molly memories (user-scoped, personal AI preferences)
@@ -590,6 +632,13 @@ api_router.include_router(
 
 # Public & Webhooks
 api_router.include_router(public.router, prefix="/public", tags=["public"])
+# Public truck-binder inspector page. Unauthenticated by design — the share
+# token IS the credential, and it expires. No `agent:*` tag: these are the
+# anonymous read surfaces, and there is nothing here an agent should reach
+# that the carrier-scoped binder router does not already expose.
+api_router.include_router(
+    public_binder.router, prefix="/public/binder", tags=["public"]
+)
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 # Motive safety-event webhooks. Unauthenticated by design — each request is
 # routed by an opaque per-carrier token and authenticated by HMAC-SHA1.

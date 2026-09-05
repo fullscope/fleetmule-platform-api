@@ -76,13 +76,15 @@ The lifespan is composed inside `_mcp_http_app.lifespan(app)` so FastMCP's `Stre
 
 ### Route Hierarchy (src/api/v1/api.py)
 
-Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vin-decode`, `/esign` (global), `/twilio`
+Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vehicles/vin-decode`, `/esign` (global), `/twilio`
 Carrier-nested: `/carriers/{client_id}/{drivers,candidates,documents,esign,vehicles,tasks,compliance,credentials,insurance-contacts,scheduled-tasks,search,users,bot-groups,bot-dms}`
 Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carriers/{client_id}/candidates/{driver_id}/pev`
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
-Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents.
+VIN decode really is served at `/api/v1/vehicles/vehicles/vin-decode`: `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment. The doubled path is what the committed agent tool manifest carries, so a client that calls the tidier `/api/v1/vehicles/vin-decode` gets a 404 — and straightening it would break the pinned manifest until `fleetmule-agents` is re-released.
+
+Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
 ### MCP Server (src/mcp/)
 
@@ -140,6 +142,15 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Partial updates: `model_dump(exclude_unset=True)` then `setattr` loop
 - Nested routes: `/api/v1/carriers/{client_id}/drivers/{driver_id}`
 - Tag each route with `agent:<domain>` where applicable so it appears on the MCP surface for the matching tgbot sub-agent. Routes without any `agent:*` tag are excluded automatically — that is the mechanism for keeping a specific handler off the agent tool surface.
+- **A body whose fields are all optional must itself be optional** — give the
+  parameter a default (`data: ArchiveReason = ArchiveReason()`). FastAPI makes
+  a bare Pydantic parameter required even when nothing in it is, and the agent
+  surface then cannot call the route at all: its generated tool schema lists no
+  required body field, so it sends no body and gets
+  `422 {"loc": ["body"], "msg": "Field required"}` — seen in production on
+  `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
+  should not be allowed, mark the fields that matter `required` instead; do not
+  leave the route uncallable.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
