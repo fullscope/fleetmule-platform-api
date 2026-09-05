@@ -170,6 +170,9 @@ class TestAdminListUsers:
             "role",
             "is_active",
             "has_google_login",
+            "has_telegram",
+            "totp_enabled",
+            "google_picture",
         ):
             assert field in item, f"Field '{field}' missing from response"
 
@@ -327,13 +330,35 @@ class TestAdminCreateUser:
         assert "already exists" in response.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_create_user_admin_cannot_create_admin_role_returns_403(
+    async def test_create_user_admin_can_create_admin_role_returns_200(
         self,
         client: AsyncClient,
         admin_user: User,
         admin_token: str,
     ):
-        """Admin cannot create a user with the admin role."""
+        """Admin may create another admin; only super_admin is reserved."""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "peeradmin@example.com",
+                "first_name": "Peer",
+                "last_name": "Admin",
+                "role": "admin",
+                "password": "SecurePassword123!",
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["role"] == "admin"
+
+    @pytest.mark.asyncio
+    async def test_create_user_admin_cannot_create_super_admin_returns_403(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot create a super_admin."""
         response = await client.post(
             "/api/v1/admin/users",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -341,7 +366,7 @@ class TestAdminCreateUser:
                 "email": "badrole@example.com",
                 "first_name": "Bad",
                 "last_name": "Role",
-                "role": "admin",
+                "role": "super_admin",
                 "password": "SecurePassword123!",
             },
         )
