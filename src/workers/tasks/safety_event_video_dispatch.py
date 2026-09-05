@@ -25,6 +25,7 @@ from typing import Any
 import structlog
 from fleetmule_core.services.telegram_share_service import TelegramRateLimitError
 
+from src.services.telegram_destination_service import drop_unconnected_chat_ids
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 from src.workers.tasks.safety_event_sync import (
@@ -466,6 +467,13 @@ async def _resolve_automation_telegram_chat_ids(
     ``type == "notify_channels"`` with a non-empty ``telegram_chat_ids`` list
     contribute chat ids; chat ids are de-duplicated across rules.
 
+    Resolved ids are then checked against the chats *client_id* has connected
+    (``services/telegram_destination_service``) — this path ships dashcam
+    footage, so an id naming a chat outside the carrier is dropped and logged
+    rather than sent. The rate-limit retry is handed this filtered list via
+    ``pending_group_chat_ids`` and re-runs the check itself, so a group
+    disconnected while the videos sat staged is dropped there too.
+
     ``conditions`` are intentionally not evaluated here: the notification
     automations API never exposes a way to set ``conditions`` on a rule (it
     is always persisted as ``{}`` — see
@@ -491,7 +499,14 @@ async def _resolve_automation_telegram_chat_ids(
             if chat_id and chat_id not in seen:
                 seen.add(chat_id)
                 chat_ids.append(chat_id)
-    return chat_ids
+
+    return await drop_unconnected_chat_ids(
+        db,
+        client_id,
+        chat_ids,
+        event_type=event_type_value,
+        delivery="safety_event_video",
+    )
 
 
 async def _send_telegram_with_video(
@@ -851,6 +866,20 @@ async def _retry_safety_event_videos(payload: dict[str, Any]) -> None:
             users = list(user_result.all())
 
         still_pending_users = list(pending_user_ids)
+
+        # Re-check the group destinations, the same way the loop below
+        # re-checks each user's role and preference. Staged videos can sit in
+        # S3 for minutes waiting out a rate limit, and a group disconnected
+        # from the carrier in that window must not still receive the footage.
+        # Filtering before ``still_pending_groups`` is derived also keeps a
+        # dropped id out of the payload if a later send raises again.
+        pending_group_chat_ids = await drop_unconnected_chat_ids(
+            db,
+            client_id,
+            pending_group_chat_ids,
+            event_id=event_id,
+            delivery="safety_event_video_retry",
+        )
         still_pending_groups = list(pending_group_chat_ids)
 
         for user in users:

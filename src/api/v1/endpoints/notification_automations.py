@@ -20,6 +20,11 @@ from src.schemas.notification_automation import (
     NotificationAutomationRead,
     NotificationAutomationUpdate,
 )
+from src.services.telegram_destination_service import (
+    normalize_chat_ids,
+    partition_chat_ids,
+    split_connected,
+)
 
 router = APIRouter()
 
@@ -32,6 +37,41 @@ def _build_actions(emails: list[str], telegram_chat_ids: list[str]) -> dict:
         "emails": emails,
         "telegram_chat_ids": telegram_chat_ids,
     }
+
+
+async def _refuse_unconnected_chat_ids(
+    db, carrier_id: int, chat_ids: list[str]
+) -> None:
+    """422 on any chat id this carrier has not connected.
+
+    Without this a rule can name any chat the bot can reach — another
+    carrier's group, or a stranger's DM — and the ``safety_event_created``
+    path would ship the event text and its dashcam footage there. Delivery
+    drops such an id too (see ``services/telegram_destination_service``);
+    this is the half that gives the caller something to act on, which matters
+    most on the agent surface, where the destination is chosen by a model
+    from conversational input.
+    """
+    if not chat_ids:
+        return
+
+    _connected, unconnected = await partition_chat_ids(db, carrier_id, chat_ids)
+    if not unconnected:
+        return
+
+    logger.warning(
+        "notification_automation_telegram_destination_refused",
+        carrier_id=carrier_id,
+        unconnected_chat_ids=unconnected,
+    )
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        detail=(
+            "Telegram chat IDs not connected to this carrier: "
+            f"{', '.join(unconnected)}. Connect the chat to this carrier "
+            "before using it in an automation."
+        ),
+    )
 
 
 @router.get(
@@ -95,6 +135,8 @@ async def create_notification_automation(
             detail="At least one of emails or telegram_chat_ids is required",
         )
 
+    await _refuse_unconnected_chat_ids(db, client.id, automation_in.telegram_chat_ids)
+
     rule = UcAutomationRule(
         carrier_id=client.id,
         name=automation_in.name,
@@ -151,7 +193,8 @@ async def update_notification_automation(
         update_data["event_names"] = event_names
         update_data["event_name"] = event_names[0]
 
-    channels_changed = "emails" in update_data or "telegram_chat_ids" in update_data
+    telegram_supplied = "telegram_chat_ids" in update_data
+    channels_changed = "emails" in update_data or telegram_supplied
     emails = update_data.pop(
         "emails", rule.actions.get("emails", []) if rule.actions else []
     )
@@ -165,6 +208,27 @@ async def update_notification_automation(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="At least one of emails or telegram_chat_ids is required",
         )
+
+    # Only ids this update would *add* are checked, not every id it sends.
+    # Gating on whether the field was supplied does not survive either real
+    # caller: the settings form seeds the list from the stored rule and
+    # resends it on every save (fleetmule-platform-web,
+    # ``AutomationsPage.tsx`` → ``NotificationAutomationFormDialog``), so a
+    # rename arrives carrying the stored ids, and that page's list-view
+    # active toggle PATCHes ``{"active": ...}`` alone, so
+    # checking the merged list instead would 422 the one edit that turns a
+    # bad rule off. Both would fail on a destination that predates this
+    # check, which is the case create-time validation cannot have seen.
+    #
+    # Introducing an unconnected id is still refused, which is the property
+    # that matters: a rule cannot gain a destination outside the carrier.
+    # Ones already stored stay until the caller removes them and are dropped
+    # at delivery, where they are logged against a real event.
+    stored_chat_ids = normalize_chat_ids(
+        rule.actions.get("telegram_chat_ids", []) if rule.actions else []
+    )
+    _already_stored, newly_added = split_connected(telegram_chat_ids, stored_chat_ids)
+    await _refuse_unconnected_chat_ids(db, client.id, newly_added)
 
     for field, value in update_data.items():
         setattr(rule, field, value)
