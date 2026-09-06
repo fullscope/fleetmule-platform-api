@@ -347,6 +347,61 @@ class TestIntegrationsUpdateEndpoint:
         assert data["region"] == "eu"
         assert data["id"] == integration.id
 
+    @pytest.mark.asyncio
+    async def test_update_with_new_token_clears_error_status_and_message(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Supplying a new ``api_token`` is how a carrier reconnects after a
+        credential failure — it must clear ``status``/``last_sync_error``
+        back to a working state, not leave the integration stuck in
+        ``error``."""
+        carrier = await _make_carrier(db, admin_user, usdot="1400002")
+        integration = await _make_integration(db, carrier)
+        integration.status = IntegrationStatus.error
+        integration.last_sync_error = "Stored API token cannot be decrypted."
+        await integration.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"api_token": "brand-new-token"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "active"
+        assert data["last_sync_error"] is None
+
+    @pytest.mark.asyncio
+    async def test_update_with_new_token_and_explicit_status_respects_explicit_status(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An explicit ``status`` in the same request must win over the
+        automatic reconnect-clears-error behavior."""
+        carrier = await _make_carrier(db, admin_user, usdot="1400003")
+        integration = await _make_integration(db, carrier)
+        integration.status = IntegrationStatus.error
+        integration.last_sync_error = "Stored API token cannot be decrypted."
+        await integration.save(db)
+
+        response = await client.patch(
+            f"/api/v1/carriers/{carrier.id}/integrations/{integration.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"api_token": "brand-new-token", "status": "inactive"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "inactive"
+
 
 class TestIntegrationsDeleteEndpoint:
     """Test DELETE /api/v1/carriers/{client_id}/integrations/{integration_id}"""

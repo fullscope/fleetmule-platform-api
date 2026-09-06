@@ -93,13 +93,17 @@ def sync_safety_events_for_integration(self, integration_id: int) -> dict:
 
 async def _sync(integration_id: int) -> dict:
     """Load integration and run safety event sync."""
-    from fleetmule_core.db.encryption import get_encryption_service
+    from fleetmule_core.db.encryption import EncryptionError, get_encryption_service
     from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
     from fleetmule_core.models.carrier_integration import (
         CarrierIntegration,
         TelematicsProvider,
     )
     from fleetmule_core.services import safety_event_service
+
+    from src.workers.tasks._integration_health import (
+        mark_integration_credentials_unreadable,
+    )
 
     async with get_async_db() as db:
         integration = await CarrierIntegration.find(db, integration_id)
@@ -121,12 +125,20 @@ async def _sync(integration_id: int) -> dict:
         samsara_svc = get_samsara_service()
         encryption_svc = get_encryption_service()
 
-        result = await safety_event_service.sync_safety_events(
-            db,
-            integration,
-            samsara_svc,
-            encryption_svc,
-        )
+        try:
+            result = await safety_event_service.sync_safety_events(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+            )
+        except EncryptionError:
+            # Not transient — retrying can never decrypt a corrupted/
+            # wrong-key token. Flip status so the poller stops re-dispatching
+            # this integration and stop here (maintenance below would fail
+            # on the same decrypt).
+            await mark_integration_credentials_unreadable(db, integration)
+            return {"fetched": 0, "created": 0, "updated": 0, "disabled": True}
 
         # --- Dispatch notifications for newly created events ---
         new_events = result.get("new_events", [])
@@ -185,8 +197,17 @@ async def run_samsara_maintenance(
 
     Best-effort throughout: a failure in any one step is logged and must
     never abort the caller's safety-event sync/webhook-processing result.
+    The one exception is ``EncryptionError`` — a corrupted/wrong-key stored
+    token can never succeed on retry, so that immediately flips the
+    integration to ``error`` and skips the remaining steps (they would fail
+    on the exact same decrypt).
     """
+    from fleetmule_core.db.encryption import EncryptionError
     from fleetmule_core.services import safety_event_service
+
+    from src.workers.tasks._integration_health import (
+        mark_integration_credentials_unreadable,
+    )
 
     integration_id = integration.id
 
@@ -208,6 +229,9 @@ async def run_samsara_maintenance(
                 matched=match_result.get("matched", 0),
                 unmatched=match_result.get("unmatched", 0),
             )
+    except EncryptionError:
+        await mark_integration_credentials_unreadable(db, integration)
+        return
     except Exception:
         logger.exception(
             "safety_driver_auto_match_failed",
@@ -232,6 +256,9 @@ async def run_samsara_maintenance(
             scores_updated=score_result.get("updated", 0),
             scores_failed=score_result.get("failed", 0),
         )
+    except EncryptionError:
+        await mark_integration_credentials_unreadable(db, integration)
+        return
     except Exception:
         logger.exception(
             "safety_score_sync_failed",
