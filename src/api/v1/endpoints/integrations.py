@@ -430,6 +430,12 @@ async def update_integration(
         update_data["api_token_encrypted"] = encryption_svc.encrypt(
             update_data.pop("api_token")
         )
+        # Reconnecting with a fresh token is how a carrier recovers from a
+        # prior credential failure (e.g. an unreadable/corrupted stored
+        # token that flipped status -> error) — clear that state unless the
+        # caller explicitly set status/last_sync_error in this same request.
+        update_data.setdefault("status", IntegrationStatus.active)
+        update_data.setdefault("last_sync_error", None)
 
     if "company_name" in update_data:
         _set_company_name(integration, update_data.pop("company_name"))

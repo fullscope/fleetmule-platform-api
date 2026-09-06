@@ -411,18 +411,30 @@ async def _refetch_media_urls(evt, integration_id: int, db) -> list[str]:
     """
     from datetime import timedelta
 
-    from fleetmule_core.db.encryption import get_encryption_service
+    from fleetmule_core.db.encryption import EncryptionError, get_encryption_service
     from fleetmule_core.integrations.samsara.samsara_service import (
         get_samsara_service,
     )
     from fleetmule_core.models.carrier_integration import CarrierIntegration
+
+    from src.workers.tasks._integration_health import (
+        mark_integration_credentials_unreadable,
+    )
 
     integration = await db.get(CarrierIntegration, integration_id)
     if not integration:
         return []
 
     encryption_svc = get_encryption_service()
-    token = encryption_svc.decrypt(integration.api_token_encrypted)
+    try:
+        token = encryption_svc.decrypt(integration.api_token_encrypted)
+    except EncryptionError:
+        # Not transient — do not let this bubble into the task's
+        # autoretry_for=(Exception,). Flip status once so the poller stops
+        # re-dispatching this integration; treat this refetch as "no fresh
+        # URLs available" for the caller.
+        await mark_integration_credentials_unreadable(db, integration)
+        return []
     region = integration.region.value
     samsara_svc = get_samsara_service()
 
