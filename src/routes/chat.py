@@ -1184,6 +1184,17 @@ def _build_streaming_response(
         if bot_key:
             run.platform_deps.bot_api_key = bot_key
 
+    # get_app_link (support sub-agent) reads ``frontend_base_url`` straight
+    # off deps and refuses with BAD_REQUEST when it's empty. prepare_run()
+    # lives in fleetmule-core and does not supply it on this surface — the
+    # tgbot surface sets it explicitly and works, this one never did. Same
+    # backfill shape as bot_api_key above: only fill in when unset, so the
+    # core fix (once it lands) wins instead of being overwritten here.
+    if not getattr(run.platform_deps, "frontend_base_url", None):
+        frontend_base_url = _settings_module.get_settings().FRONTEND_BASE_URL
+        if frontend_base_url:
+            run.platform_deps.frontend_base_url = frontend_base_url
+
     # Lets the orchestrator hand a long job to the background worker instead
     # of making the user wait for it. Wired only with a known user and a
     # configured Redis (which backs both the job store and the task broker);
