@@ -396,8 +396,7 @@ class TestNarrationCallbackWiring:
             await _drain(response)
 
         assert (
-            run.platform_deps.frontend_base_url
-            == "https://caller-supplied.example.com"
+            run.platform_deps.frontend_base_url == "https://caller-supplied.example.com"
         ), "expected a pre-supplied frontend base URL to survive, not be overwritten"
 
     async def test_background_submit_callback_wired_and_reads_live_client_id(
