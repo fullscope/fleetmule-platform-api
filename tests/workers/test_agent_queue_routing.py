@@ -197,6 +197,8 @@ def test_scheduler_and_automation_work_is_not_covered_by_the_agent_globs(
     multi-minute triage runs it is the pass that silently arrives late. The
     scheduler and automation entries catch a glob broadened to the package."""
     assert _queue_for(_probe_app(), task_name) != _PROBE_QUEUE, (
-        f"{task_name} is covered by AGENT_TASK_GLOBS. If that is the reaper, a "
-        "SIGKILLed agent worker now leaves its runs stuck at 'running' forever."
+        f"{task_name} would move to the agent queue. For the reaper that means a "
+        "SIGKILLed agent worker leaves its runs stuck at 'running'; for the claim "
+        "sweep it means deadline escalations wait behind multi-minute triage "
+        "runs. Add it to AGENT_QUEUE_EXCEPTIONS or narrow the glob."
     )

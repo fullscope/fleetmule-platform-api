@@ -115,6 +115,19 @@ async def _find_fabricated(db, client_id: int | None) -> list[tuple[int, int | N
     return fabricated
 
 
+async def _weights_for(
+    db, client_id: int | None, cache: dict[int | None, dict[str, float] | None]
+) -> dict[str, float] | None:
+    """This carrier's score weights, read once per carrier.
+
+    ``not in`` rather than ``.get()``: ``None`` is a real cached value here,
+    meaning "this carrier has no custom weights" — not "not looked up yet".
+    """
+    if client_id not in cache:
+        cache[client_id] = await _load_carrier_weights(db, client_id)
+    return cache[client_id]
+
+
 async def _recompute(affected: list[tuple[int, int | None]]) -> tuple[int, int]:
     """Recompute each driver's scores. Returns ``(corrected, failed)``."""
     corrected = failed = 0
@@ -130,17 +143,18 @@ async def _recompute(affected: list[tuple[int, int | None]]) -> tuple[int, int]:
             async with get_async_db() as db:
                 for driver_id, driver_client_id in chunk:
                     try:
-                        # `not in` rather than .get(): None is a real cached
-                        # value, meaning "this carrier has no custom weights".
-                        if driver_client_id not in weights_cache:
-                            loaded = await _load_carrier_weights(db, driver_client_id)
-                            weights_cache[driver_client_id] = loaded
                         # Per-driver SAVEPOINT so one bad row rolls back alone
                         # and leaves the shared chunk session usable — the same
-                        # two-layer isolation the nightly batch uses.
+                        # two-layer isolation the nightly batch uses. The weight
+                        # lookup is inside it because it is a query too: outside,
+                        # a failed read would leave the transaction aborted and
+                        # take the rest of the chunk down with it.
                         async with db.begin_nested():
+                            weights = await _weights_for(
+                                db, driver_client_id, weights_cache
+                            )
                             await update_driver_all_scores(
-                                db, driver_id, weights=weights_cache[driver_client_id]
+                                db, driver_id, weights=weights
                             )
                         chunk_ok += 1
                     except Exception as exc:  # noqa: BLE001 — report and continue
