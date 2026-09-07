@@ -326,6 +326,17 @@ async def pause_autopilot_rule(
 ) -> Any:
     """Stop a rule from executing, keeping its history and count intact."""
     rule = await _load_rule(db, client.id, rule_id)
+    if rule.status is not AutopilotRuleStatus.active:
+        # Only a rule that is actually executing has anything to stop — and
+        # without this, pause is a laundry route into active. pause_rule sets
+        # `paused` from any status, so a declined rule could be paused and then
+        # resumed, arriving at active in two calls. The ladder refuses that
+        # deliberately ("a declined pattern's ceiling is another prompt"), so
+        # the API must not offer a way around it.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only an active rule can be paused.",
+        )
     await pattern_service.pause_rule(db, rule, reason=body.reason)
     await db.commit()
     await db.refresh(rule)

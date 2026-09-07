@@ -561,6 +561,50 @@ class TestLadderThroughTheApi:
         )
         assert response.status_code == 409
 
+    async def test_a_declined_rule_cannot_be_laundered_back_to_active(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """pause then resume must not be a two-call route around the ladder.
+
+        resume_rule promotes whatever it is given, so a decline that could be
+        paused would reach active without ever earning it. The ladder refuses
+        that on purpose — a declined pattern's ceiling is another prompt.
+        """
+        carrier = await _carrier(db, "7770021")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+        rule_id = body["id"]
+        await client.post(
+            f"{_base(carrier.id)}/rules/{rule_id}/decline", headers=_auth(admin_token)
+        )
+
+        paused = await client.post(
+            f"{_base(carrier.id)}/rules/{rule_id}/pause",
+            headers=_auth(admin_token),
+            json={"reason": "trying to launder it"},
+        )
+        assert paused.status_code == 409
+
+        # And the rule is still declined, not sitting in some half state.
+        rules = await client.get(
+            f"{_base(carrier.id)}/rules?status=declined", headers=_auth(admin_token)
+        )
+        assert rule_id in [r["id"] for r in rules.json()["items"]]
+
+    async def test_pausing_a_rule_that_is_not_active_conflicts(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _carrier(db, "7770022")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/rules/{body['id']}/pause",
+            headers=_auth(admin_token),
+            json={"reason": "not running yet"},
+        )
+        assert response.status_code == 409
+
     async def test_pause_and_resume(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
