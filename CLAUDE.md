@@ -46,12 +46,15 @@ there, and both fail silently when broken:
   — onto a dedicated queue. It stays on the default until a worker consuming
   `agents` is actually running in that environment; flipping it is a deploy-time
   change, not a code change.
-- **A sweeper must not sit on the queue it cleans up after.** `automation_runner`
-  is deliberately not in `AGENT_TASK_GLOBS`: it carries `reap_zombie_runs`, the
-  DB-only beat job that resets runs whose worker was SIGKILLed, agent runs
-  included. Same reason the permit sweepers carry exact-name routes back to
-  `celery`. `tests/workers/test_agent_queue_routing.py` and
-  `test_permit_sweeper_routing.py` hold both rules.
+- **DB-only, timer-driven work must not queue behind long agent runs.**
+  `automation_runner` is deliberately not in `AGENT_TASK_GLOBS`: it carries
+  `reap_zombie_runs`, the beat job that resets runs whose worker was SIGKILLed,
+  agent runs included — a reaper behind the wedge it clears is useless. Work
+  that sits *inside* a glob but must not follow it is listed by exact name in
+  `AGENT_QUEUE_EXCEPTIONS` (exact names beat globs in Celery's router), the same
+  device the permit sweepers and the permit-health orchestrator use.
+  `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
+  hold both rules.
 
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 

@@ -291,6 +291,17 @@ AGENT_TASK_GLOBS = (
     "src.workers.tasks.autopilot.*",
 )
 
+# Exact task names inside those globs that must NOT follow them, routed back to
+# the default queue. Exact names win over a module glob in Celery's router, so
+# order here does not matter — membership does.
+#
+# sweep_claim_deadlines is DB-only (SQL plus notifications, no classifier) and
+# beat-scheduled hourly against claim response deadlines. Behind a queue busy
+# with multi-minute triage runs it is the pass that silently arrives late, and
+# what it protects is measured in hours. Same shape as the permit sweepers and
+# the permit-health orchestrator above.
+AGENT_QUEUE_EXCEPTIONS = ("src.workers.tasks.autopilot.sweep_claim_deadlines",)
+
 app.conf.task_routes = {
     # The permit sweepers are DB-only and exist to clean up after a browser
     # worker that is wedged, dead, or an hour deep in a single fetch — exactly
@@ -334,6 +345,7 @@ app.conf.task_routes = {
     # relies on exactly this). A reaper routed onto the queue whose workers it
     # cleans up after cannot run when it is most needed. Same reasoning as the
     # permit sweepers above.
+    **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
     **{glob: {"queue": settings.AGENT_QUEUE_NAME} for glob in AGENT_TASK_GLOBS},
 }
 

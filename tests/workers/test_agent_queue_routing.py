@@ -47,21 +47,30 @@ _AGENT_MODULES = (
 #: DB-only beat job that cleans up after killed agent workers.
 _REAPER = "src.workers.tasks.automation_runner.reap_zombie_runs"
 
-#: Deterministic automation work that has no business moving.
+#: DB-only, timer-driven work that must not queue behind long agent runs.
+#: The claim-deadline sweep is inside the autopilot glob and routed back out by
+#: name — it arrives with the Autopilot executors PR, so it is not registered
+#: here yet and is asserted by routing rather than by task lookup.
 _STAYS_PUT = (
     _REAPER,
     "src.workers.tasks.automation_runner.execute_automation",
     "src.workers.tasks.scheduler.poll_due_tasks",
+    "src.workers.tasks.autopilot.sweep_claim_deadlines",
 )
 
 
 def _probe_app() -> Celery:
-    """A throwaway app carrying only the agent routes, on a distinct queue."""
-    from src.workers.celery_app import AGENT_TASK_GLOBS
+    """A throwaway app carrying the agent routes, on a distinct queue.
+
+    Includes the exact-name exceptions, because they are half the contract:
+    a glob that sweeps up a sweeper is the failure this file is about.
+    """
+    from src.workers.celery_app import AGENT_QUEUE_EXCEPTIONS, AGENT_TASK_GLOBS
 
     probe = Celery("agent-route-probe")
     probe.conf.task_routes = {
-        glob: {"queue": _PROBE_QUEUE} for glob in AGENT_TASK_GLOBS
+        **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
+        **{glob: {"queue": _PROBE_QUEUE} for glob in AGENT_TASK_GLOBS},
     }
     return probe
 
@@ -144,9 +153,11 @@ def test_an_agent_task_is_covered_by_the_agent_globs(task_name: str) -> None:
 def test_scheduler_and_automation_work_is_not_covered_by_the_agent_globs(
     task_name: str,
 ) -> None:
-    """The reaper is the one that matters: it exists to clean up after killed
-    agent workers, so it cannot live on their queue. The other two are here so
-    a glob broad enough to catch the whole worker package fails loudly."""
+    """Two shapes here. The reaper exists to clean up after killed agent
+    workers, so it cannot live on their queue. The claim-deadline sweep is
+    DB-only and beat-driven against a deadline measured in hours — behind
+    multi-minute triage runs it is the pass that silently arrives late. The
+    scheduler and automation entries catch a glob broadened to the package."""
     assert _queue_for(_probe_app(), task_name) != _PROBE_QUEUE, (
         f"{task_name} is covered by AGENT_TASK_GLOBS. If that is the reaper, a "
         "SIGKILLed agent worker now leaves its runs stuck at 'running' forever."
