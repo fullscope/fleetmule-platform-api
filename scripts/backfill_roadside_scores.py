@@ -65,6 +65,11 @@ from src.workers.async_bridge import get_async_db  # noqa: E402
 # weights would overwrite overall_driver_score with a number the nightly would
 # never write — silently wrong data, which is the failure this script exists to
 # clean up. Sharing the nightly's loader is what keeps the two in agreement.
+#
+# Yes, it is a private name. The alternative worth having is promoting it into
+# fleetmule-core beside ``update_driver_all_scores``, which is a cross-repo
+# change and a release; renaming it here would only move the smell. Reaching in
+# from a script that ships with this app is the smaller cost of the two.
 from src.workers.tasks.driver_scoring_sync import (  # noqa: E402
     _load_carrier_weights,
 )
