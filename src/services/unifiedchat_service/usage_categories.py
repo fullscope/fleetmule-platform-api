@@ -21,6 +21,9 @@ CATEGORY_UC_CALL_SUMMARY: str = "uc_call_summary"  # credits = token-weighted
 # Single combined conversation-analysis call (summary + task creation): one
 # Gemini request, so one token-weighted usage record per run.
 CATEGORY_UC_CONVERSATION_ANALYSIS: str = "uc_conversation_analysis"  # token-weighted
+# Per-message autopilot triage (classification + extraction): one Gemini request
+# per inbound message, so one token-weighted usage record per message.
+CATEGORY_UC_AUTOPILOT_TRIAGE: str = "uc_autopilot_triage"  # token-weighted
 
 UC_CATEGORIES: tuple[str, ...] = (
     CATEGORY_UC_EMAIL_INCOMING,
@@ -32,6 +35,7 @@ UC_CATEGORIES: tuple[str, ...] = (
     CATEGORY_UC_CALL_TRANSCRIPTION,
     CATEGORY_UC_CALL_SUMMARY,
     CATEGORY_UC_CONVERSATION_ANALYSIS,
+    CATEGORY_UC_AUTOPILOT_TRIAGE,
 )
 
 # Source string written on every UnifiedChat usage record. Stored in
@@ -41,6 +45,7 @@ SOURCE_UC: str = "unifiedchat"
 
 
 __all__ = [
+    "CATEGORY_UC_AUTOPILOT_TRIAGE",
     "CATEGORY_UC_CALL_INCOMING",
     "CATEGORY_UC_CALL_OUTGOING",
     "CATEGORY_UC_CALL_SUMMARY",

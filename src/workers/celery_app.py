@@ -190,6 +190,14 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.prompt_evolution_pass.run_prompt_evolution_pass",
         "schedule": crontab(hour=9, minute=15),  # after the nightly batch jobs
     },
+    # Molly Autopilot: catch claims drifting toward their response deadline.
+    # Hourly rather than daily because the escalation window is measured in
+    # hours — a daily pass would let a claim sit for most of its final day.
+    # The per-carrier repeat interval keeps it from re-alerting every hour.
+    "sweep-claim-deadlines-hourly": {
+        "task": "src.workers.tasks.autopilot.sweep_claim_deadlines",
+        "schedule": 3600.0,
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -237,6 +245,8 @@ app.conf.include = [
     "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
+    #
+    "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
@@ -281,6 +291,31 @@ app.conf.include = [
     "src.workers.tasks.prompt_evolution_pass",
 ]
 
+# Task-name globs whose work runs the agent stack. Kept as a named tuple rather
+# than inline entries so the set is enumerable: the guard that matters here is
+# what must stay *out* of it (see the automation_runner note below), and that is
+# only testable if the membership is something a test can read.
+AGENT_TASK_GLOBS = (
+    "src.workers.tasks.agent_runner.*",
+    "src.workers.tasks.background_agent.*",
+    "src.workers.tasks.autopilot.*",
+)
+
+# Exact task names inside those globs that must NOT follow them, routed back to
+# the default queue.
+#
+# This beats the glob structurally, not positionally: Celery's ``MapRoute`` keeps
+# keys containing ``*`` in a separate ordered mapping and looks the plain name up
+# first, so an exception works wherever it sits in the dict. (Order does decide
+# between two *globs* that both match — the permit entries below rely on that.)
+#
+# sweep_claim_deadlines is DB-only (SQL plus notifications, no classifier) and
+# beat-scheduled hourly against claim response deadlines. Behind a queue busy
+# with multi-minute triage runs it is the pass that silently arrives late, and
+# what it protects is measured in hours. Same shape as the permit sweepers and
+# the permit-health orchestrator below.
+AGENT_QUEUE_EXCEPTIONS = ("src.workers.tasks.autopilot.sweep_claim_deadlines",)
+
 app.conf.task_routes = {
     # The permit sweepers are DB-only and exist to clean up after a browser
     # worker that is wedged, dead, or an hour deep in a single fetch — exactly
@@ -305,6 +340,27 @@ app.conf.task_routes = {
     # reasoning as the two sweepers above. Exact name wins over the glob.
     "src.workers.tasks.permit_health.run_permit_health_checks": {"queue": "celery"},
     "src.workers.tasks.permit_health.*": {"queue": "permits"},
+    # Agent work goes to its own queue. A cron_agent run may hold a worker for
+    # 1800s (see execute_cron_agent's time_limit); the default queue runs at
+    # concurrency=2 and also carries poll_due_tasks every 60s, so two agent
+    # runs are enough to stop every timed job on the platform until they
+    # finish. AGENT_QUEUE_NAME defaults to the default queue so this is inert
+    # until a worker consuming "agents" exists — see the setting's comment.
+    #
+    # autopilot.* is listed before the module exists (it arrives with the
+    # Autopilot executors PR). A glob matching nothing is inert, and having it
+    # here means Autopilot cannot silently land on the default queue if that
+    # PR is rebased without its own routing line — which is the failure this
+    # queue exists to prevent, arriving through the back door.
+    #
+    # automation_runner.* is deliberately NOT here. It carries reap_zombie_runs,
+    # a DB-only beat job that resets runs whose worker was SIGKILLed — including
+    # agent runs, which share scheduled_task_runs (execute_cron_agent's docstring
+    # relies on exactly this). A reaper routed onto the queue whose workers it
+    # cleans up after cannot run when it is most needed. Same reasoning as the
+    # permit sweepers above.
+    **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
+    **{glob: {"queue": settings.AGENT_QUEUE_NAME} for glob in AGENT_TASK_GLOBS},
 }
 
 
