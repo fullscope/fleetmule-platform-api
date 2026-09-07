@@ -2941,6 +2941,13 @@ class TestDateSignedAutofillScope:
                             "signer_role": "driver",
                         },
                         {
+                            "id": "driver_ssn",
+                            "label": "SSN",
+                            "type": "text",
+                            "required": True,
+                            "signer_role": "driver",
+                        },
+                        {
                             "id": "date_signed",
                             "label": "Date Signed",
                             "type": "date",
@@ -3022,7 +3029,10 @@ class TestDateSignedAutofillScope:
                     "signer_name": "Driver One",
                     "signature_data": _SIGNATURE_B64,
                     "user_agent": "Mozilla/5.0",
-                    "field_values": {"driver_name": "Driver One"},
+                    "field_values": {
+                        "driver_name": "Driver One",
+                        "driver_ssn": "123-45-6789",
+                    },
                 },
             )
             assert r1.status_code == 200
@@ -3033,6 +3043,30 @@ class TestDateSignedAutofillScope:
         after_first = dict(refreshed.one().field_values or {})
         first_date = after_first["date_signed"]
         assert first_date != "01/01/1999"
+
+        with (
+            patch(
+                "fleetmule_core.integrations.s3.get_s3_service", return_value=_mock_s3()
+            ),
+            patch(
+                "fleetmule_core.services.docs.pdf.pdf_service",
+                new=_mock_pdf_service_with_signed_doc(),
+            ),
+            patch(
+                "fleetmule_core.integrations.email.get_email_service",
+                return_value=MagicMock(),
+            ),
+        ):
+            empty = await client.post(
+                f"/api/v1/public/sign/{agreement.uuid}/{signer2.token}",
+                json={
+                    "signer_name": "Rep One",
+                    "signature_data": _SIGNATURE_B64,
+                    "user_agent": "Mozilla/5.0",
+                    "field_values": {},
+                },
+            )
+            assert empty.status_code == 400
 
         with (
             patch(
@@ -3069,6 +3103,17 @@ class TestDateSignedAutofillScope:
         assert after_second["date_signed"] == first_date
         assert after_second["date_signed"] != "01/01/1999"
         assert after_second["date_signed_2"] == today
+        assert after_second["driver_ssn"] == "123-45-6789"
+
+        signer2_row = await db.exec(
+            select(EsignSigner).where(EsignSigner.id == signer2.id)
+        )
+        signer2_fields = dict(signer2_row.one().filled_fields or {})
+        assert "driver_name" not in signer2_fields
+        assert "driver_ssn" not in signer2_fields
+        assert "date_signed" not in signer2_fields
+        assert signer2_fields.get("rep_name") == "Rep One"
+        assert signer2_fields.get("date_signed_2") == today
 
     @pytest.mark.asyncio
     async def test_overlay_pdf_stamps_value_key_date(self, client: AsyncClient, db):

@@ -3124,24 +3124,30 @@ async def sign_esign_document(
         signature_in.field_values = {}
 
     signed_at = datetime.now(UTC)
+    # This signer's submitted keys only. Merging agreement.field_values into
+    # the payload would attribute prior signers' values (and skip required
+    # checks) on this signer's filled_fields record.
+    own = dict(signature_in.field_values)
     if form_template is not None:
         from types import SimpleNamespace
 
         _strip_client_signature_dates(
-            signature_in.field_values,
+            own,
             form_template.fields_definition,
             form_template.overlay_config,
         )
-        signature_in.field_values = {
-            **(agreement.field_values or {}),
-            **signature_in.field_values,
-        }
+        existing = dict(agreement.field_values or {})
+        merged = {**existing, **own}
         apply_signed_dates(
-            signature_in.field_values,
+            merged,
             [SimpleNamespace(order=signer.order, signed_at=signed_at)],
             form_template.fields_definition,
             form_template.overlay_config,
         )
+        stamped = {
+            k: v for k, v in merged.items() if k not in own and k not in existing
+        }
+        signature_in.field_values = {**own, **stamped}
 
     if signature_in.field_values:
         # Validate required fields for this signer's role
@@ -3157,7 +3163,7 @@ async def sign_esign_document(
                     if field_def.get("type") == "repeatable_group":
                         group_id = field_def["id"]
                         count_key = f"{group_id}__count"
-                        field_values = signature_in.field_values or {}
+                        field_values = own
                         count_str = field_values.get(count_key, "0")
                         try:
                             count = int(count_str) if count_str else 0
@@ -3203,9 +3209,7 @@ async def sign_esign_document(
                         continue  # Signature/initials validated via signature_data, not field_values
                     if is_signature_date_field(field_def):
                         continue  # Stamped from signed_at; signer does not type it
-                    if field_def.get("required") and not (
-                        signature_in.field_values or {}
-                    ).get(field_def["id"]):
+                    if field_def.get("required") and not own.get(field_def["id"]):
                         raise HTTPException(
                             status_code=400,
                             detail=f"Required field '{field_def.get('label', field_def['id'])}' is missing",
