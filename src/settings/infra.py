@@ -73,6 +73,25 @@ class LoggingSettings(BaseSettings):
 
 class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
+
+    # Celery queue for the long-running agent tasks (Molly orchestrator runs,
+    # background agent jobs, Autopilot). A cron_agent run is allowed 1800s;
+    # the default queue is served at concurrency=2 and also carries the 60s
+    # scheduler heartbeat, so two concurrent agent runs stall every timed job
+    # on the platform for as long as they take.
+    #
+    # Defaults to the default queue on purpose: a task routed to a queue no
+    # worker consumes is not slow, it never runs, and nothing reports it.
+    # Flip this to "agents" (APP_AGENT_QUEUE_NAME) only once a worker is
+    # actually consuming that queue in the target environment.
+    AGENT_QUEUE_NAME: str = Field(
+        default="celery",
+        min_length=1,
+        description=(
+            "Queue name for agent task families. Only change this once a "
+            "worker consuming that queue is running in the environment."
+        ),
+    )
     API_HOST: str | None = "127.0.0.1"
     API_PORT: int | None = 8000
 
