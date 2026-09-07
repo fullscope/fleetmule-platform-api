@@ -366,7 +366,9 @@ def _slot_counts_read(counts: DocumentSlotCounts) -> DocumentSlotCountsRead:
     )
 
 
-@router.get(
+# On alerts_router (mounted without agent:compliance) so Molly does not
+# inherit this expensive fleet-wide scan as a tool. Do not move to `router`.
+@alerts_router.get(
     "/documents/summary",
     response_model=DocumentStatusSummary,
     dependencies=[Depends(require_carrier_permission("documents.view"))],

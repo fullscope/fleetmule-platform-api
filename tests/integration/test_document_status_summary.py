@@ -5,9 +5,19 @@ from datetime import UTC, datetime, timedelta
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.document import DocumentStatus, EntityDocument
-from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+from fleetmule_core.models.driver import (
+    Driver,
+    DriverStatus,
+    LifecycleStage,
+    Vehicle,
+    VehicleStatus,
+    VehicleType,
+)
 from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +32,29 @@ async def _add_carrier_owner_access(
     )
     await membership.save(db)
     await auto_assign_carrier_owner(db, user=user, carrier=carrier)
+
+
+async def _add_role(
+    db: AsyncSession,
+    *,
+    user: User,
+    carrier: Client,
+    role_name: str,
+    actor: User,
+) -> None:
+    membership = UserClientMembership(
+        user_id=user.id,
+        client_id=carrier.id,
+        access_scope="full",
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db,
+        user=user,
+        carrier_id=carrier.id,
+        role_name=role_name,
+        actor=actor,
+    )
 
 
 class TestDocumentStatusSummaryEndpoint:
@@ -39,8 +72,8 @@ class TestDocumentStatusSummaryEndpoint:
                 "required_documents": {
                     "driver": ["CDL Front", "Medical card"],
                     "vehicle": [],
-                    "truck": [],
-                    "trailer": [],
+                    "truck": ["IRP"],
+                    "trailer": ["IFTA"],
                     "carrier": [],
                 }
             },
@@ -72,6 +105,28 @@ class TestDocumentStatusSummaryEndpoint:
             expiry_date=datetime.now(UTC) - timedelta(days=1),
         ).save(db)
 
+        tractor = Vehicle(
+            client_id=carrier.id,
+            unit_number="TRK-1",
+            type=VehicleType.tractor,
+            status=VehicleStatus.active,
+        )
+        await tractor.save(db)
+        trailer = Vehicle(
+            client_id=carrier.id,
+            unit_number="TRL-1",
+            type=VehicleType.trailer,
+            status=VehicleStatus.active,
+        )
+        await trailer.save(db)
+        await EntityDocument(
+            client_id=carrier.id,
+            entity_type="vehicle",
+            entity_id=tractor.id,
+            document_type="IRP",
+            status=DocumentStatus.valid,
+        ).save(db)
+
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/documents/summary",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -86,8 +141,12 @@ class TestDocumentStatusSummaryEndpoint:
         assert body["drivers"]["expired"] == 1
         assert body["drivers"]["missing"] == 0
         assert body["drivers"]["ok_percent"] == 50
-        assert body["vehicles"]["active_units"] == 0
-        assert body["vehicles"]["required_slots"] == 0
+        assert body["vehicles"]["active_units"] == 2
+        assert body["vehicles"]["required_slots"] == 2
+        assert body["vehicles"]["ok"] == 1
+        assert body["vehicles"]["missing"] == 1
+        assert body["vehicles"]["expired"] == 0
+        assert body["vehicles"]["ok_percent"] == 50
 
     async def test_forbidden_without_documents_view(
         self,
@@ -95,15 +154,18 @@ class TestDocumentStatusSummaryEndpoint:
         db: AsyncSession,
         test_user: User,
         test_token: str,
+        super_admin_user: User,
     ):
+        """fleet_manager is a carrier member but does not hold documents.view."""
         carrier = Client(name="Locked Carrier", usdot_number="8884243")
         await carrier.save(db)
-        membership = UserClientMembership(
-            user_id=test_user.id,
-            client_id=carrier.id,
-            access_scope="full",
+        await _add_role(
+            db,
+            user=test_user,
+            carrier=carrier,
+            role_name="fleet_manager",
+            actor=super_admin_user,
         )
-        await membership.save(db)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/compliance/documents/summary",
@@ -111,7 +173,36 @@ class TestDocumentStatusSummaryEndpoint:
         )
         assert response.status_code == 403
 
-    async def test_other_carrier_returns_404(
+    async def test_recruiter_with_documents_view_can_read(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        super_admin_user: User,
+    ):
+        """Recruiters can open Documents, so they can open Analytics too."""
+        carrier = Client(name="Hiring Co", usdot_number="8884245")
+        await carrier.save(db)
+        await _add_role(
+            db,
+            user=test_user,
+            carrier=carrier,
+            role_name="recruiter",
+            actor=super_admin_user,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/documents/summary",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["carrier_name"] == "Hiring Co"
+        assert body["drivers"]["active_units"] == 0
+        assert body["vehicles"]["active_units"] == 0
+
+    async def test_other_carrier_returns_403(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -125,4 +216,15 @@ class TestDocumentStatusSummaryEndpoint:
             f"/api/v1/carriers/{other.id}/compliance/documents/summary",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
-        assert response.status_code in (403, 404)
+        assert response.status_code == 403
+
+    async def test_unknown_carrier_returns_404(
+        self,
+        client: AsyncClient,
+        admin_token: str,
+    ):
+        response = await client.get(
+            "/api/v1/carriers/999999999/compliance/documents/summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 404
