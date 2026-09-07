@@ -382,13 +382,10 @@ class TestSteeringSurvivesIntoTheManifest:
             f"off: {summary!r}"
         )
 
-    def test_the_committed_manifest_carries_that_same_text(
-        self, summary: str, openapi_schema
-    ) -> None:
+    def test_the_committed_manifest_carries_that_same_text(self, summary: str) -> None:
         """The committed file is what fleetmule-agents reads until the next
         regeneration, so a docstring edit that is never regenerated ships the
         old steering."""
-        del openapi_schema
         path = Path(__file__).resolve().parents[2] / "artifacts"
         manifest = json.loads((path / "agent_tool_manifest.json").read_text())
         entry = next(
