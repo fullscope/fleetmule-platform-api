@@ -7,7 +7,10 @@ earned from real inspections. These tests pin the distinction, because getting
 it wrong corrupts data and nothing downstream would flag it.
 
 ``_find_fabricated`` is called directly with the suite's session, matching
-tests/integration/test_pev_cleanup_script.py.
+tests/integration/test_pev_cleanup_script.py. It delegates the "is this score
+real?" question to ``compute_roadside_inspection_score``, so these cases are
+written in terms of inspection data rather than of a window length the script
+no longer knows about.
 """
 
 from datetime import UTC, date, datetime, timedelta
@@ -19,8 +22,14 @@ from fleetmule_core.models.fmcsa import FmcsaInspection
 from fleetmule_core.models.user import User, UserRole
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from scripts.backfill_roadside_scores import _WINDOW_DAYS, _find_fabricated
+from scripts.backfill_roadside_scores import _describe, _find_fabricated
 from src.core.security import get_password_hash
+
+
+def _ids(rows: list[tuple[int, int | None]]) -> list[int]:
+    """_find_fabricated returns (driver_id, client_id); these cases assert ids."""
+    return [driver_id for driver_id, _ in rows]
+
 
 _usdot = 8300
 
@@ -88,7 +97,7 @@ class TestFindFabricatedRoadsideScores:
         carrier = await _make_carrier(db)
         driver = await _make_driver(db, carrier.id, score=85)
 
-        assert driver.id in await _find_fabricated(db, carrier.id)
+        assert driver.id in _ids(await _find_fabricated(db, carrier.id))
 
     @pytest.mark.asyncio
     async def test_does_not_flag_85_earned_from_a_real_inspection(
@@ -99,26 +108,29 @@ class TestFindFabricatedRoadsideScores:
         driver = await _make_driver(db, carrier.id, score=85)
         await _make_inspection(db, carrier, driver, days_ago=30)
 
-        assert driver.id not in await _find_fabricated(db, carrier.id)
+        assert driver.id not in _ids(await _find_fabricated(db, carrier.id))
 
     @pytest.mark.asyncio
-    async def test_flags_85_whose_only_inspection_predates_the_window(
+    async def test_flags_85_whose_only_inspection_is_far_outside_any_window(
         self, db: AsyncSession
     ):
-        """Outside the scoring window is the same as no data to the scorer, so
-        an 85 sitting on top of it is still fabricated."""
+        """An inspection old enough that the scorer ignores it is the same as no
+        data, so an 85 sitting on top of it is still fabricated. Three years is
+        chosen to be unambiguously outside the window rather than to encode it —
+        the script no longer carries a copy of that number and neither does this
+        test."""
         carrier = await _make_carrier(db)
         driver = await _make_driver(db, carrier.id, score=85)
-        await _make_inspection(db, carrier, driver, days_ago=_WINDOW_DAYS + 40)
+        await _make_inspection(db, carrier, driver, days_ago=3 * 365)
 
-        assert driver.id in await _find_fabricated(db, carrier.id)
+        assert driver.id in _ids(await _find_fabricated(db, carrier.id))
 
     @pytest.mark.asyncio
     async def test_does_not_flag_archived_drivers(self, db: AsyncSession):
         carrier = await _make_carrier(db)
         driver = await _make_driver(db, carrier.id, score=85, archived=True)
 
-        assert driver.id not in await _find_fabricated(db, carrier.id)
+        assert driver.id not in _ids(await _find_fabricated(db, carrier.id))
 
     @pytest.mark.asyncio
     async def test_does_not_flag_other_scores_or_null(self, db: AsyncSession):
@@ -126,7 +138,7 @@ class TestFindFabricatedRoadsideScores:
         other = await _make_driver(db, carrier.id, score=70)
         empty = await _make_driver(db, carrier.id, score=None)
 
-        found = await _find_fabricated(db, carrier.id)
+        found = _ids(await _find_fabricated(db, carrier.id))
         assert other.id not in found
         assert empty.id not in found
 
@@ -137,7 +149,124 @@ class TestFindFabricatedRoadsideScores:
         in_a = await _make_driver(db, a.id, score=85)
         in_b = await _make_driver(db, b.id, score=85)
 
-        found_a = await _find_fabricated(db, a.id)
+        found_a = _ids(await _find_fabricated(db, a.id))
         assert in_a.id in found_a
         assert in_b.id not in found_a
-        assert in_b.id in await _find_fabricated(db, None)
+        assert in_b.id in _ids(await _find_fabricated(db, None))
+
+
+class TestExceptionRendering:
+    """An operator reads this output to find out what broke."""
+
+    def test_an_exception_with_a_message_keeps_it(self):
+        assert _describe(ValueError("connection reset")) == (
+            "ValueError: connection reset"
+        )
+
+    def test_a_bare_timeout_does_not_render_a_dangling_colon(self):
+        """A statement or connection timeout is one of the likelier failures
+        here, and str() on it is empty — the naive f-string prints
+        "TimeoutError: " and names nothing."""
+        assert _describe(TimeoutError()) == "TimeoutError"
+
+    def test_a_whitespace_only_message_is_treated_as_absent(self):
+        assert _describe(RuntimeError("   ")) == "RuntimeError"
+
+
+class TestRecomputeUsesPerCarrierWeights:
+    """The composite is weighted per carrier, and the recompute must say so.
+
+    ``update_driver_all_scores`` accepts ``weights=None`` happily and falls back
+    to the platform defaults, so omitting them does not fail — it writes an
+    ``overall_driver_score`` the nightly would never write, for exactly the
+    carriers that bothered to configure weights. Nothing downstream flags that,
+    which is why it is pinned here.
+    """
+
+    @pytest.mark.asyncio
+    async def test_each_driver_is_recomputed_with_its_own_carrier_weights(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import contextlib
+
+        from scripts import backfill_roadside_scores as script
+
+        @contextlib.asynccontextmanager
+        async def _fake_db():
+            class _Session:
+                """Only what _recompute touches: a savepoint and a commit."""
+
+                @contextlib.asynccontextmanager
+                async def begin_nested(self):
+                    yield None
+
+                async def commit(self):
+                    return None
+
+            yield _Session()
+
+        carrier_weights = {
+            7: {"samsara": 0.10, "mvr": 0.10, "psp": 0.10, "roadside": 0.70},
+            9: None,
+        }
+        seen: list[tuple[int, dict | None]] = []
+
+        async def _fake_load(db, client_id):
+            return carrier_weights[client_id]
+
+        async def _fake_update(db, driver_id, *, weights=None):
+            seen.append((driver_id, weights))
+
+        monkeypatch.setattr(script, "get_async_db", _fake_db)
+        monkeypatch.setattr(script, "_load_carrier_weights", _fake_load)
+        monkeypatch.setattr(script, "update_driver_all_scores", _fake_update)
+
+        corrected, failed = await script._recompute([(101, 7), (102, 9), (103, 7)])
+
+        assert (corrected, failed) == (3, 0)
+        assert seen == [
+            (101, carrier_weights[7]),
+            (102, None),
+            (103, carrier_weights[7]),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_carrier_weights_are_loaded_once_per_carrier(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A fleet is one carrier repeated; re-reading its settings per driver
+        turns a per-group lookup into a per-row one."""
+        import contextlib
+
+        from scripts import backfill_roadside_scores as script
+
+        @contextlib.asynccontextmanager
+        async def _fake_db():
+            class _Session:
+                """Only what _recompute touches: a savepoint and a commit."""
+
+                @contextlib.asynccontextmanager
+                async def begin_nested(self):
+                    yield None
+
+                async def commit(self):
+                    return None
+
+            yield _Session()
+
+        loads: list[int | None] = []
+
+        async def _fake_load(db, client_id):
+            loads.append(client_id)
+            return None
+
+        async def _fake_update(db, driver_id, *, weights=None):
+            return None
+
+        monkeypatch.setattr(script, "get_async_db", _fake_db)
+        monkeypatch.setattr(script, "_load_carrier_weights", _fake_load)
+        monkeypatch.setattr(script, "update_driver_all_scores", _fake_update)
+
+        await script._recompute([(1, 7), (2, 7), (3, 7), (4, 8)])
+
+        assert loads == [7, 8]

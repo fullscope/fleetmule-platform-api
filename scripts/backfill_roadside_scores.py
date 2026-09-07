@@ -3,28 +3,36 @@
 ``compute_roadside_inspection_score`` used to return a flat ``85`` for a driver
 with no inspections to score. It returns ``None`` now (fleetmule-core, 2026-07-25:
 "return None instead of fabricated 85 when driver has no inspections"), so the
-component drops out of the composite instead of inventing a number.
+component drops out of the composite instead of inventing a number. Rows written
+before that may still carry the old value.
 
-**Read the counts before running this with ``--execute``.** The nightly batch
+**Read the count before running with ``--execute``.** The nightly batch
 (``driver_scoring_sync.nightly_recompute_driver_scores``, 02:00 UTC) already
 recomputes every non-archived driver through ``update_driver_all_scores``, which
-overwrites this exact field — and the deployed core pin has carried the fix since
-well before the current release. If that job has been running, the fabricated
-values are already gone and the dry run below will report zero. A non-zero count
-means something stopped the nightly from doing its job, which is worth
-understanding before overwriting rows.
+overwrites this exact field, and the deployed core pin has carried the fix since
+v0.32.1. If that job has been running, the fabricated values are already gone and
+the dry run reports zero. A non-zero count means something stopped the nightly,
+which is the more interesting problem and worth understanding before overwriting
+rows.
 
-**85 is also a reachable computed score**, so "score == 85" is not the query.
-A fabricated value is one where the score is 85 *and* the driver has no
-inspection in the scoring window — exactly the input that used to produce the
-default. Anything else scoring 85 earned it, and must not be touched.
+**85 is also a reachable computed score**, so ``score == 85`` is not the query —
+selecting on it alone would overwrite scores drivers earned. A value is fabricated
+only when the scorer, run today, declines to produce one: the script asks
+``compute_roadside_inspection_score`` itself rather than re-deriving its "no
+inspections in the window" rule, so a change to that window cannot leave this
+script quietly disagreeing with the function it exists to clean up after.
 
-The correction is not a hand-written UPDATE: it calls ``update_driver_all_scores``,
-the same entry point the nightly and the single-driver task use, so the composite
-and every sibling sub-score stay consistent with the field being cleared.
+The correction is not a hand-written UPDATE either: it calls
+``update_driver_all_scores``, the same entry point the nightly and the
+single-driver task use, so the composite and every sibling sub-score stay
+consistent with the field being cleared.
+
+Exit status is 0 for a clean dry run or a fully successful ``--execute``, and 1
+when at least one driver could not be recomputed. A dry run that *finds* rows
+still exits 0 — it reports, it does not gate.
 
 Usage (from fleetmule-platform-api/):
-    python -m scripts.backfill_roadside_scores              # dry run — counts only
+    python -m scripts.backfill_roadside_scores              # dry run — count only
     python -m scripts.backfill_roadside_scores --execute    # recompute the affected
     python -m scripts.backfill_roadside_scores --client-id 62
 """
@@ -34,7 +42,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 _repo_root = Path(__file__).resolve().parents[1]
@@ -42,55 +49,112 @@ if str(_repo_root) not in sys.path:
     sys.path.insert(0, str(_repo_root))
 
 from fleetmule_core.models.driver import Driver  # noqa: E402
-from fleetmule_core.models.fmcsa import FmcsaInspection  # noqa: E402
 from fleetmule_core.services.driver_scoring_service import (  # noqa: E402
+    compute_roadside_inspection_score,
     update_driver_all_scores,
 )
 from sqlmodel import select  # noqa: E402
 
 from src.workers.async_bridge import get_async_db  # noqa: E402
 
-#: The value the old no-data branch wrote. Only meaningful together with the
-#: "no inspections in the window" condition below.
+# Imported rather than reimplemented: the composite is weighted per carrier
+# (``carrier.settings["driver_score_weights"]``), and recomputing with default
+# weights would overwrite overall_driver_score with a number the nightly would
+# never write — silently wrong data, which is the failure this script exists to
+# clean up. Sharing the nightly's loader is what keeps the two in agreement.
+from src.workers.tasks.driver_scoring_sync import (  # noqa: E402
+    _load_carrier_weights,
+)
+
+#: The value the old no-data branch wrote. Narrows the scan to plausible rows;
+#: it is not on its own evidence that a row is wrong (see the module docstring).
 _FABRICATED = 85
 
-#: Mirrors compute_roadside_inspection_score's 24-month window. If that window
-#: changes, this script stops agreeing with the function it is correcting for —
-#: which is why the value is derived the same way rather than hardcoded as a date.
-_WINDOW_DAYS = 24 * 30
-
-#: Drivers per session. ``get_async_db`` builds a fresh engine per call, so one
-#: session per driver would mean one engine per driver — the cost the nightly
-#: batch's chunking exists to avoid. Same size, same reason.
+#: Drivers per session on the write pass. ``get_async_db`` builds a fresh engine
+#: per call, so one session per driver would mean one engine per driver — the
+#: cost the nightly batch's chunking exists to avoid. Same size, same reason.
 _CHUNK_SIZE = 250
 
 
-async def _scored_driver_ids_with_inspections(db, driver_ids: list[int]) -> set[int]:
-    """Driver ids having at least one inspection inside the scoring window."""
-    if not driver_ids:
-        return set()
-    cutoff = datetime.now(UTC).date() - timedelta(days=_WINDOW_DAYS)
-    rows = await db.exec(
-        select(FmcsaInspection.driver_id).where(
-            FmcsaInspection.driver_id.in_(driver_ids),
-            FmcsaInspection.inspection_date >= cutoff,
-        )
-    )
-    return {r for r in rows.all() if r is not None}
+def _describe(exc: BaseException) -> str:
+    """Render an exception for an operator reading a run's output.
+
+    ``str(exc)`` is empty for several of the failures this script is most likely
+    to hit — a connection or statement timeout raises a bare ``TimeoutError`` —
+    and ``f"{type(exc).__name__}: {exc}"`` then prints "TimeoutError: ", which
+    names nothing at exactly the moment someone needs to know what went wrong.
+    """
+    detail = str(exc).strip()
+    name = type(exc).__name__
+    return f"{name}: {detail}" if detail else name
 
 
-async def _find_fabricated(db, client_id: int | None) -> list[int]:
-    stmt = select(Driver.id).where(
+async def _find_fabricated(db, client_id: int | None) -> list[tuple[int, int | None]]:
+    """Non-archived drivers whose stored 85 the scorer would no longer produce.
+
+    Returns ``(driver_id, client_id)`` pairs — the carrier is needed on the write
+    pass to load that carrier's score weights.
+
+    Read-only. ``compute_roadside_inspection_score`` is a pure read, so asking it
+    per candidate costs a couple of queries each and buys the exact definition of
+    "fabricated" instead of a second copy of its windowing rule.
+    """
+    stmt = select(Driver.id, Driver.client_id).where(
         Driver.archived_at.is_(None),
         Driver.safety_score_roadside_inspection == _FABRICATED,
     )
     if client_id is not None:
         stmt = stmt.where(Driver.client_id == client_id)
-    candidates = list((await db.exec(stmt)).all())
 
-    # An 85 earned from real inspections is a correct score — exclude it.
-    with_data = await _scored_driver_ids_with_inspections(db, candidates)
-    return [d for d in candidates if d not in with_data]
+    fabricated: list[tuple[int, int | None]] = []
+    for driver_id, driver_client_id in (await db.exec(stmt)).all():
+        if await compute_roadside_inspection_score(db, driver_id) is None:
+            fabricated.append((driver_id, driver_client_id))
+    return fabricated
+
+
+async def _recompute(affected: list[tuple[int, int | None]]) -> tuple[int, int]:
+    """Recompute each driver's scores. Returns ``(corrected, failed)``."""
+    corrected = failed = 0
+    # Cached across chunks like the nightly does: the value is a plain dict, not
+    # bound to the session it was loaded through, so it outlives the chunk.
+    weights_cache: dict[int | None, dict[str, float] | None] = {}
+    chunks = [
+        affected[i : i + _CHUNK_SIZE] for i in range(0, len(affected), _CHUNK_SIZE)
+    ]
+    for index, chunk in enumerate(chunks, start=1):
+        chunk_ok = chunk_bad = 0
+        try:
+            async with get_async_db() as db:
+                for driver_id, driver_client_id in chunk:
+                    try:
+                        if driver_client_id not in weights_cache:
+                            weights_cache[
+                                driver_client_id
+                            ] = await _load_carrier_weights(db, driver_client_id)
+                        # Per-driver SAVEPOINT so one bad row rolls back alone
+                        # and leaves the shared chunk session usable — the same
+                        # two-layer isolation the nightly batch uses.
+                        async with db.begin_nested():
+                            await update_driver_all_scores(
+                                db, driver_id, weights=weights_cache[driver_client_id]
+                            )
+                        chunk_ok += 1
+                    except Exception as exc:  # noqa: BLE001 — report and continue
+                        chunk_bad += 1
+                        print(f"  driver {driver_id}: {_describe(exc)}")
+                await db.commit()
+        except Exception as exc:  # noqa: BLE001 — nothing in this chunk landed
+            # A released SAVEPOINT is not durable until the enclosing commit, so
+            # a failure acquiring the session or committing rolls back every row
+            # in the chunk, including the ones counted above. Report the whole
+            # chunk failed rather than claiming rows that were rolled back.
+            print(f"  chunk {index}: {_describe(exc)}")
+            failed += len(chunk)
+            continue
+        corrected += chunk_ok
+        failed += chunk_bad
+    return corrected, failed
 
 
 async def _run(client_id: int | None, execute: bool) -> int:
@@ -98,9 +162,9 @@ async def _run(client_id: int | None, execute: bool) -> int:
         affected = await _find_fabricated(db, client_id)
 
     scope = f"carrier {client_id}" if client_id is not None else "all carriers"
-    print(f"scope                     : {scope}")
-    print(f"non-archived drivers with : {len(affected)}")
-    print("  a fabricated 85 (score 85 and no inspection in the scoring window)")
+    print(f"scope   : {scope}")
+    print(f"affected: {len(affected)} non-archived drivers carry a stored 85 that")
+    print("          compute_roadside_inspection_score would not produce today")
 
     if not affected:
         print("\nNothing to correct. If you expected a non-zero count, check that")
@@ -109,50 +173,26 @@ async def _run(client_id: int | None, execute: bool) -> int:
 
     if not execute:
         print(f"\nDry run. Re-run with --execute to recompute {len(affected)} drivers.")
-        print("Sample ids:", affected[:20])
+        print("Sample ids:", [d for d, _ in affected[:20]])
         return 0
 
-    corrected = failed = 0
-    chunks = [
-        affected[i : i + _CHUNK_SIZE] for i in range(0, len(affected), _CHUNK_SIZE)
-    ]
-    for index, chunk in enumerate(chunks, start=1):
-        chunk_ok = 0
-        chunk_bad = 0
-        try:
-            async with get_async_db() as db:
-                for driver_id in chunk:
-                    try:
-                        # Per-driver SAVEPOINT so one bad row rolls back alone
-                        # and leaves the shared chunk session usable — the same
-                        # two-layer isolation the nightly batch uses.
-                        async with db.begin_nested():
-                            await update_driver_all_scores(db, driver_id)
-                        chunk_ok += 1
-                    except Exception as exc:  # noqa: BLE001 — report and continue
-                        chunk_bad += 1
-                        print(f"  driver {driver_id}: {type(exc).__name__}: {exc}")
-                await db.commit()
-        except Exception as exc:  # noqa: BLE001 — nothing in this chunk landed
-            # A released SAVEPOINT is not durable until the enclosing commit, so
-            # a failure acquiring the session or committing means every row in
-            # this chunk was rolled back with it — including the ones counted
-            # above. Report them as failed rather than as corrected.
-            print(f"  chunk {index}: {type(exc).__name__}: {exc}")
-            failed += len(chunk)
-            continue
-        corrected += chunk_ok
-        failed += chunk_bad
-
+    corrected, failed = await _recompute(affected)
     print(f"\ncorrected: {corrected}   failed: {failed}")
     return 1 if failed else 0
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--execute", action="store_true", help="apply changes")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Report, and optionally correct, roadside scores that the scorer "
+            "would no longer produce. Dry run by default."
+        )
+    )
     parser.add_argument(
-        "--client-id", type=int, default=None, help="scope to one carrier"
+        "--execute", action="store_true", help="apply the recompute (default: dry run)"
+    )
+    parser.add_argument(
+        "--client-id", type=int, default=None, help="scope to a single carrier"
     )
     args = parser.parse_args()
     return asyncio.run(_run(args.client_id, args.execute))
