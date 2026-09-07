@@ -87,3 +87,21 @@ class PresignedUrlResponse(SQLModel):
     upload_url: AnyUrl
     fields: dict
     key: str
+
+
+class EntityDocumentCountRead(SQLModel):
+    """One entity's document tally, for the counts rollup.
+
+    Deliberately four small fields. This exists to answer "which drivers have
+    documents" — a question that otherwise costs one ``list_documents`` call
+    per driver, each returning whole document rows — so anything that made a
+    row expensive would give the calling agent a reason to go back to the
+    per-record sweep. The name is included for the same reason: without it
+    the answer is a page of ids, and resolving those means paging the drivers
+    list as well.
+    """
+
+    entity_id: int
+    entity_name: str | None = None
+    document_count: int
+    file_count: int

@@ -658,3 +658,22 @@ class BasicsByVinResponse(BaseModel):
     snap_date: date
     window_months: int = 24
     vins: list[VinBasicImpactItem] = []
+
+
+class DocumentSlotCountsRead(SQLModel):
+    """OK / missing / expired required-document slots for one entity group."""
+
+    ok: int = 0
+    missing: int = 0
+    expired: int = 0
+    required_slots: int = 0
+    active_units: int = 0
+    ok_percent: int = 0
+
+
+class DocumentStatusSummary(SQLModel):
+    """Fleet-wide document-status dashboard (GET /compliance/documents/summary)."""
+
+    carrier_name: str
+    drivers: DocumentSlotCountsRead
+    vehicles: DocumentSlotCountsRead
