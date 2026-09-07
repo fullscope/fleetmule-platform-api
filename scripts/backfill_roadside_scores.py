@@ -37,6 +37,14 @@ Usage (from fleetmule-platform-api/):
     python -m scripts.backfill_roadside_scores              # dry run — count only
     python -m scripts.backfill_roadside_scores --execute    # recompute the affected
     python -m scripts.backfill_roadside_scores --client-id 62
+
+Against a deployed environment it runs as a one-off ECS task on the API task
+definition, so it reaches the real database with the deployed image's config —
+``scripts/ecs_run_oneoff.sh`` wraps that. Staging first, and the dry run first:
+
+    scripts/ecs_run_oneoff.sh staging    python -m scripts.backfill_roadside_scores
+    scripts/ecs_run_oneoff.sh production python -m scripts.backfill_roadside_scores
+    scripts/ecs_run_oneoff.sh production python -m scripts.backfill_roadside_scores --execute
 """
 
 from __future__ import annotations
