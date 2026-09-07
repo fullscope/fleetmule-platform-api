@@ -301,3 +301,107 @@ class TestManifestSchemasAreSelfContained:
         assert "driver" in entity_type.get("enum", []), (
             "entity_type reached the manifest without its values inlined"
         )
+
+
+def _load_generator():
+    """Import the manifest generator by path.
+
+    ``scripts/`` is not a package, and the alternative — restating the
+    derivation in the test — is what the tests below exist to prevent: a copy
+    of the rule agrees with itself forever while the rule moves.
+    """
+    import importlib.util  # noqa: PLC0415
+
+    path = Path(__file__).resolve().parents[2] / "scripts"
+    path = path / "generate_agent_tool_manifest.py"
+    spec = importlib.util.spec_from_file_location("_manifest_generator", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestSteeringSurvivesIntoTheManifest:
+    """A docstring on an agent-tagged route is model context, and only part of
+    it is: the manifest keeps the lead paragraph and caps it at 400 characters,
+    and that string is the whole tool description fleetmule-agents hands the
+    model.
+
+    So an instruction written below the lead is invisible to every agent while
+    looking, in the source, exactly like one that is not. Nothing catches
+    that. The workflow gate re-runs the generator and diffs its output, so a
+    docstring whose steering sits in paragraph 2 regenerates identically and
+    the gate is green; the route's own tests pass because the endpoint's
+    behaviour is unaffected. The only way it surfaces is an agent doing the
+    thing the instruction was written to stop.
+
+    These tests are the guard for `get_document_counts`, whose whole purpose
+    is to stop a per-record sweep — steering that reaches no model buys
+    nothing.
+    """
+
+    @pytest.fixture(scope="class")
+    def summary(self, openapi_schema) -> str:
+        """The description this route actually ships, from the live docstring
+        through the generator's own derivation."""
+        generator = _load_generator()
+        for path_item in openapi_schema.get("paths", {}).values():
+            for operation in path_item.values():
+                if not isinstance(operation, dict):
+                    continue
+                if operation.get("operationId") == "get_document_counts":
+                    return generator.manifest_summary(operation)
+        pytest.fail("get_document_counts is not in the app's OpenAPI schema")
+
+    def test_it_names_the_call_it_replaces(self, summary: str) -> None:
+        """The sweep is the failure this endpoint exists to end, and a model
+        only avoids it if the tool it is choosing between says so."""
+        assert "list_documents" in summary, (
+            "the shipped description does not mention the call this endpoint "
+            f"replaces, so nothing steers a model off the sweep: {summary!r}"
+        )
+
+    def test_it_says_total_answers_how_many(self, summary: str) -> None:
+        assert "total" in summary, (
+            "a model told to count will page the rows unless the shipped "
+            f"description says the answer is on page 1: {summary!r}"
+        )
+
+    def test_it_says_what_a_null_name_means(self, summary: str) -> None:
+        """A null is three different answers and none of them is "unnamed"."""
+        assert "entity_name" in summary, (
+            "the shipped description does not explain a null entity_name, so "
+            f"a model reports the record as having no name: {summary!r}"
+        )
+
+    def test_it_is_not_truncated(self, summary: str) -> None:
+        """Past the cap the description stops mid-clause, which is worse than
+        a shorter one: the sentence that survives is half an instruction."""
+        assert not summary.endswith("..."), (
+            "the lead paragraph overruns the manifest's cap and ships cut "
+            f"off: {summary!r}"
+        )
+
+    def test_the_committed_manifest_carries_that_same_text(
+        self, summary: str, openapi_schema
+    ) -> None:
+        """The committed file is what fleetmule-agents reads until the next
+        regeneration, so a docstring edit that is never regenerated ships the
+        old steering."""
+        del openapi_schema
+        path = Path(__file__).resolve().parents[2] / "artifacts"
+        manifest = json.loads((path / "agent_tool_manifest.json").read_text())
+        entry = next(
+            (
+                t
+                for t in manifest["tools"]
+                if t["operation_id"] == "get_document_counts"
+            ),
+            None,
+        )
+        if entry is None:
+            pytest.skip("get_document_counts not in the committed manifest yet")
+        assert entry["summary"] == summary, (
+            "the committed manifest entry is stale against the route's "
+            "docstring — re-run scripts/generate_agent_tool_manifest.py"
+        )

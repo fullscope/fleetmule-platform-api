@@ -12142,7 +12142,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/documents/counts",
-      "summary": "How many documents each entity of one type holds, one row per entity."
+      "summary": "Document and file tallies, one row per entity of one type, busiest first. Use this instead of one `list_documents` call per record: page 1's `total` is how many hold at least one. `has_files=true` narrows which entities appear, not which documents count — `file_count`, not `document_count`, is the file tally. A null `entity_name` means the name was unavailable, never that it has none."
     },
     {
       "agent_domains": [

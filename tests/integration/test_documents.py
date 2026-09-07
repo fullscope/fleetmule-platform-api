@@ -2542,6 +2542,129 @@ class TestDocumentCounts:
         assert data["total"] == with_files
         assert data["pages"] == 3
 
+    @pytest.mark.asyncio
+    async def test_the_carrier_itself_is_one_named_row(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """`carrier` is the one entity type whose name needs no lookup — the
+        row is the carrier the caller is already scoped to. It is also the
+        only branch keyed on an id rather than a query, so a carrier-typed
+        document filed against some other carrier's id must not borrow this
+        carrier's name."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100016"
+        )
+        for document_type in ("MC Authority", "Operating Authority"):
+            doc = EntityDocument(
+                client_id=c.id,
+                entity_type=EntityType.carrier,
+                entity_id=c.id,
+                document_type=document_type,
+                status=DocumentStatus.valid,
+            )
+            await doc.save(db)
+        stray = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id + 9999,
+            document_type="MC Authority",
+            status=DocumentStatus.valid,
+        )
+        await stray.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "carrier"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        by_id = {r["entity_id"]: r for r in data["items"]}
+        assert by_id[c.id]["entity_name"] == c.name
+        assert by_id[c.id]["document_count"] == 2
+        # Counted, because the document is this carrier's; nameless, because
+        # the id it points at is not.
+        assert by_id[c.id + 9999]["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_inspection_is_counted_but_never_named(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The first of the three reasons a name comes back null: the type has
+        no display name at all. The tally still has to be right — a nameless
+        row is a real answer, not a lookup that failed."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100017"
+        )
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.inspection,
+            entity_id=4242,
+            document_type="Roadside inspection report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "inspection"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        row = data["items"][0]
+        assert row["entity_id"] == 4242
+        assert row["document_count"] == 1
+        assert row["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_blank_name_comes_back_null_not_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """`first_name` and `last_name` are non-nullable but not non-empty, so
+        a blank row would join to `""` — a fourth `entity_name` state on top
+        of the three the tool description promises, and the one a model
+        reports as "named, with an empty name" rather than as a name it could
+        not get. Null is the state that already has a meaning."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100018"
+        )
+        blank = Driver(
+            client_id=c.id,
+            first_name="",
+            last_name="",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await blank.save(db)
+        await _make_linked_doc(db, c.id, blank.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        assert row["entity_id"] == blank.id
+        assert row["document_count"] == 1
+        assert row["entity_name"] is None
+
 
 class TestDocumentCountsDoesNotWidenFleetVisibility:
     """A unit number is `fleet.view` data; this route is gated on

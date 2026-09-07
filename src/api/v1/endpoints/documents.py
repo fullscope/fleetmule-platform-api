@@ -328,9 +328,14 @@ async def list_unlinked_documents(
 # Exists because there was no way to answer "which drivers have documents"
 # except one list_documents call per driver. An agent asked exactly that,
 # found no aggregate, said so, and swept anyway until the run hit its token
-# limit. Kept out of the docstring below: that text is this route's MCP tool
-# description in full, read by the model before every call, so it carries
-# what a caller needs to choose and use the tool and nothing else.
+# limit. Kept out of the docstring below: that text is model context, not
+# documentation, and the two surfaces that carry it do not carry the same
+# amount. MCP passes the whole docstring; the generated manifest that
+# fleetmule-agents builds its tools from keeps only the lead paragraph and
+# caps it at 400 characters (scripts/generate_agent_tool_manifest.py). So
+# everything a caller needs in order to choose this tool over a sweep is in
+# that lead paragraph, inside the cap; the paragraphs after it are for a
+# human reading the API docs and reach no model.
 @router.get(
     "/counts",
     response_model=FleetPage[EntityDocumentCountRead],
@@ -344,19 +349,19 @@ async def get_document_counts(
     entity_type: EntityType,
     has_files: bool = False,
 ) -> Any:
-    """How many documents each entity of one type holds, one row per entity.
+    """Document and file tallies, one row per entity of one type, busiest
+    first. Use this instead of one `list_documents` call per record: page 1's
+    `total` is how many hold at least one. `has_files=true` narrows which
+    entities appear, not which documents count — `file_count`, not
+    `document_count`, is the file tally. A null `entity_name` means the name
+    was unavailable, never that it has none.
 
-    Answers "who has documents" in a single call: page 1's `total` is how many
-    entities have at least one, and the rows name them busiest first. Use this
-    rather than calling `list_documents` once per record — on a carrier with a
-    few hundred drivers that is a few hundred calls returning whole document
-    rows, and it will not finish.
-
-    Entities with no documents are absent rather than listed with zero.
-    `has_files=true` narrows to entities holding at least one document with a
-    file attached, which is the stricter reading of "has documents"; their
-    `document_count` still counts every document they hold, and `file_count`
-    says how many of those carry a file.
+    Answering "who has documents" this way is a single call. The sweep it
+    replaces is a few hundred calls returning whole document rows on a carrier
+    with a few hundred drivers, and it will not finish. Entities with no
+    documents are absent rather than listed with zero, and `has_files=true` is
+    the stricter reading of "has documents" — at least one document with a
+    file attached.
 
     `entity_name` is null in three cases, and they are not the same answer:
     the entity type has no display name (inspections); the row points at a
@@ -439,6 +444,8 @@ async def _entity_names(
     if not entity_ids:
         return {}
 
+    names: dict[int, str] = {}
+
     if entity_type in (EntityType.driver, EntityType.candidate):
         # No extra permission check, unlike vehicles: `list_drivers` carries
         # no carrier-permission gate of its own, so any member of this
@@ -454,9 +461,9 @@ async def _entity_names(
                 col(Driver.id).in_(entity_ids),
             )
         )
-        return {r.id: f"{r.first_name} {r.last_name}".strip() for r in rows}
+        names = {r.id: f"{r.first_name} {r.last_name}" for r in rows}
 
-    if entity_type == EntityType.vehicle:
+    elif entity_type == EntityType.vehicle:
         # A unit number is `fleet.view` data — that is what `list_vehicles`
         # asks for — and this route is gated on `documents.view`, which is not
         # the same set: `recruiter` and `driver_ops` hold the second and not
@@ -472,12 +479,24 @@ async def _entity_names(
                 col(Vehicle.id).in_(entity_ids),
             )
         )
-        return {r.id: r.unit_number for r in rows}
+        names = {r.id: r.unit_number for r in rows}
 
-    if entity_type == EntityType.carrier:
-        return {client.id: client.name} if client.id in entity_ids else {}
+    elif entity_type == EntityType.carrier:
+        names = {client.id: client.name} if client.id in entity_ids else {}
 
-    return {}
+    # Every name column read above is non-nullable, and none of them is
+    # non-empty: a driver with blank name fields joins to `""`, and so would a
+    # blank unit number. That is a fourth `entity_name` state on top of the
+    # three documented above, and the one a model reports as "named, with an
+    # empty name" rather than as a name it could not get. Dropping it here
+    # rather than in each branch is what makes a branch added later inherit
+    # it — the three states above are the whole contract, and this keeps them
+    # the whole contract.
+    return {
+        entity_id: stripped
+        for entity_id, name in names.items()
+        if (stripped := name.strip())
+    }
 
 
 @router.post(
