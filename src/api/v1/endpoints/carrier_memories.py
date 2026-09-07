@@ -6,12 +6,19 @@ carrier and gated by carrier-tier permissions: ``memory.view`` to read,
 the passive UnifiedChat capture path writes ``source=ai_agent`` rows.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
+import sqlalchemy as sa
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fleetmule_core.models.carrier_memory import CarrierMemoryCategory
+from fleetmule_core.models.carrier_memory import CarrierMemory, CarrierMemoryCategory
+from fleetmule_core.models.uc_contact import UcContact
+from fleetmule_core.models.uc_conversation import UcConversation
+from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from fleetmule_core.services import carrier_memory_service
+from sqlmodel import select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
@@ -19,6 +26,7 @@ from src.schemas.molly import (
     CarrierMemoryCreate,
     CarrierMemoryPage,
     CarrierMemoryRead,
+    CarrierMemorySourceConversation,
     CarrierMemoryUpdate,
 )
 
@@ -27,6 +35,118 @@ logger = structlog.get_logger(__name__)
 router = APIRouter()
 
 _VALID_CATEGORIES = "operations, personnel, business, compliance, general"
+
+
+async def _load_source_conversations(
+    db: AsyncSession,
+    client_id: int,
+    conversation_ids: set[int],
+) -> dict[int, CarrierMemorySourceConversation]:
+    """Return {conversation_id: provenance} for the page's captured facts.
+
+    Two queries regardless of page size — the thread with its contact, then the
+    channel of each thread's latest message (the same ``max(id)`` probe the
+    inbox list uses for its preview). Scoped to *client_id* so a conversation
+    that has since been re-homed to another carrier drops out rather than
+    leaking that carrier's contact details.
+    """
+    if not conversation_ids:
+        return {}
+
+    stmt = (
+        select(
+            UcConversation.id,
+            UcConversation.telegram_chat_type,
+            UcConversation.telegram_chat_title,
+            UcContact.email,
+            UcContact.phone_number,
+            UcContact.telegram_username,
+            UcContact.telegram_id,
+        )
+        .join(UcContact, UcContact.id == UcConversation.contact_id, isouter=True)
+        .where(
+            UcConversation.id.in_(conversation_ids),
+            UcConversation.carrier_id == client_id,
+        )
+    )
+    rows = (await db.exec(stmt)).all()
+    if not rows:
+        return {}
+
+    found_ids = [row.id for row in rows]
+
+    # Channel of the newest message per conversation.
+    latest_sub = (
+        select(
+            UcMessage.conversation_id,
+            sa.func.max(UcMessage.id).label("max_id"),
+        )
+        .where(UcMessage.conversation_id.in_(found_ids))
+        .group_by(UcMessage.conversation_id)
+        .subquery()
+    )
+    channel_rows = (
+        await db.exec(
+            select(UcMessage.conversation_id, UcMessage.channel_type).join(
+                latest_sub,
+                sa.and_(
+                    UcMessage.conversation_id == latest_sub.c.conversation_id,
+                    UcMessage.id == latest_sub.c.max_id,
+                ),
+            )
+        )
+    ).all()
+    channels = {row.conversation_id: row.channel_type for row in channel_rows}
+
+    result: dict[int, CarrierMemorySourceConversation] = {}
+    for row in rows:
+        channel = channels.get(row.id)
+        result[row.id] = CarrierMemorySourceConversation(
+            id=row.id,
+            channel=channel,
+            contact_address=_contact_address(row, channel),
+        )
+    return result
+
+
+def _contact_address(row: Any, channel: str | None) -> str | None:
+    """The contact's address on *channel* — what the UI puts in the badge.
+
+    Keyed off the channel rather than "first non-empty field" so an SMS thread
+    never labels itself with the contact's email. A Telegram group is named by
+    its chat title, since the thread is the group, not one person.
+    """
+    if channel == ChannelType.email:
+        return row.email
+    if channel in (ChannelType.sms, ChannelType.phone_call):
+        return row.phone_number
+    if channel == ChannelType.telegram:
+        if row.telegram_chat_type in ("group", "supergroup"):
+            return row.telegram_chat_title
+        return f"@{row.telegram_username}" if row.telegram_username else row.telegram_id
+    # No messages on the thread yet, so no channel to key off — fall back to
+    # whatever identifies the contact.
+    return row.email or row.phone_number
+
+
+async def _with_source(
+    db: AsyncSession,
+    client_id: int,
+    rows: Sequence[CarrierMemory],
+) -> list[CarrierMemoryRead]:
+    """Serialize memories, hydrating the origin thread on AI-captured ones."""
+    convos = await _load_source_conversations(
+        db,
+        client_id,
+        {r.source_conversation_id for r in rows if r.source_conversation_id},
+    )
+    out: list[CarrierMemoryRead] = []
+    for row in rows:
+        item = CarrierMemoryRead.model_validate(row, from_attributes=True)
+        if row.source_conversation_id is not None:
+            item.source_conversation = convos.get(row.source_conversation_id)
+        out.append(item)
+    return out
 
 
 def _parse_category(value: str) -> CarrierMemoryCategory:
@@ -87,10 +207,8 @@ async def list_carrier_memories(
             db, client.id, limit=probe, offset=offset, category=cat
         )
     has_more = len(rows) > limit
-    # Return a dict; response_model=CarrierMemoryPage coerces the ORM rows into
-    # CarrierMemoryRead the same way the list response_model already does.
     return {
-        "items": rows[:limit],
+        "items": await _with_source(db, client.id, rows[:limit]),
         "limit": limit,
         "offset": offset,
         "has_more": has_more,
@@ -117,7 +235,7 @@ async def create_carrier_memory(
         db, client.id, body.content, cat
     )
     await db.commit()
-    return memory
+    return CarrierMemoryRead.model_validate(memory, from_attributes=True)
 
 
 @router.patch(
@@ -149,7 +267,9 @@ async def update_carrier_memory(
     db.add(memory)
     await db.commit()
     await db.refresh(memory)
-    return memory
+    # An AI-captured fact keeps its origin thread through a human edit — hydrate
+    # it so the row the UI swaps in still carries its source.
+    return (await _with_source(db, client.id, [memory]))[0]
 
 
 @router.delete(
