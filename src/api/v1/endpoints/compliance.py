@@ -31,7 +31,9 @@ from fleetmule_core.services.basic_measure_service import (
 )
 from fleetmule_core.services.compliance_service import (
     AlertAcknowledgmentError,
+    DocumentSlotCounts,
     generate_client_alerts,
+    summarize_document_status,
 )
 from fleetmule_core.services.sms_clean_rate import (
     DEFAULT_WINDOW_DAYS,
@@ -70,6 +72,8 @@ from src.schemas.compliance import (
     ComplianceBasicsResponse,
     CrashRead,
     CsaTrendResponse,
+    DocumentSlotCountsRead,
+    DocumentStatusSummary,
     InspectionDriverAssign,
     InspectionKpiStats,
     InspectionRead,
@@ -348,6 +352,46 @@ async def alerts_summary(
         info=counts.get(AlertSeverity.info, 0),
         acknowledged=acknowledged,
         by_entity_type=by_entity_type,
+    )
+
+
+def _slot_counts_read(counts: DocumentSlotCounts) -> DocumentSlotCountsRead:
+    return DocumentSlotCountsRead(
+        ok=counts.ok,
+        missing=counts.missing,
+        expired=counts.expired,
+        required_slots=counts.required_slots,
+        active_units=counts.active_units,
+        ok_percent=counts.ok_percent,
+    )
+
+
+# On alerts_router (mounted without agent:compliance) so Molly does not
+# inherit this expensive fleet-wide scan as a tool. Do not move to `router`.
+@alerts_router.get(
+    "/documents/summary",
+    response_model=DocumentStatusSummary,
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="get_document_status_summary",
+)
+async def document_status_summary(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Fleet-wide required-document slot counts for the Documents analytics page.
+
+    Same presence/expiry rules as the Alerts scan (active drivers and vehicles,
+    Main-folder required types, rejected rows ignored). Read-only — does not
+    expire documents or write alerts. Gated on ``documents.view`` so anyone
+    who can open the Documents tab can open Analytics. Intentionally not an
+    agent tool: the scan is expensive and the UI only fetches it on click.
+    """
+    snapshot = await summarize_document_status(db, client)
+    return DocumentStatusSummary(
+        carrier_name=snapshot.carrier_name,
+        drivers=_slot_counts_read(snapshot.drivers),
+        vehicles=_slot_counts_read(snapshot.vehicles),
     )
 
 
