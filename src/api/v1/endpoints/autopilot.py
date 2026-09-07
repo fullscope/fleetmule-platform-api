@@ -346,6 +346,16 @@ async def resume_autopilot_rule(
 ) -> Any:
     """Re-activate a paused rule, with a fresh review window."""
     rule = await _load_rule(db, client.id, rule_id)
+    if rule.status is not AutopilotRuleStatus.paused:
+        # resume_rule sets active and calls materialize_automation_rule, so
+        # without this it puts any rule straight into execution: a declined
+        # rule the carrier said no to, or a learning one that never crossed
+        # the promotion threshold. Both bypass the ladder entirely. Mirrors
+        # the revert guard below.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only a paused rule can be resumed.",
+        )
     policy = await config_service.resolve(db, client.id)
     transition = await pattern_service.resume_rule(
         db, rule, policy=policy, user_id=current_user.id

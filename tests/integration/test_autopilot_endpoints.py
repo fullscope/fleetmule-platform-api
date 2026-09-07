@@ -529,6 +529,38 @@ class TestLadderThroughTheApi:
         )
         assert response.status_code == 409
 
+    async def test_resuming_a_rule_that_is_not_paused_conflicts(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """resume_rule activates and materializes unconditionally, so without a
+        guard this promotes a suggested rule past the ladder in one call."""
+        carrier = await _carrier(db, "7770019")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/rules/{body['id']}/resume",
+            headers=_auth(admin_token),
+        )
+        assert response.status_code == 409
+
+    async def test_resuming_a_declined_rule_conflicts(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The carrier said no. Resume must not be the way back to active."""
+        carrier = await _carrier(db, "7770020")
+        await give_carrier_access(db, admin_user, carrier)
+        body = await _record_actions(client, carrier, db, admin_token, 5)
+        rule_id = body["id"]
+        await client.post(
+            f"{_base(carrier.id)}/rules/{rule_id}/decline", headers=_auth(admin_token)
+        )
+
+        response = await client.post(
+            f"{_base(carrier.id)}/rules/{rule_id}/resume", headers=_auth(admin_token)
+        )
+        assert response.status_code == 409
+
     async def test_pause_and_resume(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
