@@ -693,11 +693,12 @@ class RegistrationScanResult(BaseModel):
     fail here rather than return null, which is how the VIN decode next door
     came to answer with no year.
 
-    ``unit_number`` needs two things fleetmule-core gains after v0.56.1: the
-    extractor field of the same name, and ``VEHICLE_UNIT_NUMBER_MAX_LENGTH``.
-    The second is imported at module scope, so an older pin fails at import
-    rather than on a request — loud, and before any traffic. Either way the
-    core release and the pin bump land before this does.
+    ``unit_number`` needs two things from a fleetmule-core release later than
+    the tag this repo pins: the extractor field of the same name, and
+    ``VEHICLE_UNIT_NUMBER_MAX_LENGTH``. The second is imported at module
+    scope, so an older pin fails at import rather than on a request — loud,
+    and before any traffic reaches it. The core release and the pin bump land
+    before this does.
     """
 
     model_config = ConfigDict(extra="forbid")
