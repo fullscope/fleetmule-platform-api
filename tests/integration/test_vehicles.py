@@ -1304,6 +1304,7 @@ def _extracted_registration(**overrides):
         "make": "  FREIGHTLINER ",
         "model": "Cascadia",
         "year": 2022,
+        "unit_number": " TRK-129 ",
         "license_plate": " XYZ-7788 ",
         "license_plate_state": "Illinois",
         "vehicle_type": "tractor",
@@ -1357,6 +1358,7 @@ class TestScanRegistration:
         assert data["license_plate"] == "XYZ-7788"
         assert data["license_plate_state"] == "IL"
         assert data["gvwr"] == "80,000 lb"
+        assert data["unit_number"] == "TRK-129"
         assert data["confidence_score"] == 0.93
         # The extractor returned these too; the form has nowhere to show them,
         # so nothing unreviewable travels toward a create call.
@@ -1370,6 +1372,71 @@ class TestScanRegistration:
 
         rows = await db.exec(select(Vehicle).where(Vehicle.client_id == tc.id))
         assert rows.all() == []
+
+    @pytest.mark.asyncio
+    async def test_unit_number_absent_from_the_card_comes_back_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A registration without a unit number reports absence, not an empty one.
+
+        The form treats "" and null alike for filling, but the banner counts
+        what it filled — an empty string would be offered, rejected, and
+        reported as a field the card carried. Absent has one spelling here.
+        """
+        tc = await _make_client(db, "SR222222", "Scan Registration No Unit")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(unit_number=None))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["unit_number"] is None
+
+    @pytest.mark.asyncio
+    async def test_unit_number_of_only_whitespace_comes_back_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A blank read is absence too — the same spelling as never-read."""
+        tc = await _make_client(db, "SR333333", "Scan Registration Blank Unit")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(unit_number="   "))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["unit_number"] is None
 
     @pytest.mark.asyncio
     async def test_scan_registration_accepts_a_pdf_cab_card(

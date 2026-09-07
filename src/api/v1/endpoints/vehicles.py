@@ -688,6 +688,11 @@ class RegistrationScanResult(BaseModel):
     is its ``gross_vehicle_weight``) and each is mapped by hand: a typo has to
     fail here rather than return null, which is how the VIN decode next door
     came to answer with no year.
+
+    ``unit_number`` needs ``ExtractedVehicleRegistrationData.unit_number``,
+    which fleetmule-core gains after v0.56.1. Reading it off an older pin
+    raises ``AttributeError`` at the mapping below, so the core release and the
+    pin bump both land before this does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -696,6 +701,7 @@ class RegistrationScanResult(BaseModel):
     make: str | None = None
     model: str | None = None
     year: int | None = None
+    unit_number: str | None = None
     license_plate: str | None = None
     license_plate_state: str | None = None
     vehicle_type: str | None = None
@@ -775,6 +781,7 @@ async def scan_registration(
         make=_read_text(data.make),
         model=_read_text(data.model),
         year=year,
+        unit_number=_read_text(data.unit_number),
         license_plate=_read_text(data.license_plate),
         license_plate_state=plate_state if len(plate_state) == 2 else None,
         vehicle_type=_read_text(data.vehicle_type),
