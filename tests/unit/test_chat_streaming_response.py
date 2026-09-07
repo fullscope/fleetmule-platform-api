@@ -335,6 +335,70 @@ class TestNarrationCallbackWiring:
             "expected a pre-supplied bot key to survive, not be overwritten"
         )
 
+    async def test_frontend_base_url_wired_for_get_app_link(self) -> None:
+        """``get_app_link`` reads ``frontend_base_url`` straight off deps and
+        errors with BAD_REQUEST when it's empty. ``prepare_run()`` (core)
+        does not supply it on this surface, so the route backfills it from
+        settings — without this wiring every ``get_app_link`` call on web
+        chat fails."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            bot_api_key = "k"
+            frontend_base_url = ""
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        settings = chat_route._settings_module.get_settings()
+        assert run.platform_deps.frontend_base_url == settings.FRONTEND_BASE_URL, (
+            "expected the frontend base URL to be wired onto PlatformDeps for "
+            "get_app_link"
+        )
+
+    async def test_existing_frontend_base_url_is_preserved(self) -> None:
+        """A caller (or the core fix, once it lands) that already supplied a
+        frontend base URL keeps it — the backfill only fills in when unset."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+            bot_api_key = "k"
+
+        deps = _Deps()
+        deps.frontend_base_url = "https://caller-supplied.example.com"
+        run = _fake_prepared_run()
+        run.platform_deps = deps
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert (
+            run.platform_deps.frontend_base_url == "https://caller-supplied.example.com"
+        ), "expected a pre-supplied frontend base URL to survive, not be overwritten"
+
     async def test_background_submit_callback_wired_and_reads_live_client_id(
         self,
     ) -> None:

@@ -276,6 +276,7 @@ async def _execute_background_agent_async(job_id: str):
                     external_user_id=str(user_id),
                     api_base_url=api_base_url,
                     bot_api_key=settings.BOT_API_KEY.get_secret_value(),
+                    frontend_base_url=settings.FRONTEND_BASE_URL,
                     client_id=client_id,
                     metadata={
                         "surface": "background_agent",

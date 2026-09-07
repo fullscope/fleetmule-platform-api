@@ -57,11 +57,15 @@ def handle_samsara_webhook_event(self, webhook_event_id: int) -> dict:
 
 
 async def _handle(webhook_event_id: int) -> dict:
-    from fleetmule_core.db.encryption import get_encryption_service
+    from fleetmule_core.db.encryption import EncryptionError, get_encryption_service
     from fleetmule_core.integrations.samsara.samsara_service import get_samsara_service
     from fleetmule_core.models.carrier_integration import CarrierIntegration
     from fleetmule_core.models.samsara_webhook_event import SamsaraWebhookEvent
     from fleetmule_core.services import safety_event_service
+
+    from src.workers.tasks._integration_health import (
+        mark_integration_credentials_unreadable,
+    )
 
     async with get_async_db() as db:
         webhook_event = await SamsaraWebhookEvent.find(db, webhook_event_id)
@@ -117,16 +121,23 @@ async def _handle(webhook_event_id: int) -> dict:
         samsara_svc = get_samsara_service()
         encryption_svc = get_encryption_service()
 
-        result = await safety_event_service.sync_safety_events_scoped(
-            db,
-            integration,
-            samsara_svc,
-            encryption_svc,
-            asset_ids=[str(vehicle_id)] if vehicle_id else None,
-            driver_ids=[str(driver_id)] if driver_id else None,
-            start_time=start_time,
-            end_time=end_time,
-        )
+        try:
+            result = await safety_event_service.sync_safety_events_scoped(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+                asset_ids=[str(vehicle_id)] if vehicle_id else None,
+                driver_ids=[str(driver_id)] if driver_id else None,
+                start_time=start_time,
+                end_time=end_time,
+            )
+        except EncryptionError:
+            # Not transient — do not retry. The reconciliation poll would
+            # hit the same failure anyway, so it's enough to flip status
+            # once here; the poller's status==active filter then skips it.
+            await mark_integration_credentials_unreadable(db, integration)
+            return {"fetched": 0, "created": 0, "updated": 0, "disabled": True}
 
         webhook_event.processed_at = datetime.now(UTC)
         await webhook_event.save(db)

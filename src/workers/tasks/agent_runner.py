@@ -404,6 +404,7 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 external_user_id=str(user.id),
                 api_base_url=api_base_url,
                 bot_api_key=settings.BOT_API_KEY.get_secret_value(),
+                frontend_base_url=settings.FRONTEND_BASE_URL,
                 client_id=task.client_id,
                 progress_callback=None,
                 metadata={
