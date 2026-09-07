@@ -20,6 +20,7 @@ Two tasks, deliberately split:
 from __future__ import annotations
 
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
@@ -107,17 +108,25 @@ async def _process_permit_retries() -> int:
 )
 def run_permit_retry(self, job_id: int) -> dict:
     """Re-run a permit request that failed on the portal's side."""
-    return run_async(
-        _run_permit_retry(job_id, task_id=getattr(self.request, "id", None))
-    )
+    # This drives `_get_document_browser` + `_finalize_permit_result` directly
+    # rather than dispatching `get_permit_document_browser`, so it does not
+    # inherit that task's capture scope and needs its own — otherwise the
+    # ticket for a *retry* failure, which is the one engineering most wants to
+    # see, would be the only one filed without a screenshot or a log.
+    with capture_permit_run():
+        return run_async(
+            _run_permit_retry(job_id, task_id=getattr(self.request, "id", None))
+        )
 
 
 async def _run_permit_retry(job_id: int, *, task_id: str | None) -> dict:
     from fleetmule_core.models.permit import PermitRetryJob
 
     from src.workers.tasks.permit_automation import (
+        _close_run_record,
         _finalize_permit_result,
         _get_document_browser,
+        _open_run_record,
         _unexpected_failure_result,
     )
 
@@ -139,45 +148,66 @@ async def _run_permit_retry(job_id: int, *, task_id: str | None) -> dict:
         permit_type=permit_type,
     )
 
+    # This task drives `_get_document_browser` directly rather than dispatching
+    # `get_permit_document_browser`, so it does not inherit that task's run
+    # bookkeeping either — and a retry is exactly the run an operator is most
+    # likely to be watching the permit page for.
+    run_id = await _open_run_record(
+        carrier_id=carrier_id,
+        permit_type=permit_type,
+        vehicle_id=vehicle_id,
+        user_id=user_id or 0,
+        task_id=task_id,
+        auto_retry=True,
+    )
+
+    result: dict = {}
     try:
-        result = await _get_document_browser(
-            carrier_id,
-            permit_type,
-            vehicle_id,
-            # The retry runs as the operator who asked for it; 0 only when the
-            # user record was deleted in the meantime, which the document
-            # writer tolerates.
-            user_id or 0,
-            task_id=task_id,
-            auto_retry=True,
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_retry_failed",
-            job_id=job_id,
-            carrier_id=carrier_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        result = await _unexpected_failure_result(
-            exc,
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vehicle_id=vehicle_id,
-            user_id=user_id or 0,
-            task_id=task_id,
-            auto_retry=True,
-        )
-    else:
-        result = await _finalize_permit_result(
-            result,
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vehicle_id=vehicle_id,
-            user_id=user_id or 0,
-            task_id=task_id,
-            auto_retry=True,
-        )
+        try:
+            result = await _get_document_browser(
+                carrier_id,
+                permit_type,
+                vehicle_id,
+                # The retry runs as the operator who asked for it; 0 only when
+                # the user record was deleted in the meantime, which the
+                # document writer tolerates.
+                user_id or 0,
+                task_id=task_id,
+                auto_retry=True,
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_retry_failed",
+                job_id=job_id,
+                carrier_id=carrier_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            result = await _unexpected_failure_result(
+                exc,
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                user_id=user_id or 0,
+                task_id=task_id,
+                auto_retry=True,
+            )
+        else:
+            result = await _finalize_permit_result(
+                result,
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                user_id=user_id or 0,
+                task_id=task_id,
+                auto_retry=True,
+            )
+    finally:
+        # In `finally` rather than after the block: `_finalize_permit_result`
+        # and `_unexpected_failure_result` both talk to the database and to
+        # Linear, and either one raising would otherwise leave the run
+        # claiming to be running until the staleness cutoff caught it.
+        await _close_run_record(run_id, result)
 
     await _notify_retry_outcome(
         carrier_id=carrier_id,

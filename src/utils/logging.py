@@ -46,16 +46,24 @@ def setup_global_logging():
         structlog.processors.add_log_level,
         structlog.processors.StackInfoRenderer(),
         structlog.processors.ExceptionRenderer(),
-        structlog.processors.CallsiteParameterAdder(
-            {
-                structlog.processors.CallsiteParameter.FILENAME,
-                structlog.processors.CallsiteParameter.LINENO,
-            }
-        ),
+    ]
+    if settings.DEBUG:
+        # Dev-only: CallsiteParameterAdder walks the stack for every record,
+        # which is too expensive to run on every request in production —
+        # request_id/user_id contextvars carry correlation there.
+        shared_processors.append(
+            structlog.processors.CallsiteParameterAdder(
+                {
+                    structlog.processors.CallsiteParameter.FILENAME,
+                    structlog.processors.CallsiteParameter.LINENO,
+                }
+            )
+        )
+    shared_processors.append(
         structlog.processors.TimeStamper(
             fmt="%Y-%m-%d %H:%M:%S" if settings.DEBUG else "iso"
-        ),
-    ]
+        )
+    )
 
     # ── Configure structlog ──
     # Chain ends with wrap_for_formatter so each stdlib handler

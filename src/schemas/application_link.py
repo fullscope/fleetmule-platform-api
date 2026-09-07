@@ -15,7 +15,13 @@ class ApplicationLinkRead(BaseModel):
 
     enabled: bool
     token: str
+    #: The bare link, with no attribution tags on it.
     url: str
+    #: Custom ``utm_source`` names this carrier has saved, on top of the
+    #: presets the dialog offers. Persisted so a recruiter who tags a link
+    #: "career-fair-dallas" once can pick it again next month rather than
+    #: retyping it and creating "Career Fair Dallas" as a second channel.
+    custom_sources: list[str] = Field(default_factory=list)
 
 
 class ApplicationLinkUpdate(BaseModel):
@@ -25,6 +31,30 @@ class ApplicationLinkUpdate(BaseModel):
 
     enabled: bool | None = None
     regenerate: bool | None = None
+    #: Replaces the saved custom source list wholesale (the dialog owns the
+    #: whole list, so a partial update would just be a merge the client would
+    #: have to compute anyway).
+    custom_sources: list[str] | None = Field(default=None, max_length=20)
+
+    @field_validator("custom_sources")
+    @classmethod
+    def _clean_sources(cls, v: list[str] | None) -> list[str] | None:
+        """Trim, drop blanks, and de-duplicate case-insensitively.
+
+        Two spellings of the same channel split its numbers in half, which is
+        the one thing this feature exists to prevent.
+        """
+        if v is None:
+            return None
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for raw in v:
+            name = (raw or "").strip()[:100]
+            if not name or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            cleaned.append(name)
+        return cleaned
 
 
 class UniversalApplicationStart(BaseModel):
@@ -35,6 +65,26 @@ class UniversalApplicationStart(BaseModel):
     email: EmailStr | None = Field(default=None, max_length=255)
     phone: str | None = Field(default=None, max_length=50)
     sms_consent: bool | None = None
+
+    # What the apply link was tagged with. Optional, and read off the URL by
+    # the intake form. Carried here as well as in the driver portal's own apply
+    # flow so attribution survives ``APP_DRIVER_PORTAL_APPLY_ENABLED`` being
+    # flipped either way — a link printed on a flyer keeps working across that
+    # switch, and should keep being attributable too.
+    utm_source: str | None = Field(default=None, max_length=100)
+    utm_medium: str | None = Field(default=None, max_length=100)
+    utm_campaign: str | None = Field(default=None, max_length=100)
+    #: Referring driver's account uuid, from the ``ref`` query parameter.
+    ref: str | None = Field(default=None, max_length=64)
+
+    def attribution_params(self) -> dict[str, str | None]:
+        """The link tags, shaped for ``referral_service.resolve_attribution``."""
+        return {
+            "utm_source": self.utm_source,
+            "utm_medium": self.utm_medium,
+            "utm_campaign": self.utm_campaign,
+            "ref": self.ref,
+        }
 
     @field_validator("email", mode="before")
     @classmethod

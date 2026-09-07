@@ -21,6 +21,7 @@ from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.uc_message import ContentType
 
 from src.utils.filename import sanitize_filename
+from src.utils.filenames import is_inline_unsafe, storage_headers
 
 logger = structlog.get_logger(__name__)
 
@@ -97,7 +98,12 @@ def store_mms_bytes(
     safe_name = sanitize_filename(filename or guess_mms_filename(mime, idx))
     s3_key = _s3_key(carrier_id, inbox_id, direction, attachment_id, safe_name)
 
-    if not get_s3_service().upload_file(content, s3_key, mime):
+    # Markup is stored inert — ``presign_mms_download`` mints inline URLs,
+    # and an inbound .html attachment must not become a live page.
+    storage_type, storage_disposition = storage_headers(mime)
+    if not get_s3_service().upload_file(
+        content, s3_key, storage_type, content_disposition=storage_disposition
+    ):
         logger.error("mms_media_s3_upload_failed", s3_key=s3_key)
         return None
 
@@ -114,10 +120,12 @@ def presign_mms_download(
     s3_key: str, filename: str, mime: str, expiration: int = 3600
 ) -> str | None:
     """Short-lived public GET URL for a provider (e.g. Twilio) to fetch media."""
+    # An inline presign overrides the headers stored on the object, so markup
+    # has to be downgraded here as well as at upload time.
     return get_s3_service().get_presigned_download_url(
         s3_key,
         expiration=expiration,
         filename=filename,
         content_type=mime,
-        disposition="inline",
+        disposition="attachment" if is_inline_unsafe(mime) else "inline",
     )

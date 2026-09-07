@@ -65,6 +65,7 @@ def poll_due_tasks():
 
 
 async def _poll_due_tasks_async():
+    from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.scheduled_task import (
         RunStatus,
         ScheduledTask,
@@ -77,9 +78,17 @@ async def _poll_due_tasks_async():
 
     now = datetime.now(UTC)
     async with get_async_db() as db:
-        stmt = select(ScheduledTask).where(
-            ScheduledTask.status == ScheduledTaskStatus.active,
-            ScheduledTask.next_run_at <= now,
+        # Joined against Client and filtered on deleted_at so a soft-deleted
+        # carrier's automations stop firing at the source, instead of relying
+        # on every downstream handler to re-check carrier status.
+        stmt = (
+            select(ScheduledTask)
+            .join(Client, Client.id == ScheduledTask.client_id)
+            .where(
+                ScheduledTask.status == ScheduledTaskStatus.active,
+                ScheduledTask.next_run_at <= now,
+                Client.deleted_at.is_(None),
+            )
         )
         result = await db.exec(stmt)
         due_tasks = list(result.all())

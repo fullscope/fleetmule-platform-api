@@ -10,7 +10,10 @@ from fleetmule_core.models.document_template import (
     DocumentTemplateCategory,
     DocumentTemplateStatus,
 )
-from fleetmule_core.services.docs.templates import template_service
+from fleetmule_core.services.docs.templates import (
+    template_service,
+    visible_templates_stmt,
+)
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
@@ -25,6 +28,7 @@ from src.deps.rbac import require_carrier_permission, require_system_permission
 from src.schemas.document import EntityDocumentRead
 from src.schemas.document_template import (
     DocumentTemplateRead,
+    DocumentTemplateSummary,
     DocumentTemplateUpdate,
     GenerateDocumentRequest,
 )
@@ -37,6 +41,13 @@ template_router = APIRouter()
 
 # Client-scoped generation router — registered under /carriers/{client_id}/documents
 generate_router = APIRouter()
+
+# Client-scoped template router — registered under
+# /carriers/{client_id}/document-templates. Separate from generate_router
+# rather than another path on it: /carriers/{client_id}/documents already
+# hosts documents.router, whose /{document_id} route would shadow a sibling
+# literal segment mounted after it.
+carrier_template_router = APIRouter()
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +209,57 @@ async def get_template_placeholders(
 
 
 # ---------------------------------------------------------------------------
+# Template discovery (client-scoped)
+# ---------------------------------------------------------------------------
+
+
+@carrier_template_router.get(
+    "/",
+    response_model=FleetPage[DocumentTemplateSummary],
+    tags=["agent:docs_esign"],
+    dependencies=[Depends(require_carrier_permission("templates.view"))],
+    operation_id="list_carrier_document_templates",
+)
+async def list_carrier_templates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    sort: SortParams = Depends(),
+    category: DocumentTemplateCategory | None = None,
+) -> Any:
+    """List the document templates this carrier can generate from.
+
+    The one way to obtain a ``template_id`` without a system-tier role, and
+    the reason the generate route can be on the agent surface at all: a tool
+    whose required argument cannot be looked up is a tool whose caller guesses,
+    and a guessed id is a request to render someone else's document.
+
+    Only active templates are listed. An archived one still generates if its
+    id is supplied — archiving is a curation decision about what staff should
+    reach for next, not a revocation of documents already in flight — so this
+    hides them from the picker without changing what the generate route
+    accepts.
+    """
+    stmt = visible_templates_stmt(client.id).where(
+        DocumentTemplate.status == DocumentTemplateStatus.active
+    )
+    if category is not None:
+        stmt = stmt.where(DocumentTemplate.category == category)
+
+    stmt = apply_sorting(
+        stmt,
+        sort,
+        allowed_columns={
+            "created_at": DocumentTemplate.created_at,
+            "name": DocumentTemplate.name,
+        },
+        default_column=DocumentTemplate.name,
+    )
+
+    return await paginate(db, stmt)
+
+
+# ---------------------------------------------------------------------------
 # Document generation (client-scoped)
 # ---------------------------------------------------------------------------
 
@@ -206,7 +268,9 @@ async def get_template_placeholders(
     "/generate",
     response_model=EntityDocumentRead,
     status_code=status.HTTP_201_CREATED,
+    tags=["agent:docs_esign"],
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
+    operation_id="generate_document_from_template",
 )
 async def generate_document(
     db: AsyncSessionDep,

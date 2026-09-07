@@ -19,8 +19,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.integrations.searchmule import search_employer_carriers
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Activity, AlertSeverity, Carrier
@@ -50,6 +50,7 @@ from fleetmule_core.models.esign import (
     EsignTemplate,
     RendererType,
 )
+from fleetmule_core.services import referral_service
 from fleetmule_core.services.docs.esign import (
     expand_repeat_blocks as _expand_repeat_blocks,
 )
@@ -299,6 +300,15 @@ async def start_universal_application(
         application_link_last_sent_via="universal_link",
         notes="\n".join(notes_lines) if notes_lines else None,
     )
+
+    # Where they came from, as the link said. Stamped before the first save so
+    # it lands in the same row rather than as a follow-up write, and so the
+    # coarse ``source`` bucket above is corrected from `universal_link` to
+    # `job_board`/`referral` where the tags say so.
+    attribution = await referral_service.resolve_attribution(
+        db, body.attribution_params()
+    )
+    referral_service.stamp(driver, attribution)
 
     # Handle IntegrityError on the unique application_token defensively:
     # regenerate and retry once.
@@ -1047,38 +1057,21 @@ async def search_carriers_for_application(
     db: AsyncSessionDep,
     token: str,
     q: str = Query(
-        ..., min_length=3, max_length=100, description="Carrier name to search"
+        ..., min_length=3, max_length=120, description="Carrier name to search"
     ),
 ) -> list[CarrierSuggestion]:
-    """Search FMCSA carriers by name for employment history auto-fill."""
+    """Search carriers by name for employment history auto-fill.
+
+    SearchMule is primary; FMCSA QCMobile is the fallback when SearchMule
+    is unconfigured, errors, or returns no matches.
+    """
     await _get_driver_by_token(db, token)
     try:
-        results = await get_fmcsa_service().get_carriers_by_name(q)
-    except Exception as exc:
-        log_kwargs: dict[str, Any] = {
-            "query": q,
-            "error": str(exc),
-            "error_type": type(exc).__name__,
-        }
-        if isinstance(exc, httpx.HTTPStatusError):
-            log_kwargs["status_code"] = exc.response.status_code
-        logger.warning("fmcsa_carrier_search_failed", **log_kwargs)
+        results = await search_employer_carriers(q)
+    except Exception:
+        logger.warning("employer_lookup_unhandled", query=q, exc_info=True)
         return []
-    return [
-        CarrierSuggestion(
-            legal_name=c.legal_name,
-            dba_name=c.dba_name,
-            dot_number=c.dot_number,
-            mc_number=c.mc_number,
-            phone=c.phone,
-            email=c.email,
-            address=c.address,
-            city=c.city,
-            state=c.state,
-            zip=c.zip,
-        )
-        for c in results
-    ]
+    return [CarrierSuggestion.model_validate(c.model_dump()) for c in results]
 
 
 # --- Employment History CRUD ---
@@ -1154,7 +1147,9 @@ async def update_employment(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    # exclude_unset so explicit JSON nulls (e.g. clearing USDOT on manual
+    # employer name entry) are applied; omitted fields are left alone.
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -2180,7 +2175,7 @@ def _inject_signature_field_values(
 
     for section in fields_definition.get("sections", []):
         for field in section.get("fields", []):
-            if field.get("type") != "signature":
+            if field.get("type") not in ("signature", "initials"):
                 continue
             fid = field.get("id", "")
             if not fid or fid in field_values:
@@ -3105,8 +3100,8 @@ async def sign_esign_document(
                         continue  # Skip fields for other signers
                     if field_def.get("filled_by") == "sender":
                         continue  # Sender fields validated at creation time
-                    if field_def.get("type") == "signature":
-                        continue  # Signature validated via signature_data, not field_values
+                    if field_def.get("type") in ("signature", "initials"):
+                        continue  # Signature/initials validated via signature_data, not field_values
                     if field_def.get("required") and not (
                         signature_in.field_values or {}
                     ).get(field_def["id"]):
@@ -4339,11 +4334,19 @@ async def _store_application_document(
         f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
     )
 
+    # Markup is stored as inert text carrying an attachment disposition, so an
+    # applicant cannot get a URL that renders their own HTML in a reviewer's
+    # browser (see ``storage_headers``).
+    from src.utils.filenames import storage_headers
+
+    storage_type, storage_disposition = storage_headers(content_type)
+
     s3 = get_s3_service()
     if not s3.upload_file(
         file_content=file_content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     ):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -4396,7 +4399,7 @@ async def upload_application_document(
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+        file_content, file.content_type or "application/octet-stream", file.filename
     )
 
     doc = await _store_application_document(
@@ -4498,6 +4501,7 @@ async def scan_application_document(
         )
 
     from fleetmule_core.services.docs.documents import (
+        coerce_html_to_pdf,
         detect_document_type,
         extract_cdl_data,
         extract_medical_card_data,
@@ -4516,10 +4520,15 @@ async def scan_application_document(
             detail="File too large (max 10 MB)",
         )
     content_type = resolve_content_type(
-        front_bytes, file.content_type or "application/octet-stream"
+        front_bytes, file.content_type or "application/octet-stream", file.filename
     )
 
-    processed_front = preprocess_image(front_bytes)
+    # Vision extraction reads PDFs and images only, so an HTML upload (a state
+    # portal print-out saved as ``.html``) is sanitized and rendered to PDF
+    # first — otherwise ``preprocess_image`` raises and the request 500s.
+    processed_front = preprocess_image(
+        await coerce_html_to_pdf(front_bytes, content_type)
+    )
     doc_validation = await detect_document_type(processed_front)
     quality_issues = list(doc_validation.quality_issues)
 
@@ -4542,9 +4551,13 @@ async def scan_application_document(
             if raw_back:
                 back_bytes = raw_back
                 back_content_type = resolve_content_type(
-                    raw_back, back.content_type or "application/octet-stream"
+                    raw_back,
+                    back.content_type or "application/octet-stream",
+                    back.filename,
                 )
-                processed_back = preprocess_image(raw_back)
+                processed_back = preprocess_image(
+                    await coerce_html_to_pdf(raw_back, back_content_type)
+                )
                 back_validation = await detect_document_type(processed_back)
                 quality_issues.extend(back_validation.quality_issues)
                 try:

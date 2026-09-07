@@ -4,6 +4,7 @@ import pytest
 
 from src.utils.filenames import (
     detect_content_type,
+    is_inline_unsafe,
     resolve_content_type,
     sanitize_filename,
     sanitize_s3_segment,
@@ -123,6 +124,24 @@ class TestDetectContentType:
     def test_empty_content_returns_none(self):
         assert detect_content_type(b"") is None
 
+    def test_detects_html_document(self):
+        assert (
+            detect_content_type(b"<!DOCTYPE html><html><body>x</body></html>")
+            == "text/html"
+        )
+
+    def test_detects_html_after_leading_comment(self):
+        """Browser-saved pages lead with a "saved from url" comment."""
+        raw = b"<!-- saved from url=(0042)https://portal.example -->\n<html></html>"
+        assert detect_content_type(raw) == "text/html"
+
+    def test_pdf_containing_markup_is_not_html(self):
+        """XMP metadata inside a PDF must not be mistaken for HTML."""
+        assert (
+            detect_content_type(b"%PDF-1.7 ... <html> in xmp metadata")
+            == "application/pdf"
+        )
+
 
 class TestResolveContentType:
     def test_uses_detected_pdf_over_header(self):
@@ -158,3 +177,48 @@ class TestResolveContentType:
         """resolve_content_type corrects a wrong header using magic bytes."""
         result = resolve_content_type(b"\xff\xd8\xff\xe0 ...", "text/html")
         assert result == "image/jpeg"
+
+    def test_html_detected_despite_generic_header(self):
+        """An .html upload sent as octet-stream is still typed text/html."""
+        result = resolve_content_type(
+            b"<html><body>MVR</body></html>", "application/octet-stream"
+        )
+        assert result == "text/html"
+
+    def test_html_fragment_typed_by_extension(self):
+        """A saved fragment has no ``<html>`` to sniff — the name settles it."""
+        result = resolve_content_type(
+            b"<table><tr><td>Speeding</td></tr></table>",
+            "application/octet-stream",
+            "mvr_result.html",
+        )
+        assert result == "text/html"
+
+    def test_extension_does_not_override_detected_type(self):
+        """A real PDF named .html stays a PDF — content wins over the name."""
+        result = resolve_content_type(
+            b"%PDF-1.7 ...", "application/octet-stream", "sneaky.html"
+        )
+        assert result == "application/pdf"
+
+    def test_html_detected_despite_image_header(self):
+        """Markup claiming to be an image is typed by its content, not its header.
+
+        This is what keeps a disguised upload out of the inline-render path.
+        """
+        result = resolve_content_type(b"<html><body>x</body></html>", "image/png")
+        assert result == "text/html"
+
+
+class TestIsInlineUnsafe:
+    def test_html_is_unsafe(self):
+        assert is_inline_unsafe("text/html")
+
+    def test_svg_is_unsafe(self):
+        assert is_inline_unsafe("image/svg+xml")
+
+    def test_missing_type_is_unsafe(self):
+        assert is_inline_unsafe(None)
+
+    def test_pdf_is_safe(self):
+        assert not is_inline_unsafe("application/pdf")

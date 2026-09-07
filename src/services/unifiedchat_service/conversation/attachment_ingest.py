@@ -24,6 +24,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.settings import get_settings
 from src.utils.filename import sanitize_filename
+from src.utils.filenames import storage_headers
 
 logger = structlog.get_logger(__name__)
 
@@ -226,7 +227,10 @@ async def attach_message_files_to_task(
         uid = uuid.uuid4().hex[:12]
         s3_key = f"clients/{carrier_id}/tasks/{task.id}/attachments/{uid}/{safe_name}"
 
-        if not get_s3_service().upload_file(content, s3_key, mime):
+        storage_type, storage_disposition = storage_headers(mime)
+        if not get_s3_service().upload_file(
+            content, s3_key, storage_type, content_disposition=storage_disposition
+        ):
             logger.error(
                 "conversation_task_attachment_upload_failed",
                 task_id=task.id,

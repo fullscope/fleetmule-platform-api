@@ -106,6 +106,15 @@ from src.schemas.candidate import (
     DrugTestScheduleRequest,
     HiringFlagCreate,
     HiringFlagRead,
+    I3ScreenDrugOrderBody,
+    I3ScreenDrugOrderResponse,
+    I3ScreenDrugPrefillResponse,
+    I3ScreenScheduleBody,
+    I3ScreenScheduleResponse,
+    I3ScreenSiteHoursItem,
+    I3ScreenSiteItem,
+    I3ScreenSiteListResponse,
+    I3ScreenSiteSearchBody,
     InsuranceNotificationRead,
     InsuranceNotificationResponseRequest,
     InsuranceResponseRead,
@@ -173,12 +182,19 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
+from src.services import attribution_read
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
+from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
 
 router = APIRouter()
 internal_router = APIRouter()
+# Separate from ``internal_router`` so it can be mounted without an
+# ``agent:*`` tag. These routes answer with a file, which is not a tool
+# result: a model has no way to pass one on, and the tag is what would offer
+# it as something to call. The web app downloads them exactly as before.
+export_router = APIRouter()
 logger = structlog.get_logger(__name__)
 
 
@@ -573,6 +589,12 @@ async def _load_insurance_notifications(
     return result
 
 
+#: ``Carrier.settings`` key holding the carrier's own ``utm_source`` names.
+#: Lives beside ``hiring_pipeline`` and ``application_questions`` rather than
+#: in its own table — it is a short list of strings edited from one dialog.
+APPLICATION_LINK_SOURCES_KEY = "application_link_sources"
+
+
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     """Build the ApplicationLinkRead response from a carrier.
 
@@ -598,10 +620,18 @@ def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     else:
         base = settings.FRONTEND_BASE_URL.rstrip("/")
         url = f"{base}/apply/start/{carrier.public_application_token}"
+    # ``settings`` is a free-form JSON column, so the saved value is only a
+    # list because the writer here made it one. A dict or a bare string under
+    # this key — written by an older shape, a fixture, or a hand-edited row —
+    # would otherwise iterate into characters or keys, or 500 outright.
+    saved_sources = (carrier.settings or {}).get(APPLICATION_LINK_SOURCES_KEY)
+    if not isinstance(saved_sources, list):
+        saved_sources = []
     return ApplicationLinkRead(
         enabled=carrier.public_application_enabled,
         token=carrier.public_application_token,
         url=url,
+        custom_sources=[str(x) for x in saved_sources],
     )
 
 
@@ -650,6 +680,13 @@ async def update_application_link(
     if body.regenerate:
         client.public_application_token = secrets.token_urlsafe(32)
 
+    if body.custom_sources is not None:
+        # Rewrite the whole settings dict rather than mutating in place: the
+        # column is plain JSON, so SQLAlchemy only notices a reassignment.
+        settings_blob = dict(client.settings or {})
+        settings_blob[APPLICATION_LINK_SOURCES_KEY] = body.custom_sources
+        client.settings = settings_blob
+
     # Lazily generate a token if one doesn't exist yet
     if client.public_application_token is None:
         client.public_application_token = secrets.token_urlsafe(32)
@@ -673,6 +710,10 @@ async def get_candidate(
     detail.insurance_notifications = await _load_insurance_notifications(
         db, candidate.id
     )
+    detail.question_answers = await attribution_read.load_question_answers(
+        db, candidate
+    )
+    detail.referral = await attribution_read.build_referral_read(db, candidate)
     return detail
 
 
@@ -1661,7 +1702,7 @@ async def delete_application_entry(
         return _build_application_response(app)
 
 
-@internal_router.get(
+@export_router.get(
     "/{candidate_id}/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="export_candidate_application_pdf",
@@ -1710,7 +1751,7 @@ async def export_candidate_application_pdf(
     )
 
 
-@internal_router.get(
+@export_router.get(
     "/{candidate_id}/consents/export-pdf",
     dependencies=[Depends(require_carrier_permission("hiring.view"))],
     operation_id="export_candidate_consent_pdf",
@@ -2556,7 +2597,24 @@ async def refresh_mvr_status(
 
     from fleetmule_core.services.mvr_service import get_mvr_service
 
-    mvr_service = get_mvr_service(candidate.mvr_provider)
+    provider = (candidate.mvr_provider or "").strip().lower()
+    if provider == "accusource":
+        from fleetmule_core.integrations.accusource import (
+            AccuSourceCredentialsError,
+            build_accusource_client,
+        )
+        from fleetmule_core.services.mvr_service.accusource_provider import (
+            AccuSourceMVRService,
+        )
+
+        try:
+            mvr_service = AccuSourceMVRService(
+                client=await build_accusource_client(db, candidate.client_id)
+            )
+        except AccuSourceCredentialsError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        mvr_service = get_mvr_service(candidate.mvr_provider)
     try:
         status_data = await mvr_service.get_order_status(candidate.mvr_order_id)
     except (ValueError, NotImplementedError):
@@ -2564,7 +2622,6 @@ async def refresh_mvr_status(
             status_code=502, detail="Unable to fetch status from MVR provider"
         ) from None
 
-    provider = (candidate.mvr_provider or "").strip().lower()
     report_url: str | None = None
 
     if provider == "accusource":
@@ -2655,13 +2712,11 @@ async def refresh_mvr_status(
     # Guard against re-delivery: skip if a document is already attached.
     if is_complete and not candidate.mvr_report_document_id:
         try:
-            from fleetmule_core.services.mvr_service import get_mvr_service as _get_mvr
             from fleetmule_core.services.screening_report_service import (
                 attach_screening_report,
             )
 
-            _mvr_service = _get_mvr(candidate.mvr_provider)
-            pdf_bytes = await _mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
             if pdf_bytes:
                 filename = f"MVR_{candidate.last_name}_{candidate.mvr_order_id}.pdf"
                 _, doc_id = await attach_screening_report(
@@ -3923,6 +3978,290 @@ async def order_quest_drug_test(
     )
 
 
+@router.get(
+    "/{candidate_id}/drug-test/i3screen/prefill",
+    response_model=I3ScreenDrugPrefillResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="get_i3screen_drug_prefill",
+)
+async def get_i3screen_drug_prefill(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Return i3screen admin order form defaults for a candidate."""
+    from dataclasses import asdict
+
+    from fleetmule_core.services.i3screen_drug_service import (
+        build_i3screen_drug_prefill,
+    )
+    from fleetmule_core.services.provider_defaults import require_drug_test_provider
+
+    try:
+        require_drug_test_provider(
+            getattr(client, "settings", None),
+            expected="i3screen",
+        )
+        prefill = await build_i3screen_drug_prefill(db, candidate)
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+    return I3ScreenDrugPrefillResponse(**asdict(prefill))
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/order",
+    response_model=I3ScreenDrugOrderResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_i3screen_drug_test",
+)
+async def order_i3screen_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenDrugOrderBody | None = Body(default=None),
+) -> Any:
+    """Create an i3screen drug order. Values are normalized to the Ordering API spec."""
+    from datetime import date as date_cls
+    from datetime import datetime as datetime_cls
+
+    from fleetmule_core.services.i3screen_drug_service import I3ScreenDrugOrderOptions
+
+    options = I3ScreenDrugOrderOptions()
+    save_to_fleetmule = False
+    if body is not None:
+        save_to_fleetmule = bool(body.save_to_fleetmule)
+        dob = None
+        if body.dob:
+            try:
+                dob = date_cls.fromisoformat(body.dob.strip()[:10])
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail="dob must be YYYY-MM-DD",
+                ) from exc
+        end_dt: datetime_cls | str | None = None
+        if body.expiration_date_time:
+            end_dt = body.expiration_date_time.strip()
+        options = I3ScreenDrugOrderOptions(
+            org_id=body.org_id,
+            location_code=body.location_code,
+            package_code=body.package_code,
+            first_name=body.first_name,
+            last_name=body.last_name,
+            license_state=body.license_state,
+            license_number=body.license_number,
+            dob=dob,
+            phone=body.phone,
+            email=body.email,
+            address=body.address,
+            city=body.city,
+            region=body.region,
+            postal_code=body.postal_code,
+            order_reason=body.order_reason,
+            expiration=end_dt,
+            dot_agency=body.dot_agency,
+            report_message=body.report_message,
+            lab_location_code=body.lab_location_code,
+            observed_collection=body.observed_collection,
+            scheduling_mode=(body.scheduling_mode or "participant").strip(),
+        )
+    try:
+        result = await hiring_service.order_i3screen_drug_test(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            options=options,
+            save_to_fleetmule=save_to_fleetmule,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    notes = result.drug_test_notes or {}
+    cases = notes.get("cases") if isinstance(notes.get("cases"), list) else []
+    return I3ScreenDrugOrderResponse(
+        candidate=result,
+        case_number=notes.get("case_number"),
+        cases=[str(c) for c in cases],
+        scheduling_url=notes.get("scheduling_url"),
+        expiration=notes.get("expiration"),
+        order_reference_number=notes.get("order_reference_number"),
+    )
+
+
+def _i3screen_site_item(site: Any) -> I3ScreenSiteItem:
+    return I3ScreenSiteItem(
+        collection_site_link_id=site.collection_site_link_id,
+        collection_site_id=site.collection_site_id,
+        name=site.name,
+        address=site.address,
+        address2=site.address2,
+        city=site.city,
+        state=site.state,
+        postal_code=site.postal_code,
+        phone=site.phone,
+        latitude=site.latitude,
+        longitude=site.longitude,
+        distance_miles=site.distance_miles,
+        resulting_vendor_name=site.resulting_vendor_name,
+        collection_type_name=site.collection_type_name,
+        is_electronic_ordering=site.is_electronic_ordering,
+        dot_collection=site.dot_collection,
+        contract_price=site.contract_price,
+        hours=[
+            I3ScreenSiteHoursItem(
+                day=h.day,
+                opens=h.opens,
+                closes=h.closes,
+                closed_for_lunch=h.closed_for_lunch,
+                open_24_hours=h.open_24_hours,
+            )
+            for h in site.hours
+        ],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/collection-sites",
+    response_model=I3ScreenSiteListResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="list_i3screen_collection_sites",
+)
+async def list_i3screen_collection_sites(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenSiteSearchBody | None = Body(default=None),
+) -> Any:
+    """Search i3screen collection sites for this candidate's open case.
+
+    POST rather than GET because the search carries a full street address, and
+    it mirrors i3screen's own verb. Blank filters fall back to the candidate's
+    address, then the carrier's.
+    """
+    from fleetmule_core.integrations.i3screen.scheduling import (
+        normalize_search_radius,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        list_i3screen_collection_sites as _list_sites,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        resolve_case_number,
+    )
+
+    filters = body or I3ScreenSiteSearchBody()
+    try:
+        case_number = resolve_case_number(candidate)
+        result = await _list_sites(
+            db,
+            client_id=client.id,
+            candidate=candidate,
+            postal_code=filters.postal_code,
+            search_radius=filters.search_radius,
+            address=filters.address,
+            municipality=filters.municipality,
+            province=filters.province,
+            show_price=filters.show_price,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    return I3ScreenSiteListResponse(
+        success=result.success,
+        message=result.message,
+        reason=result.reason,
+        case_number=case_number,
+        search_radius=normalize_search_radius(filters.search_radius),
+        sites=[_i3screen_site_item(s) for s in result.sites],
+    )
+
+
+@router.post(
+    "/{candidate_id}/drug-test/i3screen/schedule",
+    response_model=I3ScreenScheduleResponse,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="schedule_i3screen_drug_test",
+)
+async def schedule_i3screen_drug_test(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+    body: I3ScreenScheduleBody = Body(...),
+) -> Any:
+    """Book the candidate's i3screen case at the chosen collection site.
+
+    Takes ``collection_site_link_id`` from the site search — the site/vendor
+    pairing, not the site id. The picked row is echoed back in ``site`` so the
+    booking can be displayed without re-querying a case that is no longer
+    schedulable.
+    """
+    from fleetmule_core.integrations.i3screen.scheduling import (
+        I3ScreenSite,
+        I3ScreenSiteHours,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        resolve_case_number,
+    )
+    from fleetmule_core.services.i3screen_scheduling_service import (
+        schedule_i3screen_drug_test as _schedule,
+    )
+
+    picked = None
+    if body.site is not None:
+        picked = I3ScreenSite(
+            collection_site_link_id=body.site.collection_site_link_id,
+            collection_site_id=body.site.collection_site_id,
+            name=body.site.name,
+            address=body.site.address,
+            address2=body.site.address2,
+            city=body.site.city,
+            state=body.site.state,
+            postal_code=body.site.postal_code,
+            phone=body.site.phone,
+            latitude=body.site.latitude,
+            longitude=body.site.longitude,
+            distance_miles=body.site.distance_miles,
+            resulting_vendor_name=body.site.resulting_vendor_name,
+            collection_type_name=body.site.collection_type_name,
+            is_electronic_ordering=body.site.is_electronic_ordering,
+            dot_collection=body.site.dot_collection,
+            contract_price=body.site.contract_price,
+            hours=[
+                I3ScreenSiteHours(
+                    day=h.day,
+                    opens=h.opens,
+                    closes=h.closes,
+                    closed_for_lunch=h.closed_for_lunch,
+                    open_24_hours=h.open_24_hours,
+                )
+                for h in body.site.hours
+            ],
+        )
+
+    try:
+        case_number = resolve_case_number(candidate)
+        result = await _schedule(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            candidate=candidate,
+            collection_site_link_id=body.collection_site_link_id,
+            site=picked,
+        )
+    except DomainValidationError as exc:
+        _raise_domain_error(exc)
+
+    return I3ScreenScheduleResponse(
+        candidate=result,
+        case_number=case_number,
+        collection_site_link_id=body.collection_site_link_id,
+    )
+
+
 @router.post(
     "/{candidate_id}/drug-test/quest/ui-url",
     response_model=QuestUiUrlResponse,
@@ -4759,7 +5098,9 @@ async def backfill_mvr_pdf(
         service_label = "MVRCheck.com"
     elif provider == "accusource":
         try:
-            mvr_service = AccuSourceMVRService(client=build_accusource_client())
+            mvr_service = AccuSourceMVRService(
+                client=await build_accusource_client(db, client.id)
+            )
         except AccuSourceCredentialsError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         unavailable_detail = "AccuSource report not available yet — try again shortly."
@@ -4871,7 +5212,7 @@ async def backfill_drug_pdf(
         )
 
     try:
-        as_client = build_accusource_client()
+        as_client = await build_accusource_client(db, client.id)
     except AccuSourceCredentialsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     pdf_bytes = None
@@ -5253,7 +5594,7 @@ async def record_road_test_result(
                 db,
                 candidate,
                 pdf_bytes,
-                document_type="Road Test",
+                document_type="Road Test Certificate",
                 filename=filename,
                 uploaded_by_id=str(current_user.id),
             )
@@ -5500,8 +5841,14 @@ async def get_cdl_documents(
     items = []
     for doc in docs:
         for f in doc.files:
+            # Markup is never previewed inline — an uploaded .html would
+            # otherwise render as a page from the storage origin (stored XSS).
             url = s3_service.get_presigned_download_url(
-                f.s3_key, expiration=900, disposition="inline"
+                f.s3_key,
+                expiration=900,
+                disposition=(
+                    "attachment" if is_inline_unsafe(f.mime_type) else "inline"
+                ),
             )
             items.append(
                 {

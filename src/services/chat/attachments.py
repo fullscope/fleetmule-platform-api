@@ -1,0 +1,331 @@
+"""Web-chat file offers — the surface half of ``attached_file_resolver``.
+
+An agent tool that sends a file never receives bytes.  The model is shown a
+*reference* and passes it back, and the surface resolves that reference to
+bytes on its own — so a file's contents never enter the model's context, and a
+model cannot invent a file that was never attached.  Telegram issues a
+``file_id`` for this and resolves it through ``bot.get_file``.  Web chat issued
+nothing, which is why every file-carrying tool was hidden here
+(``build_file_upload_tools`` filters on the resolver being set) and why the one
+route that took base64 in a JSON body could not be called either: a model shown
+an image cannot type its base64 back.
+
+This module gives web chat the same two halves:
+
+* ``offer_chat_files`` stores each attachment and mints a reference for it,
+  rendered into the prompt as the same ``[File attached: ...]`` block Telegram
+  emits — the orchestrator's rules for that block are shared prompt text, so
+  matching the shape is what makes them apply here unchanged.
+* ``build_attached_file_resolver`` resolves a reference the model hands back,
+  bounded to the conversation it was offered in.
+
+Storage is S3 rather than memory because the rule the orchestrator follows is
+that a file may be acted on in a *later* turn ("a file with NO instruction is
+not a request to act… act only once the user asks, in this message or a later
+one"), and a later turn is a different request — possibly on a different
+worker.  An in-memory map would satisfy the tool call that happens in the same
+turn and silently fail the one the prompt actually describes.
+
+A conversation with no carrier scope (``client_id is None``) gets references
+that live only for the turn: the S3 layout is tenant-prefixed, and every tool
+that could file the document needs a client scope anyway, so there is nothing
+a durable reference would enable there.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import binascii
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
+from typing import Any
+from uuid import UUID
+
+import structlog
+from fleetmule_core.db.session import AsyncSessionPool
+from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.models.chat import ChatMessage
+from sqlmodel import select
+
+from src.utils.filenames import (
+    resolve_content_type,
+    sanitize_filename,
+    storage_headers,
+)
+
+logger = structlog.get_logger(__name__)
+
+#: What one attachment may weigh.  Matches the document endpoints' own ceiling
+#: (25 MB) rather than the extraction cap, which bounds a different thing: how
+#: much text this process will read out of a file, not how big a file the
+#: platform will store.
+_MAX_OFFER_BYTES = 25 * 1024 * 1024
+
+#: How far back a reference resolves.  A file that has scrolled out of the
+#: model's history is one it cannot cite either, so this bounds the lookup to
+#: roughly what the model can still see rather than to the whole conversation.
+_LOOKUP_MESSAGE_LIMIT = 100
+
+#: Characters that would end the ``[File attached: ...]`` block early or forge
+#: a neighbouring field.  The filename is model-read and sits between two other
+#: fields, so it is neutralized here rather than trusted from the browser.
+_NOTE_BAD_CHARS = ("[", "]", "\r", "\n", "\t", ",")
+
+
+@dataclass(frozen=True)
+class ChatFileOffer:
+    """One attachment, as offered to the model and resolvable afterwards."""
+
+    reference: str
+    filename: str
+    mime: str
+    #: Where the bytes live for a later turn. ``None`` on a conversation with
+    #: no carrier scope — the reference then resolves only within its own turn.
+    s3_key: str | None
+    #: The bytes as they arrived, kept for the turn that carried them so the
+    #: common case (attach a file, act on it now) costs no S3 round trip.
+    content: bytes
+
+
+def _sanitize_note_value(value: str) -> str:
+    """Neutralize a client-declared string for the prompt block."""
+    cleaned = "".join(" " if c in _NOTE_BAD_CHARS else c for c in value)
+    return " ".join(cleaned.split()).strip() or "file"
+
+
+def note_block(offer: ChatFileOffer) -> str:
+    """Render the attachment note the model copies the reference out of.
+
+    Same shape as the Telegram surface's block, deliberately: the orchestrator
+    prompt teaches this exact form ("copied exactly from the attachment note in
+    their message"), and a surface that spells it differently gets a model that
+    has been taught to look for something it cannot find.
+    """
+    return (
+        f"[File attached: file_id={offer.reference}, "
+        f"filename={_sanitize_note_value(offer.filename)}, "
+        f"mime_type={_sanitize_note_value(offer.mime)}]"
+    )
+
+
+def decode_data_url(url: str) -> bytes | None:
+    """Bytes behind a base64 ``data:`` URL, or ``None`` if it is not one.
+
+    HTTP(S) attachment URLs are not fetched: an upload tool acting on one would
+    make the server fetch a URL chosen by whoever composed the message, and the
+    browser sends data URLs for everything a user picks from their machine.
+    """
+    if not url.startswith("data:") or ";base64," not in url:
+        return None
+    _, encoded = url.split(";base64,", 1)
+    try:
+        return base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+
+
+async def offer_chat_files(
+    files: list[Any],
+    *,
+    client_id: int | None,
+    conversation_id: UUID,
+) -> list[ChatFileOffer | None]:
+    """Store each attachment and mint the reference the model will be shown.
+
+    Returns a list positionally aligned with *files* — ``None`` for anything
+    that cannot be offered (an HTTP URL, an undecodable data URL, a file over
+    the ceiling), so the caller can keep index correspondence with the
+    persisted ``attachments`` column.
+
+    A storage failure yields an offer whose ``s3_key`` is ``None`` rather than
+    no offer at all: the file is still usable this turn, which is the turn the
+    user is actually in.
+
+    The puts run together. This sits in front of the model on every turn that
+    carries an attachment, and a request may carry ten — serialized, that is
+    ten round trips of latency spent before the user's question is even read,
+    on files most of which will never be filed anywhere.
+    """
+    prepared: list[ChatFileOffer | None] = []
+    for part in files:
+        raw = decode_data_url(getattr(part, "url", "") or "")
+        if raw is None or not raw:
+            prepared.append(None)
+            continue
+        if len(raw) > _MAX_OFFER_BYTES:
+            logger.info(
+                "chat_attachment_offer_too_large",
+                conversation_id=str(conversation_id),
+                size_bytes=len(raw),
+            )
+            prepared.append(None)
+            continue
+
+        filename = sanitize_filename(getattr(part, "filename", None) or "file")
+        mime = resolve_content_type(
+            raw,
+            getattr(part, "mediaType", None) or "application/octet-stream",
+            filename,
+        )
+        reference = f"web-{uuid.uuid4().hex}"
+        s3_key = (
+            f"clients/{client_id}/chat-uploads/{conversation_id}/{reference}/{filename}"
+            if client_id is not None
+            else None
+        )
+        prepared.append(
+            ChatFileOffer(
+                reference=reference,
+                filename=filename,
+                mime=mime,
+                s3_key=s3_key,
+                content=raw,
+            )
+        )
+
+    stored = await asyncio.gather(
+        *(
+            _store(offer, conversation_id=conversation_id)
+            for offer in prepared
+            if offer is not None and offer.s3_key is not None
+        )
+    )
+    failed = {key for key, ok in stored if not ok}
+    if not failed:
+        return prepared
+    # A key that did not land must not be remembered as one that did: a later
+    # turn would resolve it, get nothing back, and the tool would report the
+    # upload as failed rather than asking for the file again.
+    return [
+        replace(offer, s3_key=None)
+        if offer is not None and offer.s3_key in failed
+        else offer
+        for offer in prepared
+    ]
+
+
+async def _store(offer: ChatFileOffer, *, conversation_id: UUID) -> tuple[str, bool]:
+    """Put one offer's bytes, reporting rather than raising on failure."""
+    key = offer.s3_key
+    if key is None:  # pragma: no cover — the caller filters these out
+        return "", False
+    storage_type, storage_disposition = storage_headers(offer.mime)
+    try:
+        ok = await _upload(offer.content, key, storage_type, storage_disposition)
+    except Exception:
+        logger.warning(
+            "chat_attachment_store_failed",
+            conversation_id=str(conversation_id),
+            exc_info=True,
+        )
+        ok = False
+    return key, ok
+
+
+async def _upload(raw: bytes, key: str, content_type: str, disposition: str) -> bool:
+    """Put one object, off the event loop (boto3 is synchronous)."""
+    return bool(
+        await asyncio.to_thread(
+            get_s3_service().upload_file, raw, key, content_type, disposition
+        )
+    )
+
+
+def build_attached_file_resolver(
+    offers: list[ChatFileOffer | None],
+    *,
+    conversation_id: UUID,
+) -> Callable[[str], Awaitable[tuple[bytes, str, str] | None]]:
+    """Resolve a reference the model hands back to ``(bytes, name, mime)``.
+
+    Bounded to this conversation, which is the whole of the containment: a
+    reference is a capability — whatever it names can be filed under the active
+    carrier — and the model can pass back any string it has seen, including one
+    that arrived inside an email an inbox tool returned.  Resolving only what
+    *this* conversation was offered turns "the model only cites files from the
+    chat in hand" from an assumption into a check.
+
+    Returns ``None`` for anything it cannot deliver whole; the calling tool
+    turns that into a "send it again" rather than filing a record with nothing
+    attached.
+    """
+    in_turn = {o.reference: o for o in offers if o is not None}
+
+    async def _resolve(reference: str) -> tuple[bytes, str, str] | None:
+        offer = in_turn.get(reference)
+        if offer is not None:
+            return offer.content, offer.filename, offer.mime
+
+        stored = await _lookup_earlier_turn(reference, conversation_id)
+        if stored is None:
+            # Never log the reference: it resolves to the file, and a log line
+            # is read by more people than the conversation is.
+            logger.warning(
+                "chat_attachment_reference_not_offered",
+                conversation_id=str(conversation_id),
+                reference_len=len(reference),
+            )
+            return None
+
+        s3_key, filename, mime = stored
+        try:
+            content = await get_s3_service().download_object(s3_key)
+        except Exception:
+            logger.warning(
+                "chat_attachment_download_failed",
+                conversation_id=str(conversation_id),
+                exc_info=True,
+            )
+            return None
+        if not content:
+            return None
+        return content, filename, mime
+
+    return _resolve
+
+
+async def _lookup_earlier_turn(
+    reference: str, conversation_id: UUID
+) -> tuple[str, str, str] | None:
+    """Find a reference offered on an earlier turn of this conversation.
+
+    Opens its own session: this runs inside a tool call, not through FastAPI's
+    dependency layer, and the request's session is already in use by the
+    streaming producer that called the agent.
+    """
+    try:
+        async with AsyncSessionPool() as db:
+            rows = await db.execute(
+                select(ChatMessage)
+                .where(ChatMessage.conversation_id == conversation_id)
+                .where(ChatMessage.role == "user")
+                .order_by(ChatMessage.created_at.desc())  # type: ignore[attr-defined]
+                .limit(_LOOKUP_MESSAGE_LIMIT)
+            )
+            for message in rows.scalars().all():
+                for attachment in message.attachments or []:
+                    if not isinstance(attachment, dict):
+                        continue
+                    if attachment.get("reference") != reference:
+                        continue
+                    s3_key = attachment.get("s3_key")
+                    if not s3_key:
+                        return None
+                    return (
+                        s3_key,
+                        attachment.get("stored_filename")
+                        or attachment.get("filename")
+                        or "file",
+                        attachment.get("stored_mime")
+                        or attachment.get("mediaType")
+                        or "application/octet-stream",
+                    )
+    except Exception:
+        logger.warning(
+            "chat_attachment_lookup_failed",
+            conversation_id=str(conversation_id),
+            exc_info=True,
+        )
+    return None

@@ -288,8 +288,16 @@ async def _apply_setup_payment_method(
 ) -> None:
     """A setup-mode Checkout completed — make the new card/bank the default.
 
-    Reads the SetupIntent's payment method and sets it as the default on the
-    Stripe customer + subscription, then mirrors it locally for display.
+    Reads the SetupIntent's payment method, sets it as the default on the Stripe
+    customer, then mirrors it locally for display.
+
+    Pointing the *subscription* at the new payment method is a separate,
+    best-effort leg: a subscription inherited through a carrier ownership
+    transfer still lives on the previous owner's Stripe customer (Stripe cannot
+    move a subscription between customers), and Stripe rejects a default payment
+    method belonging to anyone else.  That must not lose the card the owner just
+    entered — their customer default is saved either way, so top-ups and any
+    subscription they start themselves use it.
     """
     account = await balance_service.get_account(db, user_id)
     if account is None or not account.stripe_customer_id:
@@ -306,12 +314,10 @@ async def _apply_setup_payment_method(
         payment_method_id = si.get("payment_method")
         if not payment_method_id:
             return
-        sub = await subscription_service.get_subscription(db, user_id)
         await asyncio.to_thread(
             lambda: svc.set_default_payment_method(
                 customer_id=account.stripe_customer_id,
                 payment_method_id=payment_method_id,
-                subscription_id=sub.stripe_subscription_id if sub else None,
             )
         )
     except Exception:  # noqa: BLE001
@@ -321,6 +327,25 @@ async def _apply_setup_payment_method(
     account.default_payment_method_id = payment_method_id
     await account.save(db)
     logger.info("subscription_payment_method_updated", user_id=user_id)
+
+    sub = await subscription_service.get_subscription(db, user_id)
+    if sub is not None and sub.stripe_subscription_id:
+        try:
+            await asyncio.to_thread(
+                lambda: svc.set_default_payment_method(
+                    customer_id=account.stripe_customer_id,
+                    payment_method_id=payment_method_id,
+                    subscription_id=sub.stripe_subscription_id,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            # The subscription keeps charging whatever it charged before — for a
+            # transferred carrier that is the previous owner's card.
+            logger.warning(
+                "subscription_default_payment_method_unchanged",
+                user_id=user_id,
+                stripe_subscription_id=sub.stripe_subscription_id,
+            )
 
 
 async def _handle_invoice_paid(db: AsyncSession, invoice: Any) -> None:

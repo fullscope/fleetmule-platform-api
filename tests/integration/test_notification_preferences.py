@@ -344,12 +344,17 @@ class TestUpdateNotificationPreferences:
         assert data["document_uploaded"]["email"] is True
 
     @pytest.mark.asyncio
-    async def test_update_unknown_event_type_ignored(
+    async def test_update_unknown_event_type_returns_422(
         self,
         client: AsyncClient,
         test_token: str,
     ):
-        """Unknown event types are silently skipped; the response is still 200."""
+        """An unknown event type is refused, and nothing in the payload lands.
+
+        ``bulk_set_preferences`` skips the key and returns normally, so without
+        the schema guard this answers 200 with the *unchanged* preferences —
+        indistinguishable from a write that worked. Molly reads that as done.
+        """
         payload = {
             "preferences": {
                 "nonexistent_event_type_xyz": {"in_app": True},
@@ -362,12 +367,75 @@ class TestUpdateNotificationPreferences:
             headers={"Authorization": f"Bearer {test_token}"},
         )
 
-        assert response.status_code == 200
-        data = response.json()
-        # The valid event is updated
-        assert data["task_assigned"]["in_app"] is False
-        # The unknown key is NOT present in the returned preferences
-        assert "nonexistent_event_type_xyz" not in data
+        assert response.status_code == 422
+        assert "nonexistent_event_type_xyz" in response.text
+
+        # Validation runs before the service, so the valid sibling key in the
+        # same payload is not written either — the call is all-or-nothing.
+        after = await client.get(
+            PREFS_URL, headers={"Authorization": f"Bearer {test_token}"}
+        )
+        assert after.status_code == 200
+        assert after.json()["task_assigned"]["in_app"] is True
+
+    @pytest.mark.asyncio
+    async def test_update_unknown_channel_returns_422(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """An unknown channel under a valid event is refused the same way."""
+        response = await client.put(
+            PREFS_URL,
+            json={"preferences": {"task_assigned": {"carrier_pigeon": False}}},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 422
+        assert "carrier_pigeon" in response.text
+
+    @pytest.mark.asyncio
+    async def test_update_miscased_event_type_returns_422(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """A miscased key is refused, because core would skip it.
+
+        ``NotificationEventType`` is a ``CIEnum`` and accepts any casing, but
+        ``bulk_set_preferences`` gates on the literal ``.value`` set before it
+        ever constructs the enum — so ``TASK_ASSIGNED`` is skipped, not
+        applied. The schema mirrors that gate rather than the enum.
+        """
+        response = await client.put(
+            PREFS_URL,
+            json={"preferences": {"TASK_ASSIGNED": {"in_app": False}}},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_422_on_a_near_miss_names_the_intended_key(
+        self,
+        client: AsyncClient,
+        test_token: str,
+    ):
+        """A near-miss key is answered with the real one, so a retry can fix it.
+
+        The manifest publishes ``preferences`` as an open string map, so a
+        model supplies key names from memory or from the catalog. Naming the
+        closest valid key is what turns the refusal into one retry instead of
+        a guessing loop.
+        """
+        response = await client.put(
+            PREFS_URL,
+            json={"preferences": {"task_assigend": {"in_app": False}}},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 422
+        assert "task_assigned" in response.text
 
     @pytest.mark.asyncio
     async def test_update_requires_auth(

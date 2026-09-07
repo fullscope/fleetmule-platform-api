@@ -656,9 +656,24 @@ async def _compliance_scan_report(db, task, run):
 
 
 async def _handle_inactive_candidate_followup(db, task, _run):
-    """Find candidates with no recent activity and optionally auto-archive stale ones."""
+    """Find candidates with no recent activity and optionally auto-archive stale ones.
+
+    "Last seen" is the newest of every signal that means a human touched the
+    candidate: the carrier-wide ``Activity`` feed, the candidate's own
+    ``CandidateActivity`` timeline (stage changes, notes, emails — what the
+    recruiter actually sees on the driver page), and the moment they submitted
+    their application. Reading only the ``Activity`` feed archived candidates
+    who were plainly active: ``advance_stage`` writes a ``CandidateActivity``
+    row for every stage change but only writes an ``Activity`` row when the new
+    stage is ``active``/``inactive``, so a lead who finished their application
+    and auto-advanced to ``screening`` left no trace here at all and fell back
+    to ``created_at`` — their lead-creation date, usually already past the
+    archive threshold.
+    """
+    from fleetmule_core.models.candidate import CandidateActivity
     from fleetmule_core.models.carrier import Activity
     from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
 
     config = task.config or {}
@@ -707,18 +722,50 @@ async def _handle_inactive_candidate_followup(db, task, _run):
         row.entity_id: row.last_activity for row in activity_result.all()
     }
 
+    # Fetch latest CandidateActivity.created_at per driver. This table has no
+    # client_id of its own; it is scoped by driver_id, and candidate_ids came
+    # from the client-scoped query above, so tenant isolation holds.
+    latest_candidate_activity_stmt = (
+        select(
+            CandidateActivity.driver_id,
+            func.max(CandidateActivity.created_at).label("last_activity"),
+        )
+        .where(CandidateActivity.driver_id.in_(candidate_ids))
+        .group_by(CandidateActivity.driver_id)
+    )
+    candidate_activity_result = await db.exec(latest_candidate_activity_stmt)
+    candidate_activity_map: dict[int, datetime] = {
+        row.driver_id: row.last_activity for row in candidate_activity_result.all()
+    }
+
+    # Submitting an application is itself proof of life, and it is recorded even
+    # when the carrier has auto-advance turned off (so no stage-change row is
+    # written at all).
+    submitted_stmt = select(
+        DriverApplication.driver_id, DriverApplication.submitted_at
+    ).where(
+        DriverApplication.driver_id.in_(candidate_ids),
+        DriverApplication.submitted_at.is_not(None),
+    )
+    submitted_result = await db.exec(submitted_stmt)
+    submitted_map: dict[int, datetime] = {
+        row.driver_id: row.submitted_at for row in submitted_result.all()
+    }
+
     inactive_list = []
     archived_list = []
 
     for driver in candidates:
-        last_activity = activity_map.get(driver.id)
-
-        # Determine "last seen" — use Activity timestamp if present, else driver created_at
-        last_seen = last_activity if last_activity is not None else driver.created_at
-
-        # Ensure both datetimes are timezone-aware for comparison
-        if last_seen is not None and last_seen.tzinfo is None:
-            last_seen = last_seen.replace(tzinfo=UTC)
+        # "Last seen" is the newest signal of any kind; created_at is only the
+        # floor for a candidate who has no recorded activity whatsoever.
+        signals = [
+            activity_map.get(driver.id),
+            candidate_activity_map.get(driver.id),
+            submitted_map.get(driver.id),
+            driver.created_at,
+        ]
+        known = [_ensure_utc(s) for s in signals if s is not None]
+        last_seen = max(known) if known else None
 
         if last_seen is None or last_seen > inactive_cutoff:
             # Still active — skip
@@ -731,6 +778,25 @@ async def _handle_inactive_candidate_followup(db, task, _run):
             driver.archived_at = now
             driver.archived_reason = f"Auto-archived: no activity for {hours_inactive}h"
             db.add(driver)
+            # Log it on the candidate's own timeline. Without this the driver
+            # page shows an archived candidate with no explanation, which is
+            # what made this look like an unattributed recruiter action.
+            db.add(
+                CandidateActivity(
+                    driver_id=driver.id,
+                    type="auto_archived",
+                    description=(
+                        "Auto-archived by the <b>Inactive Candidate Follow-up</b> "
+                        f"automation — no activity for {hours_inactive}h"
+                    ),
+                    metadata_={
+                        "auto": True,
+                        "scheduled_task_id": task.id,
+                        "hours_inactive": hours_inactive,
+                        "archive_after_hours": archive_after_hours,
+                    },
+                )
+            )
             archived_list.append(
                 {
                     "driver_id": driver.id,
@@ -885,11 +951,18 @@ async def _handle_weekly_kpi_report(db, task, _run):
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
-    from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.services import fleet_service
+    from fleetmule_core.services import client_service, fleet_service
 
-    client_obj = await Client.find(db, task.client_id)
-    if not client_obj or not client_obj.usdot_number:
+    # client_service.find_by_id filters deleted_at — a soft-deleted carrier
+    # must never be synced or notified (the raw Active-Record Client.find
+    # would still return it).
+    client_obj = await client_service.find_by_id(db, task.client_id)
+    if client_obj is None:
+        return {
+            "output_text": "Skipped: client not found or has been deleted.",
+            "output_data": {"status": "skipped", "reason": "client_deleted_or_missing"},
+        }
+    if not client_obj.usdot_number:
         return {
             "output_text": "Skipped: client has no USDOT number configured.",
             "output_data": {"status": "skipped", "reason": "no_usdot"},
@@ -923,7 +996,10 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     if errors:
         output_text += f" Errors in: {', '.join(errors)}."
 
-    await _notify_new_fmcsa_inspections(task.client_id, insp_new_count, db)
+    insp_created_ids = result.get("inspections", {}).get("created_ids", [])
+    await _notify_new_fmcsa_inspections(
+        task.client_id, insp_new_count, insp_created_ids, db
+    )
 
     return {
         "output_text": output_text,
@@ -931,7 +1007,9 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     }
 
 
-async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> None:
+async def _notify_new_fmcsa_inspections(
+    client_id: int, new_count: int, inspection_ids: list[int], db
+) -> None:
     """Fire the "N new FMCSA inspections" notification, if any were found.
 
     Shared by the scheduled auto-sync task and the manual "Sync" button on the
@@ -949,7 +1027,10 @@ async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> N
 
     try:
         await notify_fmcsa_inspections_synced(
-            client_id=client_id, new_count=new_count, db=db
+            client_id=client_id,
+            new_count=new_count,
+            db=db,
+            inspection_ids=inspection_ids,
         )
     except Exception as exc:
         logger.error(

@@ -108,7 +108,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "New",
                 "last_name": "User",
                 "password": "SecurePassword123!",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -130,7 +130,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "Another",
                 "last_name": "User",
                 "password": "Password123!",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -166,7 +166,7 @@ class TestUsersCreateEndpoint:
                 "first_name": "Weak",
                 "last_name": "Password",
                 "password": "123",
-                "role": "manager",
+                "role": "user",
             },
         )
 
@@ -195,17 +195,17 @@ class TestUsersCreateEndpoint:
                 "first_name": "Dupe",
                 "last_name": "User",
                 "password": "SecurePassword123!",
-                "role": "manager",
+                "role": "user",
             },
         )
 
         assert response.status_code == 409
 
     @pytest.mark.asyncio
-    async def test_create_admin_user_as_admin_returns_403(
+    async def test_create_admin_user_as_admin_returns_200(
         self, client: AsyncClient, admin_token: str
     ):
-        """Test that admin cannot create another admin-level user"""
+        """Admin can create another admin (super_admin remains reserved)."""
         response = await client.post(
             "/api/v1/admin/users",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -215,6 +215,26 @@ class TestUsersCreateEndpoint:
                 "last_name": "Admin",
                 "password": "SecurePassword123!",
                 "role": "admin",
+            },
+        )
+
+        assert response.status_code == 200
+        assert response.json()["role"] == "admin"
+
+    @pytest.mark.asyncio
+    async def test_create_super_admin_user_as_admin_returns_403(
+        self, client: AsyncClient, admin_token: str
+    ):
+        """Admin cannot create a super_admin user"""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "newsuper@example.com",
+                "first_name": "New",
+                "last_name": "Super",
+                "password": "SecurePassword123!",
+                "role": "super_admin",
             },
         )
 
@@ -305,7 +325,7 @@ class TestUsersUpdateEndpoint:
         response = await client.patch(
             f"/api/v1/admin/users/{admin_user.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"role": "manager"},
+            json={"role": "user"},
         )
 
         assert response.status_code == 403

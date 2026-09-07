@@ -1746,3 +1746,344 @@ class TestDocumentComplianceRescanDispatch:
 
         assert resp.status_code == 200
         mock_scan.delay.assert_called_once_with(c.id)
+
+
+class TestHtmlDocumentUpload:
+    """HTML driver documents (portal print-outs saved as .html).
+
+    Accepted like any other document, but never handed back to the browser
+    with an inline disposition — the stored bytes are the uploader's own
+    markup.
+    """
+
+    _HTML = (
+        b"<!DOCTYPE html><html><body><h1>Motor Vehicle Record</h1>"
+        b"<script>alert(1)</script></body></html>"
+    )
+
+    @pytest.mark.asyncio
+    async def test_upload_html_driver_document(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An .html upload is stored and typed text/html."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Html",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("mvr_result.html", self._HTML, "text/html")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "MVR Report",
+                },
+            )
+
+        assert resp.status_code == 201
+        document_id = resp.json()["id"]
+
+        file_record = (
+            await db.exec(
+                select(EntityDocumentFile).where(
+                    EntityDocumentFile.document_id == document_id
+                )
+            )
+        ).one()
+        assert file_record.filename == "mvr_result.html"
+        # The database keeps the true type — that is what drives previews.
+        assert file_record.mime_type == "text/html"
+
+        # The stored object does not: markup is written as inert text with an
+        # attachment disposition pinned to it, so no URL minted for this key by
+        # any code path can render the markup in a browser.
+        upload_kwargs = mock_s3.upload_file.call_args.kwargs
+        assert upload_kwargs["content_type"] == "text/plain; charset=utf-8"
+        assert upload_kwargs["content_disposition"] == "attachment"
+        assert upload_kwargs["file_content"] == self._HTML  # bytes untouched
+
+    @pytest.mark.asyncio
+    async def test_upload_html_sent_as_octet_stream_is_typed_html(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Markup is typed by its content, so a generic header can't smuggle
+        HTML past the inline-disposition guard."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200002"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Sniff",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("report.html", self._HTML, "application/octet-stream")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "Other",
+                },
+            )
+
+        assert resp.status_code == 201
+        assert (
+            mock_s3.upload_file.call_args.kwargs["content_type"]
+            == "text/plain; charset=utf-8"
+        )
+        assert (
+            mock_s3.upload_file.call_args.kwargs["content_disposition"] == "attachment"
+        )
+
+    @pytest.mark.asyncio
+    async def test_html_download_is_forced_to_attachment(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An inline download request for HTML is downgraded to attachment.
+
+        Serving carrier-supplied markup inline from a presigned URL would be
+        stored XSS.
+        """
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200003"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Html",
+            last_name="Download",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="MVR Report",
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        file_record = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/driver/{driver.id}/MVR Report/mvr.html",
+            filename="mvr.html",
+            mime_type="text/html",
+            size_bytes=len(self._HTML),
+        )
+        await file_record.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/files/"
+                f"{file_record.id}/download?disposition=inline",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert (
+            mock_s3.get_presigned_download_url.call_args.kwargs["disposition"]
+            == "attachment"
+        )
+
+    @pytest.mark.asyncio
+    async def test_pdf_download_still_allows_inline(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The guard is markup-specific — PDFs still preview inline."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200004"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pdf",
+            last_name="Download",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="CDL",
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        file_record = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/driver/{driver.id}/CDL/cdl.pdf",
+            filename="cdl.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await file_record.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/files/"
+                f"{file_record.id}/download?disposition=inline",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert (
+            mock_s3.get_presigned_download_url.call_args.kwargs["disposition"]
+            == "inline"
+        )
+
+    @pytest.mark.asyncio
+    async def test_presign_accepts_html_content_type(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The presigned-upload allowlist covers HTML for entity documents."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200005"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Presign",
+            last_name="Html",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.generate_presigned_url.return_value = {
+            "url": "https://s3.test/upload",
+            "fields": {},
+        }
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/presign",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={
+                    "filename": "mvr_result.html",
+                    "content_type": "text/html",
+                    "entity_type": "driver",
+                    "entity_id": driver.id,
+                    "document_type": "MVR Report",
+                },
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["key"].endswith("mvr_result.html")
+
+        # A client-driven upload can't be trusted to set safe headers, so the
+        # policy signs them: inert type + attachment, both as conditions, so an
+        # upload that rewrites them is rejected by S3 itself.
+        presign_kwargs = mock_s3.generate_presigned_url.call_args.kwargs
+        assert presign_kwargs["content_type"] == "text/plain; charset=utf-8"
+        assert presign_kwargs["content_disposition"] == "attachment"
+
+    @pytest.mark.asyncio
+    async def test_pdf_upload_headers_are_unchanged(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-markup uploads keep their real type and no forced disposition."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200006"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pdf",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("cdl.pdf", b"%PDF-1.7 fake", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "CDL",
+                },
+            )
+
+        assert resp.status_code == 201
+        upload_kwargs = mock_s3.upload_file.call_args.kwargs
+        assert upload_kwargs["content_type"] == "application/pdf"
+        assert upload_kwargs["content_disposition"] is None

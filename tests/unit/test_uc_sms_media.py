@@ -183,3 +183,57 @@ class TestUploadOutboundMmsFile:
             )
 
         assert result is None
+
+
+class TestMarkupIsNeverServedInline:
+    """An .html attachment must not be reachable as a live page.
+
+    Two independent guards: the stored object carries an inert type plus an
+    attachment disposition, and the presigned URL — which overrides the
+    object's headers — refuses ``inline`` for markup.
+    """
+
+    def test_stored_markup_carries_inert_headers(self):
+        from src.services.unifiedchat_service.mms_media import store_mms_bytes
+
+        s3 = MagicMock()
+        s3.upload_file.return_value = True
+
+        with patch(_S3_PATCH, return_value=s3):
+            store_mms_bytes(
+                content=b"<html><script>alert(1)</script></html>",
+                mime="text/html",
+                filename="payload.html",
+                carrier_id=1,
+                inbox_id=1,
+                direction="received",
+            )
+
+        args, kwargs = s3.upload_file.call_args
+        assert args[2] == "text/plain; charset=utf-8"
+        assert kwargs["content_disposition"] == "attachment"
+
+    def test_presigned_markup_url_is_not_inline(self):
+        from src.services.unifiedchat_service.mms_media import presign_mms_download
+
+        s3 = MagicMock()
+        s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(_S3_PATCH, return_value=s3):
+            presign_mms_download("k", "payload.html", "text/html")
+
+        assert (
+            s3.get_presigned_download_url.call_args.kwargs["disposition"]
+            == "attachment"
+        )
+
+    def test_presigned_image_url_stays_inline(self):
+        from src.services.unifiedchat_service.mms_media import presign_mms_download
+
+        s3 = MagicMock()
+        s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(_S3_PATCH, return_value=s3):
+            presign_mms_download("k", "photo.jpg", "image/jpeg")
+
+        assert s3.get_presigned_download_url.call_args.kwargs["disposition"] == "inline"

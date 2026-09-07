@@ -115,7 +115,14 @@ async def create_permit(
     client: ClientDep,
     permit_in: VehiclePermitCreate,
 ) -> Any:
-    """Create a new permit for a specific vehicle."""
+    """Create a new permit for a specific vehicle.
+
+    For a portal permit this also starts the acquisition, which enrols the
+    vehicle with the state and charges the carrier's portal fee. Nothing
+    de-duplicates it: calling this twice for one vehicle enrols and charges
+    twice. Read ``list_permit_runs`` first, and prefer ``get_permit_document``
+    when the vehicle is already on the portal — that one refuses a duplicate.
+    """
     data = permit_in.model_dump()
     data["client_id"] = client.id
     # vehicle_id from path takes precedence
@@ -248,7 +255,13 @@ async def retry_permit(
     current_user: CurrentUser,
     permit: PermitDep,
 ) -> Any:
-    """Manually retry a failed permit by re-dispatching the automation task."""
+    """Manually retry a failed permit by re-dispatching the automation task.
+
+    Re-runs the acquisition, which can enrol the vehicle with the state and
+    charge the portal fee again. Nothing de-duplicates it, and a permit marked
+    failed may still have reached the portal before it died — check
+    ``list_permit_runs`` and the permit's own state before retrying.
+    """
     if permit.status != PermitStatus.failed:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -21,9 +21,10 @@ operator's request failing and them being shown why:
   wrapped so a bad payload, a dead webhook, or an exploding Telegram client
   costs nothing but a swallowed exception and a ``permit_dev_alert_send_failed``
   log line.
-* The whole call is bounded to a ~20s wall-clock budget (Linear's own filer is
-  already capped at 12s; each of the two fan-out sends gets its own 5s
-  timeout and they run concurrently via ``asyncio.gather``).
+* The whole call is bounded to a ~25s wall-clock budget (uploading the
+  captured screenshot/log is capped at 5s, Linear's own filer at 12s, and
+  each of the two fan-out sends gets its own 5s timeout while running
+  concurrently via ``asyncio.gather``).
 
 ``PERMIT_DEV_ALERTS_ENABLED`` gates only the *new* half of this module — the
 Slack/Telegram fan-out. Linear filing is deliberately **not** behind that
@@ -32,6 +33,13 @@ flag: it already runs in production (gated by the pre-existing
 turn it off by shipping dark. So when the master flag is false, this function
 still files/bumps the Linear issue (and still writes the URL into
 ``evidence["linear_issue_url"]``) but skips the two network sends.
+
+What the *evidence collection* is behind is both flags together: a screenshot
+of an authenticated portal session and a full worker log are written to S3
+only when one of the two consumers will actually read them. Neither is free to
+keep — see :func:`_collect_captured_evidence` — and with both readers off a
+dark launch would otherwise still leave a permanent artifact behind every
+production permit failure.
 
 This also skips *both* Linear and the fan-out entirely for failures that are
 clearly the operator's own fault (wrong portal password, being the dominant
@@ -42,6 +50,7 @@ carrier mistyping their own credentials must not page engineering.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 from typing import Any
 
@@ -58,14 +67,33 @@ _TELEGRAM_API_BASE = "https://api.telegram.org"
 # Each channel send is bounded separately so a hung Slack webhook cannot cost
 # the Telegram send its own chance to go out (they run concurrently) — and so
 # neither can eat into the Linear filer's own 12s budget enough to blow the
-# ~20s total this function promises its callers.
+# ~25s total this function promises its callers.
 _CHANNEL_TIMEOUT_SECONDS = 5.0
 
-# Hard backstop on the whole call, on top of the per-channel timeouts above
-# and the Linear filer's own internal 12s cap. Belt and braces: this is what
-# actually enforces "never blocks a permit task longer than ~20s" even if a
-# future change to this module's internals adds an unbounded await somewhere.
-_TOTAL_BUDGET_SECONDS = 20.0
+# Uploading the captured screenshot and worker log to S3 is signing plus one
+# PUT each — normally a few hundred milliseconds. Bounded anyway, and bounded
+# tightly, because it sits in front of the Linear filing: an S3 that has gone
+# slow must cost the ticket its attachments, never the ticket itself.
+_ARTIFACT_UPLOAD_TIMEOUT_SECONDS = 5.0
+
+# Hard backstop on the whole call, on top of the per-channel timeouts above,
+# the artifact upload budget, and the Linear filer's own internal 12s cap.
+# Belt and braces: this is what actually enforces "never blocks a permit task
+# longer than ~25s" even if a future change to this module's internals adds an
+# unbounded await somewhere.
+_TOTAL_BUDGET_SECONDS = 25.0
+
+# Where captured diagnostics land when the failure path has no document of its
+# own to attach them to (inventory fetch, health check, credential verify).
+# Deliberately *not* under the vehicle's documents: these are engineering
+# artifacts for a Linear ticket, and a carrier browsing their vehicle should
+# not find a worker log filed against it.
+_DIAGNOSTICS_PREFIX = "permit-diagnostics"
+
+# Content types served with an inline disposition. An allow-list rather than an
+# ``image/`` prefix test, because ``image/svg+xml`` is script-bearing and this
+# value is chosen by the portal client that took the screenshot, not here.
+_INLINE_CONTENT_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 # Telegram hard-caps a message body at 4096 UTF-16 code units — a send over
 # that limit is rejected outright rather than truncated, which would turn a
@@ -90,6 +118,10 @@ _OPERATION_LABELS: dict[str, str] = {
     "automation": "Get permit document",
     "inventory_fetch": "Fetch inventory",
     "credential_verify": "Verify credentials",
+    "add_vehicle": "Add vehicle to portal",
+    "remove_vehicle": "Remove vehicle from portal",
+    "list_vehicles": "List portal vehicles",
+    "sync_inventory": "Sync permit inventory",
 }
 
 # Failure categories core's portal clients use for "the operator's own
@@ -225,6 +257,235 @@ async def _resolve_screenshot_url(
     # I/O, but synchronous) call — run it off the event loop so it can't
     # silently stall this async path past the timeouts guarding it.
     return await asyncio.to_thread(_presign_screenshot_sync, screenshot_s3_key)
+
+
+def _upload_diagnostic_sync(
+    *,
+    data: bytes,
+    key: str,
+    content_type: str,
+    filename: str,
+    disposition: str,
+) -> str | None:
+    """Upload one diagnostic artifact and return a presigned link. Never raises.
+
+    Blocking (boto3 has no async client) — always run this via
+    ``asyncio.to_thread`` from async code, never awaited directly, or it
+    defeats every timeout this module promises its callers.
+    """
+    try:
+        from fleetmule_core.integrations.s3 import get_s3_service
+
+        service = get_s3_service()
+        if not service.upload_file(
+            file_content=data, object_name=key, content_type=content_type
+        ):
+            logger.warning("permit_dev_alert_diagnostic_upload_failed", s3_key=key)
+            return None
+        return service.get_presigned_download_url(
+            key,
+            expiration=86400,
+            filename=filename,
+            content_type=content_type,
+            disposition=disposition,
+        )
+    except Exception as exc:  # noqa: BLE001 — diagnostics must not block alerting
+        logger.warning("permit_dev_alert_diagnostic_upload_failed", error=str(exc))
+        return None
+
+
+def _diagnostic_key(*, portal: str, carrier_id: int | None, name: str) -> str:
+    """S3 key for one diagnostic artifact, unique per run.
+
+    ``uuid4`` rather than a timestamp: two workers can fail the same portal
+    for the same carrier in the same second, and a collision would have the
+    second one's ticket linking the first one's screenshot.
+    """
+    import uuid
+
+    carrier = carrier_id if carrier_id is not None else "unknown"
+    return f"{_DIAGNOSTICS_PREFIX}/{carrier}/{portal}/{uuid.uuid4().hex}/{name}"
+
+
+async def _upload_captured_screenshot(
+    evidence, *, portal: str, carrier_id: int | None
+) -> str | None:
+    """Upload the screenshot the capture scope collected, if there is one.
+
+    The automation path already uploads its own (``_save_failure_proof`` files
+    it against the vehicle so the *operator* can see it too) and passes the
+    URL down. This covers everyone else — inventory fetch, health check,
+    credential verify — which had no upload step at all and therefore filed
+    every ticket without a picture.
+    """
+    if evidence is None or not evidence.screenshot:
+        return None
+    content_type = evidence.screenshot_content_type or "image/png"
+    ext = "png" if "png" in content_type else "jpg" if "jpeg" in content_type else "bin"
+    filename = f"portal_failure.{ext}"
+    return await asyncio.to_thread(
+        _upload_diagnostic_sync,
+        data=evidence.screenshot,
+        key=_diagnostic_key(portal=portal, carrier_id=carrier_id, name=filename),
+        content_type=content_type,
+        filename=filename,
+        # Inline so the presigned link opens the image in a browser tab rather
+        # than downloading it — a triager following it from Linear wants to
+        # look, not to save a file. Only for a type a browser renders as an
+        # image, though: this content type is whatever the capturing portal
+        # client set, and serving an arbitrary caller-chosen type inline off a
+        # bucket domain is how a diagnostic link becomes a delivery mechanism.
+        disposition="inline" if content_type in _INLINE_CONTENT_TYPES else "attachment",
+    )
+
+
+async def _upload_action_log(
+    log_text: str, *, portal: str, carrier_id: int | None
+) -> str | None:
+    """Upload the full captured worker log and return a presigned link."""
+    if not log_text:
+        return None
+    return await asyncio.to_thread(
+        _upload_diagnostic_sync,
+        data=log_text.encode("utf-8", errors="replace"),
+        key=_diagnostic_key(
+            portal=portal, carrier_id=carrier_id, name="worker_log.txt"
+        ),
+        content_type="text/plain; charset=utf-8",
+        filename="worker_log.txt",
+        disposition="inline",
+    )
+
+
+def _linear_filing_enabled() -> bool:
+    """Whether the Linear half of this report will run. Never raises.
+
+    Its answer only decides how much evidence is worth collecting, so an
+    unreadable setting must not cost the report — but it must not silently
+    turn *on* the S3 writes it gates either, so the safe answer is "no".
+    """
+    try:
+        from src.services.permit_linear_service import linear_filing_enabled
+
+        return linear_filing_enabled()
+    except Exception as exc:  # noqa: BLE001 — a flag read must not break alerting
+        logger.warning("permit_dev_alert_linear_flag_unreadable", error=str(exc))
+        return False
+
+
+async def _collect_captured_evidence(
+    *,
+    portal: str,
+    carrier_id: int | None,
+    have_screenshot: bool,
+    screenshot_at_failure: bool | None = None,
+    want_screenshot: bool = True,
+    want_log: bool = True,
+) -> dict:
+    """Read core's failure-capture scope and turn it into ticket material.
+
+    Returns the four things the Linear body renders — screenshot URL, log
+    text, log URL, request trace — plus the page URL the screenshot came
+    from. Every key is present and may be ``None``; there is no scope open on
+    a caller that never wrapped its run, and that is a normal, silent case
+    rather than an error.
+
+    Bounded as a whole rather than per-upload: the two uploads run
+    concurrently, and if the pair overruns the budget the ticket is filed
+    without them. Losing the attachments beats delaying the report.
+
+    ``want_screenshot``/``want_log`` say whether anything downstream will
+    actually read each artifact, and gate the S3 writes on the same flags its
+    only two consumers are behind. Nothing here is free to collect: the
+    screenshot is a photograph of an authenticated portal session and the log
+    is the whole run. Writing either into the documents bucket for a reader
+    that is switched off would be a permanent cost for no benefit — which is
+    exactly what happens on merge, with both flags shipping dark.
+
+    Nothing in here can raise. The precedence is the same all the way down —
+    the permit result outranks the ticket, and the ticket outranks its
+    attachments — so a broken evidence object costs the log, a broken S3
+    costs the links, and neither costs the report.
+    """
+    # A caller-supplied screenshot normally comes from a failure path, so True
+    # is the fallback. It is only a *fallback*: `_save_failure_proof` now sources
+    # its image from the capture scope when its own branch dropped one, and that
+    # image may be a mid-run page. When it is, the caller says so explicitly
+    # through `screenshot_at_failure` and that answer wins over the assumption.
+    caller_at_failure = (
+        True if screenshot_at_failure is None else bool(screenshot_at_failure)
+    )
+    blank = {
+        "screenshot_url": None,
+        "screenshot_at_failure": caller_at_failure,
+        "action_log": None,
+        "action_log_url": None,
+        "http_trace": None,
+        "page_url": None,
+    }
+    if not want_screenshot and not want_log:
+        # Both consumers switched off. Reading the scope would be harmless, but
+        # the uploads below are not, and there is nothing left to report to.
+        return blank
+    try:
+        from fleetmule_core.integrations.permits.failure_capture import current_run
+
+        run = current_run()
+    except Exception as exc:  # noqa: BLE001 — capture is a diagnostic, not a feature
+        logger.warning("permit_dev_alert_capture_unavailable", error=str(exc))
+        return blank
+    if run is None:
+        return blank
+
+    try:
+        log_text = run.log_text() if want_log else ""
+        result = {
+            **blank,
+            "action_log": log_text or None,
+            "http_trace": (run.http_text() or None) if want_log else None,
+            "page_url": run.page_url,
+            # Only the scope's own screenshot is described by the scope's own
+            # flag; a caller-supplied one is described by what the caller said.
+            "screenshot_at_failure": (
+                caller_at_failure if have_screenshot else run.screenshot_at_failure
+            ),
+        }
+    except Exception as exc:  # noqa: BLE001 — a bad buffer costs the log, not the report
+        logger.warning("permit_dev_alert_capture_read_failed", error=str(exc))
+        return blank
+
+    # Skip the screenshot upload when the caller already has one — the
+    # automation path uploads its own against the vehicle, and a second copy
+    # under the diagnostics prefix would be the same image at a worse URL.
+    async def screenshot() -> str | None:
+        if have_screenshot or not want_screenshot:
+            return None
+        return await _upload_captured_screenshot(
+            run, portal=portal, carrier_id=carrier_id
+        )
+
+    try:
+        async with asyncio.timeout(_ARTIFACT_UPLOAD_TIMEOUT_SECONDS):
+            shot_url, log_url = await asyncio.gather(
+                screenshot(),
+                _upload_action_log(log_text, portal=portal, carrier_id=carrier_id),
+                return_exceptions=True,
+            )
+        result["screenshot_url"] = shot_url if isinstance(shot_url, str) else None
+        result["action_log_url"] = log_url if isinstance(log_url, str) else None
+    except Exception as exc:  # noqa: BLE001 — attachments are never worth the report
+        logger.warning("permit_dev_alert_diagnostic_upload_timeout", error=str(exc))
+
+    with contextlib.suppress(Exception):
+        logger.info(
+            "permit_dev_alert_evidence_captured",
+            portal=portal,
+            carrier_id=carrier_id,
+            log_lines=len(run.log_lines),
+            http_lines=len(run.http_lines),
+            has_screenshot=bool(have_screenshot or result["screenshot_url"]),
+        )
+    return result
 
 
 def _escape_slack_text(text: str) -> str:
@@ -378,6 +639,7 @@ async def _report_permit_failure_impl(
     fetch_id: int | None,
     is_health_check: bool,
     vehicle_id: int | None,
+    vin: str | None,
     task_id: str | None,
     user_id: int | None,
     auto_retry: bool,
@@ -458,6 +720,32 @@ async def _report_permit_failure_impl(
 
     screenshot_url = await _resolve_screenshot_url(evidence, screenshot_s3_key)
 
+    # Asked before any evidence is collected, because collecting it writes an
+    # authenticated-portal screenshot and the full worker log into S3. Both of
+    # this module's consumers are flagged and both currently ship dark, so
+    # without this the "dark" launch would still leave a permanent trail of
+    # diagnostics behind every production permit failure.
+    file_to_linear = _linear_filing_enabled()
+    fan_out = get_dev_alerts_enabled()
+    captured = await _collect_captured_evidence(
+        portal=portal,
+        carrier_id=carrier_id,
+        have_screenshot=bool(screenshot_url),
+        screenshot_at_failure=(
+            evidence.get("screenshot_at_failure") if evidence else None
+        ),
+        # The log and the trace are rendered into the issue body and nowhere
+        # else; the screenshot is also linked from the Slack/Telegram message.
+        want_log=file_to_linear,
+        want_screenshot=file_to_linear or fan_out,
+    )
+    screenshot_url = screenshot_url or captured["screenshot_url"]
+    if evidence is not None and screenshot_url:
+        # So the operator's failure modal and the vehicle's failure record can
+        # link the same image the ticket shows, on the paths that captured one
+        # without going through `_save_failure_proof`.
+        evidence.setdefault("screenshot_url", screenshot_url)
+
     filing: LinearFiling | None = None
     try:
         try:
@@ -466,14 +754,21 @@ async def _report_permit_failure_impl(
             )
 
             filing = await report_permit_failure_to_linear(
-                carrier_id=carrier_id or 0,
+                carrier_id=carrier_id,
                 vehicle_id=vehicle_id,
+                vin=vin or (evidence.get("vin") if evidence else None),
                 permit_type=portal,
                 operation=resolved_operation,
                 error_code=error_code or str(failure.get("category") or "unknown"),
                 user_message=error_message,
                 failure=failure,
                 screenshot_url=screenshot_url,
+                screenshot_at_failure=captured["screenshot_at_failure"],
+                action_log=captured["action_log"],
+                action_log_url=captured["action_log_url"],
+                http_trace=captured["http_trace"],
+                page_url=captured["page_url"]
+                or (evidence.get("page_url") if evidence else None),
                 task_id=task_id,
                 user_id=user_id,
                 auto_retry=auto_retry,
@@ -482,7 +777,7 @@ async def _report_permit_failure_impl(
             logger.warning("permit_dev_alert_linear_filing_failed", error=str(exc))
             filing = None
 
-        if not get_dev_alerts_enabled():
+        if not fan_out:
             logger.info(
                 "permit_dev_alert_skipped",
                 reason="disabled",
@@ -575,6 +870,7 @@ async def report_permit_failure(
     fetch_id: int | None = None,
     is_health_check: bool = False,
     vehicle_id: int | None = None,
+    vin: str | None = None,
     task_id: str | None = None,
     user_id: int | None = None,
     auto_retry: bool = False,
@@ -621,6 +917,9 @@ async def report_permit_failure(
             merge with real customer failures.
         vehicle_id: Vehicle the failure is for, when per-vehicle. Falls back
             to ``summary``'s ``evidence["vehicle_id"]`` when not given.
+        vin: VIN of the unit, for paths that only know the vehicle by what the
+            portal listed. Used to name the unit on the Linear issue (and to
+            resolve its ``vehicle_id``); falls back to ``evidence["vin"]``.
         task_id: Celery task id, for correlating with worker logs. Falls back
             to ``evidence["task_id"]``.
         user_id: Operator who triggered the request, when known. Falls back
@@ -635,11 +934,11 @@ async def report_permit_failure(
         error_code: Machine error code for the Linear issue. Falls back to
             ``summary``'s ``category``.
 
-    Never raises. Total wall-clock budget is bounded to roughly 20s (Linear
-    filing is separately capped at 12s; the two fan-out sends run
-    concurrently with a 5s timeout each). Safe to ``await`` inline in a permit
-    Celery task between the failure happening and the operator being told
-    about it.
+    Never raises. Total wall-clock budget is bounded to roughly 25s (uploading
+    captured diagnostics is capped at 5s, Linear filing separately at 12s, and
+    the two fan-out sends run concurrently with a 5s timeout each). Safe to
+    ``await`` inline in a permit Celery task between the failure happening and
+    the operator being told about it.
     """
     try:
         await asyncio.wait_for(
@@ -655,6 +954,7 @@ async def report_permit_failure(
                 fetch_id=fetch_id,
                 is_health_check=is_health_check,
                 vehicle_id=vehicle_id,
+                vin=vin,
                 task_id=task_id,
                 user_id=user_id,
                 auto_retry=auto_retry,

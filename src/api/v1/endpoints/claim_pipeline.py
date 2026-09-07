@@ -48,6 +48,7 @@ from src.schemas.incident import (
 )
 from src.services import incident_activity
 from src.services.claim_analysis import analyze_claim_timeline
+from src.utils.filenames import is_inline_unsafe
 
 logger = structlog.get_logger()
 
@@ -144,7 +145,10 @@ async def _serialize_event(db: AsyncSessionDep, event: ClaimEvent) -> ClaimEvent
                     # TODO: check and authorize the key so it belongs to the right tenant
                     filename=a.filename,
                     content_type=a.mime_type,
-                    disposition="inline",
+                    # Markup is never previewed inline — that is stored XSS.
+                    disposition=(
+                        "attachment" if is_inline_unsafe(a.mime_type) else "inline"
+                    ),
                 )
             except Exception:
                 a_data["download_url"] = None

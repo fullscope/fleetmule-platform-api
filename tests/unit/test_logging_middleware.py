@@ -379,3 +379,89 @@ class TestAccessLogMiddleware:
 
         _, kwargs = mock_logger.info.call_args
         assert kwargs["client_ip"] == "unknown"
+
+
+# ---------------------------------------------------------------------------
+# Credential redaction
+# ---------------------------------------------------------------------------
+
+
+class TestRedactPath:
+    """Several public surfaces authenticate with a token in the URL path.
+
+    That is the intended access-control model — a roadside inspector opening a
+    binder has no account to sign into. It does mean the raw path is a live
+    credential, so logging it verbatim writes working links into the log store,
+    readable by anyone with log access until they expire.
+    """
+
+    def test_a_binder_token_is_replaced_but_the_route_survives(self):
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path(
+                "/api/v1/public/binder/0YhKToMinDwtkTD3zP6XJNQSHssrbjhJ/documents/1/files/1"
+            )
+            == "/api/v1/public/binder/<redacted>/documents/1/files/1"
+        )
+
+    def test_binder_sub_surfaces_are_covered(self):
+        from src.middleware.logging_middleware import redact_path
+
+        for suffix in ("", "/cover", "/pdf", "/qr.png", "/logo"):
+            assert (
+                redact_path(f"/api/v1/public/binder/sekret{suffix}")
+                == f"/api/v1/public/binder/<redacted>{suffix}"
+            )
+
+    def test_an_application_token_is_replaced(self):
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/apply/sekret/application/employment")
+            == "/api/v1/public/apply/<redacted>/application/employment"
+        )
+
+    def test_a_signer_token_is_replaced_and_the_agreement_id_is_not(self):
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/sign/agr-uuid-123/sekret")
+            == "/api/v1/public/sign/agr-uuid-123/<redacted>"
+        )
+
+    def test_the_package_signing_route_redacts_the_token_not_the_package(self):
+        """The longer prefix has to win, or this redacts the wrong segment."""
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/sign/package/pkg-uuid-9/sekret")
+            == "/api/v1/public/sign/package/pkg-uuid-9/<redacted>"
+        )
+
+    def test_ordinary_paths_are_untouched(self):
+        from src.middleware.logging_middleware import redact_path
+
+        for path in (
+            "/api/v1/carriers/3/binder/vehicles/7",
+            "/api/v1/drivers",
+            "/health",
+            "/",
+        ):
+            assert redact_path(path) == path
+
+    def test_a_truncated_public_path_does_not_blow_up(self):
+        from src.middleware.logging_middleware import redact_path
+
+        assert redact_path("/api/v1/public/binder") == "/api/v1/public/binder"
+        assert redact_path("/api/v1/public/sign/only-one") == (
+            "/api/v1/public/sign/only-one"
+        )
+
+    def test_a_trailing_slash_is_preserved(self):
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/binder/sekret/")
+            == "/api/v1/public/binder/<redacted>/"
+        )

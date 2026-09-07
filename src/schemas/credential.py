@@ -98,10 +98,10 @@ class MedStopCredentialsStatusResponse(SQLModel):
 
 
 class AccuSourceCredentialsStatusResponse(SQLModel):
-    """Platform AccuSource OAuth status plus resolved company catalog fields.
+    """This carrier's AccuSource vault status plus company catalog fields.
 
     Service ids and accounting code are loaded live from AccuSource
-    ``company/details`` / ``company/accountingCodes`` when OAuth env is set.
+    ``company/details`` / ``company/accountingCodes`` when vault OAuth is set.
     """
 
     configured: bool

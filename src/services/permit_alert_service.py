@@ -58,7 +58,7 @@ async def create_permit_failure_task(
         # already done (the ops task above is saved/committed), and
         # `report_permit_failure` doesn't query through its `db` param today
         # — passing `None` makes that explicit instead of implying this call
-        # holds/needs the caller's session across up to ~20s of network I/O.
+        # holds/needs the caller's session across up to ~25s of network I/O.
         await report_permit_failure(
             None,
             source="automation",

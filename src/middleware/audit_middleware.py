@@ -44,7 +44,14 @@ _SPECIAL_ACTIONS: list[tuple[re.Pattern[str], str, str]] = [
 ]
 
 _SKIP_SUFFIXES = frozenset(
-    {"/search", "/presign", "/scan-cdl", "/generate", "/vin-decode"}
+    {
+        "/search",
+        "/presign",
+        "/scan-cdl",
+        "/scan-registration",
+        "/generate",
+        "/vin-decode",
+    }
 )
 
 _LABEL_FIELDS = ("name", "title", "unit_number", "document_type")

@@ -14,6 +14,7 @@ import re
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
 from fleetmule_core.integrations.permits.registry import portal_display_name
 
 from src.workers.async_bridge import get_async_db, run_async
@@ -34,7 +35,21 @@ async def _load_carrier_permit_cards(db, carrier_id: int) -> list:
     from fleetmule_core.services.billing import card_service
 
     card = await card_service.assigned_permit_card_for_carrier(db, carrier_id)
-    return [card] if card else []
+    if card is None:
+        logger.warning("permit_card_resolved_none", carrier_id=carrier_id)
+        return []
+    # Record which card a run is about to be charged on — without this there is
+    # no way to tell an assigned-card charge from a silent pool fallback.
+    assignment = await card_service.get_assignment(db, carrier_id)
+    logger.info(
+        "permit_card_resolved",
+        carrier_id=carrier_id,
+        card_id=card.id,
+        card_label=card.card_label,
+        card_last_four=card.card_last_four,
+        is_fallback=not (assignment and assignment.card_id == card.id),
+    )
+    return [card]
 
 
 def _billing_address_fields(
@@ -485,20 +500,21 @@ def _user_message(
 )
 def run_permit_automation(self, permit_id: int) -> dict:
     """Run permit automation for a specific VehiclePermit record."""
-    try:
-        return run_async(_run_automation(permit_id))
-    except Exception as exc:
-        logger.error(
-            "permit_automation_task_failed",
-            permit_id=permit_id,
-            error=str(exc),
-            exc_info=True,
-        )
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            run_async(_mark_permit_failed(permit_id, str(exc)))
-            raise
+            return run_async(_run_automation(permit_id))
+        except Exception as exc:
+            logger.error(
+                "permit_automation_task_failed",
+                permit_id=permit_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                run_async(_mark_permit_failed(permit_id, str(exc)))
+                raise
 
 
 async def _run_automation(permit_id: int) -> dict:
@@ -568,7 +584,7 @@ async def _run_automation(permit_id: int) -> dict:
                 credential.secondary_identifier or credential.notes or ""
             )
 
-        # Load the owner's unified-wallet permit cards (primary then backup).
+        # Resolve the carrier's assigned permit card (one card per carrier).
         cards = await _load_carrier_permit_cards(db, permit.client_id)
 
         payment_card = None
@@ -849,29 +865,24 @@ def get_permit_document_browser(
             the engineering ticket.
     """
     task_id = getattr(self.request, "id", None)
-    try:
-        result = run_async(
-            _get_document_browser(
-                carrier_id,
-                permit_type,
-                vehicle_id,
-                user_id,
-                task_id=task_id,
-                auto_retry=auto_retry,
-            )
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_document_browser_task_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vehicle_id=vehicle_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        return run_async(
-            _unexpected_failure_result(
-                exc,
+    # Opened here, in the task's *synchronous* body, rather than inside any
+    # one of the `run_async` calls below: `loop.create_task` copies the
+    # context of the frame that calls it, so a scope opened out here is the
+    # same mutable evidence object in all of them. Opened inside one of them, a
+    # screenshot taken during the run would be gone by the time the failure
+    # is reported from the next one. Every `run_async` in this task must sit
+    # inside it — `tests/unit/test_permit_failure_proof_capture.py` enforces
+    # that, including for calls that collect no evidence themselves.
+    with capture_permit_run():
+        # Claim the run record before any work and settle it in `finally`, at
+        # the outermost frame of the task. Both matter: the caller that
+        # dispatched this may not have created a row (the post-payment
+        # re-fetch and the duplicate-enrollment resync dispatch straight from
+        # a worker), and there are two ways out of the block below — a
+        # handled failure and an unhandled one — so anything narrower leaves
+        # runs stuck claiming to be running until they go stale.
+        run_id = run_async(
+            _open_run_record(
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 vehicle_id=vehicle_id,
@@ -880,17 +891,171 @@ def get_permit_document_browser(
                 auto_retry=auto_retry,
             )
         )
-    return run_async(
-        _finalize_permit_result(
-            result,
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vehicle_id=vehicle_id,
-            user_id=user_id,
-            task_id=task_id,
-            auto_retry=auto_retry,
-        )
+        # Stays `{}` if the task dies before either branch assigns it, which
+        # `_close_run_record` reads as a failure — the only honest reading of
+        # a run that produced no result at all.
+        result: dict = {}
+        try:
+            try:
+                raw = run_async(
+                    _get_document_browser(
+                        carrier_id,
+                        permit_type,
+                        vehicle_id,
+                        user_id,
+                        task_id=task_id,
+                        auto_retry=auto_retry,
+                    )
+                )
+            except Exception as exc:
+                logger.error(
+                    "permit_document_browser_task_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vehicle_id=vehicle_id,
+                    error=str(exc),
+                    exc_info=True,
+                )
+                result = run_async(
+                    _unexpected_failure_result(
+                        exc,
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                        vehicle_id=vehicle_id,
+                        user_id=user_id,
+                        task_id=task_id,
+                        auto_retry=auto_retry,
+                    )
+                )
+            else:
+                result = run_async(
+                    _finalize_permit_result(
+                        raw,
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                        vehicle_id=vehicle_id,
+                        user_id=user_id,
+                        task_id=task_id,
+                        auto_retry=auto_retry,
+                    )
+                )
+            return result
+        finally:
+            # Guarded here as well as inside `_close_run_record`: that function
+            # cannot raise, but `run_async` can — Celery raises
+            # SoftTimeLimitExceeded into whichever sync frame is executing, and
+            # an exception escaping a `finally` replaces the real one with a
+            # bookkeeping detail.
+            try:
+                run_async(_close_run_record(run_id, result))
+            except Exception as exc:  # noqa: BLE001 — must not mask the result
+                logger.warning(
+                    "permit_run_record_close_dispatch_failed",
+                    run_id=run_id,
+                    error=type(exc).__name__,
+                )
+
+
+async def _open_run_record(
+    *,
+    carrier_id: int,
+    permit_type: str,
+    vehicle_id: int,
+    user_id: int,
+    task_id: str | None,
+    auto_retry: bool,
+) -> int | None:
+    """Make sure this run has a record, and mark it running.
+
+    Adopts the row the API created when the request came from a user, and
+    creates one when it did not — the post-payment re-fetch and the
+    duplicate-enrollment resync dispatch straight from a worker, and a run
+    nobody recorded is a run the permit page cannot show.
+
+    Never raises: a bookkeeping failure must not cost the carrier a permit.
+    Returning ``None`` means this run goes unrecorded, which the caller
+    tolerates.
+    """
+    from fleetmule_core.models.permit import PermitRunSource, PermitType
+
+    from src.services.permit_run_service import (
+        attach_task_id,
+        get_run_by_task_id,
+        mark_run_running,
+        start_permit_run,
     )
+
+    try:
+        async with get_async_db() as db:
+            run = await get_run_by_task_id(db, task_id) if task_id else None
+            if run is None:
+                # The second element says whether this call created the row.
+                # It is ignored on purpose: when a request for this vehicle +
+                # portal was already in flight, the task is running anyway —
+                # it was dispatched before anything could stop it — so adopt
+                # the existing row rather than opening a second one, and let
+                # the outcome land on the run the UI is already showing.
+                run, _created = await start_permit_run(
+                    db,
+                    carrier_id=carrier_id,
+                    vehicle_id=vehicle_id,
+                    permit_type=PermitType(permit_type),
+                    source=PermitRunSource.system,
+                    requested_by=user_id or None,
+                    is_retry=auto_retry,
+                )
+            # Record the task id on any run that lacks one, not just a run we
+            # just created: the API commits the row before dispatching, so a
+            # write that fails between those two steps leaves a run the worker
+            # can only be tied back to here.
+            if task_id and not run.celery_task_id:
+                await attach_task_id(db, run.id, task_id)
+                await db.refresh(run)
+            await mark_run_running(db, run)
+            return run.id
+    except Exception as exc:  # noqa: BLE001 — bookkeeping must not fail the run
+        logger.warning(
+            "permit_run_record_open_failed",
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            permit_type=permit_type,
+            error=type(exc).__name__,
+        )
+        return None
+
+
+async def _close_run_record(run_id: int | None, result: dict) -> None:
+    """Land the run record on whatever the task actually produced.
+
+    ``result`` is ``{}`` when the task died in a way that produced no result
+    at all; that is a failure, and recording it as one is the whole point —
+    the alternative is a row that claims to be running until it goes stale.
+
+    Never raises, for the same reason as :func:`_open_run_record`, and because
+    it runs from a ``finally`` where an exception would mask the real one.
+    """
+    if run_id is None:
+        return
+
+    from fleetmule_core.models.permit import PermitRun
+
+    from src.services.permit_run_service import finish_permit_run
+
+    success = bool(result) and result.get("success") is not False
+    failure = result.get("failure") if isinstance(result.get("failure"), dict) else None
+
+    try:
+        async with get_async_db() as db:
+            run = await db.get(PermitRun, run_id)
+            if run is None:
+                return
+            await finish_permit_run(db, run, success=success, failure=failure)
+    except Exception as exc:  # noqa: BLE001 — see docstring
+        logger.warning(
+            "permit_run_record_close_failed",
+            run_id=run_id,
+            error=type(exc).__name__,
+        )
 
 
 async def _unexpected_failure_result(
@@ -2514,17 +2679,18 @@ def pay_ctc_past_due_fee(
     Dispatched by the "Proceed payment" action when a CTC get-document returns
     ``non_compliant`` with ``can_proceed_payment=True``.
     """
-    try:
-        return run_async(_pay_ctc_past_due_fee(carrier_id, vehicle_id, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_pay_ctc_fee_task_failed",
-            carrier_id=carrier_id,
-            vehicle_id=vehicle_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        raise
+    with capture_permit_run():
+        try:
+            return run_async(_pay_ctc_past_due_fee(carrier_id, vehicle_id, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_pay_ctc_fee_task_failed",
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            raise
 
 
 async def _pay_ctc_past_due_fee(
@@ -2605,8 +2771,8 @@ async def _pay_ctc_past_due_fee(
         carrier_state = getattr(carrier, "state", "") or ""
         carrier_zip_code = getattr(carrier, "zip_code", "") or ""
 
-        # Default card first (is_default_backup ascending → primary before
-        # backup), matching the get-document auto-enroll card selection.
+        # The carrier's assigned permit card, matching the get-document
+        # auto-enroll card selection.
         cards = await _load_carrier_permit_cards(db, carrier_id)
         if not cards:
             return {
@@ -2724,6 +2890,43 @@ async def _pay_ctc_past_due_fee(
     }
 
 
+def _captured_proof(default_content_type: str) -> tuple[bytes | None, str, bool]:
+    """The screenshot core's capture scope holds for this run, if any.
+
+    Returns ``(None, default_content_type, True)`` outside a scope, or when
+    nothing visual was captured — a pure-HTTP failure with no browser page
+    open, for instance, which legitimately has no picture to show.
+
+    The third element says whether the image is a *failure* capture. The scope
+    keeps the last page it was given and only marks it ``at_failure`` when a
+    failure path took it, so what comes back here may be a mid-run
+    confirmation page — the last thing photographed before the run ended, not
+    the thing that broke. The caller has to carry that answer through, because
+    the ticket captions the image on it and a mid-run page captioned
+    "Screenshot at point of failure" sends a triager looking for a bug on a
+    page that was working.
+    """
+    try:
+        from fleetmule_core.integrations.permits.failure_capture import current_run
+
+        run = current_run()
+    except Exception as exc:  # noqa: BLE001 — evidence must not break the failure path
+        logger.warning("permit_failure_capture_unavailable", error=str(exc))
+        return None, default_content_type, True
+    if run is None or not run.screenshot:
+        return None, default_content_type, True
+    logger.info(
+        "permit_failure_proof_recovered_from_capture",
+        page_url=run.page_url,
+        at_failure=run.screenshot_at_failure,
+    )
+    return (
+        run.screenshot,
+        run.screenshot_content_type or default_content_type,
+        run.screenshot_at_failure,
+    )
+
+
 async def _save_failure_proof(
     *,
     carrier_id: int,
@@ -2770,6 +2973,18 @@ async def _save_failure_proof(
     timed out on the RDS side.
     """
     base = {"success": False, "error": error, "message": message}
+    # True for a caller-threaded image: the branches that pass `proof_bytes`
+    # took the shot on the failure itself. Only the capture-scope fallback
+    # below can hand back something older, and it says so.
+    proof_at_failure = True
+    if proof_bytes is None:
+        # Most failure branches never thread `screenshot_bytes` back out —
+        # they return a classified summary and drop the image on the floor,
+        # which is how tickets ended up saying "no screenshot was captured"
+        # for runs that had captured several. The capture scope opened by the
+        # task still holds the last page the portal client saw, so take it
+        # from there rather than making every branch remember.
+        proof_bytes, content_type, proof_at_failure = _captured_proof(content_type)
     if failure is None:
         # Every failure reaching the operator gets a structured summary, even
         # when the portal client did not build one: the modal must never fall
@@ -2897,6 +3112,10 @@ async def _save_failure_proof(
         evidence = failure.setdefault("evidence", {})
         if isinstance(evidence, dict) and screenshot_url:
             evidence.setdefault("screenshot_url", screenshot_url)
+            # Travels with the URL, because the reporter cannot tell from the
+            # URL alone whether it is looking at the page that broke or the
+            # last page this run happened to photograph.
+            evidence.setdefault("screenshot_at_failure", proof_at_failure)
 
         # `db=None`: this function does not otherwise touch the database, so
         # opening a session here would exist solely to satisfy an unused

@@ -56,7 +56,12 @@ from src.schemas.document import (
 )
 from src.schemas.document_request import DocumentRequestCreate, DocumentRequestRead
 from src.settings import get_settings
-from src.utils.filenames import sanitize_filename, sanitize_s3_segment
+from src.utils.filenames import (
+    is_inline_unsafe,
+    sanitize_filename,
+    sanitize_s3_segment,
+    storage_headers,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -334,9 +339,16 @@ async def generate_presigned_url(
 
     s3_key = f"clients/{client.id}/{request.entity_type.value}/{request.entity_id}/{sanitize_s3_segment(request.document_type)}/{request.filename}"
 
+    # Markup is signed with an inert content type and an attachment
+    # disposition, both pinned as policy conditions — a client-driven upload
+    # cannot store HTML that some other code path could then render.
+    storage_type, storage_disposition = storage_headers(request.content_type)
+
     s3_service = get_s3_service()
     response = s3_service.generate_presigned_url(
-        object_name=s3_key, content_type=request.content_type
+        object_name=s3_key,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     )
 
     if not response:
@@ -494,7 +506,7 @@ async def upload_document(
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+        file_content, file.content_type or "application/octet-stream", file.filename
     )
 
     # Build S3 key
@@ -502,12 +514,16 @@ async def upload_document(
         f"clients/{client.id}/{et.value}/{entity_id}/{safe_doc_type_segment}/{filename}"
     )
 
-    # Upload to S3
+    # Upload to S3.  Markup is stored as inert text with an attachment
+    # disposition on the object itself, so no URL minted for it anywhere in the
+    # codebase can render it in a browser (see ``storage_headers``).
+    storage_type, storage_disposition = storage_headers(content_type)
     s3_service = get_s3_service()
     success = s3_service.upload_file(
         file_content=file_content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     )
     if not success:
         raise HTTPException(
@@ -1089,6 +1105,13 @@ async def download_document_file(
             ),
         )
 
+    # HTML (and other markup) is never handed out inline: a presigned URL that
+    # renders carrier-supplied markup in the browser is stored XSS, which is
+    # exactly what the upload MIME allowlist exists to prevent.  Previews fetch
+    # the bytes and sanitize client-side instead.
+    if is_inline_unsafe(file_record.mime_type):
+        disposition = "attachment"
+
     download_url = s3_service.get_presigned_download_url(
         file_record.s3_key,
         filename=file_record.filename,
@@ -1125,7 +1148,10 @@ async def rename_document_file(
             status_code=status.HTTP_404_NOT_FOUND, detail="File not found"
         )
 
-    file_record.filename = file_in.filename
+    # Sanitize on the way in: the stored name is echoed back in download
+    # headers and shown in the UI, so it must not carry path components or
+    # control characters.
+    file_record.filename = sanitize_filename(file_in.filename)
     await file_record.save(db)
 
     return file_record

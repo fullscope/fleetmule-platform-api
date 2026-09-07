@@ -26,6 +26,10 @@ from fleetmule_core.schemas.candidate import (  # noqa: F401
 )
 from sqlmodel import Field, SQLModel
 
+from src.schemas.application_question import (
+    CandidateQuestionAnswerRead,
+    CandidateReferralRead,
+)
 from src.schemas.driver import DriverRead
 
 
@@ -263,6 +267,153 @@ class QuestDrugOrderResponse(SQLModel):
     candidate: DriverRead
     quest_order_id: str | None = None
     reference_test_id: str | None = None
+
+
+class I3ScreenDrugPrefillResponse(SQLModel):
+    """Fleetmule → i3screen admin order form defaults."""
+
+    first_name: str = ""
+    last_name: str = ""
+    dob: str | None = None
+    license_state: str = ""
+    license_number: str = ""
+    phone: str = ""
+    email: str = ""
+    address: str = ""
+    city: str = ""
+    region: str = ""
+    postal_code: str = ""
+    org_id: str = ""
+    location_code: str = ""
+    package_code: str = ""
+    order_reason: str = "PRE-EMPLOYMENT"
+    dot_agency: str = "FMCSA"
+    expiration_date_time: str | None = None
+    report_message: str = ""
+    lab_location_code: str = ""
+    observed_collection: bool = False
+    scheduling_mode: str = "participant"
+    credentials_configured: bool = False
+    environment: str = "dev"
+    api_base_url: str = ""
+    missing_required: list[str] = Field(default_factory=list)
+
+
+class I3ScreenDrugOrderBody(SQLModel):
+    """i3screen Create Order form payload. Backend normalizes to the API spec."""
+
+    org_id: str | None = None
+    location_code: str | None = None
+    package_code: str | None = None
+    first_name: str | None = None
+    last_name: str | None = None
+    license_state: str | None = None
+    license_number: str | None = None
+    dob: str | None = None  # YYYY-MM-DD
+    phone: str | None = None
+    email: str | None = None
+    address: str | None = None
+    city: str | None = None
+    region: str | None = None
+    postal_code: str | None = None
+    order_reason: str | None = None
+    expiration_date_time: str | None = None  # YYYY-MM-DD HH:MM[:SS] or ISO
+    dot_agency: str | None = None
+    report_message: str | None = None
+    lab_location_code: str | None = None
+    observed_collection: bool | None = None
+    scheduling_mode: str | None = None  # participant | client_api
+    save_to_fleetmule: bool = False
+
+
+class I3ScreenDrugOrderResponse(SQLModel):
+    candidate: DriverRead
+    case_number: str | None = None
+    cases: list[str] = Field(default_factory=list)
+    scheduling_url: str | None = None
+    expiration: str | None = None
+    order_reference_number: str | None = None
+
+
+class I3ScreenSiteSearchBody(SQLModel):
+    """Collection-site search filters.
+
+    A blank ZIP falls back to the candidate, then the carrier. An explicit
+    ZIP is ZIP-only unless street/city/state are also sent — omitted address
+    fields are not filled from the candidate.
+    """
+
+    postal_code: str | None = None
+    search_radius: int | None = None  # snapped to 5/10/15/20/25/30/40/50/100
+    address: str | None = None
+    municipality: str | None = None
+    province: str | None = None  # two-letter state code
+    show_price: bool = True
+
+
+class I3ScreenSiteHoursItem(SQLModel):
+    """One day of operating hours. ``open_24_hours`` supersedes open/close."""
+
+    day: str
+    opens: str | None = None
+    closes: str | None = None
+    closed_for_lunch: bool = False
+    open_24_hours: bool = False
+
+
+class I3ScreenSiteItem(SQLModel):
+    """One collection-site/vendor pairing.
+
+    ``collection_site_link_id`` is the identity used to schedule — a single
+    physical site appears once per lab it works with.
+    """
+
+    collection_site_link_id: str
+    collection_site_id: str | None = None
+    name: str | None = None
+    address: str | None = None
+    address2: str | None = None
+    city: str | None = None
+    state: str | None = None
+    postal_code: str | None = None
+    phone: str | None = None
+    latitude: float | None = None
+    longitude: float | None = None
+    distance_miles: float | None = None
+    resulting_vendor_name: str | None = None
+    collection_type_name: str | None = None
+    is_electronic_ordering: bool | None = None
+    dot_collection: bool | None = None
+    contract_price: str | None = None
+    hours: list[I3ScreenSiteHoursItem] = Field(default_factory=list)
+
+
+class I3ScreenSiteListResponse(SQLModel):
+    """Site search outcome.
+
+    ``success`` false with a ``message`` is a normal, actionable result (case
+    expired / already scheduled / not schedulable), not a transport error.
+    """
+
+    success: bool = True
+    message: str | None = None
+    reason: str | None = None
+    case_number: str | None = None
+    search_radius: int | None = None
+    sites: list[I3ScreenSiteItem] = Field(default_factory=list)
+
+
+class I3ScreenScheduleBody(SQLModel):
+    """Booking request. Site fields are the picked row, stored for display."""
+
+    collection_site_link_id: str
+    site: I3ScreenSiteItem | None = None
+
+
+class I3ScreenScheduleResponse(SQLModel):
+    candidate: DriverRead
+    case_number: str | None = None
+    collection_site_link_id: str | None = None
 
 
 class QuestUiUrlResponse(SQLModel):
@@ -653,6 +804,14 @@ class CandidateDetailRead(DriverRead):
     # Per-email insurance notification history (manual + auto sends) with the
     # insurance agents' captured replies. Newest first.
     insurance_notifications: list[InsuranceNotificationRead] = []
+    # The carrier's own extra application questions, with what this candidate
+    # answered. Empty when the carrier asks none, or when the candidate came
+    # from somewhere other than the driver portal (answers are keyed to a
+    # portable driver account, which only a portal applicant has).
+    question_answers: list[CandidateQuestionAnswerRead] = []
+    # Where they came from — the apply link's UTM tags and the referring
+    # driver, resolved to a name. Null when nothing was captured.
+    referral: CandidateReferralRead | None = None
 
 
 class CdlDocumentItem(SQLModel):

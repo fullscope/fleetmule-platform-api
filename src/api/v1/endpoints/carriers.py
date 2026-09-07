@@ -24,6 +24,7 @@ from fastapi import (
 from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
@@ -464,6 +465,20 @@ async def create_carrier(
     await db.commit()
     await db.refresh(carrier)
 
+    # Give the carrier its owner's default permit card. Deliberately after the
+    # commit: this writes (and commits) its own row, and it must not enlarge the
+    # atomic block above. A failure here is recoverable — the carrier simply has
+    # no assignment until the owner's next card add backfills it — so it never
+    # fails carrier creation.
+    try:
+        from fleetmule_core.services.billing import card_service
+
+        await card_service.ensure_carrier_permit_card(db, carrier.id)
+    except Exception:
+        log.warning(
+            "permit_card_default_assign_failed", client_id=carrier.id, exc_info=True
+        )
+
     return await _build_carrier_read(db, carrier)
 
 
@@ -547,12 +562,63 @@ async def delete_carrier(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
+
+    is_platform_staff = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    is_owner_by_id = carrier.owner_id == current_user.id
+    owner_role_result = await db.exec(
+        select(UserCarrierRole)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == current_user.id,
+            UserCarrierRole.carrier_id == carrier_id,
+            CarrierRole.name == "carrier_owner",
+        )
+        .limit(1)
+    )
+    is_owner_by_role = owner_role_result.first() is not None
+    if not (is_platform_staff or is_owner_by_id or is_owner_by_role):
+        log.warning(
+            "carrier_delete_denied", carrier_id=carrier_id, user_id=current_user.id
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the carrier owner can delete this carrier",
+        )
+
     owner_id = carrier.owner_id
     carrier.deleted_at = datetime.now(UTC)
+    await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     await carrier.save(db)
     log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
     await _teardown_billing_on_delete(db, carrier_id=carrier_id, owner_id=owner_id)
+
+
+async def _disable_scheduled_tasks_on_delete(
+    db: AsyncSessionDep, *, carrier_id: int
+) -> None:
+    """Disable every active scheduled automation for a carrier being soft-deleted.
+
+    Flushed (not committed) here — the caller's ``carrier.save(db)`` commits it
+    in the same transaction as the ``deleted_at`` write, so a carrier can never
+    end up soft-deleted with its automations still active (unlike billing
+    teardown below, which is intentionally best-effort/separate).
+    """
+    from fleetmule_core.models.scheduled_task import ScheduledTask, ScheduledTaskStatus
+    from sqlalchemy import update as sa_update
+
+    await db.execute(
+        sa_update(ScheduledTask)
+        .where(
+            ScheduledTask.client_id == carrier_id,
+            ScheduledTask.status == ScheduledTaskStatus.active,
+        )
+        .values(status=ScheduledTaskStatus.disabled)
+    )
+    await db.flush()
 
 
 async def _teardown_billing_on_delete(
@@ -1181,7 +1247,12 @@ async def transfer_carrier_ownership(
     On success, every other ``carrier_owner`` on the carrier is demoted to
     ``carrier_admin`` and loses billing access. The outgoing owner's prepaid
     balance follows the carrier to the new owner (full signed amount, funds or
-    debt), so billing continuity is preserved.
+    debt), so billing continuity is preserved, and — when this was the outgoing
+    owner's last carrier — so do their platform subscription and negotiated
+    pricing, so the new owner isn't asked to choose a tier and pay for a plan
+    the carrier already has. The recurring Stripe charge stays on the outgoing
+    owner's card (Stripe can't move a subscription between customers) until the
+    new owner changes the plan themselves.
 
     Returns 400 if the target user is not a carrier member, 403 if the actor
     is not the sitting owner, and 409 if the outgoing owner's balance is

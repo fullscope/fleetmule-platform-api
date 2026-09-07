@@ -16,6 +16,10 @@ class UserAdminRead(SQLModel):
     created_at: datetime
     has_google_login: bool
     last_active_at: datetime | None = None
+    # Surfaced for the admin user table: avatar, linked agent channels, 2FA.
+    google_picture: str | None = None
+    has_telegram: bool = False
+    totp_enabled: bool = False
 
 
 class UserAdminCreate(SQLModel):

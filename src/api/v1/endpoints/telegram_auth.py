@@ -1,8 +1,7 @@
 import structlog
 from fastapi import APIRouter, Header, HTTPException, status
-from fleetmule_core.models.user import User
+from fleetmule_core.services import user_service
 from pydantic import BaseModel
-from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep
 from src.core.security import create_access_token
@@ -43,10 +42,12 @@ async def get_telegram_token(
             detail="Invalid bot API key",
         )
 
-    result = await db.exec(
-        select(User).where(User.telegram_chat_id == body.telegram_chat_id)
-    )
-    user = result.first()
+    # Resolved through the shared lookup: ``users.telegram_chat_id`` has no
+    # unique constraint, so an account linked, deactivated and linked again
+    # matches twice — and minting a session for whichever row came back first
+    # is the difference between signing the person in and refusing them as
+    # inactive.
+    user = await user_service.find_by_telegram_id(db, body.telegram_chat_id)
 
     if user is None:
         raise HTTPException(

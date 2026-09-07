@@ -34,6 +34,7 @@ from src.services.unifiedchat_service.providers import (
 from src.services.unifiedchat_service.usage_tracking import track_email_outgoing
 from src.settings import get_settings
 from src.utils.filename import sanitize_filename
+from src.utils.filenames import resolve_content_type, storage_headers
 
 logger = structlog.get_logger(__name__)
 
@@ -83,7 +84,13 @@ def _persist_outbound_attachments(
         raw = a.get("content")
         content = base64.b64decode(raw) if isinstance(raw, str) else (raw or b"")
         filename = a.get("filename") or "attachment"
-        content_type = a.get("content_type") or "application/octet-stream"
+        # The sender's declared type is a hint, not a fact: an .html file
+        # posted as image/png would otherwise be stored renderable. Sniff the
+        # bytes so the recorded MIME is the real one, and store markup inert
+        # (see ``storage_headers``) so no URL minted for it can execute.
+        content_type = resolve_content_type(
+            content, a.get("content_type") or "application/octet-stream", filename
+        )
         meta: dict = {
             "filename": filename,
             "content_type": content_type,
@@ -94,7 +101,10 @@ def _persist_outbound_attachments(
             f"clients/{carrier_id}/unifiedchat/inbox/{inbox_id}"
             f"/sent/{attachment_id}/{sanitize_filename(filename)}"
         )
-        if content and get_s3_service().upload_file(content, s3_key, content_type):
+        storage_type, storage_disposition = storage_headers(content_type)
+        if content and get_s3_service().upload_file(
+            content, s3_key, storage_type, content_disposition=storage_disposition
+        ):
             meta["attachment_id"] = attachment_id
             meta["s3_key"] = s3_key
         else:

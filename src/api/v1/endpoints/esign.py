@@ -1,6 +1,9 @@
+import asyncio
 import copy
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import structlog
 from fastapi import (
@@ -94,17 +97,45 @@ from src.schemas.esign import (
     OverlayAIConfigResponse,
     OverlayAIDetectJobStatus,
     OverlayAIDetectRequest,
+    TemplatePdfPagesRequest,
+    TemplatePdfPagesResponse,
 )
 from src.settings import settings
 from src.utils.filenames import detect_content_type, sanitize_filename
 
+# Content types an e-sign attachment may actually be, checked against the
+# bytes rather than the client-supplied header.
+_ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+)
+
 logger = structlog.get_logger()
 
 global_router = APIRouter()
+# Designer page insert/delete stays off the agent:* surface: overlay page
+# remapping lives in the browser, and a model that called this then saved
+# the new s3_key would silently shift every later placement.
+pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
 # tracked via `last_notified_at` on EsignAgreement / EsignPackage.
 NOTIFY_RATE_LIMIT = timedelta(minutes=15)
+_PDF_PAGE_MUTATE_TIMEOUT_SECONDS = 45.0
+_MAX_MUTATE_PDF_BYTES = 50 * 1024 * 1024
+
+
+def _pdf_page_count(pdf_bytes: bytes) -> int:
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    return len(PdfReader(BytesIO(pdf_bytes)).pages)
 
 
 def _overlay_ai_http_error(exc: Exception) -> HTTPException:
@@ -143,6 +174,160 @@ def _enforce_notify_rate_limit(last_notified_at: datetime | None) -> None:
                 "notifying again."
             ),
         )
+
+
+async def _mutate_template_pdf_pages(
+    request: TemplatePdfPagesRequest,
+    *,
+    new_s3_prefix: str,
+    tenant_prefixes: tuple[str, ...] | None,
+) -> TemplatePdfPagesResponse:
+    """Download a template PDF, insert or delete a page, and upload the result.
+
+    All S3 I/O and pypdf work run in a worker thread (``asyncio.to_thread``)
+    so this request cannot stall the FastAPI event loop. The loop only
+    awaits that one future, bounded by ``_PDF_PAGE_MUTATE_TIMEOUT_SECONDS``.
+    """
+    from src.services.overlay_ai_jobs import OverlayAiJobError, validate_s3_key
+
+    try:
+        validate_s3_key(request.s3_key, tenant_prefixes=tenant_prefixes)
+    except OverlayAiJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    cancel = threading.Event()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _mutate_template_pdf_sync,
+                request.s3_key,
+                request.action,
+                request.page_index,
+                new_s3_prefix,
+                cancel,
+            ),
+            timeout=_PDF_PAGE_MUTATE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        cancel.set()
+        logger.warning(
+            "esign_pdf_pages_timeout",
+            action=request.action,
+            page_index=request.page_index,
+            timeout_seconds=_PDF_PAGE_MUTATE_TIMEOUT_SECONDS,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Updating the PDF took too long. Try again with a smaller file.",
+        ) from None
+
+
+def _mutate_template_pdf_sync(
+    s3_key: str,
+    action: str,
+    page_index: int,
+    new_s3_prefix: str,
+    cancel: threading.Event,
+) -> TemplatePdfPagesResponse:
+    """Blocking S3 + pypdf rewrite. Call only from ``asyncio.to_thread``."""
+    from botocore.exceptions import ClientError
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.services.docs.pdf.pdf_pages import (
+        PdfPageEditError,
+        delete_pdf_page,
+        insert_blank_pdf_page,
+    )
+
+    s3_service = get_s3_service()
+    try:
+        pdf_bytes = s3_service.download_file(s3_key)
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="download", s3_key=s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if cancel.is_set():
+        logger.warning(
+            "esign_pdf_pages_abandoned", stage="after_download", s3_key=s3_key
+        )
+        raise TimeoutError
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PDF not found in storage",
+        )
+    if len(pdf_bytes) > _MAX_MUTATE_PDF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "PDF is too large to edit pages in the designer "
+                f"(max {_MAX_MUTATE_PDF_BYTES // (1024 * 1024)}MB)."
+            ),
+        )
+
+    try:
+        if action == "insert":
+            mutated = insert_blank_pdf_page(pdf_bytes, page_index)
+        else:
+            mutated = delete_pdf_page(pdf_bytes, page_index)
+    except PdfPageEditError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    if cancel.is_set():
+        logger.warning(
+            "esign_pdf_pages_abandoned", stage="before_upload", s3_key=s3_key
+        )
+        raise TimeoutError
+
+    original_name = sanitize_filename(s3_key.rsplit("/", 1)[-1] or "template.pdf")
+    new_s3_key = f"{new_s3_prefix.rstrip('/')}/{uuid4()}/{original_name}"
+    try:
+        uploaded = s3_service.upload_file(
+            file_content=mutated,
+            object_name=new_s3_key,
+            content_type="application/pdf",
+        )
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="upload", s3_key=new_s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if not uploaded:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save updated PDF",
+        )
+
+    try:
+        url = s3_service.get_presigned_download_url(
+            object_name=new_s3_key,
+            expiration=3600,
+            filename=original_name,
+            disposition="inline",
+            content_type="application/pdf",
+        )
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="presign", s3_key=new_s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate download URL for updated PDF",
+        )
+
+    return TemplatePdfPagesResponse(
+        s3_key=new_s3_key,
+        page_count=_pdf_page_count(mutated),
+        url=url,
+    )
 
 
 class EsignTemplatePreviewRequest(SQLModel):
@@ -480,6 +665,30 @@ async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
     from src.services.overlay_ai_service import get_overlay_ai_config
 
     return OverlayAIConfigResponse(**get_overlay_ai_config())
+
+
+@global_router.post(
+    "/global-templates/pdf-pages",
+    response_model=TemplatePdfPagesResponse,
+    operation_id="mutate_global_esign_template_pdf_pages",
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+)
+async def mutate_global_template_pdf_pages(
+    request: TemplatePdfPagesRequest,
+    current_user: CurrentUser,
+) -> TemplatePdfPagesResponse:
+    """Insert a blank page after ``page_index`` or delete that page (global templates)."""
+    logger.info(
+        "global_template_pdf_pages",
+        admin_user_id=current_user.id,
+        action=request.action,
+        page_index=request.page_index,
+    )
+    return await _mutate_template_pdf_pages(
+        request,
+        new_s3_prefix="esign/templates/global",
+        tenant_prefixes=("esign/templates/global/",),
+    )
 
 
 @global_router.post(
@@ -831,7 +1040,10 @@ async def upload_esign_attachment(
                 header_content_type  # trust header for zip-based office formats
             )
 
-        if detected_type is None:
+        # Check membership, not merely "was something detected": the sniffer
+        # recognizes types this endpoint does not accept (HTML, for one), and
+        # `is not None` would wave those through.
+        if detected_type not in _ESIGN_ATTACHMENT_CONTENT_TYPES:
             raise HTTPException(
                 status_code=400,
                 detail="File content does not match any allowed file type. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
@@ -1000,6 +1212,35 @@ async def get_overlay_ai_config_endpoint() -> OverlayAIConfigResponse:
     from src.services.overlay_ai_service import get_overlay_ai_config
 
     return OverlayAIConfigResponse(**get_overlay_ai_config())
+
+
+@pages_router.post(
+    "/templates/pdf-pages",
+    response_model=TemplatePdfPagesResponse,
+    operation_id="mutate_esign_template_pdf_pages",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def mutate_template_pdf_pages(
+    request: TemplatePdfPagesRequest,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> TemplatePdfPagesResponse:
+    """Insert a blank page after ``page_index`` or delete that page."""
+    logger.info(
+        "template_pdf_pages",
+        user_id=current_user.id,
+        client_id=client.id,
+        action=request.action,
+        page_index=request.page_index,
+    )
+    return await _mutate_template_pdf_pages(
+        request,
+        new_s3_prefix=f"esign/attachments/{client.id}",
+        tenant_prefixes=(
+            f"esign/attachments/{client.id}/",
+            f"esign/{client.id}/",
+        ),
+    )
 
 
 @router.get(

@@ -14,7 +14,7 @@ from fleetmule_core.integrations.fmcsa import (
 )
 from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.models.carrier import Alert, AlertSeverity, AlertStatus
-from fleetmule_core.models.dispute import Dispute
+from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
 from fleetmule_core.models.document import EntityDocument, EntityType
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
@@ -255,7 +255,9 @@ async def list_alerts(
 @alerts_router.get(
     "/alerts/categories",
     response_model=list[str],
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="list_alert_categories",
 )
 async def list_alert_categories(
     db: AsyncSessionDep,
@@ -295,7 +297,9 @@ async def trigger_alert_generation(
 @alerts_router.get(
     "/alerts/summary",
     response_model=AlertSummary,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_alerts_summary",
 )
 async def alerts_summary(
     db: AsyncSessionDep,
@@ -392,6 +396,7 @@ async def acknowledge_alert(
 @alerts_router.post(
     "/alerts/{alert_id}/reopen",
     response_model=AlertRead,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="reopen_alert",
 )
@@ -420,6 +425,7 @@ async def reopen_alert(
 @alerts_router.post(
     "/alerts/acknowledge-bulk",
     response_model=AlertBulkAcknowledgeResponse,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="acknowledge_alerts_bulk",
 )
@@ -466,6 +472,7 @@ async def acknowledge_alerts_bulk(
 @alerts_router.get(
     "/alerts/{alert_id}/acknowledgments",
     response_model=list[AlertAcknowledgmentRead],
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="get_alert_acknowledgments",
 )
@@ -484,6 +491,7 @@ async def get_alert_acknowledgments(
     "/alerts/{alert_id}/comments",
     response_model=AlertAcknowledgmentRead,
     status_code=status.HTTP_201_CREATED,
+    tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="add_alert_comment",
 )
@@ -891,14 +899,108 @@ def _inspection_document_exprs():
     return has_documents_expr, document_count_expr
 
 
+# Active disputes outrank terminal ones when picking a list-row primary.
+_ACTIVE_DISPUTE_STATUSES: frozenset[DisputeStatus] = frozenset(
+    {
+        DisputeStatus.open,
+        DisputeStatus.under_review,
+        DisputeStatus.awaiting_response,
+        DisputeStatus.escalated,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class InspectionDisputeSummary:
+    """Denormalized primary-dispute fields stamped onto InspectionRead."""
+
+    dispute_id: int
+    status: DisputeStatus
+    opened_at: datetime
+    due_date: date | None
+    lawyer_name: str | None
+    dispute_count: int
+
+
+async def _inspection_dispute_map(
+    db: AsyncSession,
+    client_id: int,
+    insp_ids: list[int],
+) -> dict[int, InspectionDisputeSummary]:
+    """Batch-load the primary dispute for each inspection.
+
+    Scoped by ``Dispute.client_id`` so a foreign tenant's row cannot leak
+    onto this carrier's list. When several disputes share an inspection,
+    an active status wins; among that pool, newest ``opened_at`` (then id)
+    wins. ``has_dispute`` on the read model is derived from this map.
+    """
+    if not insp_ids:
+        return {}
+
+    result = await db.execute(
+        select(Dispute, Lawyer.name)
+        .select_from(Dispute)
+        .outerjoin(Lawyer, Dispute.lawyer_id == Lawyer.id)
+        .where(
+            Dispute.client_id == client_id,
+            Dispute.inspection_id.in_(insp_ids),
+        )
+        .order_by(Dispute.opened_at.desc(), Dispute.id.desc())
+    )
+
+    grouped: dict[int, list[tuple[Dispute, str | None]]] = {}
+    for dispute, lawyer_name in result.all():
+        if dispute.inspection_id is None:
+            continue
+        grouped.setdefault(dispute.inspection_id, []).append((dispute, lawyer_name))
+
+    out: dict[int, InspectionDisputeSummary] = {}
+    for insp_id, items in grouped.items():
+        active = [item for item in items if item[0].status in _ACTIVE_DISPUTE_STATUSES]
+        primary, lawyer_name = (active or items)[0]
+        if primary.id is None:
+            continue
+        out[insp_id] = InspectionDisputeSummary(
+            dispute_id=primary.id,
+            status=primary.status,
+            opened_at=primary.opened_at,
+            due_date=primary.due_date,
+            lawyer_name=lawyer_name,
+            dispute_count=len(items),
+        )
+    return out
+
+
+def _apply_dispute_summary(
+    data: InspectionRead, summary: InspectionDisputeSummary | None
+) -> None:
+    if summary is None:
+        data.has_dispute = False
+        data.dispute_id = None
+        data.dispute_status = None
+        data.dispute_opened_at = None
+        data.dispute_due_date = None
+        data.dispute_lawyer_name = None
+        data.dispute_count = 0
+        return
+    data.has_dispute = True
+    data.dispute_id = summary.dispute_id
+    data.dispute_status = summary.status
+    data.dispute_opened_at = summary.opened_at
+    data.dispute_due_date = summary.due_date
+    data.dispute_lawyer_name = summary.lawyer_name
+    data.dispute_count = summary.dispute_count
+
+
 def _enrich_inspection(
     insp: FmcsaInspection,
     first_name: str | None = None,
     last_name: str | None = None,
     unit_number: str | None = None,
-    has_dispute: bool = False,
+    *,
     has_documents: bool = False,
     document_count: int = 0,
+    dispute: InspectionDisputeSummary | None = None,
 ) -> InspectionRead:
     """Build an enriched InspectionRead from a model + optional JOIN columns."""
     data = InspectionRead.model_validate(insp, from_attributes=True)
@@ -969,9 +1071,9 @@ def _enrich_inspection(
     # Denormalized driver/vehicle names from JOIN
     data.driver_name = f"{first_name} {last_name}".strip() if first_name else None
     data.vehicle_unit_number = unit_number
-    data.has_dispute = has_dispute
     data.has_documents = has_documents
     data.document_count = document_count
+    _apply_dispute_summary(data, dispute)
 
     return data
 
@@ -1073,13 +1175,6 @@ async def get_inspections(
             detail="Client has no DOT number configured",
         )
 
-    has_dispute_expr = (
-        select(1)
-        .select_from(Dispute)
-        .where(Dispute.inspection_id == FmcsaInspection.id)
-        .exists()
-        .label("has_dispute")
-    )
     has_documents_expr, document_count_expr = _inspection_document_exprs()
 
     stmt = (
@@ -1088,7 +1183,6 @@ async def get_inspections(
             Driver.first_name,
             Driver.last_name,
             Vehicle.unit_number,
-            has_dispute_expr,
             has_documents_expr,
             document_count_expr,
         )
@@ -1119,6 +1213,8 @@ async def get_inspections(
         for viol in viol_result.scalars().all():
             viols_by_insp.setdefault(viol.inspection_id, []).append(viol)
 
+    dispute_map = await _inspection_dispute_map(db, client.id, insp_ids)
+
     snap_date = datetime.now(UTC).date()
     enriched: list[InspectionRead] = []
     for (
@@ -1126,7 +1222,6 @@ async def get_inspections(
         first_name,
         last_name,
         unit_number,
-        has_dispute,
         has_documents,
         document_count,
     ) in rows:
@@ -1135,9 +1230,9 @@ async def get_inspections(
             first_name,
             last_name,
             unit_number,
-            bool(has_dispute),
-            bool(has_documents),
-            int(document_count or 0),
+            has_documents=bool(has_documents),
+            document_count=int(document_count or 0),
+            dispute=dispute_map.get(insp.id) if insp.id is not None else None,
         )
         if insp.id is not None:
             read.total_severity_weight = compute_inspection_total_severity_weight(
@@ -1310,13 +1405,6 @@ async def get_inspection_detail(
     client: ClientDep,
 ) -> Any:
     """Get a single inspection record with driver/vehicle denormalization."""
-    has_dispute_expr = (
-        select(1)
-        .select_from(Dispute)
-        .where(Dispute.inspection_id == FmcsaInspection.id)
-        .exists()
-        .label("has_dispute")
-    )
     has_documents_expr, document_count_expr = _inspection_document_exprs()
     stmt = (
         select(
@@ -1324,7 +1412,6 @@ async def get_inspection_detail(
             Driver.first_name,
             Driver.last_name,
             Vehicle.unit_number,
-            has_dispute_expr,
             has_documents_expr,
             document_count_expr,
         )
@@ -1346,18 +1433,20 @@ async def get_inspection_detail(
         first_name,
         last_name,
         unit_number,
-        has_dispute,
         has_documents,
         document_count,
     ) = row
+    dispute_map = await _inspection_dispute_map(
+        db, client.id, [insp.id] if insp.id is not None else []
+    )
     return _enrich_inspection(
         insp,
         first_name,
         last_name,
         unit_number,
-        bool(has_dispute),
-        bool(has_documents),
-        int(document_count or 0),
+        has_documents=bool(has_documents),
+        document_count=int(document_count or 0),
+        dispute=dispute_map.get(insp.id) if insp.id is not None else None,
     )
 
 
@@ -2070,7 +2159,10 @@ async def sync_compliance_data(
             )
 
             await notify_fmcsa_inspections_synced(
-                client_id=client.id, new_count=new_insp_count, db=db
+                client_id=client.id,
+                new_count=new_insp_count,
+                db=db,
+                inspection_ids=result.get("inspections", {}).get("created_ids", []),
             )
         except Exception as exc:
             logger.error(

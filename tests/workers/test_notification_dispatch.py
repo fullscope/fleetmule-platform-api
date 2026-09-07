@@ -499,11 +499,16 @@ class TestAutomationDispatch:
 
         original_execute = nd_mod._execute_automation_rule
 
+        # ``**kwargs`` rather than a mirrored signature: this stub wraps the
+        # real function, so anything the dispatcher passes it should reach
+        # the real one. Naming the parameters instead turns a new keyword
+        # into a TypeError the dispatch loop swallows as a rule error, which
+        # reads as "the rule did not fire" rather than "the stub is stale".
         async def tracking_execute(
-            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+            rule_obj: UcAutomationRule, payload_obj: dict, **kwargs
         ):
             executed_rule_ids.append(rule_obj.id)
-            return await original_execute(rule_obj, payload_obj, db=db)
+            return await original_execute(rule_obj, payload_obj, **kwargs)
 
         with (
             patch(
@@ -516,6 +521,68 @@ class TestAutomationDispatch:
 
         assert rule.id in executed_rule_ids, (
             f"Expected rule {rule.id} to be executed, got: {executed_rule_ids}"
+        )
+
+    async def test_connected_chats_are_read_once_for_all_rules(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """One event matching several rules reads the connected set once.
+
+        The set is a property of the carrier, not of the rule, so resolving it
+        inside the loop is two SELECTs per matching rule against the same two
+        tables — and this is the one destination-filtering call site that used
+        to do that, while the video path and the audit script already resolved
+        once per carrier.
+        """
+        from src.workers.tasks import notification_dispatch as nd_mod
+        from src.workers.tasks.notification_dispatch import (
+            _dispatch_notification_automations_async,
+        )
+
+        for n in range(3):
+            rule = UcAutomationRule(
+                carrier_id=carrier.id,
+                name=f"Notify Rule {n}",
+                event_name="candidate_application_submitted",
+                conditions={},
+                actions={
+                    "type": "notify_channels",
+                    "emails": [],
+                    "telegram_chat_ids": [f"-100chat{n}"],
+                },
+                active=True,
+            )
+            await rule.save(db)
+
+        payload = _make_payload(
+            event_type="candidate_application_submitted",
+            client_id=carrier.id,
+        )
+
+        original = nd_mod.get_connected_chat_ids
+        calls: list[int] = []
+
+        async def counting_get_connected(db_arg, carrier_id):
+            calls.append(carrier_id)
+            return await original(db_arg, carrier_id)
+
+        with (
+            patch(
+                "src.workers.tasks.notification_dispatch.get_async_db",
+                return_value=_db_ctx(db),
+            ),
+            patch.object(nd_mod, "get_connected_chat_ids", counting_get_connected),
+            patch(
+                "src.workers.tasks.notification_dispatch.deliver_to_custom_channels",
+                new=AsyncMock(return_value={}),
+            ),
+        ):
+            await _dispatch_notification_automations_async(payload)
+
+        assert calls == [carrier.id], (
+            f"expected one lookup for carrier {carrier.id}, got {calls}"
         )
 
     async def test_automation_inactive_rule_skipped(
@@ -549,11 +616,16 @@ class TestAutomationDispatch:
 
         original_execute = nd_mod._execute_automation_rule
 
+        # ``**kwargs`` rather than a mirrored signature: this stub wraps the
+        # real function, so anything the dispatcher passes it should reach
+        # the real one. Naming the parameters instead turns a new keyword
+        # into a TypeError the dispatch loop swallows as a rule error, which
+        # reads as "the rule did not fire" rather than "the stub is stale".
         async def tracking_execute(
-            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+            rule_obj: UcAutomationRule, payload_obj: dict, **kwargs
         ):
             executed_rule_ids.append(rule_obj.id)
-            return await original_execute(rule_obj, payload_obj, db=db)
+            return await original_execute(rule_obj, payload_obj, **kwargs)
 
         with (
             patch(
@@ -605,11 +677,16 @@ class TestAutomationDispatch:
 
         original_execute = nd_mod._execute_automation_rule
 
+        # ``**kwargs`` rather than a mirrored signature: this stub wraps the
+        # real function, so anything the dispatcher passes it should reach
+        # the real one. Naming the parameters instead turns a new keyword
+        # into a TypeError the dispatch loop swallows as a rule error, which
+        # reads as "the rule did not fire" rather than "the stub is stale".
         async def tracking_execute(
-            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+            rule_obj: UcAutomationRule, payload_obj: dict, **kwargs
         ):
             executed_rule_ids.append(rule_obj.id)
-            return await original_execute(rule_obj, payload_obj, db=db)
+            return await original_execute(rule_obj, payload_obj, **kwargs)
 
         with (
             patch(
@@ -658,11 +735,16 @@ class TestAutomationDispatch:
 
         original_execute = nd_mod._execute_automation_rule
 
+        # ``**kwargs`` rather than a mirrored signature: this stub wraps the
+        # real function, so anything the dispatcher passes it should reach
+        # the real one. Naming the parameters instead turns a new keyword
+        # into a TypeError the dispatch loop swallows as a rule error, which
+        # reads as "the rule did not fire" rather than "the stub is stale".
         async def tracking_execute(
-            rule_obj: UcAutomationRule, payload_obj: dict, *, db=None
+            rule_obj: UcAutomationRule, payload_obj: dict, **kwargs
         ):
             executed_rule_ids.append(rule_obj.id)
-            return await original_execute(rule_obj, payload_obj, db=db)
+            return await original_execute(rule_obj, payload_obj, **kwargs)
 
         with (
             patch(
