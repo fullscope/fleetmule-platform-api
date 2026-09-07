@@ -292,14 +292,18 @@ AGENT_TASK_GLOBS = (
 )
 
 # Exact task names inside those globs that must NOT follow them, routed back to
-# the default queue. Exact names win over a module glob in Celery's router, so
-# order here does not matter — membership does.
+# the default queue.
+#
+# This beats the glob structurally, not positionally: Celery's ``MapRoute`` keeps
+# keys containing ``*`` in a separate ordered mapping and looks the plain name up
+# first, so an exception works wherever it sits in the dict. (Order does decide
+# between two *globs* that both match — the permit entries below rely on that.)
 #
 # sweep_claim_deadlines is DB-only (SQL plus notifications, no classifier) and
 # beat-scheduled hourly against claim response deadlines. Behind a queue busy
 # with multi-minute triage runs it is the pass that silently arrives late, and
 # what it protects is measured in hours. Same shape as the permit sweepers and
-# the permit-health orchestrator above.
+# the permit-health orchestrator below.
 AGENT_QUEUE_EXCEPTIONS = ("src.workers.tasks.autopilot.sweep_claim_deadlines",)
 
 app.conf.task_routes = {

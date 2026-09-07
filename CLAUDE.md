@@ -40,12 +40,15 @@ Routing lives in `app.conf.task_routes` (`celery_app.py`). Browser work goes to
 `permits` / `clearinghouse`; everything else defaults to `celery`. Two rules hold
 there, and both fail silently when broken:
 
-- **A task routed to a queue no worker consumes never runs, and nothing reports
-  it.** `APP_AGENT_QUEUE_NAME` (default `celery`) is what moves the agent
-  families — `AGENT_TASK_GLOBS`: `agent_runner`, `background_agent`, `autopilot`
-  — onto a dedicated queue. It stays on the default until a worker consuming
-  `agents` is actually running in that environment; flipping it is a deploy-time
-  change, not a code change.
+- **A task routed to a queue no worker consumes is accepted and then sits in the
+  broker.** Nothing raises, nothing retries, and no metric moves — it simply
+  never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
+  `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
+  `agent_runner`, `background_agent`, `autopilot` — onto a dedicated queue, and
+  it stays on the default until a worker consuming `agents` is actually running
+  in that environment. Setting it is a deploy-time change, not a code change,
+  and the value is stripped and rejected when blank for the same reason: a
+  trailing space in the env var mints a queue nobody serves.
 - **DB-only, timer-driven work must not queue behind long agent runs.**
   `automation_runner` is deliberately not in `AGENT_TASK_GLOBS`: it carries
   `reap_zombie_runs`, the beat job that resets runs whose worker was SIGKILLed,

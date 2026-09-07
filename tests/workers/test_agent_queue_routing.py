@@ -5,22 +5,30 @@ The default queue is served at concurrency=2 and also carries ``poll_due_tasks``
 every 60s, so two concurrent agent runs stall every timed job on the platform
 for as long as they take. That is what ``AGENT_QUEUE_NAME`` exists to prevent.
 
-Two ways to get this wrong, both silent:
+Every way of getting this wrong is silent, which is why they are all pinned here:
 
-* Point the default at a queue nothing consumes. The tasks are accepted, never
-  run, and nothing reports it — so the default has to stay the default queue
-  until a worker is actually serving the agent queue in that environment.
+* Point the shipped default at a queue nothing consumes. The tasks are accepted
+  and sit in the broker — so the default stays the default queue until a worker
+  is actually serving the agent queue in that environment.
+* Hardcode the queue instead of reading the setting. Writing ``"celery"`` today
+  reads as correct and then ignores ``APP_AGENT_QUEUE_NAME`` on the day someone
+  sets it, so the new worker comes up and drains nothing.
 * Sweep ``automation_runner`` in with the agent families. It carries
   ``reap_zombie_runs``, the DB-only beat job that resets runs whose worker was
   SIGKILLed — including agent runs, which share ``scheduled_task_runs``.
   ``execute_cron_agent``'s docstring already relies on that reaper working; a
   reaper sitting behind the wedge it exists to clear cannot.
+* Let a glob swallow DB-only work that happens to live in an agent module.
+  ``sweep_claim_deadlines`` is inside ``autopilot.*`` and routed back out by
+  name, because a deadline measured in hours must not queue behind multi-minute
+  triage runs.
 
-Routing is asserted against a probe app built from ``AGENT_TASK_GLOBS`` with a
-queue name that differs from the default. Resolving against the live app would
-prove nothing while the default is still the default queue, and reloading the
-real module to change it swaps the Celery app out from under every other test
-in the session.
+Routing is asserted against a probe app: the shipped ``task_routes`` with the
+agent globs pointed at a distinct queue name. Reading the live app directly
+would prove nothing while the agent queue *is* the default queue — "routed
+there" and "not routed at all" are the same string — and reloading the real
+module to change the setting swaps the Celery app out from under every other
+test in the session.
 """
 
 from __future__ import annotations
@@ -30,8 +38,8 @@ import importlib
 import pytest
 from celery import Celery
 
-#: Distinct from the default so a route that resolves here resolved by matching,
-#: not by falling through to the default queue.
+#: Distinct from the default queue, so a task that resolves here did so by
+#: matching an agent glob rather than by falling through to the default.
 _PROBE_QUEUE = "agents-probe"
 
 _AGENT_TASKS = (
@@ -39,38 +47,58 @@ _AGENT_TASKS = (
     "src.workers.tasks.background_agent.execute_background_agent",
 )
 
-_AGENT_MODULES = (
+#: Imported before the registry is read, so a name below that no longer exists
+#: fails loudly instead of being absent for a boring reason.
+_TASK_MODULES = (
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.automation_runner",
+    "src.workers.tasks.scheduler",
 )
 
 #: DB-only beat job that cleans up after killed agent workers.
 _REAPER = "src.workers.tasks.automation_runner.reap_zombie_runs"
 
+#: Arrives with the Autopilot executors PR, so it cannot be looked up in the
+#: registry yet — its routing is asserted, its existence is not.
+_SWEEP_CLAIM_DEADLINES = "src.workers.tasks.autopilot.sweep_claim_deadlines"
+
 #: DB-only, timer-driven work that must not queue behind long agent runs.
-#: The claim-deadline sweep is inside the autopilot glob and routed back out by
-#: name — it arrives with the Autopilot executors PR, so it is not registered
-#: here yet and is asserted by routing rather than by task lookup.
 _STAYS_PUT = (
     _REAPER,
     "src.workers.tasks.automation_runner.execute_automation",
     "src.workers.tasks.scheduler.poll_due_tasks",
-    "src.workers.tasks.autopilot.sweep_claim_deadlines",
+    _SWEEP_CLAIM_DEADLINES,
+)
+
+#: Every name above that must resolve to a real task today. A routing assertion
+#: over a name nobody registers passes for the wrong reason: an unregistered
+#: task routes to the default queue, which is exactly what _STAYS_PUT asserts.
+_MUST_BE_REGISTERED = tuple(
+    name for name in (*_AGENT_TASKS, *_STAYS_PUT) if name != _SWEEP_CLAIM_DEADLINES
 )
 
 
 def _probe_app() -> Celery:
-    """A throwaway app carrying the agent routes, on a distinct queue.
+    """The shipped route table with the agent queue renamed to a distinct value.
 
-    Includes the exact-name exceptions, because they are half the contract:
-    a glob that sweeps up a sweeper is the failure this file is about.
+    Derived from ``app.conf.task_routes`` rather than rebuilt from the two
+    tuples: a rebuilt table can agree with itself while disagreeing with what
+    actually ships — an exception added inline instead of to the tuple, or an
+    entry whose position matters. Only the agent globs are rewritten, so every
+    other route (the exceptions, permits, clearinghouse) is exercised exactly as
+    configured.
+
+    Renaming is what makes the assertions mean anything: while
+    ``AGENT_QUEUE_NAME`` is still the default queue, "routed to celery" and "not
+    routed at all" are the same string on the live app.
     """
-    from src.workers.celery_app import AGENT_QUEUE_EXCEPTIONS, AGENT_TASK_GLOBS
+    from src.workers.celery_app import AGENT_TASK_GLOBS, app
 
     probe = Celery("agent-route-probe")
     probe.conf.task_routes = {
-        **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
-        **{glob: {"queue": _PROBE_QUEUE} for glob in AGENT_TASK_GLOBS},
+        key: ({"queue": _PROBE_QUEUE} if key in AGENT_TASK_GLOBS else value)
+        for key, value in app.conf.task_routes.items()
     }
     return probe
 
@@ -81,13 +109,12 @@ def _queue_for(app: Celery, task_name: str) -> str:
 
 def test_the_tasks_this_file_names_actually_exist() -> None:
     """Routing assertions over names nobody registers pass for the wrong reason."""
-    for module in _AGENT_MODULES:
+    for module in _TASK_MODULES:
         importlib.import_module(module)
-    importlib.import_module("src.workers.tasks.automation_runner")
     from src.workers.celery_app import AGENT_TASK_GLOBS, app
 
     assert AGENT_TASK_GLOBS, "no agent globs — this file is asserting nothing"
-    for name in (*_AGENT_TASKS, _REAPER):
+    for name in _MUST_BE_REGISTERED:
         assert name in app.tasks, (
             f"{name} is not a registered task; this file is guarding a name "
             "that no longer exists"
@@ -107,8 +134,9 @@ def test_agent_queue_defaults_to_the_default_queue() -> None:
     shipped_default = Settings.model_fields["AGENT_QUEUE_NAME"].default
     assert shipped_default == "celery", (
         "AGENT_QUEUE_NAME's default moved off the default queue. A task routed "
-        "to a queue no worker consumes never runs and reports nothing — set it "
-        "per-environment once the worker exists, not in the shipped default."
+        "to a queue no worker consumes is accepted and then sits in the broker, "
+        "silently — set this per-environment once the worker exists, not in the "
+        "shipped default."
     )
 
 
@@ -133,8 +161,18 @@ def test_the_agent_routes_are_built_from_the_setting_not_a_literal() -> None:
     import src.workers.celery_app as celery_app
 
     source = inspect.getsource(celery_app)
-    _, _, after = source.partition("app.conf.task_routes = {")
+    _, marker, after = source.partition("app.conf.task_routes = {")
     routes_block, _, _ = after.partition("\n}")
+
+    # Confirm the slice actually caught the route table before reading anything
+    # into its contents — a partition that missed would leave an empty string,
+    # and "the literal is absent" is then true for the wrong reason.
+    assert marker, "could not find the task_routes assignment"
+    assert "permit_health" in routes_block, (
+        "the slice did not capture the route table; the assertions below would "
+        "be reading the wrong text"
+    )
+
     assert "AGENT_TASK_GLOBS" in routes_block, (
         "the agent routes are no longer built from AGENT_TASK_GLOBS"
     )
