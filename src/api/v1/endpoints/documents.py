@@ -23,11 +23,14 @@ from fleetmule_core.models.document_request import (
 )
 from fleetmule_core.models.driver import Driver, LifecycleStage, Vehicle
 from fleetmule_core.models.fmcsa import FmcsaInspection
+from fleetmule_core.models.user import User
+from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.services.telegram_share_service import TelegramShareService
+from sqlalchemy import distinct, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
-from sqlmodel import select
+from sqlmodel import col, select
 
 from src.api.deps import (
     AsyncSessionDep,
@@ -44,6 +47,7 @@ from src.schemas.common import DownloadUrlResponse
 from src.schemas.document import (
     DocumentLabelAdd,
     DocumentLinkRequest,
+    EntityDocumentCountRead,
     EntityDocumentCreate,
     EntityDocumentFileCreate,
     EntityDocumentFileRead,
@@ -319,6 +323,182 @@ async def list_unlinked_documents(
         default_column=EntityDocument.created_at,
     )
     return await paginate(db, stmt)
+
+
+# Exists because there was no way to answer "which drivers have documents"
+# except one list_documents call per driver. An agent asked exactly that,
+# found no aggregate, said so, and swept anyway until the run hit its token
+# limit. Kept out of the docstring below: that text is model context, not
+# documentation, and the two surfaces that carry it do not carry the same
+# amount. MCP passes the whole docstring; the generated manifest that
+# fleetmule-agents builds its tools from keeps only the lead paragraph and
+# caps it at 400 characters (scripts/generate_agent_tool_manifest.py). The
+# sub-agent that swept is on the second surface, so everything needed to
+# choose this tool over a sweep is in that lead paragraph, inside the cap.
+# What follows it reaches an MCP caller and the API docs, and no sub-agent —
+# which is where the ranking that keeps it short comes from, not from it
+# being unread.
+@router.get(
+    "/counts",
+    response_model=FleetPage[EntityDocumentCountRead],
+    dependencies=[Depends(require_carrier_permission("documents.view"))],
+    operation_id="get_document_counts",
+)
+async def get_document_counts(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    entity_type: EntityType,
+    has_files: bool = False,
+) -> Any:
+    """Document and file tallies, one row per entity of one type, busiest
+    first. Use this instead of one `list_documents` call per record: page 1's
+    `total` is how many hold at least one. `has_files=true` narrows which
+    entities appear, not which documents count — `file_count`, not
+    `document_count`, is the file tally. A null `entity_name` means the name
+    was unavailable, never that it has none.
+
+    Answering "who has documents" this way is a single call. The sweep it
+    replaces is a few hundred calls returning whole document rows on a carrier
+    with a few hundred drivers, and it will not finish. Entities with no
+    documents are absent rather than listed with zero, and `has_files=true` is
+    the stricter reading of "has documents" — at least one document with a
+    file attached.
+
+    `entity_name` is null in three cases, and they are not the same answer:
+    the entity type has no display name (inspections); the row points at a
+    record outside this carrier; or the caller may see documents but not the
+    entity itself — vehicle names need fleet access. A null is never evidence
+    that a record is unnamed, so report the tally and say the name was not
+    available rather than describing the entity as having none.
+    """
+    file_count = func.count(EntityDocumentFile.id)
+    document_count = func.count(distinct(EntityDocument.id))
+
+    stmt = (
+        select(
+            EntityDocument.entity_id.label("entity_id"),  # type: ignore[union-attr]
+            document_count.label("document_count"),
+            file_count.label("file_count"),
+        )
+        .outerjoin(
+            EntityDocumentFile,
+            EntityDocumentFile.document_id == EntityDocument.id,  # type: ignore[arg-type]
+        )
+        .where(
+            EntityDocument.client_id == client.id,
+            EntityDocument.entity_type == entity_type,
+            EntityDocument.entity_id.is_not(None),  # type: ignore[union-attr]
+        )
+        .group_by(EntityDocument.entity_id)  # type: ignore[arg-type]
+    )
+    if has_files:
+        stmt = stmt.having(file_count > 0)
+    # Busiest first, then by id so a page boundary is stable across calls.
+    stmt = stmt.order_by(document_count.desc(), EntityDocument.entity_id)
+
+    page = await paginate(db, stmt)
+
+    # One lookup for the whole page rather than one per row: the answer is
+    # per entity_type, and the page is already bounded by the page size.
+    names = await _entity_names(
+        db,
+        client,
+        current_user,
+        entity_type,
+        [row.entity_id for row in page.items],
+    )
+    page.items = [
+        EntityDocumentCountRead(
+            entity_id=row.entity_id,
+            entity_name=names.get(row.entity_id),
+            document_count=row.document_count,
+            file_count=row.file_count,
+        )
+        for row in page.items
+    ]
+    return page
+
+
+async def _entity_names(
+    db: AsyncSession,
+    client: Client,
+    current_user: User,
+    entity_type: EntityType,
+    entity_ids: list[int],
+) -> dict[int, str]:
+    """Display names for *entity_ids*; ids with no name are simply absent.
+
+    An id can be missing from the result for three unrelated reasons, and the
+    caller cannot tell them apart — the endpoint's own docstring says so,
+    because a model that reads a null as "this record has no name" reports it
+    that way to the user:
+
+    1. The type has no display name at all (an inspection).
+    2. The row points outside this carrier. ``entity_id`` is a polymorphic
+       column with no foreign key, so that is a shape the schema permits;
+       every lookup here is tenant-scoped on the name table as well as on the
+       documents it was reached from, which turns such a row into a nameless
+       one rather than into someone the caller may not see.
+    3. The caller may read documents but not the entity — see the vehicle
+       branch.
+    """
+    if not entity_ids:
+        return {}
+
+    names: dict[int, str] = {}
+
+    if entity_type in (EntityType.driver, EntityType.candidate):
+        # No extra permission check, unlike vehicles: `list_drivers` carries
+        # no carrier-permission gate of its own, so any member of this
+        # carrier can already read every driver's name. Withholding it here
+        # would protect nothing while making the rollup less useful. If that
+        # route ever grows a gate, this is the second place that has to know.
+        #
+        # Candidates are Driver rows in an earlier lifecycle stage — the same
+        # table, so the same lookup answers both.
+        rows = await db.exec(
+            select(Driver.id, Driver.first_name, Driver.last_name).where(
+                Driver.client_id == client.id,
+                col(Driver.id).in_(entity_ids),
+            )
+        )
+        names = {r.id: f"{r.first_name} {r.last_name}" for r in rows}
+
+    elif entity_type == EntityType.vehicle:
+        # A unit number is `fleet.view` data — that is what `list_vehicles`
+        # asks for — and this route is gated on `documents.view`, which is not
+        # the same set: `recruiter` and `driver_ops` hold the second and not
+        # the first. Returning the name unconditionally would hand them fleet
+        # identity no other call gives them, so the counts come back and the
+        # name does not. Deliberately not symmetrical with the driver branch
+        # above, for the reason given there.
+        if not await has_carrier_permission(db, current_user, client.id, "fleet.view"):
+            return {}
+        rows = await db.exec(
+            select(Vehicle.id, Vehicle.unit_number).where(
+                Vehicle.client_id == client.id,
+                col(Vehicle.id).in_(entity_ids),
+            )
+        )
+        names = {r.id: r.unit_number for r in rows}
+
+    elif entity_type == EntityType.carrier:
+        names = {client.id: client.name} if client.id in entity_ids else {}
+
+    # Every name column read above is non-nullable, and none of them is
+    # non-empty: a driver with blank name fields joins to `""`, and so would a
+    # blank unit number. That is a fourth `entity_name` state on top of the
+    # three documented above, and the one a model reports as "named, with an
+    # empty name" rather than as a name it could not get. Dropping it here
+    # rather than in each branch is what makes a branch added later inherit
+    # it — the three states above are the whole contract, and this keeps them
+    # the whole contract.
+    return {
+        entity_id: stripped
+        for entity_id, name in names.items()
+        if (stripped := name.strip())
+    }
 
 
 @router.post(
