@@ -1269,25 +1269,21 @@ def _evict_expired_vins(now: datetime) -> None:
         _vin_cache.clear()
 
 
-# Served at two paths, both real.
+# Served at two paths, both real, and neither may be removed.
 #
 # ``vin_router`` is mounted under prefix ``/vehicles`` and the route below
 # repeats the segment, so the historical spelling is the doubled
-# ``/api/v1/vehicles/vehicles/vin-decode``. That is what the committed agent
-# tool manifest carries, and fleetmule-agents consumes the manifest by pin, so
-# the doubled path has to keep answering until that pin moves — it stays the
-# one in the OpenAPI schema for exactly that reason.
+# ``/api/v1/vehicles/vehicles/vin-decode``. The committed agent tool manifest
+# carries that one and fleetmule-agents consumes the manifest by pin, so it
+# keeps answering — and stays the only one in the OpenAPI schema, or the
+# manifest would grow a second tool for a single call.
 #
-# ``/vin-decode`` below it is the spelling anyone writing the URL by hand
-# reaches for. Before it existed, guessing it returned 404 with nothing to say
-# why: ENG-637 moved fleetmule-platform-web onto it in anticipation, the alias
-# never shipped, and every VIN decode from the browser 404'd from then until
-# ENG-643 — which is why the add-vehicle form stopped filling Model.
+# ``/vin-decode`` is what anyone writing the URL by hand reaches for. It did
+# not exist until ENG-643, by which time fleetmule-platform-web had already
+# been moved onto it, so every VIN decode from the browser 404'd in between.
 #
-# Kept out of the schema so the manifest and its pinned consumer see one route,
-# not two tools for one call. When fleetmule-agents is next re-released off a
-# regenerated manifest, the doubled path can become the alias and this one the
-# documented route; until then neither may be removed.
+# When fleetmule-agents is next re-released off a regenerated manifest, the
+# doubled path can become the alias and this one the documented route.
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
