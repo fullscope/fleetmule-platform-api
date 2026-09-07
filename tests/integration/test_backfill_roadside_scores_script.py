@@ -11,6 +11,13 @@ tests/integration/test_pev_cleanup_script.py. It delegates the "is this score
 real?" question to ``compute_roadside_inspection_score``, so these cases are
 written in terms of inspection data rather than of a window length the script
 no longer knows about.
+
+Two other silent failures are pinned below. The write pass must pass each
+driver's own carrier weights — omitting them does not raise, it writes a
+composite the nightly would never write — and it must render a failure an
+operator can act on, which a bare ``TimeoutError`` does not do by default.
+``_recompute`` opens its own sessions, so those cases drive it with a fake
+session rather than the suite's.
 """
 
 from datetime import UTC, date, datetime, timedelta

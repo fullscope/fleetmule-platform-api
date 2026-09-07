@@ -48,7 +48,9 @@ there, and both fail silently when broken:
   it stays on the default until a worker consuming `agents` is actually running
   in that environment. Setting it is a deploy-time change, not a code change,
   and the value is stripped and rejected when blank for the same reason: a
-  trailing space in the env var mints a queue nobody serves.
+  trailing space in the env var mints a queue nobody serves. Locally the same
+  rule applies — set it only if your compose worker actually runs with
+  `-Q agents`, otherwise leave it alone and agent tasks stay on `celery`.
 - **DB-only, timer-driven work must not queue behind long agent runs.**
   `automation_runner` is deliberately not in `AGENT_TASK_GLOBS`: it carries
   `reap_zombie_runs`, the beat job that resets runs whose worker was SIGKILLed,

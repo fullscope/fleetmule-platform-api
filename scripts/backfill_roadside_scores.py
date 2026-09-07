@@ -25,7 +25,9 @@ script quietly disagreeing with the function it exists to clean up after.
 The correction is not a hand-written UPDATE either: it calls
 ``update_driver_all_scores``, the same entry point the nightly and the
 single-driver task use, so the composite and every sibling sub-score stay
-consistent with the field being cleared.
+consistent with the field being cleared. It passes each driver's own carrier
+weights, because the composite is weighted per carrier and recomputing without
+them would write a number the nightly would never write.
 
 Exit status is 0 for a clean dry run or a fully successful ``--execute``, and 1
 when at least one driver could not be recomputed. A dry run that *finds* rows
