@@ -5,7 +5,11 @@ import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import VehicleStatus, VehicleType
+from fleetmule_core.models.driver import (
+    VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+    VehicleStatus,
+    VehicleType,
+)
 from fleetmule_core.services import fleet_service
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -649,9 +653,6 @@ async def unassign_driver(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-# Matches Vehicle.unit_number's column width in fleetmule-core.
-VEHICLE_UNIT_NUMBER_MAX_LENGTH = 50
-
 MAX_REGISTRATION_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 # The vision agent retries three times and carries no deadline of its own.
@@ -692,10 +693,11 @@ class RegistrationScanResult(BaseModel):
     fail here rather than return null, which is how the VIN decode next door
     came to answer with no year.
 
-    ``unit_number`` needs ``ExtractedVehicleRegistrationData.unit_number``,
-    which fleetmule-core gains after v0.56.1. Reading it off an older pin
-    raises ``AttributeError`` at the mapping below, so the core release and the
-    pin bump both land before this does.
+    ``unit_number`` needs two things fleetmule-core gains after v0.56.1: the
+    extractor field of the same name, and ``VEHICLE_UNIT_NUMBER_MAX_LENGTH``.
+    The second is imported at module scope, so an older pin fails at import
+    rather than on a request — loud, and before any traffic. Either way the
+    core release and the pin bump land before this does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -777,10 +779,10 @@ async def scan_registration(
     plate_state = normalize_permit_state(data.license_plate_state)
     this_year = datetime.now(UTC).year
     year = data.year if data.year and 1900 <= data.year <= this_year + 2 else None
-    # Same rule for the unit number: the column holds 50 characters, so a
-    # longer read is a mis-read rather than a long unit. Dropped, not
-    # truncated — the form would prefill the truncation, the user has no
-    # reason to doubt it, and it is the field they cannot submit without.
+    # Same rule for the unit number: a read wider than the column is a
+    # mis-read rather than a long unit. Dropped, not truncated — the form
+    # would prefill the truncation, the user has no reason to doubt it, and
+    # it is the field they cannot submit without.
     unit_number = _read_text(data.unit_number)
     if unit_number and len(unit_number) > VEHICLE_UNIT_NUMBER_MAX_LENGTH:
         unit_number = None

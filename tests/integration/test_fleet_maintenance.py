@@ -2563,6 +2563,30 @@ class TestVINDecodeTidyPath:
         )
         assert response.status_code == 400
 
+    def test_vin_decode_is_the_only_route_whose_path_repeats_a_segment(self):
+        """No new mount may repeat its prefix the way this one does.
+
+        The doubling came from mounting a router under `/vehicles` whose route
+        path also starts `/vehicles`, and nothing failed when it happened — the
+        route simply answered somewhere nobody was calling. This pins the whole
+        class rather than the one instance: a second router mounted the same
+        way fails here instead of in production.
+        """
+        from src.main import app
+
+        def repeats_a_segment(path: str) -> bool:
+            segments = [s for s in path.split("/") if s]
+            return any(a == b for a, b in zip(segments, segments[1:], strict=False))
+
+        doubled = sorted(
+            {
+                path
+                for route in app.routes
+                if (path := getattr(route, "path", "")) and repeats_a_segment(path)
+            }
+        )
+        assert doubled == ["/api/v1/vehicles/vehicles/vin-decode"]
+
     def test_only_the_doubled_path_is_in_the_openapi_schema(self):
         """The manifest generator must see one route, not two tools for one call.
 
