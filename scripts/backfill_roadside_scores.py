@@ -184,9 +184,11 @@ async def _run(client_id: int | None, execute: bool) -> int:
         affected = await _find_fabricated(db, client_id)
 
     scope = f"carrier {client_id}" if client_id is not None else "all carriers"
-    print(f"scope   : {scope}")
-    print(f"affected: {len(affected)} non-archived drivers carry a stored 85 that")
-    print("          compute_roadside_inspection_score would not produce today")
+    print(f"scope    : {scope}")
+    print(
+        f"affected : {len(affected)} non-archived drivers store an 85 the scorer "
+        "would not produce"
+    )
 
     if not affected:
         print("\nNothing to correct. If you expected a non-zero count, check that")

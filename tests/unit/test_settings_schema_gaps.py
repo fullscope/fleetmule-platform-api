@@ -3,10 +3,15 @@ Coverage gap tests for settings and schema modules.
 
 Targets:
 - src/settings/settings.py  line 45  (prod env path in get_settings)
-- src/settings/infra.py     line 28  (MySQL pool options in RDBSettings)
-- src/settings/infra.py     line 98  (PROXY_TRUSTED_HOSTS blank rejection)
+- src/settings/infra.py     RDBSettings MySQL pool options
+- src/settings/infra.py     PROXY_TRUSTED_HOSTS blank rejection
+- src/settings/infra.py     AGENT_QUEUE_NAME blank / padded rejection
 - src/schemas/client.py     lines 100-111 (HiringPipelineSettings.validate_steps)
 - src/schemas/esign.py      lines 341-349 (EsignSignatureCreate.validate_signature_data)
+
+The infra.py entries name symbols rather than lines: adding AGENT_QUEUE_NAME
+shifted the two below it, and a line number that moves whenever the file grows
+points somewhere else by the time anyone reads it.
 """
 
 import os
