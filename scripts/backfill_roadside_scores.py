@@ -56,6 +56,7 @@ from fleetmule_core.services.driver_scoring_service import (  # noqa: E402
     update_driver_all_scores,
 )
 from sqlmodel import select  # noqa: E402
+from sqlmodel.ext.asyncio.session import AsyncSession  # noqa: E402
 
 from src.workers.async_bridge import get_async_db  # noqa: E402
 
@@ -91,7 +92,9 @@ def _describe(exc: BaseException) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-async def _find_fabricated(db, client_id: int | None) -> list[tuple[int, int | None]]:
+async def _find_fabricated(
+    db: AsyncSession, client_id: int | None
+) -> list[tuple[int, int | None]]:
     """Non-archived drivers whose stored 85 the scorer would no longer produce.
 
     Returns ``(driver_id, client_id)`` pairs — the carrier is needed on the write
@@ -116,7 +119,9 @@ async def _find_fabricated(db, client_id: int | None) -> list[tuple[int, int | N
 
 
 async def _weights_for(
-    db, client_id: int | None, cache: dict[int | None, dict[str, float] | None]
+    db: AsyncSession,
+    client_id: int | None,
+    cache: dict[int | None, dict[str, float] | None],
 ) -> dict[str, float] | None:
     """This carrier's score weights, read once per carrier.
 
