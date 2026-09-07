@@ -87,6 +87,7 @@ from src.services.unifiedchat_service.conversation_member_service import (
 from src.services.unifiedchat_service.usage_tracking import (
     track_conversation_analysis_tokens,
 )
+from src.utils.email_quotes import strip_quoted_reply
 
 logger = structlog.get_logger(__name__)
 
@@ -902,6 +903,13 @@ class ConversationAnalysisService:
         return "contact"
 
     def _extract_content(self, m: UcMessage) -> str:
+        """The body text of one message as the transcript should carry it.
+
+        Email replies are de-quoted: the transcript already lists every earlier
+        message on its own line, so leaving the quoted chain in makes each
+        message repeat the ones before it — six real messages arrive as one
+        matter told six times, and the agent starts reasoning about copies.
+        """
         if m.content_type == "voice_call":
             data = (m.content_attributes or {}).get("data") or {}
             transcript = data.get("transcript") or {}
@@ -909,7 +917,7 @@ class ConversationAnalysisService:
             if not dialogue:
                 return ""
             return f"(call transcript)\n{dialogue}"
-        return m.content or ""
+        return strip_quoted_reply(m.content or "")
 
     def _attachment_marker(self, m: UcMessage) -> str:
         """Build an ``[ATTACHMENTS ...]`` marker the agent can cite, or ''."""

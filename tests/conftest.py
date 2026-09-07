@@ -82,6 +82,11 @@ def test_settings():
     # Subscription routes 404 via require_subscription_enabled when off; the
     # subscription/onboarding tests assume the feature is on, so force-enable.
     os.environ["APP_SUBSCRIPTION_ENABLED"] = "true"
+    # Molly Autopilot's platform switch ships off (a deploy must not start
+    # metering model calls on every carrier's inbox). The autopilot tests are
+    # about what happens once somebody has turned it on, so force-enable here;
+    # the tests that cover the switch itself flip it back off explicitly.
+    os.environ["APP_AUTOPILOT_ENABLED"] = "true"
     # Use a proper 32-byte test secret key to avoid JWT warnings
     os.environ["APP_SECRET_KEY"] = (
         "test-secret-key-32-bytes-minimum-length-1234567890abcdef"

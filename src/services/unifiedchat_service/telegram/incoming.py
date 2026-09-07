@@ -375,43 +375,45 @@ class TelegramIncomingMessageService:
             caption = message_data.get("caption", "")
             # Pick the largest photo (last in the array) for display
             largest = photos[-1] if photos else {}
-            file_id = largest.get("file_id")
-            media_attrs: dict = {
-                "telegram_file_id": file_id,
-                "telegram_file_unique_id": largest.get("file_unique_id"),
-                "image_width": largest.get("width"),
-                "image_height": largest.get("height"),
-            }
-            # Eagerly resolve file_path so the proxy can skip getFile later
-            if file_id:
-                file_path = await self._resolve_telegram_file_path(file_id)
-                if file_path:
-                    media_attrs["telegram_file_path"] = file_path
+            media_attrs = await self._media_attrs(
+                largest,
+                image_width=largest.get("width"),
+                image_height=largest.get("height"),
+            )
             return caption or None, ContentType.image, media_attrs
         if doc := message_data.get("document"):
-            file_id = doc.get("file_id")
-            media_attrs = {
-                "telegram_file_id": file_id,
-                "telegram_file_unique_id": doc.get("file_unique_id"),
-                "file_name": doc.get("file_name"),
-                "file_size": doc.get("file_size"),
-                "mime_type": doc.get("mime_type"),
-            }
-            if file_id:
-                file_path = await self._resolve_telegram_file_path(file_id)
-                if file_path:
-                    media_attrs["telegram_file_path"] = file_path
             return (
                 message_data.get("caption") or doc.get("file_name", "Document"),
                 ContentType.file,
-                media_attrs,
+                await self._media_attrs(doc),
             )
-        if message_data.get("audio"):
-            return message_data.get("caption", "Audio"), ContentType.audio, None
-        if message_data.get("video"):
-            return message_data.get("caption", "Video"), ContentType.video, None
-        if message_data.get("voice"):
-            return "Voice message", ContentType.audio, None
+        # Audio, video and voice go through the same reference capture as a
+        # document. They used to return no attributes at all, which left the
+        # file unreachable by anything downstream — the attachment proxy looks
+        # a message up by ``telegram_file_id``, and so does every pipeline that
+        # pulls a message's files onto a task or a claim. A driver's dashcam
+        # clip of the collision is the single most valuable piece of evidence a
+        # claim can carry, and it was arriving as the word "Video".
+        if audio := message_data.get("audio"):
+            return (
+                message_data.get("caption") or audio.get("title") or "Audio",
+                ContentType.audio,
+                await self._media_attrs(audio),
+            )
+        if video := message_data.get("video"):
+            return (
+                message_data.get("caption") or "Video",
+                ContentType.video,
+                await self._media_attrs(
+                    video,
+                    image_width=video.get("width"),
+                    image_height=video.get("height"),
+                ),
+            )
+        if note := message_data.get("video_note"):
+            return "Video message", ContentType.video, await self._media_attrs(note)
+        if voice := message_data.get("voice"):
+            return "Voice message", ContentType.audio, await self._media_attrs(voice)
         if message_data.get("sticker"):
             emoji = message_data["sticker"].get("emoji", "Sticker")
             return emoji, ContentType.sticker, None
@@ -426,6 +428,35 @@ class TelegramIncomingMessageService:
                 None,
             )
         return None, ContentType.text, None
+
+    async def _media_attrs(self, payload: dict, **extra) -> dict:
+        """Content attributes for one Telegram media object.
+
+        ``telegram_file_id`` is the whole point: it is the only handle anything
+        downstream has on the bytes. ``telegram_file_path`` is resolved eagerly
+        so the attachment proxy can skip a getFile round-trip, and its absence
+        is not an error — the proxy re-resolves, and so does the file fetcher.
+        """
+        file_id = payload.get("file_id")
+        optional = {
+            "telegram_file_unique_id": payload.get("file_unique_id"),
+            "file_name": payload.get("file_name"),
+            "file_size": payload.get("file_size"),
+            "mime_type": payload.get("mime_type"),
+            **extra,
+        }
+        # ``telegram_file_id`` is always present, even as None: the proxy and
+        # the file fetchers both look messages up by that key, and a media
+        # message that carries no key at all is a different shape to them than
+        # one whose key is empty. The rest are omitted when absent — a photo
+        # has no ``mime_type`` and saying so with a null helps nobody.
+        attrs: dict = {"telegram_file_id": file_id}
+        attrs.update({k: v for k, v in optional.items() if v is not None})
+        if file_id:
+            file_path = await self._resolve_telegram_file_path(file_id)
+            if file_path:
+                attrs["telegram_file_path"] = file_path
+        return attrs
 
     @staticmethod
     async def _resolve_telegram_file_path(file_id: str) -> str | None:

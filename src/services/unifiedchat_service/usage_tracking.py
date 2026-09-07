@@ -31,6 +31,7 @@ from src.services.unifiedchat_service.providers import (
     sends_from_own_mailbox,
 )
 from src.services.unifiedchat_service.usage_categories import (
+    CATEGORY_UC_AUTOPILOT_TRIAGE,
     CATEGORY_UC_CALL_INCOMING,
     CATEGORY_UC_CALL_OUTGOING,
     CATEGORY_UC_CALL_SUMMARY,
@@ -312,6 +313,47 @@ async def track_conversation_analysis_tokens(
     )
 
 
+async def track_autopilot_triage_tokens(
+    db: AsyncSession,
+    *,
+    carrier_id: int | None,
+    input_tokens: int,
+    output_tokens: int,
+    inbox_id: int | None,
+    conversation_id: int | None,
+    message_id: int | None,
+    model_spec: str | None = None,
+    user_id: int | None = None,
+) -> None:
+    """Record the autopilot classifier's LLM tokens for one message.
+
+    One Gemini request per inbound message, so one token-weighted record per
+    message. Tracked separately from ``uc_conversation_analysis`` because they
+    are different products with different cost profiles — analysis runs once per
+    debounced conversation burst, triage runs on every message — and a carrier
+    reviewing its bill needs to be able to tell them apart.
+    """
+    if carrier_id is None:
+        return
+    if input_tokens <= 0 and output_tokens <= 0:
+        return
+    await record_usage(
+        db,
+        carrier_id=carrier_id,
+        user_id=user_id,
+        category=CATEGORY_UC_AUTOPILOT_TRIAGE,
+        source=SOURCE_UC,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        model_spec=model_spec,
+        metadata={
+            "inbox_id": inbox_id,
+            "conversation_id": conversation_id,
+            "message_id": message_id,
+        },
+    )
+
+
 async def _record_seconds(
     db: AsyncSession,
     *,
@@ -352,6 +394,7 @@ async def _record_seconds(
 
 
 __all__ = [
+    "track_autopilot_triage_tokens",
     "track_call_completed",
     "track_call_summary_tokens",
     "track_call_transcription",
