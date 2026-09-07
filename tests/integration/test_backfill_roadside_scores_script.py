@@ -20,6 +20,7 @@ operator can act on, which a bare ``TimeoutError`` does not do by default.
 session rather than the suite's.
 """
 
+import contextlib
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
@@ -31,6 +32,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from scripts.backfill_roadside_scores import _describe, _find_fabricated
 from src.core.security import get_password_hash
+
+
+@contextlib.asynccontextmanager
+async def _fake_db():
+    """A stand-in for the script's own session, exposing only what it touches.
+
+    ``_recompute`` manages its own sessions through ``get_async_db``, so it
+    cannot be driven with the suite's fixture — committing inside one would end
+    the transaction the fixture rolls back.
+    """
+
+    class _Session:
+        @contextlib.asynccontextmanager
+        async def begin_nested(self):
+            yield None
+
+        async def commit(self):
+            return None
+
+    yield _Session()
 
 
 def _ids(rows: list[tuple[int, int | None]]) -> list[int]:
@@ -194,23 +215,7 @@ class TestRecomputeUsesPerCarrierWeights:
     async def test_each_driver_is_recomputed_with_its_own_carrier_weights(
         self, monkeypatch: pytest.MonkeyPatch
     ):
-        import contextlib
-
         from scripts import backfill_roadside_scores as script
-
-        @contextlib.asynccontextmanager
-        async def _fake_db():
-            class _Session:
-                """Only what _recompute touches: a savepoint and a commit."""
-
-                @contextlib.asynccontextmanager
-                async def begin_nested(self):
-                    yield None
-
-                async def commit(self):
-                    return None
-
-            yield _Session()
 
         carrier_weights = {
             7: {"samsara": 0.10, "mvr": 0.10, "psp": 0.10, "roadside": 0.70},
@@ -218,10 +223,12 @@ class TestRecomputeUsesPerCarrierWeights:
         }
         seen: list[tuple[int, dict | None]] = []
 
-        async def _fake_load(db, client_id):
+        async def _fake_load(db, client_id, **_rest):
             return carrier_weights[client_id]
 
-        async def _fake_update(db, driver_id, *, weights=None):
+        async def _fake_update(db, driver_id, *, weights=None, **_rest):
+            # **_rest so a new parameter on the real function does not become a
+            # TypeError that _recompute's broad except reports as a failed row.
             seen.append((driver_id, weights))
 
         monkeypatch.setattr(script, "get_async_db", _fake_db)
@@ -243,31 +250,15 @@ class TestRecomputeUsesPerCarrierWeights:
     ):
         """A fleet is one carrier repeated; re-reading its settings per driver
         turns a per-group lookup into a per-row one."""
-        import contextlib
-
         from scripts import backfill_roadside_scores as script
-
-        @contextlib.asynccontextmanager
-        async def _fake_db():
-            class _Session:
-                """Only what _recompute touches: a savepoint and a commit."""
-
-                @contextlib.asynccontextmanager
-                async def begin_nested(self):
-                    yield None
-
-                async def commit(self):
-                    return None
-
-            yield _Session()
 
         loads: list[int | None] = []
 
-        async def _fake_load(db, client_id):
+        async def _fake_load(db, client_id, **_rest):
             loads.append(client_id)
             return None
 
-        async def _fake_update(db, driver_id, *, weights=None):
+        async def _fake_update(db, driver_id, *, weights=None, **_rest):
             return None
 
         monkeypatch.setattr(script, "get_async_db", _fake_db)

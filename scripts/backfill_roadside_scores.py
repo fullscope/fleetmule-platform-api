@@ -130,10 +130,11 @@ async def _recompute(affected: list[tuple[int, int | None]]) -> tuple[int, int]:
             async with get_async_db() as db:
                 for driver_id, driver_client_id in chunk:
                     try:
+                        # `not in` rather than .get(): None is a real cached
+                        # value, meaning "this carrier has no custom weights".
                         if driver_client_id not in weights_cache:
-                            weights_cache[
-                                driver_client_id
-                            ] = await _load_carrier_weights(db, driver_client_id)
+                            loaded = await _load_carrier_weights(db, driver_client_id)
+                            weights_cache[driver_client_id] = loaded
                         # Per-driver SAVEPOINT so one bad row rolls back alone
                         # and leaves the shared chunk session usable — the same
                         # two-layer isolation the nightly batch uses.
