@@ -1439,6 +1439,71 @@ class TestScanRegistration:
         assert response.json()["unit_number"] is None
 
     @pytest.mark.asyncio
+    async def test_overlong_unit_number_is_dropped_rather_than_truncated(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A read too long to be a unit number is dropped, like a bad year.
+
+        unit_number is the one field the add form will not submit without, so
+        a truncation prefilled here is the value most likely to be saved
+        unexamined — and it would look exactly as authoritative as a real one.
+        """
+        tc = await _make_client(db, "SR444444", "Scan Registration Long Unit")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(unit_number="X" * 51))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["unit_number"] is None
+
+    @pytest.mark.asyncio
+    async def test_unit_number_at_the_column_limit_is_kept(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The boundary itself is a real unit, not a mis-read."""
+        tc = await _make_client(db, "SR555555", "Scan Registration Limit Unit")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(unit_number="X" * 50))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["unit_number"] == "X" * 50
+
+    @pytest.mark.asyncio
     async def test_scan_registration_accepts_a_pdf_cab_card(
         self,
         client: AsyncClient,

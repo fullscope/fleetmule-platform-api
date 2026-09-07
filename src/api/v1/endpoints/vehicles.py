@@ -649,6 +649,9 @@ async def unassign_driver(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
+# Matches Vehicle.unit_number's column width in fleetmule-core.
+VEHICLE_UNIT_NUMBER_MAX_LENGTH = 50
+
 MAX_REGISTRATION_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 # The vision agent retries three times and carries no deadline of its own.
@@ -774,6 +777,13 @@ async def scan_registration(
     plate_state = normalize_permit_state(data.license_plate_state)
     this_year = datetime.now(UTC).year
     year = data.year if data.year and 1900 <= data.year <= this_year + 2 else None
+    # Same rule for the unit number: the column holds 50 characters, so a
+    # longer read is a mis-read rather than a long unit. Dropped, not
+    # truncated — the form would prefill the truncation, the user has no
+    # reason to doubt it, and it is the field they cannot submit without.
+    unit_number = _read_text(data.unit_number)
+    if unit_number and len(unit_number) > VEHICLE_UNIT_NUMBER_MAX_LENGTH:
+        unit_number = None
 
     return RegistrationScanResult(
         # Cards print VINs in spaced groups; the form wants 17 unbroken chars.
@@ -781,7 +791,7 @@ async def scan_registration(
         make=_read_text(data.make),
         model=_read_text(data.model),
         year=year,
-        unit_number=_read_text(data.unit_number),
+        unit_number=unit_number,
         license_plate=_read_text(data.license_plate),
         license_plate_state=plate_state if len(plate_state) == 2 else None,
         vehicle_type=_read_text(data.vehicle_type),
