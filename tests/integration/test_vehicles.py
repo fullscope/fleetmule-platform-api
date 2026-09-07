@@ -16,6 +16,7 @@ from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
+    VEHICLE_UNIT_NUMBER_MAX_LENGTH,
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -1379,8 +1380,12 @@ class TestScanRegistration:
         [
             ("SR222221", None, None),
             ("SR222222", "   ", None),
-            ("SR222223", "X" * 51, None),
-            ("SR222224", "X" * 50, "X" * 50),
+            ("SR222223", "X" * (VEHICLE_UNIT_NUMBER_MAX_LENGTH + 1), None),
+            (
+                "SR222224",
+                "X" * VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+                "X" * VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+            ),
             ("SR222225", " TRK-129 ", "TRK-129"),
         ],
         ids=["absent", "blank", "wider-than-the-column", "at-the-limit", "padded"],
