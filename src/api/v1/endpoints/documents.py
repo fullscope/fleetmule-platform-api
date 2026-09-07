@@ -332,10 +332,12 @@ async def list_unlinked_documents(
 # documentation, and the two surfaces that carry it do not carry the same
 # amount. MCP passes the whole docstring; the generated manifest that
 # fleetmule-agents builds its tools from keeps only the lead paragraph and
-# caps it at 400 characters (scripts/generate_agent_tool_manifest.py). So
-# everything a caller needs in order to choose this tool over a sweep is in
-# that lead paragraph, inside the cap; the paragraphs after it are for a
-# human reading the API docs and reach no model.
+# caps it at 400 characters (scripts/generate_agent_tool_manifest.py). The
+# sub-agent that swept is on the second surface, so everything needed to
+# choose this tool over a sweep is in that lead paragraph, inside the cap.
+# What follows it reaches an MCP caller and the API docs, and no sub-agent —
+# which is where the ranking that keeps it short comes from, not from it
+# being unread.
 @router.get(
     "/counts",
     response_model=FleetPage[EntityDocumentCountRead],
