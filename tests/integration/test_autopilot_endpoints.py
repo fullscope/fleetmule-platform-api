@@ -537,6 +537,7 @@ class TestLadderThroughTheApi:
         carrier = await _carrier(db, "7770019")
         await give_carrier_access(db, admin_user, carrier)
         body = await _record_actions(client, carrier, db, admin_token, 5)
+        assert body["status"] == "suggested"
 
         response = await client.post(
             f"{_base(carrier.id)}/rules/{body['id']}/resume",
@@ -552,9 +553,13 @@ class TestLadderThroughTheApi:
         await give_carrier_access(db, admin_user, carrier)
         body = await _record_actions(client, carrier, db, admin_token, 5)
         rule_id = body["id"]
-        await client.post(
+        declined = await client.post(
             f"{_base(carrier.id)}/rules/{rule_id}/decline", headers=_auth(admin_token)
         )
+        # Without this the case is untested: a decline that silently failed
+        # leaves the rule `suggested`, which also 409s, and the assertion below
+        # would pass having proved nothing about a declined rule.
+        assert declined.json()["status"] == "declined"
 
         response = await client.post(
             f"{_base(carrier.id)}/rules/{rule_id}/resume", headers=_auth(admin_token)
@@ -574,9 +579,10 @@ class TestLadderThroughTheApi:
         await give_carrier_access(db, admin_user, carrier)
         body = await _record_actions(client, carrier, db, admin_token, 5)
         rule_id = body["id"]
-        await client.post(
+        declined = await client.post(
             f"{_base(carrier.id)}/rules/{rule_id}/decline", headers=_auth(admin_token)
         )
+        assert declined.json()["status"] == "declined"
 
         paused = await client.post(
             f"{_base(carrier.id)}/rules/{rule_id}/pause",
@@ -597,6 +603,7 @@ class TestLadderThroughTheApi:
         carrier = await _carrier(db, "7770022")
         await give_carrier_access(db, admin_user, carrier)
         body = await _record_actions(client, carrier, db, admin_token, 5)
+        assert body["status"] == "suggested"
 
         response = await client.post(
             f"{_base(carrier.id)}/rules/{body['id']}/pause",
