@@ -1374,24 +1374,43 @@ class TestScanRegistration:
         assert rows.all() == []
 
     @pytest.mark.asyncio
-    async def test_unit_number_absent_from_the_card_comes_back_null(
+    @pytest.mark.parametrize(
+        ("dot", "read", "expected"),
+        [
+            ("SR222221", None, None),
+            ("SR222222", "   ", None),
+            ("SR222223", "X" * 51, None),
+            ("SR222224", "X" * 50, "X" * 50),
+            ("SR222225", " TRK-129 ", "TRK-129"),
+        ],
+        ids=["absent", "blank", "wider-than-the-column", "at-the-limit", "padded"],
+    )
+    async def test_unit_number_normalisation(
         self,
+        dot: str,
+        read: str | None,
+        expected: str | None,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
-        """A registration without a unit number reports absence, not an empty one.
+        """What the endpoint does with each shape of unit number it can read.
 
-        The form treats "" and null alike for filling, but the banner counts
-        what it filled — an empty string would be offered, rejected, and
-        reported as a field the card carried. Absent has one spelling here.
+        Absence has one spelling on the way out: the response type promises
+        ``string | null``, and a blank read returned as ``""`` would be a
+        second one, which a consumer testing ``!== null`` reads as a value.
+
+        A read wider than the column is dropped rather than truncated, the
+        same rule the year and the plate state already follow — the form
+        prefills what comes back, the user has no reason to doubt it, and
+        this is the field they cannot submit without.
         """
-        tc = await _make_client(db, "SR222222", "Scan Registration No Unit")
+        tc = await _make_client(db, dot, f"Scan Unit {dot}")
         await _add_membership(db, admin_user, tc)
 
         with _patch_extractor(
-            new=AsyncMock(return_value=_extracted_registration(unit_number=None))
+            new=AsyncMock(return_value=_extracted_registration(unit_number=read))
         ):
             response = await client.post(
                 f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
@@ -1406,102 +1425,7 @@ class TestScanRegistration:
             )
 
         assert response.status_code == 200
-        assert response.json()["unit_number"] is None
-
-    @pytest.mark.asyncio
-    async def test_unit_number_of_only_whitespace_comes_back_null(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """A blank read is absence too — the same spelling as never-read."""
-        tc = await _make_client(db, "SR333333", "Scan Registration Blank Unit")
-        await _add_membership(db, admin_user, tc)
-
-        with _patch_extractor(
-            new=AsyncMock(return_value=_extracted_registration(unit_number="   "))
-        ):
-            response = await client.post(
-                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
-                files={
-                    "file": (
-                        "cabcard.jpg",
-                        b"\xff\xd8\xff-not-a-real-jpeg",
-                        "image/jpeg",
-                    )
-                },
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        assert response.status_code == 200
-        assert response.json()["unit_number"] is None
-
-    @pytest.mark.asyncio
-    async def test_overlong_unit_number_is_dropped_rather_than_truncated(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """A read too long to be a unit number is dropped, like a bad year.
-
-        unit_number is the one field the add form will not submit without, so
-        a truncation prefilled here is the value most likely to be saved
-        unexamined — and it would look exactly as authoritative as a real one.
-        """
-        tc = await _make_client(db, "SR444444", "Scan Registration Long Unit")
-        await _add_membership(db, admin_user, tc)
-
-        with _patch_extractor(
-            new=AsyncMock(return_value=_extracted_registration(unit_number="X" * 51))
-        ):
-            response = await client.post(
-                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
-                files={
-                    "file": (
-                        "cabcard.jpg",
-                        b"\xff\xd8\xff-not-a-real-jpeg",
-                        "image/jpeg",
-                    )
-                },
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        assert response.status_code == 200
-        assert response.json()["unit_number"] is None
-
-    @pytest.mark.asyncio
-    async def test_unit_number_at_the_column_limit_is_kept(
-        self,
-        client: AsyncClient,
-        db: AsyncSession,
-        admin_user: User,
-        admin_token: str,
-    ):
-        """The boundary itself is a real unit, not a mis-read."""
-        tc = await _make_client(db, "SR555555", "Scan Registration Limit Unit")
-        await _add_membership(db, admin_user, tc)
-
-        with _patch_extractor(
-            new=AsyncMock(return_value=_extracted_registration(unit_number="X" * 50))
-        ):
-            response = await client.post(
-                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
-                files={
-                    "file": (
-                        "cabcard.jpg",
-                        b"\xff\xd8\xff-not-a-real-jpeg",
-                        "image/jpeg",
-                    )
-                },
-                headers={"Authorization": f"Bearer {admin_token}"},
-            )
-
-        assert response.status_code == 200
-        assert response.json()["unit_number"] == "X" * 50
+        assert response.json()["unit_number"] == expected
 
     @pytest.mark.asyncio
     async def test_scan_registration_accepts_a_pdf_cab_card(

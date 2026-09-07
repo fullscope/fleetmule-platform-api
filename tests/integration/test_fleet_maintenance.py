@@ -2540,12 +2540,18 @@ class TestVINDecodeTidyPath:
         client: AsyncClient,
         db: AsyncSession,
     ):
-        """The alias inherits the route's auth, not an exemption from it."""
-        response = await client.get(
-            "/api/v1/vehicles/vin-decode",
-            params={"vin": "4V4NC9EG6KN898959"},
+        """The alias inherits the route's auth, not an exemption from it.
+
+        Compared against the doubled path rather than asserted as a bare
+        number: what matters is that the two agree, so the alias cannot
+        become the softer door in.
+        """
+        params = {"vin": "4V4NC9EG6KN898959"}
+        tidy = await client.get("/api/v1/vehicles/vin-decode", params=params)
+        doubled = await client.get(
+            "/api/v1/vehicles/vehicles/vin-decode", params=params
         )
-        assert response.status_code in (401, 403)
+        assert tidy.status_code == doubled.status_code == 401
 
     @pytest.mark.asyncio
     async def test_tidy_path_rejects_a_malformed_vin(
@@ -2555,13 +2561,26 @@ class TestVINDecodeTidyPath:
         admin_user: User,
         admin_token: str,
     ):
-        """And its validation, so the alias cannot become a laxer door in."""
-        response = await client.get(
-            "/api/v1/vehicles/vin-decode",
-            params={"vin": "not a vin!"},
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
+        """And its validation, so the alias cannot become a laxer door in.
+
+        vPIC is patched and asserted unused rather than merely stubbed: the
+        VIN is validated before it reaches the upstream URL, so "never called"
+        is the property under test. Without the patch a regression here would
+        put a real request to NHTSA in the default suite.
+        """
+        upstream = _mock_vpic_client({"Results": [{"ErrorCode": "0"}]})
+        with patch(
+            "src.api.v1.endpoints.fleet_maintenance.httpx.AsyncClient",
+            return_value=upstream,
+        ):
+            response = await client.get(
+                "/api/v1/vehicles/vin-decode",
+                params={"vin": "not a vin!"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
         assert response.status_code == 400
+        upstream.get.assert_not_called()
 
     def test_vin_decode_is_the_only_route_whose_path_repeats_a_segment(self):
         """No new mount may repeat its prefix the way this one does.
