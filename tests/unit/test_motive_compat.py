@@ -30,9 +30,7 @@ async def test_compat_sends_x_api_key():
         return real_client(*args, **kwargs)
 
     svc = MotiveService()
-    with patch(
-        "src.services.motive_compat._core_get_motive_service", return_value=svc
-    ):
+    with patch("src.services.motive_compat._core_get_motive_service", return_value=svc):
         with patch("src.services.motive_compat.httpx.AsyncClient", factory):
             wrapped = get_motive_service()
             await wrapped._request("KEY-1", "GET", "/v1/users")
@@ -53,9 +51,7 @@ async def test_compat_401_is_auth_error():
         return real_client(*args, **kwargs)
 
     svc = MotiveService()
-    with patch(
-        "src.services.motive_compat._core_get_motive_service", return_value=svc
-    ):
+    with patch("src.services.motive_compat._core_get_motive_service", return_value=svc):
         with patch("src.services.motive_compat.httpx.AsyncClient", factory):
             wrapped = get_motive_service()
             with pytest.raises(MotiveAuthError):
@@ -74,9 +70,7 @@ async def test_compat_500_is_api_error():
         return real_client(*args, **kwargs)
 
     svc = MotiveService()
-    with patch(
-        "src.services.motive_compat._core_get_motive_service", return_value=svc
-    ):
+    with patch("src.services.motive_compat._core_get_motive_service", return_value=svc):
         with patch("src.services.motive_compat.httpx.AsyncClient", factory):
             wrapped = get_motive_service()
             with pytest.raises(MotiveApiError):

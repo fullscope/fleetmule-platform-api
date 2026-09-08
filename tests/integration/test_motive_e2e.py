@@ -27,9 +27,7 @@ def _core_namespaces_event_ids() -> bool:
         from fleetmule_core.services import motive_safety_event_service as s
 
         return (
-            s.extract_external_event_id(
-                {"action": "speeding_event_created", "id": 777}
-            )
+            s.extract_external_event_id({"action": "speeding_event_created", "id": 777})
             == "spd:777"
         )
     except Exception:

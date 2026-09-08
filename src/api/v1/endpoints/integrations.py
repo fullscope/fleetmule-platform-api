@@ -120,7 +120,6 @@ async def _validate_motive(
         MotiveApiError,
         MotiveAuthError,
     )
-    from fleetmule_core.services import motive_credential_service
 
     from src.services.motive_compat import get_motive_service
 

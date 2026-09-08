@@ -99,9 +99,13 @@ def _persist_webhook(
         kwargs["enabled"] = enabled
     motive_credential_service.store_webhook_registration(integration, **kwargs)
     write_webhook_enabled(integration, enabled)
-    if enabled is None and "enabled" not in inspect.signature(
-        motive_credential_service.store_webhook_registration
-    ).parameters:
+    if (
+        enabled is None
+        and "enabled"
+        not in inspect.signature(
+            motive_credential_service.store_webhook_registration
+        ).parameters
+    ):
         logger.warning(
             "motive_store_webhook_registration_no_enabled_kwarg",
             integration_id=getattr(integration, "id", None),
