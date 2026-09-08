@@ -27,7 +27,6 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import list_carrier_members
 from fleetmule_core.services import audit_service
 from fleetmule_core.services.compliance_service import (
-    ensure_system_automations,
     system_automations_pausable,
 )
 from sqlalchemy import distinct, func
@@ -43,6 +42,7 @@ from src.schemas.admin import (
     PlatformStatistics,
 )
 from src.schemas.carrier import AdminCarrierRead, CarrierMemberRead
+from src.services.system_automations import seed_system_automations
 
 log = structlog.get_logger()
 
@@ -295,13 +295,13 @@ async def update_carrier_automation_policy(
     flag_modified(carrier, "settings")
     db.add(carrier)
 
-    await ensure_system_automations(
+    await seed_system_automations(
         db, carrier.id, pausable=data.system_automations_pausable
     )
 
     # audit_service.record() commits internally — this is the single commit
     # point that atomically persists the settings change, the
-    # ensure_system_automations row changes, and the audit entry together
+    # seed_system_automations row changes, and the audit entry together
     # (previously carrier.save(db) committed the settings change on its own,
     # ahead of the automation-row changes and the final db.commit()).
     await audit_service.record(
