@@ -63,6 +63,12 @@ from src.schemas.permit import (
     StartInventoryFetchRequest,
     SyncResultRead,
 )
+from src.services.permit_failure_public import (
+    CANCELLATION_UNKNOWN_CATEGORY,
+    public_failure_view,
+    public_task_result,
+    scrub_message,
+)
 from src.services.permit_fetch_service import (
     ACTIVE_FETCH_STATUSES,
     close_stale_fetch,
@@ -362,7 +368,7 @@ async def trigger_sync(
 ) -> Any:
     """Trigger a full inventory sync between the portal and local DB.
 
-    Returns HTTP 202 immediately; the sync runs asynchronously via Celery.
+    Returns HTTP 202 immediately; the sync runs in the background.
     Returns HTTP 404 if the portal does not support SYNC_INVENTORY.
     """
     if not has_capability(permit_type, PortalCapability.SYNC_INVENTORY):
@@ -423,8 +429,8 @@ async def get_portal_inventory(
     For HTTP-only portals (e.g. Kentucky): runs synchronously, returns 200
     with the vehicle list.
 
-    For browser portals (e.g. Oregon, NM, NY): dispatches a Celery task and
-    returns 202 immediately.  Poll the task status via
+    For portals that need extra processing time (e.g. Oregon, NM, NY): runs in
+    the background and returns 202 immediately. Poll the task status via
     GET /portal/task/{task_id} — the result will contain the vehicle list.
 
     Returns HTTP 404 if the portal does not support LIST_VEHICLES.
@@ -518,10 +524,10 @@ async def start_inventory_fetch(
 ) -> Any:
     """Start a full portal inventory fetch (all units + permit documents).
 
-    Creates a ``PermitInventoryFetch`` job row and dispatches the Celery worker,
-    returning HTTP 202 with the job so the UI can immediately show progress and
-    survive a page reload.  404 if the portal cannot list vehicles; 409 if a
-    fetch is already running for this portal.
+    Creates a ``PermitInventoryFetch`` job row and starts the fetch in the
+    background, returning HTTP 202 with the job so the UI can immediately show
+    progress and survive a page reload.  404 if the portal cannot list
+    vehicles; 409 if a fetch is already running for this portal.
 
     The body is optional because every field on it is — it carries only the
     "alert me when it finishes" flag, which defaults to off for a caller that
@@ -752,11 +758,11 @@ async def cancel_inventory_fetch(
     """Cancel a fetch run and return the portal to normal immediately.
 
     The run is closed in this request — same for every portal, queued or
-    running — so the operator gets the portal back at once rather than watching
-    "Cancelling…" while a browser session unwinds. Stopping the work itself is
-    cooperative: the ``cancel_requested`` flag is what a worker mid-run polls
-    between units and inside every long portal call (the ``--pool=solo`` browser
-    worker can't be hard-revoked mid-unit).
+    running — so the operator gets the portal back at once rather than
+    watching "Cancelling…" while the background run winds down. Stopping the
+    work itself is cooperative: the ``cancel_requested`` flag is what the
+    background run polls between units and inside every long portal call, and
+    it cannot always be interrupted mid-unit.
     """
     fetch = await db.get(PermitInventoryFetch, fetch_id)
     if not fetch or fetch.client_id != client.id:
@@ -924,7 +930,8 @@ async def add_vehicle_to_portal(
     """Add a vehicle to the portal inventory.
 
     For HTTP-only portals (e.g. Oregon): runs synchronously, returns 200.
-    For browser/hybrid portals (e.g. Kentucky): dispatches Celery task, returns 202.
+    For portals that need extra processing time (e.g. Kentucky): runs in the
+    background and returns 202.
     Returns HTTP 404 if the portal does not support ADD_VEHICLE.
     """
     if not has_capability(permit_type, PortalCapability.ADD_VEHICLE):
@@ -989,13 +996,13 @@ async def add_vehicle_to_portal(
         if not op_result.success:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=op_result.error or op_result.message,
+                detail=scrub_message(op_result.error or op_result.message or ""),
             )
         response.status_code = status.HTTP_200_OK
         return SyncResultRead(
             task_id="inline",
             status="success",
-            message=op_result.message or "Vehicle added successfully",
+            message=scrub_message(op_result.message or "Vehicle added successfully"),
         )
 
     # Browser/hybrid portals: dispatch to Celery (slow, needs Playwright)
@@ -1330,16 +1337,16 @@ async def get_permit_document(
     Calling it again while a request for the same vehicle and portal is still
     running is safe: nothing new is dispatched and the response describes the
     run already going (``status`` ``"already_running"``, with that run's
-    ``task_id``, or no ``task_id`` at all if it has not reached a worker yet
+    ``task_id``, or no ``task_id`` at all if it has not started processing yet
     — use ``run_id`` and ``list_permit_runs`` then). Calling it again *after*
     one has finished is a fresh acquisition and can enroll and charge a second
     time, so do that only when the user asked for it. That guard is this
     operation's alone — ``create_permit`` and ``retry_permit`` reach the same
     portal with nothing de-duplicating them.
 
-    All portals with browser or hybrid access_mode (KY, OR, NM, NY) dispatch a
-    Celery task to the browser-worker and return 202 immediately with
-    ``status`` ``"dispatched"``. Poll it via GET /portal/task/{task_id}.
+    Portals that need extra processing time (KY, OR, NM, NY) run this in the
+    background and return 202 immediately with ``status`` ``"dispatched"``.
+    Poll it via GET /portal/task/{task_id}.
 
     Returns HTTP 404 if the portal does not support GET_DOCUMENT.
     Returns HTTP 422 if the vehicle is not found, does not belong to this carrier,
@@ -1675,9 +1682,10 @@ async def verify_portal_credentials(
     """Test portal credentials.
 
     For HTTP-only portals: runs synchronously, returns 200.
-    For browser/hybrid portals (Oregon, NM, NY, Kentucky): dispatches a Celery
-    task and returns 202 — callers must poll the task status. Kentucky is
-    hybrid (browser SSO login, then HTTP), so it takes the async path.
+    For portals that need extra processing time (Oregon, NM, NY, Kentucky):
+    runs in the background and returns 202 — callers must poll the task
+    status. Kentucky needs a state-side sign-in step before its HTTP calls
+    work, so it takes the async path too.
     Returns HTTP 404 if the portal does not support AUTHENTICATE.
     Returns HTTP 422 if no active permit config or credential is found.
     """
@@ -1719,6 +1727,10 @@ async def verify_portal_credentials(
                 message="Credentials verified successfully",
             )
         except Exception as exc:
+            # The raw exception (a portal HTTP error, a parse failure) is
+            # never returned — only logged, for support — this route is an
+            # agent tool and its detail reaches the AI agent as well as the
+            # web app.
             logger.warning(
                 "permit_credential_verify_failed",
                 client_id=client.id,
@@ -1727,7 +1739,10 @@ async def verify_portal_credentials(
             )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"Credential verification failed: {exc}",
+                detail=(
+                    "Credential verification failed. Check the saved sign-in "
+                    "details for this portal and try again."
+                ),
             ) from None
         finally:
             if cache and hasattr(cache, "_redis"):
@@ -1781,10 +1796,10 @@ async def pay_past_due_fee(
     """Pay a vehicle's past-due California CTC compliance fee.
 
     Triggered by the "Proceed payment" action shown when a CTC get-document
-    returns ``non_compliant`` with ``can_proceed_payment=True``.  Dispatches a
-    Celery task to the browser-worker (which logs in, pays the fee on the
-    SnapPay hosted checkout, then re-fetches the certificate) and returns 202.
-    Poll the task status via GET /portal/task/{task_id}.
+    returns ``non_compliant`` with ``can_proceed_payment=True``. Runs in the
+    background (signs in, pays the fee on the hosted checkout, then
+    re-fetches the certificate) and returns 202. Poll the task status via
+    GET /portal/task/{task_id}.
 
     Returns HTTP 404 if the portal is not California CTC.
     Returns HTTP 422 if the vehicle is not found, not this carrier's, or has no
@@ -1847,10 +1862,14 @@ async def get_permit_task_status(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Get the status of an async permit portal task.
+    """Get the status of a dispatched permit portal task.
 
-    Returns the Celery task state (PENDING, STARTED, SUCCESS, FAILURE, RETRY)
-    and the result once the task has completed.
+    Returns the background task state (PENDING, STARTED, SUCCESS, FAILURE,
+    RETRY) and the result once the task has completed. The result is always
+    the user-safe view — ``title``/``category``/``portal_issue``/
+    ``portal_name``/``retry_eligible``/``user_message`` on failure — never the
+    internal failure detail: this response is read by the web app AND by the
+    AI agent, which repeats it to carriers verbatim.
 
     The task must have been dispatched for this carrier — returns 404 if the
     task_id is unknown or belongs to a different carrier.
@@ -1869,15 +1888,17 @@ async def get_permit_task_status(
     }
     if result.ready():
         if result.successful():
-            response["result"] = result.result
+            response["result"] = public_task_result(
+                result.result,
+                task_name=result.name,
+                permit_type=_best_effort_permit_type(result.args),
+            )
         else:
             # The worker converts every failure it can into a structured
             # result, so reaching here means something escaped it entirely.
-            # ``str(result.result)`` is the raw exception — a Playwright
-            # selector dump, a stack trace — and shipping it to the browser is
-            # what used to put "waiting for locator(\"#VIN\")" in a toast.
-            # Send a clean summary instead; the real text is in the worker
-            # logs and on the engineering ticket.
+            # ``str(result.result)`` is the raw exception — never logged or
+            # returned in full; only a truncated copy goes to the worker logs
+            # for support, and the response gets a clean catalogue summary.
             logger.warning(
                 "permit_task_failed_unstructured",
                 task_id=task_id,
@@ -1886,6 +1907,20 @@ async def get_permit_task_status(
             )
             response["result"] = _opaque_task_failure(result.name)
     return response
+
+
+def _best_effort_permit_type(task_args: tuple | list | None) -> str | None:
+    """Best-effort ``permit_type`` guess from a task's positional args.
+
+    Every permit task that takes one puts it at ``args[1]`` (see
+    ``src.services.permit_failure_public._best_effort_permit_type`` for the
+    full rationale) — used only to resolve a portal display name, never to
+    change what is returned.
+    """
+    if not task_args or len(task_args) < 2:
+        return None
+    candidate = task_args[1]
+    return candidate if isinstance(candidate, str) else None
 
 
 # The task whose unclassified death is ambiguous rather than harmless: it ends
@@ -1914,58 +1949,22 @@ def _opaque_task_failure(task_name: str | None) -> dict:
     was not recorded. Unknown is treated as the cautious branch: a payload
     that cannot tell which task it describes cannot promise anything about
     it.
+
+    The returned shape already matches :func:`public_failure_view`'s output
+    exactly — ``title``/``category``/``portal_issue``/``portal_name``/
+    ``retry_eligible``/``user_message``, nothing else — since it is built
+    from the same catalogue rather than a hand-written dict.
     """
     if task_name is None or task_name == _CANCEL_TASK_NAME:
-        return {
-            "success": False,
-            "error": "automation_error",
-            "message": (
-                "This request stopped partway through and its outcome is "
-                "unknown. Check the portal before trying again."
-            ),
-            "failure": {
-                "title": "This request did not finish",
-                "detail": (
-                    "The request stopped unexpectedly, and we have no record "
-                    "of what the portal did. If this was a cancellation, the "
-                    "permit may or may not have been cancelled."
-                ),
-                "category": "automation_error",
-                "suggested_action": (
-                    "Check the vehicle in the state portal before doing "
-                    "anything else. Do not run the same request again until "
-                    "you know whether the first one went through."
-                ),
-                "portal_issue": None,
-                "portal_name": None,
-                "retry_eligible": False,
-                "evidence": {},
-            },
-        }
+        category = CANCELLATION_UNKNOWN_CATEGORY
+    else:
+        category = "automation_error"
+    failure = public_failure_view({"category": category, "retry_eligible": False})
     return {
         "success": False,
-        "error": "automation_error",
-        "message": (
-            "The permit request could not be completed. Our team has been "
-            "notified and is looking into it."
-        ),
-        "failure": {
-            "title": "This permit request could not be completed",
-            "detail": (
-                "The request stopped unexpectedly before the portal returned "
-                "a permit. We have no record of what the portal did."
-            ),
-            "category": "automation_error",
-            "suggested_action": (
-                "Check the portal before requesting this permit again, in "
-                "case the run got far enough to charge. Our engineering team "
-                "has the technical details from this attempt."
-            ),
-            "portal_issue": None,
-            "portal_name": None,
-            "retry_eligible": False,
-            "evidence": {},
-        },
+        "error": category,
+        "message": failure["user_message"],
+        "failure": failure,
     }
 
 
@@ -2233,8 +2232,8 @@ async def list_permit_retries(
 ) -> Any:
     """Retries still pending, plus any dispatched in the last couple of hours.
 
-    The web client polls this to learn the Celery task id of a retry the
-    worker has started, so it can deliver that run's outcome wherever the
+    The web client polls this to learn the background task id of a retry that
+    has started running, so it can deliver that run's outcome wherever the
     operator is in the app.
     """
     from src.services.permit_retry_service import list_active_retry_jobs

@@ -2387,10 +2387,10 @@ async def query_clearinghouse_check(
     candidate: DriverDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
-    """Run an FMCSA Clearinghouse check through the browser automation flow.
+    """Run an FMCSA Clearinghouse check for this candidate.
 
-    Dispatches a Celery task to the dedicated clearinghouse worker queue.
-    Returns 202 Accepted with a task ID that can be polled for status.
+    Runs as a background job on a dedicated queue. Returns 202 Accepted with
+    a task ID that can be polled for status.
     """
     missing_fields: list[str] = []
     if not candidate.license_number or not candidate.license_state:
@@ -2511,7 +2511,7 @@ async def get_clearinghouse_check_status(
     candidate: DriverDep,
     task_id: str,
 ) -> Any:
-    """Poll the status of a dispatched Clearinghouse browser check task."""
+    """Poll the status of a dispatched Clearinghouse check."""
     from celery.result import AsyncResult
 
     from src.workers.tasks.clearinghouse_browser import (
@@ -2651,10 +2651,11 @@ async def cancel_clearinghouse_check(
 ) -> Any:
     """Cancel an in-flight Clearinghouse check.
 
-    Revokes the running browser-automation task (best-effort) and resets the
-    cancelled query type so it can be re-run. When the query was already recorded
-    at FMCSA, a portal-side cancel runs in the background; ``portal_cancel_pending``
-    reflects whether that background task is still running. Returns 200 OK.
+    Cancels the running background job (best-effort) and resets the
+    cancelled query type so it can be re-run. When the query was already
+    recorded at FMCSA, a portal-side cancel runs in the background;
+    ``portal_cancel_pending`` reflects whether that job is still running.
+    Returns 200 OK.
     """
     query_type_override = body.query_type if body and body.query_type else None
 
