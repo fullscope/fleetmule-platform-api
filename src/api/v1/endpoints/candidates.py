@@ -64,7 +64,9 @@ from fleetmule_core.models.insurance_notification import (
 from fleetmule_core.models.pev import PevRequest
 from fleetmule_core.models.task import Task
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
+from fleetmule_core.schemas.candidate_readiness import CandidateReadiness
 from fleetmule_core.services import (
+    candidate_readiness_service,
     client_service,
     datatruck_sync_service,
     hiring_service,
@@ -693,6 +695,156 @@ async def update_application_link(
 
     await client.save(db)
     return _build_application_link_read(client)
+
+
+# An enum rather than a bare string so a value outside the set is refused with
+# a 422. As a plain string a near-miss ("carriers", "fleetmule_team") matched
+# nothing and returned an empty list — indistinguishable from "no one is
+# blocked", which is the answer a model would then report. The docstring below
+# is deliberately one line: it is copied into the generated tool schema as this
+# parameter's description, so the reasoning above belongs in a comment where no
+# model pays for it on every call.
+class ReadinessOwnerFilter(StrEnum):
+    """Who a readiness reason belongs to."""
+
+    carrier = "carrier"
+    driver = "driver"
+    provider = "provider"
+    fleetmule = "fleetmule"
+
+
+@router.get(
+    "/readiness",
+    response_model=list[CandidateReadiness],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="list_candidate_readiness",
+)
+async def list_candidate_readiness(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    owner: ReadinessOwnerFilter | None = Query(
+        None,
+        description="Only reasons owned by carrier, driver, provider or fleetmule.",
+    ),
+    include_ready: bool = Query(
+        False, description="Include candidates with nothing outstanding."
+    ),
+    limit: int = Query(
+        100,
+        ge=1,
+        le=500,
+        description=(
+            "How many candidates to examine, not how many to return: blocked "
+            "ones are selected from this many, so a carrier with more than "
+            "this can have blocked candidates the answer does not mention."
+        ),
+    ),
+    offset: int = Query(
+        0,
+        ge=0,
+        description=(
+            "Where the scan starts, in the same surname order. Advance it by "
+            "`limit` to examine the rest of a carrier larger than one scan."
+        ),
+    ),
+) -> Any:
+    """Every blocked candidate a scan of this carrier finds — never loop per
+    candidate. Covers the hiring pipeline only, so an empty result means nobody
+    *in the pipeline* is blocked, not nobody at all. `limit` bounds candidates
+    examined, not returned, and the answer cannot say whether the scan reached
+    the end — page with `offset` before reporting that nobody is blocked.
+
+    Only this first paragraph becomes the generated manifest `summary`, capped
+    at 400 characters, so the two things a model can get wrong from a correct
+    response — reading an empty list as "nobody", and a truncated scan as the
+    whole carrier — are stated inside it rather than below.
+
+    Each reason carries an owner and a next action; answer from those verbatim
+    and never invent one. Filter with `owner=carrier` for what the carrier can
+    act on itself — the summary and next action then describe that party's work
+    only. Blocked candidates only, unless `include_ready` is set. Archived
+    candidates and already-hired drivers are out of scope: for one of those,
+    call `get_candidate_readiness` with their id. The scan runs in surname
+    order from `offset`, so paging it covers the carrier; `list_candidates`
+    gives the count to page against.
+    """
+    # ``limit`` is applied to the scan, so the ordering decides which
+    # candidates are examined at all. Without it that is whatever the database
+    # returns, making "the first 100 of 240" an arbitrary slice that changes
+    # between calls rather than an alphabetical prefix somebody can page
+    # through. Sorted here rather than through apply_sorting because callers do
+    # not choose this order: it exists to make truncation predictable.
+    stmt = await hiring_service.list_for_client(db, client_id=client.id)
+    stmt = stmt.order_by(Driver.last_name, Driver.first_name, Driver.id)
+    rows = await db.exec(stmt.offset(offset).limit(limit))
+    candidates = list(rows.all())
+
+    if len(candidates) == limit:
+        # The scan filled its window, so there may be candidates past it that
+        # this answer does not mention — and the response is a bare list, so
+        # nothing in it says so. Logged rather than swallowed: an agent
+        # reporting "nobody is blocked" off a truncated scan is the one wrong
+        # answer this endpoint exists to prevent, and this is what makes it
+        # findable afterwards.
+        logger.info(
+            "candidate_readiness_scan_filled_window",
+            client_id=client.id,
+            limit=limit,
+            offset=offset,
+        )
+
+    # Resolved once for the carrier, not once per candidate: these are two
+    # queries for the whole page, against N+1 inside the loop below.
+    context = await candidate_readiness_service.resolve_carrier_context(db, client.id)
+    facts = await candidate_readiness_service.load_candidate_facts(
+        db,
+        client_id=client.id,
+        driver_ids=[c.id for c in candidates if c.id is not None],
+    )
+
+    results = []
+    for candidate in candidates:
+        if candidate.id is None:
+            continue
+        # The owner filter goes through the engine rather than being applied to
+        # the result here: is_blocked, next_action and summary are all derived
+        # from the reason list, and narrowing it afterwards leaves those three
+        # answering the unfiltered question.
+        readiness = candidate_readiness_service.evaluate(
+            candidate,
+            facts.get(candidate.id, candidate_readiness_service.CandidateFacts()),
+            context,
+            owner=owner.value if owner else None,
+        )
+        if readiness.is_blocked or include_ready:
+            results.append(readiness)
+
+    return results
+
+
+@router.get(
+    "/{candidate_id}/readiness",
+    response_model=CandidateReadiness,
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="get_candidate_readiness",
+)
+async def get_candidate_readiness(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Why one candidate is stuck: reasons with an owner and a next action — never guess.
+
+    Answer from these codes rather than reading pipeline columns and inferring.
+    `waiting_on:<step>` means an earlier step has to finish first and names
+    which one. A step reported `skipped` is one the carrier switched off, not
+    one that was missed. For a whole carrier use the list route instead of
+    calling this per candidate.
+    """
+    return await candidate_readiness_service.build_for_candidate(
+        db, candidate=candidate
+    )
 
 
 @router.get(
