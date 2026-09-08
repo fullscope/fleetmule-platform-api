@@ -181,22 +181,21 @@ def _get_fresh_basics_cache(key: str, now: float) -> ComplianceBasicsResponse | 
 def _stale_basics_cache(
     dot: str, client_id: int, include_adjusted: bool
 ) -> _CachedBasics | None:
-    """Best-effort fallback when FMCSA is unreachable."""
-    preferred: _CachedBasics | None = None
-    any_match: _CachedBasics | None = None
+    """Best-effort fallback when FMCSA is unreachable.
+
+    Only a same-flag entry is eligible. Serving an adjusted payload to a
+    caller that opted out (or the reverse) would break the include_adjusted
+    contract. A different dispute_version of the same flag is fine.
+    """
     flag = str(int(include_adjusted))
     for key, cached in _basics_cache.items():
         parsed = _parse_basics_cache_key(key)
         if parsed is None:
             continue
         k_dot, k_cid, k_flag, _ver = parsed
-        if k_dot != dot or k_cid != str(client_id):
-            continue
-        any_match = cached
-        if k_flag == flag:
-            preferred = cached
-            break
-    return preferred if preferred is not None else any_match
+        if k_dot == dot and k_cid == str(client_id) and k_flag == flag:
+            return cached
+    return None
 
 
 async def _dispute_adjustment_cache_version(db: AsyncSession, client_id: int) -> str:

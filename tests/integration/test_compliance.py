@@ -8,7 +8,7 @@ Integration tests for compliance endpoints:
 - POST /sync
 """
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,7 +19,12 @@ from fleetmule_core.models.carrier import (
     UserClientMembership,
 )
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.dispute import Dispute, DisputeStatus, Lawyer
+from fleetmule_core.models.dispute import (
+    Dispute,
+    DisputeResolution,
+    DisputeStatus,
+    Lawyer,
+)
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.fmcsa import (
     FmcsaCrash,
@@ -2946,3 +2951,154 @@ class TestAlertAcknowledgePermissions:
         )
 
         assert response.status_code == 403
+
+
+class TestGetBasicScoresIncludeAdjusted:
+    """GET /compliance/basics?include_adjusted=true wires the DataQs overlay.
+
+    Math is covered in fleetmule-core; this checks the HTTP flag, default-off
+    contract, and that a resolved removal actually appears on the payload.
+    """
+
+    async def _seed_hos_removed(self, db: AsyncSession, carrier: Client) -> None:
+        insp = await _make_inspection(
+            db,
+            carrier.id,
+            carrier_usdot=carrier.usdot_number,
+            report_number="RPT-ADJ-HTTP",
+            inspection_date=datetime.now(UTC).date() - timedelta(days=60),
+            level=1,
+            raw_payload={
+                "_sms_input": True,
+                "insp_level_id": "1",
+                "unique_id": "adj-http-1",
+                "fatigued_viol": "1",
+                "fatigued_insp": "true",
+                "time_weight": "3",
+            },
+        )
+        viol = await _make_violation(
+            db,
+            insp.id,
+            violation_code="395.3",
+            violation_type=ViolationType.driver,
+            basic_category="HOS Compliance",
+            severity=5,
+        )
+        await _make_dispute(
+            db,
+            carrier.id,
+            violation=viol,
+            status=DisputeStatus.resolved,
+            resolution=DisputeResolution.removed,
+        )
+
+    def _fmcsa_patches(self):
+        mock_carrier = MagicMock()
+        mock_carrier.is_passenger_carrier = False
+        mock_carrier.total_power_units = 10
+        mock_carrier.mcs150_mileage = 0
+        mock_carrier.basics = {}
+        for attr in (
+            "safety_rating",
+            "safety_rating_date",
+            "entity_status",
+            "authority_status",
+            "operation_classification",
+            "total_drivers",
+            "iss_score",
+            "mcs150_date",
+            "mcs150_outdated",
+            "out_of_service_date",
+            "driver_oos_rate_national_average",
+            "vehicle_oos_rate_national_average",
+            "inspections_total",
+            "inspections_vehicle_oos_rate",
+            "inspections_driver_oos_rate",
+            "crashes_total",
+            "crashes_fatal",
+            "crashes_injury",
+            "crashes_tow",
+        ):
+            setattr(mock_carrier, attr, None)
+
+        mock_fmcsa = MagicMock()
+        mock_fmcsa.get_carrier_by_dot = AsyncMock(return_value=mock_carrier)
+        mock_fmcsa.parse_basics_array.return_value = []
+        return (
+            patch(
+                "src.api.v1.endpoints.compliance.get_fmcsa_service",
+                return_value=mock_fmcsa,
+            ),
+            patch(
+                "fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service.fetch_sms_output_scores",
+                new_callable=AsyncMock,
+                return_value=[],
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_default_omits_adjusted_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from src.api.v1.endpoints.compliance import _basics_cache
+
+        carrier = await _make_client_with_dot(db, usdot="ADJHTTP1")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._seed_hos_removed(db, carrier)
+        _basics_cache.clear()
+
+        fmcsa, sms = self._fmcsa_patches()
+        with fmcsa, sms:
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        hos = next(
+            b
+            for b in response.json()["basic_scores"]
+            if b["category_key"] == "hos_compliance"
+        )
+        assert hos["measure"] == 5.0
+        assert hos.get("adjusted_measure") is None
+        assert hos.get("adjusted_delta_pct") is None
+
+    @pytest.mark.asyncio
+    async def test_flag_returns_adjusted_hos(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from src.api.v1.endpoints.compliance import _basics_cache
+
+        carrier = await _make_client_with_dot(db, usdot="ADJHTTP2")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._seed_hos_removed(db, carrier)
+        _basics_cache.clear()
+
+        fmcsa, sms = self._fmcsa_patches()
+        with fmcsa, sms:
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics",
+                params={"include_adjusted": "true"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        hos = next(
+            b
+            for b in response.json()["basic_scores"]
+            if b["category_key"] == "hos_compliance"
+        )
+        assert hos["measure"] == 5.0
+        assert hos["adjusted_measure"] == 0.0
+        assert hos["adjusted_delta_pct"] == -100.0
+        assert hos["dispute_adjusted_violation_count"] == 1
