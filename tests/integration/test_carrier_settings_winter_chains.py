@@ -111,10 +111,16 @@ async def test_enabling_persists_the_whole_block(
 
 
 @pytest.mark.asyncio
-async def test_unknown_state_is_rejected(
-    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+@pytest.mark.parametrize("code", ["ZZ", "PA", "TX"])
+async def test_unsupported_state_is_rejected(
+    client: AsyncClient,
+    db: AsyncSession,
+    admin_user: User,
+    admin_token: str,
+    code: str,
 ):
-    carrier = await _make_carrier(db, usdot="WC000003")
+    """Windows are only configurable for the nine chain-law states."""
+    carrier = await _make_carrier(db, usdot=f"WC0003{ord(code[0]):02d}")
     await _add_membership(db, admin_user, carrier)
 
     response = await _patch(
@@ -123,11 +129,44 @@ async def test_unknown_state_is_rejected(
         carrier.id,
         {
             "enabled": True,
-            "states": [{"state": "ZZ", "start_month": 11, "end_month": 3}],
+            "states": [{"state": code, "start_month": 11, "end_month": 3}],
         },
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_read_exposes_enforcement_for_the_settings_form(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    """The form badges required vs recommended off the API, not a guess."""
+    carrier = await _make_carrier(db, usdot="WC000008")
+    await _add_membership(db, admin_user, carrier)
+    await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {
+            "enabled": True,
+            "states": [
+                {"state": "CO", "start_month": 9, "end_month": 5, "end_day": 31},
+                {"state": "UT", "start_month": 10, "end_month": 4, "end_day": 1},
+            ],
+        },
+    )
+
+    response = await client.get(
+        SETTINGS.format(carrier_id=carrier.id),
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 200
+    states = response.json()["winter_chains"]["states"]
+    assert [(s["state"], s["enforcement"], s["penalty"]) for s in states] == [
+        ("CO", "required", "$500 fine"),
+        ("UT", "recommended", None),
+    ]
 
 
 @pytest.mark.asyncio

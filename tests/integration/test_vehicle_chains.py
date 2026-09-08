@@ -34,6 +34,9 @@ ALWAYS_OPEN = {
     "end_day": 31,
 }
 
+# The same, for a state whose window is advisory rather than statutory.
+ALWAYS_OPEN_RECOMMENDED = {**ALWAYS_OPEN, "state": "UT"}
+
 
 def chains_settings(**overrides) -> dict:
     base = {"enabled": True, "applies_to": ["tractor"], "states": [ALWAYS_OPEN]}
@@ -146,6 +149,35 @@ class TestChainsSummary:
         # Only in-service tractors count: T-1 (tagged) + T-2 (untagged).
         assert (body["total"], body["tagged"], body["untagged"]) == (2, 1, 1)
         assert body["states_open"] == ["CO"]
+        # Colorado is statutory, so the banner gets the compliance wording.
+        assert body["states_required"] == ["CO"]
+        assert "$500 fine" in body["enforcement_note"]
+
+    @pytest.mark.asyncio
+    async def test_recommended_only_season_is_informational(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A season of advisory states must not claim chains are the law."""
+        carrier = await _make_client(
+            db,
+            "CH100006",
+            "Chains Recommended",
+            settings=chains_settings(states=[ALWAYS_OPEN_RECOMMENDED]),
+        )
+        await _add_membership(db, admin_user, carrier)
+        await _make_vehicle(db, carrier.id, "T-1")
+
+        response = await client.get(
+            f"{BASE.format(client_id=carrier.id)}/chains-summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["in_season"] is True
+        assert body["states_open"] == ["UT"]
+        assert body["states_required"] == []
+        assert body["enforcement_note"] is None
 
     @pytest.mark.asyncio
     async def test_summary_is_tenant_scoped(

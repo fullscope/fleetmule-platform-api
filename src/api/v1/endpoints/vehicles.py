@@ -76,6 +76,12 @@ class ChainsSummaryRead(BaseModel):
     starts_on: date | None = None
     ends_on: date | None = None
     states_open: list[str] = []
+    #: The subset of the reported window that requires chains by law (CO, WA) —
+    #: what turns the banner from a seasonal note into a compliance one.
+    states_required: list[str] = []
+    #: e.g. "Chains are required by law in Colorado ($500 fine)." Empty for a
+    #: window of recommended states only.
+    enforcement_note: str | None = None
     states: list[str] = []
     applies_to: list[str] = []
     tagged: int = 0
@@ -350,6 +356,7 @@ async def get_chains_summary(
     and a literal path registered after the int param would never be reached.
     """
     from fleetmule_core.services.chains_season import (
+        enforcement_note,
         resolve_chains_settings,
         season_window,
     )
@@ -370,6 +377,8 @@ async def get_chains_summary(
         starts_on=window.starts_on,
         ends_on=window.ends_on,
         states_open=window.states_open,
+        states_required=window.states_required,
+        enforcement_note=enforcement_note(window) or None,
         states=window.states,
         applies_to=list(cfg.applies_to),
         tagged=summary.tagged,
