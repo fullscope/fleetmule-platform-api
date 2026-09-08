@@ -656,6 +656,16 @@ async def upload_document(
     succeeds. Defaults to ``False``: documents uploaded without immediate
     extraction are picked up by the daily "Document Analysis" system
     automation (``document_ai_backfill``) within 24 hours.
+
+    Independently of ``use_ai``, an MVR/PSP screening review is always
+    dispatched (best-effort, in its own try/except) via
+    ``link_and_dispatch_screening_review`` — the review task downloads the
+    PDF itself, so it does not need extraction to have run first. A typed
+    "MVR Report"/"PSP Report" upload with ``use_ai`` off still gets an
+    immediate review instead of waiting up to 24h for the backfill; a
+    generic "Other" upload only links once extraction (from ``use_ai`` or a
+    later backfill/manual "Extract") detects and promotes the type. Exactly
+    one dispatch happens per upload.
     """
     # Validate entity_type
     from fleetmule_core.models.document import EntityType as ET
@@ -781,18 +791,31 @@ async def upload_document(
         try:
             from fleetmule_core.services.docs.documents import extract_document_data
 
-            from src.services.screening_document_link_service import (
-                link_and_dispatch_screening_review,
-            )
-
             await extract_document_data(db, document.id)
-            await link_and_dispatch_screening_review(db, document)
         except Exception as exc:
             import structlog
 
             structlog.get_logger(__name__).warning(
                 "auto_extraction_failed", document_id=document.id, error=str(exc)
             )
+
+    # Always link + dispatch the MVR/PSP screening review, independently of
+    # ``use_ai`` — the review task downloads the PDF itself, so a typed
+    # "MVR Report"/"PSP Report" upload gets an immediate review even when
+    # extraction wasn't requested. Own best-effort block, never fails the
+    # upload, and runs exactly once per upload regardless of the branch above.
+    try:
+        from src.services.screening_document_link_service import (
+            link_and_dispatch_screening_review,
+        )
+
+        await link_and_dispatch_screening_review(db, document)
+    except Exception as exc:
+        logger.warning(
+            "screening_review_link_dispatch_failed",
+            document_id=document.id,
+            error=str(exc),
+        )
 
     # Opportunistic compliance rescan so a newly-uploaded document that
     # satisfies a required-document check resolves any stale "missing"/expiry
@@ -820,7 +843,12 @@ async def extract_document_data_endpoint(
     client: ClientDep,
     document_id: int,
 ) -> Any:
-    """Run AI extraction on an existing document and save results to extracted_data."""
+    """Run AI extraction on an existing document and save results to extracted_data.
+
+    Always dispatches the screening review with ``force=True`` — an explicit
+    re-analysis request should re-review even if a review already covers
+    this document.
+    """
     from fleetmule_core.services.docs.documents import extract_document_data
 
     # Validate document exists and belongs to this client
@@ -855,7 +883,7 @@ async def extract_document_data_endpoint(
         link_and_dispatch_screening_review,
     )
 
-    await link_and_dispatch_screening_review(db, document_with_files)
+    await link_and_dispatch_screening_review(db, document_with_files, force=True)
 
     # Reload with files relationship
     result = await db.exec(

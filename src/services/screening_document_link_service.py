@@ -26,6 +26,18 @@ nobody ordered. Only the genuine order/webhook dispatch sites
 ``clearinghouse_consent_poll.py``) know a real order/consent exists and are
 allowed to pass ``send_notification=True``. Do not "fix" this back without
 re-reading ENG-444.
+
+De-dupe: the review is dispatched with ``source="document"`` so the frontend
+can label it as coming from an uploaded report rather than an ordered one.
+Before dispatching, the existing review for the resolved step (if any) is
+checked — when it already carries ``document_id == document.id`` the review
+is skipped (logged as ``screening_document_review_already_present``) rather
+than re-dispatched, so the same document doesn't produce a duplicate AI
+review/usage charge when it is re-extracted later (e.g. the daily
+``document_ai_backfill`` sweep re-processing a document that was already
+reviewed via an earlier upload). Pass ``force=True`` to bypass the de-dupe
+and always re-dispatch — used by the manual "Extract Data" endpoint, where a
+user explicitly asked for a fresh re-analysis.
 """
 
 from __future__ import annotations
@@ -38,12 +50,17 @@ logger = structlog.get_logger(__name__)
 
 
 async def link_and_dispatch_screening_review(
-    db: AsyncSession, document: EntityDocument
+    db: AsyncSession, document: EntityDocument, *, force: bool = False
 ) -> None:
     """Detect an MVR/PSP report and run the same AI screening review the
     ordered (webhook) flow runs, so the driver's MVR/PSP score gets
     populated from a manually uploaded report the same way it would from
     an ordered one.
+
+    De-duped by default: when the driver's existing review for the resolved
+    step already covers this exact ``document.id``, the dispatch is skipped.
+    Pass ``force=True`` to always re-dispatch regardless of the existing
+    review (see module docstring).
 
     Best-effort — never raises; a failure here must not fail whatever
     extraction call triggered it.
@@ -53,6 +70,25 @@ async def link_and_dispatch_screening_review(
 
         step_id = await link_screening_document(db, document)
         if step_id is None:
+            return
+
+        from fleetmule_core.models.driver import Driver
+
+        # No extra tenant check needed here: link_screening_document only
+        # returns a non-None step_id after confirming
+        # driver.client_id == document.client_id, so document.entity_id is
+        # already proven to be a driver belonging to this document's tenant.
+        driver = await Driver.find(db, document.entity_id)
+        existing = (
+            (driver.ai_screening_reviews or {}).get(step_id) if driver else None
+        ) or {}
+        if not force and existing.get("document_id") == document.id:
+            logger.info(
+                "screening_document_review_already_present",
+                document_id=document.id,
+                driver_id=document.entity_id,
+                step_id=step_id,
+            )
             return
 
         from src.workers.tasks.screening_ai_review import run_screening_ai_review
@@ -65,6 +101,7 @@ async def link_and_dispatch_screening_review(
             # module docstring (ENG-444) for why.
             send_notification=False,
             document_id=document.id,
+            source="document",
         )
     except Exception:
         logger.warning(
