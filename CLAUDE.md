@@ -61,6 +61,46 @@ there, and both fail silently when broken:
   `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
   hold both rules.
 
+`tasks/domain_event_relay.py` drains the domain-event outbox `fm-core` writes
+to (see that repo's `CLAUDE.md`). **None of this is true at the pin in
+`pyproject.toml` until it moves past the `fleetmule-core` release carrying
+`domain_events`** — the table, the model and `emit_domain_event` all live
+there. `_outbox_available` is what makes that window survivable: nothing
+enforces the merge order (this repo's `test` job is `if: false`, so a branch
+landing before the pin bump still gets a green tick), and without the check
+beat would collect a `ModuleNotFoundError` four times a minute for as long as
+it lasted. With it the relay logs one line per process and does nothing; no row
+is written in that window either, so nothing is lost. Beat every 15s under a
+Redis `SET NX` lock,
+claiming with `FOR UPDATE SKIP LOCKED` so two passes take disjoint rows. Three
+things about it read like bugs and are not:
+
+- **Its lock TTL is longer than its beat interval**, the opposite of
+  `poll_due_tasks`. The lock is released in a `finally`, so the TTL only bounds
+  recovery from a killed worker; set under a pass's own duration it would
+  expire mid-pass and let every tick start another.
+- **It enqueues, then commits `published_at`** — never the reverse, and in one
+  transaction with whatever bookkeeping the subscribers wrote. A crash between
+  the two re-delivers, which is recoverable; committing first would lose the
+  dispatch with the row marked done. **Every subscriber must be idempotent.**
+- **A failed dispatch waits `RETRY_BACKOFF` before it is reconsidered.** The
+  usual cause is an unreachable broker, which fails the whole batch
+  identically, so retrying on each 15s tick would spend all five attempts
+  inside a minute and dead-letter the entire outbox over a blip. A
+  `SoftTimeLimitExceeded` is charged to no event at all: the batch stops there,
+  what was already dispatched is still committed, and the rest stay pending.
+  Terminal rows carry `failed_at`; `attempts = 0` there means the relay
+  declined to dispatch (soft-deleted carrier) rather than gave up.
+
+`dispatch_domain_event(db, event)` is the seam subscribers plug into and
+returns nothing today — the trigger catalog is a later workstream. It takes the
+session holding the claim on purpose: a subscriber's own run row has to commit
+with `published_at`, or a crash between two commits leaves a run recorded for
+an event still pending. Like `automation_runner`, the relay stays off
+`AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent runs,
+so behind them it would be delivering the events that wake the next runs from
+behind the last ones.
+
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 
 ## Architecture
