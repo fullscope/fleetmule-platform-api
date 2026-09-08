@@ -17,12 +17,12 @@ def poll_motive_driver_sync() -> None:
 
 
 async def _poll() -> None:
+    from fleetmule_core.db.encryption import get_encryption_service
     from fleetmule_core.models.carrier_integration import (
         CarrierIntegration,
         IntegrationStatus,
         TelematicsProvider,
     )
-    from fleetmule_core.db.encryption import get_encryption_service
     from fleetmule_core.services import motive_credential_service
     from sqlmodel import select
 
@@ -82,7 +82,6 @@ async def _sync(integration_id: int) -> dict:
 
     from fleetmule_core.db.encryption import get_encryption_service
     from fleetmule_core.integrations.motive.motive_service import MotiveAuthError
-    from src.services.motive_compat import get_motive_service
     from fleetmule_core.models.carrier_integration import (
         CarrierIntegration,
         IntegrationStatus,
@@ -93,6 +92,8 @@ async def _sync(integration_id: int) -> dict:
         motive_driver_sync_service,
     )
     from fleetmule_core.services.integration_sync_summary import format_sync_summary
+
+    from src.services.motive_compat import get_motive_service
 
     async with get_async_db() as db:
         integration = await CarrierIntegration.find(db, integration_id)

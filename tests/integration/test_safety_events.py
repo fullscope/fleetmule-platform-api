@@ -265,12 +265,8 @@ class TestSafetyEventsListEndpoint:
         )
         await integration_b.save(db)
 
-        await _make_safety_event(
-            db, carrier, integration_a, external_event_id="evt-a"
-        )
-        await _make_safety_event(
-            db, carrier, integration_b, external_event_id="evt-b"
-        )
+        await _make_safety_event(db, carrier, integration_a, external_event_id="evt-a")
+        await _make_safety_event(db, carrier, integration_b, external_event_id="evt-b")
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/safety-events/"

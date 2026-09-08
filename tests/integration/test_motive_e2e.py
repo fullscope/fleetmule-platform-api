@@ -17,7 +17,6 @@ from fleetmule_core.models.safety_event import SafetyEvent
 from fleetmule_core.services import motive_credential_service
 from sqlmodel import select
 
-
 SECRET = "abcdefghij0123456789"
 TOKEN = "routing-token-abc123"
 
@@ -539,7 +538,6 @@ class TestMotiveProviderIsolation:
 
 
 class TestMotiveVaultCredentials:
-
     async def test_status_reports_no_credentials(
         self, client, db, test_user, test_token
     ):

@@ -107,9 +107,7 @@ async def _motive_access_token(
     _ = db
     api_key = motive_credential_service.get_api_key(integration, encryption_svc)
     if not api_key:
-        raise MotiveAuthError(
-            "No Motive API key stored — the carrier must reconnect."
-        )
+        raise MotiveAuthError("No Motive API key stored — the carrier must reconnect.")
     return api_key
 
 
@@ -123,6 +121,7 @@ async def _validate_motive(
         MotiveAuthError,
     )
     from fleetmule_core.services import motive_credential_service
+
     from src.services.motive_compat import get_motive_service
 
     motive_svc = get_motive_service()
@@ -202,8 +201,9 @@ async def _sync_motive_drivers(
 ) -> dict:
     """Refresh Motive driver mappings and back-fill unmatched safety events."""
     from fleetmule_core.services import motive_driver_sync_service
-    from src.services.motive_compat import get_motive_service
     from fleetmule_core.services.integration_sync_summary import format_sync_summary
+
+    from src.services.motive_compat import get_motive_service
 
     access_token = await _motive_access_token(db, integration, encryption_svc)
 
@@ -433,6 +433,7 @@ async def delete_integration(
     if integration.provider == TelematicsProvider.motive:
         try:
             from fleetmule_core.services import motive_credential_service
+
             from src.services.motive_compat import get_motive_service
 
             encryption_svc = get_encryption_service()

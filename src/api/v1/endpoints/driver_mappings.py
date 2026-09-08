@@ -169,9 +169,9 @@ async def auto_match_drivers(
         # service here would call the Samsara API with a Motive credential.
         from fleetmule_core.integrations.motive.motive_service import MotiveAuthError
         from fleetmule_core.services import motive_driver_sync_service
-        from src.services.motive_compat import get_motive_service
 
         from src.api.v1.endpoints.integrations import _motive_access_token
+        from src.services.motive_compat import get_motive_service
 
         try:
             access_token = await _motive_access_token(db, integration, encryption_svc)

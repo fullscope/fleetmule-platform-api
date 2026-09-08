@@ -121,9 +121,7 @@ async def get_motive_status(
     integration = await _get_motive_integration(db, client.id)
     api_key_saved = bool(
         integration
-        and motive_credential_service.get_api_key(
-            integration, get_encryption_service()
-        )
+        and motive_credential_service.get_api_key(integration, get_encryption_service())
     )
     return MotiveStatus(
         credentials_saved=api_key_saved,
@@ -186,7 +184,12 @@ async def register_motive_webhook(
             url=_webhook_url(integration.motive_webhook_token),
             secret=secret,
         )
-    except (MotiveApiError, MotiveAuthError, httpx.HTTPStatusError, httpx.RequestError) as exc:
+    except (
+        MotiveApiError,
+        MotiveAuthError,
+        httpx.HTTPStatusError,
+        httpx.RequestError,
+    ) as exc:
         integration.status = IntegrationStatus.error
         integration.last_sync_error = (
             "API key saved, but Motive rejected webhook registration. "
