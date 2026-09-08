@@ -689,6 +689,11 @@ class TestMotiveApiKeyIndependentOfOAuth:
         assert stored == "MY_MOTIVE_KEY", "key must survive a failed registration"
         # Stored encrypted, never plaintext.
         assert "MY_MOTIVE_KEY" not in str(row.settings)
+        # Secret must already be committed before Motive is called so the
+        # enable-probe (a second HTTP request) does not 503 in prod/staging.
+        assert motive_credential_service.get_webhook_secret(
+            row, get_encryption_service()
+        )
 
     async def test_api_key_saved_when_reconcile_raises_httpx(
         self, client, db, test_user, test_token
@@ -741,6 +746,56 @@ class TestMotiveApiKeyIndependentOfOAuth:
         assert row is not None
         stored = motive_credential_service.get_api_key(row, get_encryption_service())
         assert stored == "MY_MOTIVE_KEY"
+
+    async def test_webhook_secret_is_committed_before_reconcile(
+        self, client, db, test_user, test_token
+    ):
+        """The inbound Motive probe cannot see an uncommitted secret."""
+        from unittest.mock import AsyncMock, patch
+
+        from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+
+        from tests.integration.test_integrations import _make_carrier
+
+        carrier = await _make_carrier(db, test_user, usdot="7100043")
+        await auto_assign_carrier_owner(db, user=test_user, carrier=carrier)
+        seen: dict[str, str | None] = {}
+
+        async def _reconcile(*_args, **_kwargs):
+            row = (
+                await db.exec(
+                    select(CarrierIntegration).where(
+                        CarrierIntegration.client_id == carrier.id,
+                        CarrierIntegration.provider == TelematicsProvider.motive,
+                    )
+                )
+            ).first()
+            await db.refresh(row)
+            seen["secret"] = motive_credential_service.get_webhook_secret(
+                row, get_encryption_service()
+            )
+            return {
+                "id": 99,
+                "actions": ["driver_performance_event_created"],
+                "enabled": True,
+                "_action": "created",
+            }
+
+        with patch(
+            "src.api.v1.endpoints.motive_oauth.get_motive_service"
+        ) as mock_factory:
+            svc = mock_factory.return_value
+            svc.fetch_company = AsyncMock(return_value={"id": 1, "name": "Acme"})
+            svc.reconcile_webhook = AsyncMock(side_effect=_reconcile)
+            r = await client.post(
+                f"/api/v1/carriers/{carrier.id}/integrations/motive/webhook/register",
+                headers={"Authorization": f"Bearer {test_token}"},
+                json={"api_key": "MY_MOTIVE_KEY"},
+            )
+
+        assert r.status_code == 200, r.text
+        assert r.json()["webhook_registered"] is True
+        assert seen["secret"] and len(seen["secret"]) == 20
 
     async def test_webhook_motive_left_disabled_is_not_reported_connected(
         self, client, db, test_user, test_token
