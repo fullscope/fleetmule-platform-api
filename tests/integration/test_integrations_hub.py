@@ -125,9 +125,7 @@ class TestIntegrationsHubEndpointEmptyCarrier:
         monkeypatch,
         test_settings,
     ):
-        # Flags off: motive stays off by default; force UnifiedChat off too so
-        # the inbox_* connectors report `unavailable` (test_settings forces it
-        # on globally for the rest of the suite).
+        # UnifiedChat is forced on globally for the rest of the suite.
         monkeypatch.setattr(test_settings, "UNIFIEDCHAT_ENABLED", False)
 
         carrier = await _make_carrier(db, admin_user, usdot="9200001")
@@ -146,9 +144,8 @@ class TestIntegrationsHubEndpointEmptyCarrier:
         assert len(body["connectors"]) == len(HUB_CONNECTOR_KEYS) == 20
 
         # Telematics — nothing configured.
-        for key in ("samsara", "datatruck", "quickmanage"):
+        for key in ("samsara", "datatruck", "quickmanage", "motive"):
             assert connectors[key]["status"] == "not_connected"
-        assert connectors["motive"]["status"] == "unavailable"
 
         # Screening — tazworks (mvrcheck) and medstop are the product
         # defaults, so they're "selected" even with no explicit carrier
@@ -349,20 +346,13 @@ class TestIntegrationsHubEndpointFlagsOn:
         assert connectors["inbox_telegram"]["status"] == "not_connected"
 
     @pytest.mark.asyncio
-    async def test_get_hub_status_motive_enabled_no_credentials_not_connected(
+    async def test_get_hub_status_motive_no_api_key_not_connected(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
-        monkeypatch,
-        test_settings,
     ):
-        monkeypatch.setattr(test_settings.motive, "enabled", True)
-        monkeypatch.setattr(
-            test_settings.motive, "redirect_uri", "https://api.example.com/callback"
-        )
-
         carrier = await _make_carrier(db, admin_user, usdot="9400002")
 
         response = await client.get(
@@ -372,8 +362,7 @@ class TestIntegrationsHubEndpointFlagsOn:
 
         assert response.status_code == 200
         connectors = {c["key"]: c for c in response.json()["connectors"]}
-        # Not unavailable (flag is on) and not connected (no carrier OAuth
-        # app credentials in the vault, no integration row).
+        # Offered like Samsara; not connected until an API key is saved.
         assert connectors["motive"]["status"] == "not_connected"
 
 

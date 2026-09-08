@@ -65,6 +65,7 @@ NOTIFICATION_CATEGORY_MAP: dict[str, list[NotificationType]] = {
     ],
     "safety": [
         NotificationType.safety_event_created,
+        NotificationType.motive_event_created,
     ],
 }
 

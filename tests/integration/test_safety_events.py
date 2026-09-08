@@ -244,6 +244,44 @@ class TestSafetyEventsListEndpoint:
         assert all(e["event_state"] == "needs_review" for e in data)
         assert all(e["external_event_id"] == "evt-needs-review" for e in data)
 
+    @pytest.mark.asyncio
+    async def test_list_safety_events_filter_by_integration_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Each telematics card must see its own events, not a shared 500-row mix."""
+        carrier = await _make_carrier(db, admin_user, usdot="2100006")
+        integration_a = await _make_integration(db, carrier)
+        integration_b = CarrierIntegration(
+            client_id=carrier.id,
+            provider=TelematicsProvider.motive,
+            api_token_encrypted="other-token",
+            region=IntegrationRegion.us,
+            status=IntegrationStatus.active,
+            sync_interval_minutes=60,
+        )
+        await integration_b.save(db)
+
+        await _make_safety_event(
+            db, carrier, integration_a, external_event_id="evt-a"
+        )
+        await _make_safety_event(
+            db, carrier, integration_b, external_event_id="evt-b"
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/"
+            f"?integration_id={integration_a.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert [e["external_event_id"] for e in data] == ["evt-a"]
+
 
 class TestSafetyEventsSummaryEndpoint:
     """Test GET /api/v1/carriers/{client_id}/safety-events/summary"""

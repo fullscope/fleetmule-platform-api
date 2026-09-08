@@ -1,13 +1,4 @@
-"""Celery task: process one inbound Motive safety-event webhook.
-
-Runs off the webhook hot path so the HTTP handler stays inside Motive's
-3-second budget. Owns idempotency, because Motive supplies no delivery id and
-retries at 1 min / 1 h / 6 h.
-
-Flow:
-    dedup check -> upsert safety_event -> notify (only on genuine insert)
-                -> record ledger row
-"""
+"""Process one Motive webhook: claim → upsert → notify on insert."""
 
 from __future__ import annotations
 
@@ -20,9 +11,7 @@ from src.workers.celery_app import app
 
 logger = structlog.get_logger(__name__)
 
-#: Motive behaviour identifiers that warrant a high-priority notification.
-#: Mirrors the Samsara severity set in ``safety_event_sync``, translated to
-#: Motive's snake_case vocabulary.
+#: High-priority Motive behaviours (snake_case).
 _SEVERE_BEHAVIORS: frozenset[str] = frozenset(
     {
         "crash",
@@ -41,9 +30,9 @@ _SEVERE_BEHAVIORS: frozenset[str] = frozenset(
     }
 )
 
-#: Human-readable labels for Motive behaviour identifiers. Unknown values
-#: fall back to snake_case -> Title Case, so a newly published behaviour is
-#: still readable in a notification without a code change.
+# Ledger column is a string; pinned core has no MotiveWebhookStatus.processing.
+_CLAIM_STATUS = "processing"
+
 _BEHAVIOR_LABELS: dict[str, str] = {
     "hard_brake": "Hard Braking",
     "hard_accel": "Hard Acceleration",
@@ -105,25 +94,83 @@ def process_motive_safety_event(
         return {"status": "retrying"}
 
 
-async def _process(payload: dict, integration_id: int | None) -> dict:
-    from fleetmule_core.models.carrier_integration import CarrierIntegration
-    from fleetmule_core.models.motive_webhook_event import (
-        MotiveWebhookEvent,
-        MotiveWebhookStatus,
+def _is_dedup_conflict(exc: Exception) -> bool:
+    """True only for the dedup unique-index collision (SQLite or Postgres)."""
+    detail = f"{getattr(exc, 'orig', '')} {exc}".lower()
+    return "dedup_key" in detail or "uq_motive_webhook_dedup" in detail
+
+
+async def _claim_dedup_key(
+    db,
+    *,
+    dedup_key: str,
+    action: str,
+    external_event_id: str,
+    integration_id: int | None,
+):
+    """Insert the ledger claim, or return None if this delivery is a retry."""
+    from fleetmule_core.models.motive_webhook_event import MotiveWebhookEvent
+    from sqlalchemy.exc import IntegrityError
+
+    ledger = MotiveWebhookEvent(
+        integration_id=integration_id,
+        dedup_key=dedup_key,
+        action=action,
+        external_event_id=external_event_id,
+        processed_at=datetime.now(UTC),
+        status=_CLAIM_STATUS,
     )
-    from fleetmule_core.services import motive_safety_event_service
+    db.add(ledger)
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        if not _is_dedup_conflict(exc):
+            raise
+        await db.rollback()
+        return None
+    await db.refresh(ledger)
+    return ledger
+
+
+async def _release_claim(db, dedup_key: str) -> None:
+    """Delete a failed claim so Celery can retry the same delivery."""
+    from fleetmule_core.models.motive_webhook_event import MotiveWebhookEvent
     from sqlmodel import select
+
+    try:
+        await db.rollback()
+        result = await db.exec(
+            select(MotiveWebhookEvent).where(
+                MotiveWebhookEvent.dedup_key == dedup_key,
+                MotiveWebhookEvent.status == _CLAIM_STATUS,
+            )
+        )
+        row = result.first()
+        if row is not None:
+            await db.delete(row)
+            await db.commit()
+    except Exception:
+        logger.warning(
+            "motive_webhook_claim_release_failed", dedup_key=dedup_key, exc_info=True
+        )
+
+
+async def _process(payload: dict, integration_id: int | None) -> dict:
+    from fleetmule_core.services import motive_safety_event_service
 
     dedup_key = motive_safety_event_service.build_dedup_key(payload)
     action = str(payload.get("action") or "")
     external_event_id = motive_safety_event_service.extract_external_event_id(payload)
 
     async with get_async_db() as db:
-        # ---- Idempotency ------------------------------------------------
-        existing_ledger = await db.exec(
-            select(MotiveWebhookEvent).where(MotiveWebhookEvent.dedup_key == dedup_key)
+        ledger = await _claim_dedup_key(
+            db,
+            dedup_key=dedup_key,
+            action=action,
+            external_event_id=external_event_id,
+            integration_id=integration_id,
         )
-        if existing_ledger.first() is not None:
+        if ledger is None:
             logger.info(
                 "motive_webhook_deduped",
                 dedup_key=dedup_key,
@@ -131,119 +178,103 @@ async def _process(payload: dict, integration_id: int | None) -> dict:
             )
             return {"status": "duplicate", "dedup_key": dedup_key}
 
-        integration = (
-            await CarrierIntegration.find(db, integration_id)
-            if integration_id is not None
-            else None
+        try:
+            return await _process_claimed(db, ledger, payload, integration_id)
+        except Exception:
+            await _release_claim(db, dedup_key)
+            raise
+
+
+async def _process_claimed(
+    db, ledger, payload: dict, integration_id: int | None
+) -> dict:
+    """Do the actual work, with this delivery's dedup key already claimed."""
+    from fleetmule_core.models.carrier_integration import CarrierIntegration
+    from fleetmule_core.models.motive_webhook_event import MotiveWebhookStatus
+    from fleetmule_core.services import motive_safety_event_service
+
+    def _finish(status: str, *, error: str | None = None, safety_event_id=None) -> None:
+        ledger.status = status
+        ledger.error = error
+        ledger.safety_event_id = safety_event_id
+        ledger.processed_at = datetime.now(UTC)
+        db.add(ledger)
+
+    integration = (
+        await CarrierIntegration.find(db, integration_id)
+        if integration_id is not None
+        else None
+    )
+    if integration is None:
+        _finish(MotiveWebhookStatus.skipped.value, error="integration not found")
+        await db.commit()
+        logger.warning(
+            "motive_safety_event_integration_not_found",
+            integration_id=integration_id,
         )
-        if integration is None:
-            # Record it anyway: an unroutable delivery must leave an audit
-            # trail rather than vanishing.
-            db.add(
-                MotiveWebhookEvent(
-                    integration_id=None,
-                    dedup_key=dedup_key,
-                    action=action,
-                    external_event_id=external_event_id,
-                    processed_at=datetime.now(UTC),
-                    status=MotiveWebhookStatus.skipped.value,
-                    error="integration not found",
-                )
-            )
-            await db.commit()
-            logger.warning(
-                "motive_safety_event_integration_not_found",
-                integration_id=integration_id,
-            )
-            return {"status": "skipped", "reason": "integration_not_found"}
+        return {"status": "skipped", "reason": "integration_not_found"}
 
-        # ---- Upsert -----------------------------------------------------
-        event, created = await motive_safety_event_service.upsert_motive_safety_event(
-            db,
-            payload,
-            integration_id=integration.id,
-            client_id=integration.client_id,
-        )
+    event, created = await motive_safety_event_service.upsert_motive_safety_event(
+        db,
+        payload,
+        integration_id=integration.id,
+        client_id=integration.client_id,
+    )
 
-        if event is None:
-            db.add(
-                MotiveWebhookEvent(
-                    integration_id=integration.id,
-                    dedup_key=dedup_key,
-                    action=action,
-                    external_event_id=external_event_id,
-                    processed_at=datetime.now(UTC),
-                    status=MotiveWebhookStatus.skipped.value,
-                    error="payload had no usable event id",
-                )
-            )
-            await db.commit()
-            return {"status": "skipped", "reason": "no_event_id"}
-
-        # Surface real-time liveness in the existing UI field.
-        integration.last_sync_at = datetime.now(UTC)
-        integration.last_sync_error = None
-        db.add(integration)
-
-        # ---- Notify (only on a genuine insert) --------------------------
-        # Motive re-fires ``*_updated`` for the same event id, so notifying
-        # on update would spam users for a single incident.
-        notified = False
-        if created:
-            try:
-                notified = await _dispatch_motive_notification(
-                    db, integration.client_id, event
-                )
-            except Exception:
-                logger.exception(
-                    "motive_notification_dispatch_failed",
-                    integration_id=integration.id,
-                    safety_event_id=event.id,
-                )
-
-        db.add(
-            MotiveWebhookEvent(
-                integration_id=integration.id,
-                dedup_key=dedup_key,
-                action=action,
-                external_event_id=external_event_id,
-                processed_at=datetime.now(UTC),
-                status=MotiveWebhookStatus.processed.value,
-                safety_event_id=event.id,
-            )
+    if event is None:
+        _finish(
+            MotiveWebhookStatus.skipped.value,
+            error="payload had no usable event id",
         )
         await db.commit()
+        return {"status": "skipped", "reason": "no_event_id"}
 
-        logger.info(
-            "motive_event_processed",
-            integration_id=integration.id,
-            carrier_id=integration.client_id,
-            safety_event_id=event.id,
-            created=created,
-            notified=notified,
-        )
-        return {
-            "status": "processed",
-            "created": created,
-            "notified": notified,
-            "safety_event_id": event.id,
-        }
+    now = datetime.now(UTC)
+    integration.last_webhook_at = now
+    integration.last_sync_at = now
+    integration.last_sync_error = None
+    db.add(integration)
+
+    notified = False
+    if created:
+        try:
+            notified = await _dispatch_motive_notification(
+                db, integration.client_id, event
+            )
+        except Exception:
+            logger.exception(
+                "motive_notification_dispatch_failed",
+                integration_id=integration.id,
+                safety_event_id=event.id,
+            )
+
+    _finish(MotiveWebhookStatus.processed.value, safety_event_id=event.id)
+    await db.commit()
+
+    logger.info(
+        "motive_event_processed",
+        integration_id=integration.id,
+        carrier_id=integration.client_id,
+        safety_event_id=event.id,
+        created=created,
+        notified=notified,
+    )
+    return {
+        "status": "processed",
+        "created": created,
+        "notified": notified,
+        "safety_event_id": event.id,
+    }
 
 
 async def _dispatch_motive_notification(db, client_id: int, event) -> bool:
-    """Send the ``motive_event_created`` notification for one safety event.
-
-    Returns True when a notification was dispatched, False when the event was
-    filtered out as non-actionable.
-    """
+    """Notify on an actionable new event. Returns whether a notify was sent."""
     from fleetmule_core.models.driver import Driver
     from fleetmule_core.models.notification import NotificationPriority
     from fleetmule_core.models.notification_preferences import NotificationEventType
     from fleetmule_core.models.safety_event import SafetyEventState
     from fleetmule_core.services.notification_service import notify_client_users_rbac
 
-    # Same actionable-state filter the Samsara path uses, so both providers
-    # behave consistently.
     actionable_states = {
         SafetyEventState.needs_review,
         SafetyEventState.needs_coaching,
@@ -266,7 +297,12 @@ async def _dispatch_motive_notification(db, client_id: int, event) -> bool:
     if event.address:
         lines.append(f"📍 {event.address}")
     if event.speed_mph:
-        lines.append(f"🚗 {event.speed_mph} mph over the limit")
+        if event.speed_limit_mph:
+            lines.append(
+                f"🚗 {event.speed_mph} mph (limit {event.speed_limit_mph} mph)"
+            )
+        else:
+            lines.append(f"🚗 {event.speed_mph} mph")
 
     if driver is not None:
         name = " ".join(f"{driver.first_name} {driver.last_name}".split())
@@ -280,8 +316,6 @@ async def _dispatch_motive_notification(db, client_id: int, event) -> bool:
         if contact:
             lines.append(" | ".join(contact))
     else:
-        # Expected when a webhook arrives before the driver has been synced;
-        # the existing backfill links it on the next driver sync.
         lines.append("👤 _Unmatched driver_")
 
     priority = (
@@ -291,7 +325,7 @@ async def _dispatch_motive_notification(db, client_id: int, event) -> bool:
     )
 
     action_url = (
-        f"/carriers/{client_id}/drivers/{event.driver_id}"
+        f"/carriers/{client_id}/drivers/{event.driver_id}/safety-events"
         if event.driver_id
         else f"/carriers/{client_id}/settings?tab=integrations"
     )
