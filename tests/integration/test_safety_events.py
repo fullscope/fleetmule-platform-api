@@ -278,6 +278,54 @@ class TestSafetyEventsListEndpoint:
         data = response.json()
         assert [e["external_event_id"] for e in data] == ["evt-a"]
 
+    @pytest.mark.asyncio
+    async def test_list_safety_events_driver_and_integration_paginates(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """driver_id + integration_id must filter in SQL, not after limit."""
+        carrier = await _make_carrier(db, admin_user, usdot="2100007")
+        integration_a = await _make_integration(db, carrier)
+        integration_b = CarrierIntegration(
+            client_id=carrier.id,
+            provider=TelematicsProvider.motive,
+            api_token_encrypted="other-token",
+            region=IntegrationRegion.us,
+            status=IntegrationStatus.active,
+            sync_interval_minutes=60,
+        )
+        await integration_b.save(db)
+        driver = await _make_driver(db, carrier, email="both@example.com")
+
+        for i in range(3):
+            await _make_safety_event(
+                db,
+                carrier,
+                integration_a,
+                external_event_id=f"evt-a-{i}",
+                driver_id=driver.id,
+            )
+        await _make_safety_event(
+            db,
+            carrier,
+            integration_b,
+            external_event_id="evt-b",
+            driver_id=driver.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/"
+            f"?driver_id={driver.id}&integration_id={integration_b.id}&limit=2",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert [e["external_event_id"] for e in data] == ["evt-b"]
+
 
 class TestSafetyEventsSummaryEndpoint:
     """Test GET /api/v1/carriers/{client_id}/safety-events/summary"""

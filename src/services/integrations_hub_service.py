@@ -174,7 +174,9 @@ async def _motive_status(
 
     encryption_svc = get_encryption_service()
     api_key_saved = bool(motive_credential_service.get_api_key(row, encryption_svc))
-    webhook_registered = bool(motive_credential_service.is_webhook_registered(row))
+    from src.services.motive_compat import is_webhook_registered
+
+    webhook_registered = bool(is_webhook_registered(row))
 
     meta = {
         "deployment_configured": True,

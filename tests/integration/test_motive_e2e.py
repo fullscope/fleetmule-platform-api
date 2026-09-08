@@ -21,6 +21,21 @@ SECRET = "abcdefghij0123456789"
 TOKEN = "routing-token-abc123"
 
 
+def _core_namespaces_event_ids() -> bool:
+    """True when installed fleetmule-core has the Motive mapping overhaul."""
+    try:
+        from fleetmule_core.services import motive_safety_event_service as s
+
+        return (
+            s.extract_external_event_id(
+                {"action": "speeding_event_created", "id": 777}
+            )
+            == "spd:777"
+        )
+    except Exception:
+        return False
+
+
 def _payload(event_id=555, action="driver_performance_event_created"):
     return {
         "action": action,
@@ -264,6 +279,10 @@ class TestMotiveEventProcessing:
         assert ev.driver_id == 4242, "must not blank an already-resolved driver"
 
 
+@pytest.mark.skipif(
+    not _core_namespaces_event_ids(),
+    reason="requires fleetmule-core Motive mapping overhaul (merge core first)",
+)
 class TestMotivePayloadMapping:
     """Field-level mapping against the shapes Motive documents."""
 
@@ -785,7 +804,9 @@ class TestMotiveApiKeyIndependentOfOAuth:
         assert row.status == IntegrationStatus.error
         assert "disabled" in (row.last_sync_error or "")
         # The status endpoint drives the UI badge — it must agree.
-        assert motive_credential_service.is_webhook_registered(row) is False
+        from src.services.motive_compat import is_webhook_registered
+
+        assert is_webhook_registered(row) is False
 
 
 class TestMotiveGuards:

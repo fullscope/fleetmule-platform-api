@@ -141,7 +141,9 @@ async def _validate_motive(
     except Exception as exc:  # noqa: BLE001
         return ValidateResult(valid=False, error=str(exc))
 
-    if not motive_credential_service.is_webhook_registered(integration):
+    from src.services.motive_compat import is_webhook_registered as _motive_hook_on
+
+    if not _motive_hook_on(integration):
         return ValidateResult(
             valid=False,
             error=(

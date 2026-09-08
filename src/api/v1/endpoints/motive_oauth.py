@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from typing import Any
 
 import httpx
@@ -29,11 +30,22 @@ from src.schemas.integration import (
     MotiveWebhookRegisterRequest,
     MotiveWebhookRegisterResult,
 )
-from src.services.motive_compat import get_motive_service
+from src.services.motive_compat import (
+    get_motive_service,
+    is_webhook_registered,
+    write_webhook_enabled,
+)
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def _public_register_error(exc: Exception) -> str:
+    """Carrier-visible copy — no outbound URLs or env-var names."""
+    cleaned = _URL_RE.sub("", str(exc)).strip(" :")
+    return cleaned[:160] if cleaned else "Motive rejected webhook registration."
 
 
 async def _get_motive_integration(
@@ -86,6 +98,14 @@ def _persist_webhook(
     ):
         kwargs["enabled"] = enabled
     motive_credential_service.store_webhook_registration(integration, **kwargs)
+    write_webhook_enabled(integration, enabled)
+    if enabled is None and "enabled" not in inspect.signature(
+        motive_credential_service.store_webhook_registration
+    ).parameters:
+        logger.warning(
+            "motive_store_webhook_registration_no_enabled_kwarg",
+            integration_id=getattr(integration, "id", None),
+        )
 
 
 def _enqueue_driver_sync(integration_id: int | None) -> None:
@@ -127,9 +147,7 @@ async def get_motive_status(
         credentials_saved=api_key_saved,
         api_key_saved=api_key_saved,
         oauth_connected=api_key_saved,
-        webhook_registered=bool(
-            integration and motive_credential_service.is_webhook_registered(integration)
-        ),
+        webhook_registered=bool(integration and is_webhook_registered(integration)),
         deployment_configured=True,
     )
 
@@ -154,6 +172,10 @@ async def register_motive_webhook(
     encryption_svc = get_encryption_service()
     motive_svc = get_motive_service()
     api_key = body.api_key.strip()
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="API key is required"
+        )
     motive_credential_service.store_api_key(integration, api_key, encryption_svc)
     if not integration.motive_webhook_token:
         integration.motive_webhook_token = (
@@ -190,11 +212,12 @@ async def register_motive_webhook(
         httpx.HTTPStatusError,
         httpx.RequestError,
     ) as exc:
+        public_error = _public_register_error(exc)
         integration.status = IntegrationStatus.error
         integration.last_sync_error = (
-            "API key saved, but Motive rejected webhook registration. "
-            f"{exc} Confirm APP_MOTIVE__WEBHOOK_BASE_URL is a public HTTPS "
-            "URL that reaches this API (Motive probes it on create)."
+            "API key saved, but Motive could not register the webhook. "
+            "Confirm this server is reachable from the internet over HTTPS, "
+            "then retry."
         )
         await integration.save(db)
         logger.warning(
@@ -208,7 +231,7 @@ async def register_motive_webhook(
             webhook_id=None,
             actions=[],
             enabled=False,
-            error=str(exc),
+            error=public_error,
         )
 
     reported_enabled = hook.get("enabled")
@@ -225,8 +248,7 @@ async def register_motive_webhook(
         integration.last_sync_error = (
             "Motive accepted the webhook but left it disabled — its "
             "verification request did not reach this deployment. Confirm "
-            f"{_webhook_url(integration.motive_webhook_token)} is publicly "
-            "reachable over HTTPS, then retry."
+            "the webhook URL is publicly reachable over HTTPS, then retry."
         )
         await integration.save(db)
         logger.warning(

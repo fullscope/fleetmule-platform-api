@@ -10,8 +10,26 @@ from fleetmule_core.integrations.motive.motive_service import (
 from fleetmule_core.integrations.motive.motive_service import (
     get_motive_service as _core_get_motive_service,
 )
+from fleetmule_core.services import motive_credential_service
 
 _TIMEOUT_SECONDS = 30
+_KEY_WEBHOOK_ENABLED = "motive_webhook_enabled"
+
+
+def write_webhook_enabled(integration, enabled: bool | None) -> None:
+    """Persist Motive's reported enabled flag even when pinned core ignores it."""
+    if enabled is None:
+        return
+    settings = dict(integration.settings or {})
+    settings[_KEY_WEBHOOK_ENABLED] = bool(enabled)
+    integration.settings = settings
+
+
+def is_webhook_registered(integration) -> bool:
+    """True only when a webhook id exists and Motive did not leave it disabled."""
+    if not motive_credential_service.get_webhook_id(integration):
+        return False
+    return (integration.settings or {}).get(_KEY_WEBHOOK_ENABLED) is not False
 
 
 def get_motive_service():
@@ -37,6 +55,8 @@ def get_motive_service():
                 response.raise_for_status()
                 return response.json() if response.content else {}
             except httpx.HTTPStatusError as exc:
+                # fetch_company uses quiet_auth_errors so a 401 there is
+                # "no company name", not a bad key.
                 if quiet_auth_errors and exc.response.status_code in (401, 403):
                     raise
                 if exc.response.status_code in (401, 403):

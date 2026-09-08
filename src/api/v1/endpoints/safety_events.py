@@ -129,29 +129,9 @@ async def list_safety_events(
         else None
     )
 
-    state_str = event_state.value if event_state is not None else None
-
-    if driver_id is not None:
-        events = await safety_event_service.get_driver_safety_events(
-            db,
-            client_id=client.id,
-            driver_id=driver_id,
-            behavior_labels=parsed_labels,
-            event_state=state_str,
-            start_date=start_date,
-            end_date=end_date,
-            limit=limit,
-            offset=offset,
-        )
-        # Filter here so this path stays compatible with fleetmule-core
-        # v0.57.0, whose get_driver_safety_events has no integration_id kwarg.
-        # Passing it through would 500 the existing driver-filtered list.
-        if integration_id is not None:
-            events = [e for e in events if e.integration_id == integration_id]
-        return await _enrich_events(db, events, client.id)
-
-    # General listing: filter by carrier, optionally by state/dates.
     conditions = [SafetyEvent.client_id == client.id]
+    if driver_id is not None:
+        conditions.append(SafetyEvent.driver_id == driver_id)
     if integration_id is not None:
         conditions.append(SafetyEvent.integration_id == integration_id)
 
@@ -320,12 +300,17 @@ async def get_event_media_urls(
     # otherwise query Samsara with a Motive credential.
     _integration = await CarrierIntegration.find(db, event.integration_id)
     if _integration is not None and _integration.provider == TelematicsProvider.motive:
-        if not event.media_urls:
+        playable = [
+            url
+            for url in (event.media_urls or [])
+            if isinstance(url, str) and url.startswith(("http://", "https://"))
+        ]
+        if not playable:
             raise HTTPException(
                 status_code=404,
                 detail="No video footage available for this event",
             )
-        return MediaUrlResponse(media_urls=event.media_urls, refreshed=False)
+        return MediaUrlResponse(media_urls=playable, refreshed=False)
 
     # Cache check: return stored URLs if updated recently and media exists.
     # Normalise updated_at to UTC — SQLite returns naive datetimes.

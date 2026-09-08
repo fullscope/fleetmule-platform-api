@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import structlog
 
@@ -32,6 +32,8 @@ _SEVERE_BEHAVIORS: frozenset[str] = frozenset(
 
 # Ledger column is a string; pinned core has no MotiveWebhookStatus.processing.
 _CLAIM_STATUS = "processing"
+#: A claim older than this is assumed abandoned (OOM / SIGKILL) and stealable.
+_CLAIM_STALE_AFTER = timedelta(minutes=15)
 
 _BEHAVIOR_LABELS: dict[str, str] = {
     "hard_brake": "Hard Braking",
@@ -127,9 +129,35 @@ async def _claim_dedup_key(
         if not _is_dedup_conflict(exc):
             raise
         await db.rollback()
-        return None
+        return await _steal_stale_claim(db, dedup_key)
     await db.refresh(ledger)
     return ledger
+
+
+async def _steal_stale_claim(db, dedup_key: str):
+    """Reuse a processing claim left behind by a killed worker."""
+    from fleetmule_core.models.motive_webhook_event import MotiveWebhookEvent
+    from sqlmodel import select
+
+    result = await db.exec(
+        select(MotiveWebhookEvent).where(MotiveWebhookEvent.dedup_key == dedup_key)
+    )
+    existing = result.first()
+    if existing is None or existing.status != _CLAIM_STATUS:
+        return None
+    claimed_at = existing.processed_at
+    if claimed_at is None:
+        return None
+    if claimed_at.tzinfo is None:
+        claimed_at = claimed_at.replace(tzinfo=UTC)
+    if datetime.now(UTC) - claimed_at < _CLAIM_STALE_AFTER:
+        return None
+    existing.processed_at = datetime.now(UTC)
+    db.add(existing)
+    await db.commit()
+    await db.refresh(existing)
+    logger.warning("motive_webhook_claim_stolen", dedup_key=dedup_key)
+    return existing
 
 
 async def _release_claim(db, dedup_key: str) -> None:
