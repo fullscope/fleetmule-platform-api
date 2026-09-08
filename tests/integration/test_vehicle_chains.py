@@ -38,6 +38,23 @@ ALWAYS_OPEN = {
 ALWAYS_OPEN_RECOMMENDED = {**ALWAYS_OPEN, "state": "UT"}
 
 
+def starting_in(days: int, *, state: str = "CO", length: int = 60) -> dict:
+    """A window opening ``days`` from now — pinned to today, not the calendar.
+
+    Only ``enforcement`` is the law's; the dates are the carrier's, so a
+    statutory state can be given whatever window a test needs.
+    """
+    start = datetime.now(UTC).date() + timedelta(days=days)
+    end = start + timedelta(days=length)
+    return {
+        "state": state,
+        "start_month": start.month,
+        "start_day": start.day,
+        "end_month": end.month,
+        "end_day": end.day,
+    }
+
+
 def chains_settings(**overrides) -> dict:
     base = {"enabled": True, "applies_to": ["tractor"], "states": [ALWAYS_OPEN]}
     base.update(overrides)
@@ -178,6 +195,42 @@ class TestChainsSummary:
         assert body["states_open"] == ["UT"]
         assert body["states_required"] == []
         assert body["enforcement_note"] is None
+
+    @pytest.mark.asyncio
+    async def test_pre_season_reports_required_states_with_nothing_open(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """``states_required`` is not a subset of ``states_open`` before the start.
+
+        Nothing is open yet, so core populates it from the window about to
+        open.  For the ~45 pre-season days a banner that renders it as
+        "required by law right now" would be wrong — ``in_season`` is the flag
+        that separates the two, and ``enforcement_note`` is already tensed.
+        """
+        carrier = await _make_client(
+            db,
+            "CH100007",
+            "Chains Pre-Season",
+            settings=chains_settings(states=[starting_in(10)]),
+        )
+        await _add_membership(db, admin_user, carrier)
+        await _make_vehicle(db, carrier.id, "T-1")
+
+        response = await client.get(
+            f"{BASE.format(client_id=carrier.id)}/chains-summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["in_season"] is False
+        assert body["pre_season"] is True
+        assert body["states_open"] == []
+        assert body["states_required"] == ["CO"]
+        assert (
+            body["enforcement_note"]
+            == "Chains become required by law in Colorado ($500 fine)."
+        )
 
     @pytest.mark.asyncio
     async def test_summary_is_tenant_scoped(

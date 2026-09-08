@@ -76,8 +76,12 @@ class ChainsSummaryRead(BaseModel):
     starts_on: date | None = None
     ends_on: date | None = None
     states_open: list[str] = []
-    #: The subset of the reported window that requires chains by law (CO, WA) —
-    #: what turns the banner from a seasonal note into a compliance one.
+    #: The states in the *reported* window that require chains by law (CO, WA) —
+    #: what turns the banner from a seasonal note into a compliance one.  In
+    #: season that is a subset of ``states_open``; in pre-season nothing is open
+    #: yet and this describes the window about to start, so it is populated
+    #: while ``states_open`` is empty.  Read it against ``in_season`` before
+    #: wording anything as a requirement *right now*.
     states_required: list[str] = []
     #: e.g. "Chains are required by law in Colorado ($500 fine)." Empty for a
     #: window of recommended states only.
