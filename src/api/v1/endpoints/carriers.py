@@ -56,7 +56,6 @@ from fleetmule_core.rbac.errors import (
 )
 from fleetmule_core.services.client_service import list_clients_for_user
 from fleetmule_core.services.compliance_service import (
-    ensure_system_automations,
     system_automations_pausable,
 )
 from sqlalchemy import func
@@ -97,6 +96,7 @@ from src.schemas.client import (
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
+from src.services.system_automations import seed_system_automations
 
 log = structlog.get_logger()
 
@@ -445,7 +445,7 @@ async def create_carrier(
     db.add(membership)
 
     # Seed system automations for the new carrier (idempotent).
-    await ensure_system_automations(
+    await seed_system_automations(
         db, carrier.id, pausable=system_automations_pausable(carrier)
     )
 
@@ -526,7 +526,7 @@ async def update_carrier(
 
     await carrier.save(db)
 
-    await ensure_system_automations(
+    await seed_system_automations(
         db, carrier.id, pausable=system_automations_pausable(carrier)
     )
     await db.commit()

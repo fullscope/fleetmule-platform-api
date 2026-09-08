@@ -50,6 +50,12 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "validate_integration",
         # telegram — mints the deep link that puts Molly into a new group.
         "create_telegram_group_connect_token",
+        # daily brief — starts a recurring outbound message to the carrier's
+        # people. Seeded paused precisely so a human decides; the agent acts
+        # as the signed-in user, so the missing tag is the only thing that
+        # can tell them apart. The tagged create/update/trigger routes refuse
+        # this task type for the same reason — see test_daily_brief.py.
+        "set_daily_brief_enablement",
     }
 )
 

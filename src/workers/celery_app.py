@@ -50,6 +50,25 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-agent-work": {
+        # Reconcile agent-created work with the reasons behind it. The
+        # post-save path keeps it current minute to minute; this is the safety
+        # net that closes work whose reason cleared through a path that did not
+        # say so, and that drains what a first enable capped. Daily is enough
+        # for both — it is not how the work gets created in the first place.
+        #
+        # ``crontab`` rather than a raw 86400.0, and the distinction only bites
+        # at this interval. Beat keeps ``last_run_at`` in ``celerybeat-schedule``
+        # in the container CWD (see Dockerfile), which is ephemeral per ECS
+        # task — so every deploy restarts the countdown, and a service that
+        # deploys more than once a day would never reach a 24h interval at all.
+        # The other float entries here are all ≤6h, where losing the clock costs
+        # one cycle; here it costs every cycle. It matters more than usual
+        # because this is the safety net: silently never running is the failure
+        # that hides the failures it exists to catch.
+        "task": "src.workers.tasks.agent_work_sweep.sweep_agent_work",
+        "schedule": crontab(hour=7, minute=30),
+    },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
         "schedule": crontab(hour=6, minute=0),  # Run daily at 6 AM UTC
@@ -247,6 +266,7 @@ app.conf.include = [
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
+    "src.workers.tasks.agent_work_sweep",
     "src.workers.tasks.driver_post_save",
     # AI screening review (CDL, MVR, PSP, Clearinghouse)
     "src.workers.tasks.screening_ai_review",

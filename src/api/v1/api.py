@@ -523,6 +523,19 @@ api_router.include_router(
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks", "agent:tasks"],
 )
+# Daily-brief enablement: same prefix, deliberately NO ``agent:*`` tag.
+#
+# The brief is seeded paused because starting a recurring outbound message is a
+# decision a human makes. The tagged router above can toggle a system row's
+# status, and the agent acts as the signed-in user — so no permission check
+# could tell them apart. Leaving the tag off is the mechanism: an untagged
+# route is not a tool. The tagged update route refuses ``daily_brief`` rows so
+# this stays the only door.
+api_router.include_router(
+    scheduled_tasks.brief_router,
+    prefix="/carriers/{client_id}/scheduled-tasks",
+    tags=["scheduled-tasks"],
+)
 # notification_automations: carrier-configured "notify_channels" automation
 # rules (Notification Automations Phase 2, fleetmule-core#150)
 api_router.include_router(

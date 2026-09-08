@@ -187,6 +187,7 @@ async def update_driver(
         driver_contact_fields_changed,
         sync_driver_to_contact,
     )
+    from src.workers.tasks.agent_work_sweep import sync_carrier_agent_work
     from src.workers.tasks.driver_post_save import (
         relink_fmcsa_inspections,
         run_compliance_scan,
@@ -225,6 +226,17 @@ async def update_driver(
             run_compliance_scan.delay(driver.client_id)
         if cdl_changed:
             relink_fmcsa_inspections.delay(driver.client_id)
+        # Any edit can clear or create a blockage — a licence number filled in
+        # unblocks the MVR, a consent withdrawn blocks it again — so this is
+        # not gated on the compliance/CDL field sets above. It is a no-op for
+        # carriers that have not switched agent tasks on, and the daily sweep
+        # is the backstop when this dispatch fails.
+        #
+        # Scoped to the driver that was edited. Without the id this reconciles
+        # every candidate on the carrier, on every PATCH — so a bulk import
+        # queues one full-carrier pass per updated row, each under a 120s
+        # limit, for an edit that can only have changed one person's blockage.
+        sync_carrier_agent_work.delay(driver.client_id, driver_id=driver.id)
     except Exception:
         logger.warning(
             "driver_post_save_dispatch_failed",

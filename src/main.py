@@ -186,8 +186,8 @@ async def lifespan(app: FastAPI):
 
                 await ensure_initial_admin(db, settings.INITIAL_ADMIN_EMAIL)
 
-            # Backfill/normalize all three system automations (compliance
-            # scan, FMCSA auto-sync, Document Analysis) for existing
+            # Backfill/normalize the system automations (compliance scan,
+            # FMCSA auto-sync, Document Analysis, Daily Brief) for existing
             # carriers (idempotent, all environments).
             from src.bootstrap.data_seeder import (
                 ensure_system_automations_for_existing_carriers,

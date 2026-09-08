@@ -1,7 +1,7 @@
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.scheduled_task import (
     RunStatus,
     ScheduledTask,
@@ -37,7 +37,36 @@ from src.services.schedule_service import (
 
 router = APIRouter()
 
+# Same prefix as ``router``, deliberately carrying NO ``agent:*`` tag when it is
+# mounted. A route is exposed as a Molly tool if and only if its router is
+# tagged, and that is the only mechanism available here: the agent acts *as the
+# signed-in user*, so no permission check can tell it apart from the person.
+#
+# What that protects is the daily brief's rollout gate. The brief is seeded
+# paused because starting a recurring outbound message is a decision a human
+# makes — but the generic update route below lets a system row's status be
+# toggled, and it *is* tagged, so without this the agent could resume the very
+# thing the pause exists to hold. Enabling the brief lives here instead, and
+# the tagged route refuses to touch it.
+brief_router = APIRouter()
+
 logger = structlog.get_logger(__name__)
+
+#: Where the daily brief is switched on and off. Named once because three
+#: refusals below point at it, and a path that drifts in one of them sends the
+#: caller — a person or a model — somewhere that 404s.
+DAILY_BRIEF_ENABLEMENT_PATH = (
+    "POST /carriers/{client_id}/scheduled-tasks/daily-brief/enablement"
+)
+
+#: What a carrier may change on its own brief row through the generic update
+#: route. *When* it arrives, and nothing else: the switch has its own endpoint,
+#: and name/description/channels are the platform's wording for a platform
+#: feature. The brief is seeded at the platform default hour and zone because a
+#: carrier has no timezone column to read one from — so without this, every
+#: carrier is locked to a Central-time morning and the west coast gets a 5am
+#: push it cannot move.
+_DAILY_BRIEF_EDITABLE_FIELDS = frozenset({"run_at_time", "timezone"})
 
 TASK_TYPES = [
     {
@@ -266,6 +295,21 @@ async def create_scheduled_task(
             ),
         )
 
+    # The daily brief is seeded per carrier and starts paused, because a
+    # recurring outbound message is a human's decision. This route is on the
+    # agent-tagged router, so without this a second brief could simply be
+    # created active — the seeded row's pause held, and the new one sending.
+    # The uniqueness index does not stop it: it covers is_system rows only.
+    if data.get("task_type") == ScheduledTaskType.daily_brief.value:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "daily_brief tasks can't be created directly. Every carrier "
+                "already has one; switch it on with "
+                f"{DAILY_BRIEF_ENABLEMENT_PATH}."
+            ),
+        )
+
     # cron_agent-specific validations
     if data.get("task_type") == ScheduledTaskType.cron_agent.value:
         if not data.get("agent_prompt"):
@@ -390,6 +434,38 @@ async def update_scheduled_task(
                 "Toggle Proactive follow-ups there instead."
             ),
         )
+    if task.task_type == ScheduledTaskType.daily_brief:
+        # Not reachable from the agent surface — see ``brief_router``. Refused
+        # here rather than merely undocumented, so there is exactly one way to
+        # *start* this carrier's brief and it is not a tool.
+        #
+        # Which is about the switch, not the clock. Refusing every field would
+        # freeze `run_at_time` and `timezone` at the platform default for every
+        # carrier, with no API path to either — and the brief's whole promise is
+        # that it arrives in the morning. `07:00 America/Chicago` is a 5am
+        # Telegram push on the west coast, so a carrier that cannot move it
+        # turns the feature off instead. The `is_system` branch below would
+        # refuse these too, so they are allowed here explicitly.
+        edited = set(task_in.model_dump(exclude_unset=True).keys())
+        if not edited.issubset(_DAILY_BRIEF_EDITABLE_FIELDS):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "The daily brief is enabled and disabled through "
+                    f"{DAILY_BRIEF_ENABLEMENT_PATH}. Only "
+                    f"{', '.join(sorted(_DAILY_BRIEF_EDITABLE_FIELDS))} "
+                    "can be changed here."
+                ),
+            )
+        update_data = task_in.model_dump(exclude_unset=True)
+        for field, value in update_data.items():
+            setattr(task, field, value)
+        task.next_run_at = compute_next_run(task)
+        db.add(task)
+        await db.commit()
+        await db.refresh(task)
+        return task
+
     if task.is_system:
         # System tasks can only have their status toggled (pause/resume)
         update_fields = set(task_in.model_dump(exclude_unset=True).keys())
@@ -510,6 +586,20 @@ async def trigger_scheduled_task(
             ),
         )
 
+    if task.task_type == ScheduledTaskType.daily_brief:
+        # Same policy as create and update. A trigger is not a schedule, but it
+        # is still an unsolicited outbound message — to the carrier's Telegram
+        # groups, which the per-day dedup key does not cover — and it would
+        # send from a row a human deliberately left paused.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "The daily brief runs on its own morning schedule and can't be "
+                "triggered manually. Switch it on with "
+                f"{DAILY_BRIEF_ENABLEMENT_PATH}."
+            ),
+        )
+
     run = ScheduledTaskRun(
         scheduled_task_id=task.id,
         client_id=client.id,
@@ -571,3 +661,66 @@ async def list_scheduled_task_runs(
     )
     result = await db.exec(stmt)
     return result.all()
+
+
+@brief_router.post(
+    "/daily-brief/enablement",
+    response_model=ScheduledTaskRead,
+    dependencies=[Depends(require_carrier_permission("automations.manage"))],
+    operation_id="set_daily_brief_enablement",
+)
+async def set_daily_brief_enablement(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    enabled: bool = Query(
+        ..., description="True to start this carrier's daily brief, false to stop it."
+    ),
+) -> Any:
+    """Start or stop this carrier's daily brief.
+
+    Deliberately the only way to do either: the generic update route refuses
+    ``daily_brief`` rows, and this router carries no ``agent:*`` tag, so a
+    recurring outbound message can only be started by a person.
+    """
+    # ``one_or_none`` without a ``limit``: a second system brief for one
+    # carrier is what ``uq_daily_brief_per_carrier`` exists to prevent, so a
+    # second row here means that index is missing or was dropped. Raising says
+    # so; a limit would quietly toggle whichever row came back first and leave
+    # the other running.
+    result = await db.exec(
+        select(ScheduledTask).where(
+            ScheduledTask.client_id == client.id,
+            ScheduledTask.task_type == ScheduledTaskType.daily_brief,
+            ScheduledTask.is_system.is_(True),
+        )
+    )
+    task = result.one_or_none()
+    if task is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                "This carrier has no daily brief automation. The row is "
+                "seeded automatically for every carrier, so its absence "
+                "means the seeding step has not run for this one — it "
+                "cannot be created through create_scheduled_task."
+            ),
+        )
+
+    task.status = ScheduledTaskStatus.active if enabled else ScheduledTaskStatus.paused
+    # Computed rather than left where it was: a row resumed with a stale
+    # ``next_run_at`` in the past runs immediately, so a carrier that switched
+    # the brief on at 4pm would get one at 4pm.
+    task.next_run_at = compute_next_run(task) if enabled else None
+    db.add(task)
+    await db.commit()
+    await db.refresh(task)
+
+    logger.info(
+        "daily_brief_enablement_changed",
+        client_id=client.id,
+        enabled=enabled,
+        actor_user_id=current_user.id,
+        next_run_at=task.next_run_at.isoformat() if task.next_run_at else None,
+    )
+    return task

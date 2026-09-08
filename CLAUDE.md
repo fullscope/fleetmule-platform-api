@@ -111,6 +111,26 @@ VIN decode really is served at `/api/v1/vehicles/vehicles/vin-decode`: `vin_rout
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
+`scheduled_tasks.brief_router` uses that same pattern as a **security**
+boundary rather than a usability one, and the distinction matters. It carries
+the daily brief's enable/disable route: the brief is seeded paused
+because starting a recurring outbound message is a decision a human makes, the
+tagged `scheduled_tasks.router` can toggle a system row's status, and the agent
+acts *as the signed-in user* — so no permission check can separate them. Leaving
+the tag off is the only mechanism that can.
+
+That is half the gate. The other half is that **every write route on the tagged
+router refuses `daily_brief`**, or the untagged one is not the only door:
+`create_scheduled_task` (a second, non-system brief created active — the
+uniqueness index does not stop it, it covers `is_system` rows only),
+`update_scheduled_task` (resume the seeded row) and `trigger_scheduled_task` (a
+one-off send to the carrier's Telegram groups, which the per-day dedup key does
+not cover). `delete_scheduled_task` is already covered by its `is_system` guard.
+`proactive_followup` carries the same three refusals for the same reason, and a
+fourth write route added later needs a fourth — which is what
+`test_every_write_route_the_agent_can_reach_refuses_the_brief` enumerates, so
+the gap fails a test rather than going quiet in production.
+
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
