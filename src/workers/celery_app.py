@@ -129,9 +129,6 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
-    # Motive is webhook-driven — there is deliberately NO event-polling entry
-    # here. This job only refreshes driver mappings, which Motive safety
-    # events depend on (webhooks carry driver_id with no name).
     "poll-motive-driver-sync": {
         "task": "src.workers.tasks.motive_driver_sync.poll_motive_driver_sync",
         "schedule": crontab(hour=3, minute=30),  # Run daily at 3:30 AM UTC
@@ -263,8 +260,6 @@ app.conf.include = [
     "src.workers.tasks.samsara_maintenance_sync",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
-    # Motive telematics — webhook-driven safety events (no polling), plus
-    # driver-mapping sync and webhook-ledger retention.
     "src.workers.tasks.motive_safety_event",
     "src.workers.tasks.motive_driver_sync",
     "src.workers.tasks.motive_retention",

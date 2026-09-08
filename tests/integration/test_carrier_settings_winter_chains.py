@@ -111,10 +111,18 @@ async def test_enabling_persists_the_whole_block(
 
 
 @pytest.mark.asyncio
-async def test_unknown_state_is_rejected(
+async def test_derived_law_fields_are_not_written_to_settings(
     client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
 ):
-    carrier = await _make_carrier(db, usdot="WC000003")
+    """``enforcement``/``penalty`` are read off CHAIN_LAWS, never stored.
+
+    They are pydantic computed fields, so a plain ``model_dump()`` carries them
+    into the request body and on into ``carrier.settings`` — a copy of the law
+    table that goes stale the day a penalty changes, in exactly the blob core's
+    schema says must not hold one.  The response still shows them; the row must
+    not.
+    """
+    carrier = await _make_carrier(db, usdot="WC000009")
     await _add_membership(db, admin_user, carrier)
 
     response = await _patch(
@@ -123,11 +131,97 @@ async def test_unknown_state_is_rejected(
         carrier.id,
         {
             "enabled": True,
-            "states": [{"state": "ZZ", "start_month": 11, "end_month": 3}],
+            "states": [
+                {"state": "CO", "start_month": 9, "end_month": 5, "end_day": 31},
+                # A client echoing a previous GET back at us must not get its
+                # stale copy persisted either.
+                {
+                    "state": "WA",
+                    "start_month": 11,
+                    "end_month": 4,
+                    "end_day": 1,
+                    "enforcement": "recommended",
+                    "penalty": "$0",
+                },
+            ],
+        },
+    )
+
+    assert response.status_code == 200
+    # Derived on read, so the response carries the law's values, not the ones
+    # the client sent.
+    states = response.json()["winter_chains"]["states"]
+    assert [(s["state"], s["enforcement"]) for s in states] == [
+        ("CO", "required"),
+        ("WA", "required"),
+    ]
+    assert states[0]["penalty"] == "$500 fine"
+
+    await db.refresh(carrier)
+    stored = carrier.settings["winter_chains"]["states"]
+    assert [s["state"] for s in stored] == ["CO", "WA"]
+    for season in stored:
+        assert "enforcement" not in season
+        assert "penalty" not in season
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["ZZ", "PA", "TX"])
+async def test_unsupported_state_is_rejected(
+    client: AsyncClient,
+    db: AsyncSession,
+    admin_user: User,
+    admin_token: str,
+    code: str,
+):
+    """Windows are only configurable for the nine chain-law states."""
+    carrier = await _make_carrier(db, usdot=f"WC0003{ord(code[0]):02d}")
+    await _add_membership(db, admin_user, carrier)
+
+    response = await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {
+            "enabled": True,
+            "states": [{"state": code, "start_month": 11, "end_month": 3}],
         },
     )
 
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_read_exposes_enforcement_for_the_settings_form(
+    client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+):
+    """The form badges required vs recommended off the API, not a guess."""
+    carrier = await _make_carrier(db, usdot="WC000008")
+    await _add_membership(db, admin_user, carrier)
+    await _patch(
+        client,
+        admin_token,
+        carrier.id,
+        {
+            "enabled": True,
+            "states": [
+                {"state": "CO", "start_month": 9, "end_month": 5, "end_day": 31},
+                {"state": "UT", "start_month": 10, "end_month": 4, "end_day": 1},
+            ],
+        },
+    )
+
+    response = await client.get(
+        SETTINGS.format(carrier_id=carrier.id),
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+
+    assert response.status_code == 200
+    states = response.json()["winter_chains"]["states"]
+    assert [(s["state"], s["enforcement"], s["penalty"]) for s in states] == [
+        ("CO", "required", "$500 fine"),
+        ("UT", "recommended", None),
+    ]
 
 
 @pytest.mark.asyncio

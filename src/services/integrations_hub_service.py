@@ -30,9 +30,6 @@ from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
 from fleetmule_core.integrations.medstop.credentials import (
     medstop_credentials_configured,
 )
-from fleetmule_core.integrations.motive.credentials import (
-    motive_credentials_configured,
-)
 from fleetmule_core.integrations.quest_esp.credentials import (
     QuestEspCredentialsError,
     resolve_quest_esp_credentials,
@@ -166,61 +163,41 @@ async def _generic_telematics_status(
 async def _motive_status(
     db: AsyncSession, client_id: int, row: CarrierIntegration | None
 ) -> HubConnectorStatus:
-    settings = get_settings()
-    if not settings.motive.enabled:
-        return HubConnectorStatus(key="motive", status="unavailable")
-
-    creds_saved = await motive_credentials_configured(db, client_id)
-
-    if not settings.motive.redirect_uri:
-        return HubConnectorStatus(
-            key="motive",
-            status="needs_attention",
-            detail="This deployment is not configured for Motive OAuth",
-            meta={"deployment_configured": False, "credentials_saved": creds_saved},
-        )
-
     if row is None:
-        if not creds_saved:
-            return HubConnectorStatus(
-                key="motive",
-                status="not_connected",
-                meta={"deployment_configured": True, "credentials_saved": False},
-            )
         return HubConnectorStatus(
             key="motive",
-            status="needs_attention",
-            detail="Finish OAuth connect",
-            meta={"deployment_configured": True, "credentials_saved": True},
+            status="not_connected",
+            meta={"deployment_configured": True, "credentials_saved": False},
         )
 
     from fleetmule_core.db.encryption import get_encryption_service
 
     encryption_svc = get_encryption_service()
     api_key_saved = bool(motive_credential_service.get_api_key(row, encryption_svc))
-    oauth_connected = bool(motive_credential_service.get_token_expires_at(row))
-    webhook_registered = bool(motive_credential_service.is_webhook_registered(row))
+    from src.services.motive_compat import is_webhook_registered
+
+    webhook_registered = bool(is_webhook_registered(row))
 
     meta = {
         "deployment_configured": True,
-        "credentials_saved": creds_saved,
+        "credentials_saved": api_key_saved,
         "api_key_saved": api_key_saved,
-        "oauth_connected": oauth_connected,
+        "oauth_connected": api_key_saved,
         "webhook_registered": webhook_registered,
     }
 
-    if not oauth_connected:
+    if not api_key_saved:
         return HubConnectorStatus(
             key="motive",
             status="not_connected",
-            detail="Finish OAuth connect",
+            detail="Add your Motive API key",
             meta=meta,
         )
-    if not api_key_saved or not webhook_registered:
+    if not webhook_registered:
         return HubConnectorStatus(
             key="motive",
             status="needs_attention",
-            detail="Add your Motive API key to enable real-time safety events",
+            detail="API key saved — register the webhook to receive events",
             meta=meta,
         )
 

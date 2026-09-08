@@ -491,7 +491,6 @@ api_router.include_router(
     prefix="/carriers/{client_id}/integrations/{integration_id}/driver-mappings",
     tags=["driver-mappings", "agent:safety"],
 )
-# Motive OAuth connect + webhook registration (carrier-scoped)
 api_router.include_router(
     motive_oauth.router,
     prefix="/carriers/{client_id}/integrations/motive",
@@ -658,19 +657,11 @@ api_router.include_router(
     public_binder.router, prefix="/public/binder", tags=["public"]
 )
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
-# Motive safety-event webhooks. Unauthenticated by design — each request is
-# routed by an opaque per-carrier token and authenticated by HMAC-SHA1.
-# Deliberately carries no `agent:*` tag so it stays off the MCP tool surface.
+# Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(
     webhook_motive.router,
     prefix="/webhooks/motive",
     tags=["webhooks"],
-)
-# Motive OAuth callback — unauthenticated; trust comes from the signed state.
-api_router.include_router(
-    motive_oauth.callback_router,
-    prefix="/integrations/motive",
-    tags=["integrations"],
 )
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 
