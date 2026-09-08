@@ -188,6 +188,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
         await db.commit()
 
         skip_delivery = False
+        notification_dedup_key: str | None = None
         try:
             handler = AUTOMATION_HANDLERS.get(task.task_type)
             if not handler:
@@ -202,6 +203,9 @@ async def _execute_automation_async(task_id: int, run_id: int):
             # (e.g. no follow-up signal fired) still records its reasoning on
             # the run, but the run's output must not be sent anywhere.
             skip_delivery = bool(result.get("skip_delivery"))
+            # A handler whose output must not repeat within its period names
+            # the key here; the delivery layer applies it to the in-app row.
+            notification_dedup_key = result.get("notification_dedup_key")
 
         except SoftTimeLimitExceeded:
             # Let the Celery soft-timeout propagate to the sync wrapper
@@ -276,7 +280,9 @@ async def _execute_automation_async(task_id: int, run_id: int):
             try:
                 from fleetmule_core.services.tasks_service import deliver_output
 
-                await deliver_output(db, task, run)
+                await deliver_output(
+                    db, task, run, notification_dedup_key=notification_dedup_key
+                )
                 # deliver_output only flushes, and the session close at the
                 # end of this task rolls back anything uncommitted — without
                 # this commit the delivery ledger (run.delivered_channels)
@@ -1870,6 +1876,170 @@ async def _handle_proactive_followup(db, task, _run):
 
 
 # Handler registry — maps ScheduledTaskType to async handler functions
+async def _handle_daily_brief(db, task, _run):
+    """One deterministic morning summary per carrier, or nothing at all.
+
+    Nothing is the common case and the important one: a recurring message that
+    arrives whether or not it has anything to say is one people stop opening,
+    and the first morning it matters it has already become background.
+
+    "Once per day" is structural rather than arithmetic. The schedule is
+    ``daily`` at a wall-clock time, so the scheduler produces one run per day;
+    the in-app row additionally carries ``brief:{client_id}:{date}``, so a
+    redelivered Celery message or a re-queued run adds no second notification.
+
+    Unlike the proactive-followup handler, this re-checks no settings flag at
+    run time, and deliberately: the brief's on/off *is* the row's status, the
+    one route that sets it is off the agent surface, and every write route that
+    is on the agent surface refuses this task type. A flag in
+    ``carrier.settings`` would be worse than redundant — the assistant can
+    reach that block through its own tools, so the gate would be one the thing
+    it gates could open.
+    """
+    from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.services import daily_brief_service
+    from sqlmodel import select
+
+    client = await db.get(Client, task.client_id)
+    if client is None:
+        return _brief_skip("carrier_missing", "Carrier no longer exists.")
+
+    # The last brief that actually reached somebody bounds the "new since"
+    # sections, so a result is reported the morning after it lands rather than
+    # every morning after — and a brief that failed to send does not take its
+    # contents with it.
+    since = await _last_delivered_run_at(db, task)
+    brief = await daily_brief_service.build_daily_brief(db, carrier=client, since=since)
+
+    if brief.is_empty:
+        return _brief_skip(
+            "nothing_outstanding",
+            "Nothing outstanding for this carrier — no brief sent.",
+        )
+
+    # Refreshed from the live allow-list rather than trusted from the row: a
+    # group disconnected since the last run must not still receive this, and a
+    # group connected since must.
+    group_ids = (
+        await db.exec(
+            select(BotAllowedGroup.telegram_group_id).where(
+                BotAllowedGroup.client_id == task.client_id,
+                BotAllowedGroup.is_active.is_(True),
+            )
+        )
+    ).all()
+    task.telegram_chat_ids = list(group_ids) or None
+    db.add(task)
+
+    brief_date = brief.brief_date.isoformat()
+    return {
+        "output_text": brief.render_text(),
+        "output_data": {
+            "brief_date": brief_date,
+            "sections": {s.key: s.total for s in brief.sections},
+        },
+        # The #150 contract: carrier-scoped, so one user who works for two
+        # carriers still gets both briefs.
+        "notification_dedup_key": f"brief:{task.client_id}:{brief_date}",
+    }
+
+
+def _brief_skip(reason: str, text: str) -> dict:
+    """A brief that decided not to send, and why.
+
+    Not ``_skip``: that one stamps ``nudge_type: None``, which the
+    proactive-followup handler reads back off past runs to compute its
+    cooldowns. Borrowing it would put a foreign key on every brief run and
+    invite somebody to read it as meaningful.
+    """
+    return {
+        "output_text": text,
+        "output_data": {"reason": reason},
+        "skip_delivery": True,
+    }
+
+
+#: How many runs back the delivery ledger is read. The task is scheduled daily,
+#: so this is about a month.
+#:
+#: Exhausting it is unlikely rather than impossible, which is why the function
+#: below does not fall back to the caller's one-day window when it happens. A
+#: run is usually undelivered because its brief was empty — nothing
+#: outstanding, no screening back — and a month of those is a month with
+#: nothing in it to have missed. But a run whose *delivery failed* records an
+#: empty ledger too, and that is precisely the case this ledger exists to
+#: protect: a delivery outage lasting longer than the bound would otherwise
+#: collapse the window to one day and drop the intervening screening results
+#: for good, which is the failure the design is built to prevent, just past the
+#: edge of the window.
+_BRIEF_LEDGER_LOOKBACK_RUNS = 30
+
+
+async def _last_delivered_run_at(db, task):
+    """When this automation last actually reached somebody.
+
+    Keyed on the delivery ledger, not on run status, and that distinction is
+    the whole point: a run that skipped delivery and a run whose delivery
+    *failed* are both recorded ``success``. Advancing the window on either one
+    would drop the content of a brief nobody received — the screenings it
+    would have reported fall between two runs and are never mentioned again.
+    The proactive-followup handler keys its cooldown on the same ledger for the
+    same reason.
+
+    ``None`` only when this task has never run, which the caller reads as "look
+    back a day" rather than "look back forever" — the right window for a first
+    brief.
+
+    When there are runs but none of them delivered, the **oldest run in view**
+    is returned instead. That is the difference between reporting a month of
+    screenings after a month-long delivery outage and silently reporting one
+    day of them: falling back to the caller's default here would drop exactly
+    the content the ledger exists to preserve. The window it produces is
+    conservative — it may re-report something already delivered — and that is
+    the correct direction to err for a summary nobody has received.
+
+    ``started_at`` rather than ``finished_at``: the window reaches back to when
+    that brief began looking, or anything that landed while it ran falls
+    between the two and is never reported.
+    """
+    from fleetmule_core.models.scheduled_task import ScheduledTaskRun
+    from sqlmodel import col, select
+
+    # Ordered by ``created_at`` because ``started_at`` is null on a run that
+    # has not begun, and a nullable sort key orders those differently on the
+    # two dialects. ``created_at`` is stamped on insert and is also the
+    # fallback below, so both agree on which run is newest.
+    result = await db.exec(
+        select(
+            ScheduledTaskRun.started_at,
+            ScheduledTaskRun.created_at,
+            ScheduledTaskRun.delivered_channels,
+        )
+        .where(ScheduledTaskRun.scheduled_task_id == task.id)
+        .order_by(col(ScheduledTaskRun.created_at).desc())
+        .limit(_BRIEF_LEDGER_LOOKBACK_RUNS)
+    )
+    rows = list(result.all())
+    for started_at, created_at, delivered in rows:
+        if not delivered:
+            continue
+        # Normalised before it leaves: SQLite hands back a naive datetime where
+        # PostgreSQL hands back an aware one, and this value becomes a window
+        # boundary compared in Python, where the two raise rather than merely
+        # disagree.
+        return _ensure_utc(started_at or created_at)
+
+    if not rows:
+        return None
+
+    # Nothing in view was delivered. The rows are newest-first, so the last one
+    # is the oldest run this lookback can see — the furthest back the window
+    # can honestly reach. See the constant above.
+    oldest_started_at, oldest_created_at, _ = rows[-1]
+    return _ensure_utc(oldest_started_at or oldest_created_at)
+
+
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
     ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
@@ -1877,4 +2047,5 @@ AUTOMATION_HANDLERS = {
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
     ScheduledTaskType.document_ai_backfill: _handle_document_ai_backfill,
     ScheduledTaskType.proactive_followup: _handle_proactive_followup,
+    ScheduledTaskType.daily_brief: _handle_daily_brief,
 }

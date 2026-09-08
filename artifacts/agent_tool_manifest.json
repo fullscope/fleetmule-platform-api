@@ -7334,7 +7334,8 @@
               "weekly_kpi_report",
               "cron_agent",
               "document_ai_backfill",
-              "proactive_followup"
+              "proactive_followup",
+              "daily_brief"
             ],
             "title": "ScheduledTaskType",
             "type": "string"

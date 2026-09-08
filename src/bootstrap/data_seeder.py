@@ -306,18 +306,24 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
 
 
 async def ensure_system_automations_for_existing_carriers(db: AsyncSession) -> None:
-    """Backfill/normalize all three system ScheduledTask rows (compliance
-    scan, FMCSA auto-sync, Document Analysis) for every existing carrier.
+    """Backfill/normalize the system ScheduledTask rows (compliance scan,
+    FMCSA auto-sync, Document Analysis, Daily Brief) for every existing
+    carrier.
 
-    Idempotent — ``ensure_system_automations`` creates any missing row and
+    Idempotent — ``seed_system_automations`` creates any missing row and
     normalizes an existing one (cadence, name, forced-active status unless
-    the carrier's ``system_automations_pausable`` flag is set). Runs on
+    the carrier's ``system_automations_pausable`` flag is set). The Daily
+    Brief is the one row this does not normalize back to active: it is
+    seeded paused and left however the carrier last set it, because it
+    sends a recurring message to people. This backfill is how existing
+    carriers get that row at all, so the enablement route has something to
+    switch. Runs on
     every startup so carriers created before this automation policy shipped
     (and carriers created before ALERT-1, when only ``document_ai_backfill``
     was backfilled) converge without a manual migration step. A single
     carrier's failure is logged and does not abort the rest of the loop.
     """
-    from fleetmule_core.services.compliance_service import ensure_system_automations
+    from src.services.system_automations import seed_system_automations
 
     result = await db.exec(
         select(Client.id, Client.settings).where(Client.deleted_at.is_(None))
@@ -327,7 +333,7 @@ async def ensure_system_automations_for_existing_carriers(db: AsyncSession) -> N
     for carrier_id, carrier_settings in carriers:
         try:
             pausable = bool((carrier_settings or {}).get("system_automations_pausable"))
-            await ensure_system_automations(db, carrier_id, pausable=pausable)
+            await seed_system_automations(db, carrier_id, pausable=pausable)
             # Commit per-carrier: a bad carrier's rollback must not discard
             # prior carriers' already-flushed-but-uncommitted normalization
             # (a single trailing commit after the loop meant one failure
