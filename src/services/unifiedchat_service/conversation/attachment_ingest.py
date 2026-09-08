@@ -109,21 +109,41 @@ async def _download_telegram(
 async def fetch_email_attachment_bytes(
     db: AsyncSession, message: UcMessage, attachment_id: str
 ) -> tuple[bytes, str, str]:
-    """Download an email attachment from its owning provider (AgentMail or
-    Resend). Returns ``(content, mime, filename)``."""
+    """Download an email attachment from wherever its transport left it.
+
+    S3 first, provider second — the same order the ``/attachments/email`` proxy
+    uses. A carrier-mailbox transport (IMAP, Gmail, Graph) uploads every
+    attachment to S3 at ingest time and stores no provider handle, so the
+    stored object is the only copy; AgentMail and Resend hold the binary
+    themselves and are re-fetched on demand.
+
+    Returns ``(content, mime, filename)``.
+    """
     attrs = message.content_attributes or {}
-    resend_email_id = attrs.get("resend_email_id")
-    agentmail_inbox_id = attrs.get("agentmail_inbox_id")
-    agentmail_message_id = attrs.get("agentmail_message_id")
-    is_resend = bool(resend_email_id)
-    if not is_resend and (not agentmail_inbox_id or not agentmail_message_id):
-        raise AttachmentFetchError("Missing provider metadata for attachment")
 
     att_meta: dict = {}
     for att in attrs.get("attachments") or []:
         if att.get("attachment_id") == attachment_id:
             att_meta = att
             break
+
+    s3_key = att_meta.get("s3_key")
+    if s3_key:
+        content = await get_s3_service().download_object(s3_key)
+        if content is None:
+            raise AttachmentFetchError("Failed to download attachment from S3")
+        return (
+            content,
+            att_meta.get("content_type") or "application/octet-stream",
+            att_meta.get("filename") or "attachment",
+        )
+
+    resend_email_id = attrs.get("resend_email_id")
+    agentmail_inbox_id = attrs.get("agentmail_inbox_id")
+    agentmail_message_id = attrs.get("agentmail_message_id")
+    is_resend = bool(resend_email_id)
+    if not is_resend and (not agentmail_inbox_id or not agentmail_message_id):
+        raise AttachmentFetchError("Missing provider metadata for attachment")
 
     from src.services.unifiedchat_service.providers import (
         get_agentmail_email_service,

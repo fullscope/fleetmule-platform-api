@@ -73,6 +73,44 @@ class LoggingSettings(BaseSettings):
 
 class InfraSettings(RDBSettings, DebuggingSettings, LoggingSettings):
     REDIS_URL: str | None = "redis://localhost:6379/0"
+
+    # Celery queue for the long-running agent tasks (Molly orchestrator runs,
+    # background agent jobs, Autopilot). A cron_agent run is allowed 1800s;
+    # the default queue is served at concurrency=2 and also carries the 60s
+    # scheduler heartbeat, so two concurrent agent runs stall every timed job
+    # on the platform for as long as they take.
+    #
+    # Defaults to the default queue on purpose: a task routed to a queue no
+    # worker consumes is not slow — it sits in the broker unconsumed, and
+    # nothing reports it. Set this to "agents" (APP_AGENT_QUEUE_NAME) only once
+    # a worker is actually consuming that queue in the target environment.
+    AGENT_QUEUE_NAME: str = Field(
+        default="celery",
+        description=(
+            "Queue name for agent task families. Only change this once a "
+            "worker consuming that queue is running in the environment."
+        ),
+    )
+
+    @field_validator("AGENT_QUEUE_NAME")
+    @classmethod
+    def _agent_queue_name_is_usable(cls, v: str) -> str:
+        """Reject blank or padded queue names, and strip what we accept.
+
+        This value is used verbatim as a routing target, so a stray space in
+        the env var (``APP_AGENT_QUEUE_NAME="agents "``) sends every agent task
+        to a queue no worker is subscribed to. Nothing raises: the tasks are
+        accepted by the broker and simply never run, which is the one failure
+        mode this setting exists to prevent.
+        """
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError(
+                "AGENT_QUEUE_NAME must not be blank. Use the default queue "
+                'name ("celery") unless a worker is serving another queue.'
+            )
+        return cleaned
+
     API_HOST: str | None = "127.0.0.1"
     API_PORT: int | None = 8000
 

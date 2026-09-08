@@ -36,6 +36,31 @@ Two task modules run the Molly orchestrator headlessly, and both bootstrap it th
 - `tasks/agent_runner.py` — scheduled `cron_agent` automations, tracked in `scheduled_task_runs`.
 - `tasks/background_agent.py` — ad-hoc long jobs Molly routes off an interactive chat turn via `start_background_task`. Job state is Redis-only (`src/services/chat/background_tasks.py`); the result is delivered back into the originating conversation as an assistant message plus a notification. A job found already `running` is re-run, not skipped: one job is carried by one Celery message and the hard time limit sits under the broker's redelivery window, so redelivery means the previous worker died.
 
+Routing lives in `app.conf.task_routes` (`celery_app.py`). Browser work goes to
+`permits` / `clearinghouse`; everything else defaults to `celery`. Two rules hold
+there, and both fail silently when broken:
+
+- **A task routed to a queue no worker consumes is accepted and then sits in the
+  broker.** Nothing raises, nothing retries, and no metric moves — it simply
+  never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
+  `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
+  `agent_runner`, `background_agent`, `autopilot` — onto a dedicated queue, and
+  it stays on the default until a worker consuming `agents` is actually running
+  in that environment. Setting it is a deploy-time change, not a code change,
+  and the value is stripped and rejected when blank for the same reason: a
+  trailing space in the env var mints a queue nobody serves. Locally the same
+  rule applies — set it only if your compose worker actually runs with
+  `-Q agents`, otherwise leave it alone and agent tasks stay on `celery`.
+- **DB-only, timer-driven work must not queue behind long agent runs.**
+  `automation_runner` is deliberately not in `AGENT_TASK_GLOBS`: it carries
+  `reap_zombie_runs`, the beat job that resets runs whose worker was SIGKILLed,
+  agent runs included — a reaper behind the wedge it clears is useless. Work
+  that sits *inside* a glob but must not follow it is listed by exact name in
+  `AGENT_QUEUE_EXCEPTIONS` (exact names beat globs in Celery's router), the same
+  device the permit sweepers and the permit-health orchestrator use.
+  `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
+  hold both rules.
+
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 
 ## Architecture

@@ -42,7 +42,6 @@ from fleetmule_core.models.esign import (
     EsignAgreementStatus,
     EsignArtifact,
     EsignArtifactType,
-    EsignCategory,
     EsignEvent,
     EsignEventType,
     EsignSigner,
@@ -51,6 +50,10 @@ from fleetmule_core.models.esign import (
     RendererType,
 )
 from fleetmule_core.services import referral_service
+from fleetmule_core.services.docs.esign import (
+    apply_signed_dates,
+    is_signature_date_field,
+)
 from fleetmule_core.services.docs.esign import (
     expand_repeat_blocks as _expand_repeat_blocks,
 )
@@ -2149,6 +2152,7 @@ def _inject_signature_field_values(
     field_values: dict,
     signers: list["EsignSigner"],
     fields_definition: dict | None,
+    fallback_dates: dict[str, str] | None = None,
 ) -> None:
     """Inject signer signature images as inline <img> HTML into field_values.
 
@@ -2156,6 +2160,9 @@ def _inject_signature_field_values(
     within the HTML rather than as a separate signatures section.  This mutates
     *field_values* in-place, adding entries like ``field_values["signature"] =
     '<img src="data:image/png;base64,..." />'``.
+
+    When *fallback_dates* maps a signature field id to ``MM/DD/YYYY`` (no Date
+    Signed field on the template), the date is appended under the image.
     """
     if not signers or not fields_definition:
         return
@@ -2173,6 +2180,7 @@ def _inject_signature_field_values(
     if not first_sig:
         return
 
+    dates = fallback_dates or {}
     for section in fields_definition.get("sections", []):
         for field in section.get("fields", []):
             if field.get("type") not in ("signature", "initials"):
@@ -2190,10 +2198,17 @@ def _inject_signature_field_values(
                 if not sig_data.startswith("data:image/"):
                     continue
                 safe_sig_data = html_module.escape(sig_data, quote=True)
-                field_values[fid] = (
+                img_html = (
                     f'<img src="{safe_sig_data}" '
                     f'style="max-height: 50px; max-width: 200px;" />'
                 )
+                date_str = dates.get(fid)
+                if date_str and field.get("type") != "initials":
+                    img_html += (
+                        f'<div style="font-size: 9pt; margin-top: 2px;">'
+                        f"{html_module.escape(date_str)}</div>"
+                    )
+                field_values[fid] = img_html
 
 
 # W-9 tax classification select → checkbox mapping
@@ -2314,6 +2329,58 @@ def _inject_overlay_signature_values(
             field_values[target] = sig_data
 
 
+def _strip_client_signature_dates(
+    field_values: dict,
+    fields_definition: dict | None,
+    overlay_config: dict | None,
+) -> None:
+    """Remove signature-date keys from a client payload before stamping.
+
+    ``apply_signed_dates`` skips non-empty values, so a POSTed ``date_signed``
+    would otherwise beat ``signed_at`` — including overwriting another
+    signer's already-stamped date. The web client hides these fields; nothing
+    legitimate sends them.
+    """
+    defs_by_id: dict[str, dict] = {}
+
+    def _walk(fields: list) -> None:
+        for field in fields or []:
+            if not isinstance(field, dict):
+                continue
+            if field.get("type") == "repeatable_group":
+                _walk(field.get("fields") or [])
+                continue
+            fid = field.get("id")
+            if fid:
+                defs_by_id[str(fid)] = field
+
+    for section in (fields_definition or {}).get("sections", []) or []:
+        if isinstance(section, dict):
+            _walk(section.get("fields") or [])
+
+    drop: set[str] = set()
+    for key in list(field_values):
+        if is_signature_date_field(defs_by_id.get(key), key):
+            drop.add(key)
+
+    overlay_fields = (overlay_config or {}).get("fields") or {}
+    if isinstance(overlay_fields, dict):
+        for fid, cfg in overlay_fields.items():
+            fid_str = str(fid)
+            target = str(
+                (cfg.get("value_key") if isinstance(cfg, dict) else None) or fid_str
+            )
+            field_for_match = defs_by_id.get(target) or defs_by_id.get(fid_str)
+            if is_signature_date_field(
+                field_for_match, target
+            ) or is_signature_date_field(defs_by_id.get(fid_str), fid_str):
+                drop.add(fid_str)
+                drop.add(target)
+
+    for key in drop:
+        field_values.pop(key, None)
+
+
 async def _generate_signed_document_pdf(
     template: "EsignTemplate",
     agreement: "EsignAgreement",
@@ -2327,6 +2394,12 @@ async def _generate_signed_document_pdf(
     from pypdf import PdfReader, PdfWriter
 
     field_values = dict(agreement.field_values or {})
+    fallback_dates = apply_signed_dates(
+        field_values,
+        signers,
+        template.fields_definition,
+        template.overlay_config,
+    )
 
     if template.renderer_type == RendererType.pdf_overlay:
         if not template.overlay_config:
@@ -2339,10 +2412,6 @@ async def _generate_signed_document_pdf(
             template.overlay_config,
             fields_definition=template.fields_definition,
         )
-
-        # Auto-fill sign_date with today's date if not already set
-        if not field_values.get("sign_date"):
-            field_values["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
 
         preprocessed = _preprocess_overlay_field_values(
             field_values, template.overlay_config
@@ -2368,6 +2437,7 @@ async def _generate_signed_document_pdf(
                 template.overlay_config,
                 preprocessed,
                 base_pdf_bytes,
+                fallback_dates,
             )
         except (ValueError, FileNotFoundError):
             raise HTTPException(
@@ -2400,7 +2470,10 @@ async def _generate_signed_document_pdf(
         # Inject signature images as <img> tags into field_values so they
         # get compiled into the HTML inline (WeasyPrint handles the layout).
         _inject_signature_field_values(
-            field_values, signers, template.fields_definition
+            field_values,
+            signers,
+            template.fields_definition,
+            fallback_dates=fallback_dates,
         )
         compiled_html = _compile_esign_html_public(
             template.content_html or "",
@@ -2766,15 +2839,29 @@ async def preview_esign_pdf(
             }
         )
 
+    from types import SimpleNamespace
+
+    now = datetime.now(UTC)
+    preview_signers = [
+        SimpleNamespace(
+            order=s.order,
+            signed_at=s.signed_at or (now if s.id == signer.id else None),
+        )
+        for s in all_signers
+    ]
+    fallback_dates = apply_signed_dates(
+        merged,
+        preview_signers,
+        template.fields_definition,
+        template.overlay_config,
+    )
+
     if template.renderer_type == RendererType.pdf_overlay:
         if not template.overlay_config:
             raise HTTPException(
                 status_code=400,
                 detail="Template missing overlay configuration",
             )
-        # Auto-fill sign_date for overlay templates
-        if not merged.get("sign_date"):
-            merged["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
 
         preprocessed = _preprocess_overlay_field_values(merged, template.overlay_config)
 
@@ -2797,6 +2884,7 @@ async def preview_esign_pdf(
                 template.overlay_config,
                 preprocessed,
                 base_pdf_bytes,
+                fallback_dates,
             )
         except (ValueError, FileNotFoundError):
             raise HTTPException(
@@ -3031,20 +3119,37 @@ async def sign_esign_document(
             raise HTTPException(status_code=400, detail="Not your turn to sign")
 
     # 2b. Process field values (for form-based templates)
+    form_template = await EsignTemplate.find(db, agreement.template_id)
+    if signature_in.field_values is None:
+        signature_in.field_values = {}
+
+    signed_at = datetime.now(UTC)
+    # This signer's submitted keys only. Merging agreement.field_values into
+    # the payload would attribute prior signers' values (and skip required
+    # checks) on this signer's filled_fields record.
+    own = dict(signature_in.field_values)
+    if form_template is not None:
+        from types import SimpleNamespace
+
+        _strip_client_signature_dates(
+            own,
+            form_template.fields_definition,
+            form_template.overlay_config,
+        )
+        existing = dict(agreement.field_values or {})
+        merged = {**existing, **own}
+        apply_signed_dates(
+            merged,
+            [SimpleNamespace(order=signer.order, signed_at=signed_at)],
+            form_template.fields_definition,
+            form_template.overlay_config,
+        )
+        stamped = {
+            k: v for k, v in merged.items() if k not in own and k not in existing
+        }
+        signature_in.field_values = {**own, **stamped}
+
     if signature_in.field_values:
-        form_template = await EsignTemplate.find(db, agreement.template_id)
-
-        # Auto-fill date_signed only for PEV templates.  Other template
-        # categories receive exactly the values the signer provided.
-        if (
-            "date_signed" not in signature_in.field_values
-            and form_template is not None
-            and form_template.category == EsignCategory.pev
-        ):
-            signature_in.field_values["date_signed"] = datetime.now(UTC).strftime(
-                "%m/%d/%Y"
-            )
-
         # Validate required fields for this signer's role
         if form_template and form_template.fields_definition:
             signer_role = _get_signer_role(signer, form_template.fields_definition)
@@ -3058,7 +3163,7 @@ async def sign_esign_document(
                     if field_def.get("type") == "repeatable_group":
                         group_id = field_def["id"]
                         count_key = f"{group_id}__count"
-                        field_values = signature_in.field_values or {}
+                        field_values = own
                         count_str = field_values.get(count_key, "0")
                         try:
                             count = int(count_str) if count_str else 0
@@ -3102,9 +3207,9 @@ async def sign_esign_document(
                         continue  # Sender fields validated at creation time
                     if field_def.get("type") in ("signature", "initials"):
                         continue  # Signature/initials validated via signature_data, not field_values
-                    if field_def.get("required") and not (
-                        signature_in.field_values or {}
-                    ).get(field_def["id"]):
+                    if is_signature_date_field(field_def):
+                        continue  # Stamped from signed_at; signer does not type it
+                    if field_def.get("required") and not own.get(field_def["id"]):
                         raise HTTPException(
                             status_code=400,
                             detail=f"Required field '{field_def.get('label', field_def['id'])}' is missing",
@@ -3126,7 +3231,7 @@ async def sign_esign_document(
 
     # 3. Process Signature
     signer.status = EsignSignerStatus.signed
-    signer.signed_at = datetime.now(UTC)
+    signer.signed_at = signed_at
     signer.ip_address = request.client.host if request.client else None
     if signature_in.signature_data:
         # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent

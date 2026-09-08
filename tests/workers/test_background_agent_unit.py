@@ -720,3 +720,99 @@ class TestUsageAccountingIsNonFatal:
                 turn_note={},
                 turn_trace=None,
             )
+
+
+class TestUsageLimitIsNotAnInternalError:
+    """A task too broad to finish inside one run's budget is a budget
+    outcome, not a crash, and re-running it unchanged reaches the same point.
+
+    The run this covers spent 501,740 tokens against a 300,000 limit and told
+    the user "an internal error occurred. You can ask me to run it again."
+    Both halves were wrong: nothing was broken, and the retry it invited
+    costs the same budget for the same failure.
+    """
+
+    def _limit_error(self):
+        from pydantic_ai.exceptions import UsageLimitExceeded
+
+        return UsageLimitExceeded(
+            "The next request would exceed the total_tokens_limit of 300000 "
+            "(total_tokens=501740)"
+        )
+
+    async def test_the_user_is_not_told_it_was_an_internal_error(self):
+        from fleetmule_core.models.chat import ChatMessage
+
+        redis = FakeRedis()
+        _seed_job(redis)
+        mock_db = _make_mock_db()
+
+        with _patch_stack(mock_db, redis, run_side_effect=self._limit_error()):
+            await _execute_background_agent_async("job1")
+
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert "internal error" not in message.content
+        assert "budget" in message.content
+
+    async def test_the_failure_notice_does_not_invite_an_identical_retry(self):
+        from fleetmule_core.models.chat import ChatMessage
+
+        redis = FakeRedis()
+        _seed_job(redis)
+        mock_db = _make_mock_db()
+
+        with _patch_stack(mock_db, redis, run_side_effect=self._limit_error()):
+            await _execute_background_agent_async("job1")
+
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert "run it again" not in message.content
+        # Says what WOULD work instead, so the user is not simply stopped.
+        assert "Narrowing it" in message.content
+
+    async def test_the_job_is_still_recorded_as_failed(self):
+        """A budget outcome is not a success — the job row must not read
+        succeeded just because the failure was handled gracefully."""
+        redis = FakeRedis()
+        _seed_job(redis)
+        mock_db = _make_mock_db()
+
+        with _patch_stack(mock_db, redis, run_side_effect=self._limit_error()):
+            await _execute_background_agent_async("job1")
+
+        job = _job_state(redis)
+        assert job["status"] == store.STATUS_FAILED
+        assert "budget" in job["error"]
+
+    async def test_an_ordinary_failure_still_offers_the_retry(self):
+        """The retry advice is right for everything else and must survive."""
+        from fleetmule_core.models.chat import ChatMessage
+
+        redis = FakeRedis()
+        _seed_job(redis)
+        mock_db = _make_mock_db()
+
+        with _patch_stack(mock_db, redis, run_side_effect=RuntimeError("boom")):
+            await _execute_background_agent_async("job1")
+
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert "an internal error occurred." in message.content
+        assert "You can ask me to run it again." in message.content
+
+    async def test_a_failure_before_the_agent_imports_is_still_handled(self):
+        """The `except` clause is evaluated for every raise in the body,
+        including the lines that run before the agent imports bind."""
+        from fleetmule_core.models.chat import ChatMessage
+
+        redis = FakeRedis()
+        _seed_job(redis)
+        mock_db = _make_mock_db()
+
+        with _patch_stack(mock_db, redis, outcome=_outcome()):
+            with patch(
+                "src.workers.tasks.background_agent.ensure_worker_agents_configured",
+                side_effect=RuntimeError("agents not configured"),
+            ):
+                await _execute_background_agent_async("job1")
+
+        (message,) = _added_models(mock_db, ChatMessage)
+        assert "an internal error occurred." in message.content
