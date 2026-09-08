@@ -13,6 +13,7 @@ from typing import Any
 import structlog
 from celery.exceptions import SoftTimeLimitExceeded
 
+from src.services import agent_work
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -269,6 +270,36 @@ async def _run_screening_ai_review_async(
                 except Exception:
                     logger.warning(
                         "screening_task_autoclose_failed",
+                        driver_id=driver_id,
+                        screening_type=screening_type,
+                        exc_info=True,
+                    )
+            elif ai_decision == "flag_for_review":
+                # The other half of the same rule: a pass closes the work, a
+                # flag creates it. Until now a flagged screening only changed a
+                # status field, so it waited for somebody to notice the flag on
+                # the candidate's page.
+                #
+                # Best-effort, like the auto-close above — a screening review
+                # must not fail because a task could not be written.
+                try:
+                    created = await agent_work.create_flagged_screening_task(
+                        db,
+                        driver=driver,
+                        screening_type=screening_type,
+                        document_id=document_id,
+                        summary=ai_summary,
+                    )
+                    if created:
+                        await db.commit()
+                except Exception:
+                    # Roll back before carrying on. A failed flush leaves the
+                    # session unusable, and the usage record written just below
+                    # would fail too — turning "the task could not be created"
+                    # into "the review was never billed".
+                    await db.rollback()
+                    logger.warning(
+                        "screening_flag_task_failed",
                         driver_id=driver_id,
                         screening_type=screening_type,
                         exc_info=True,
