@@ -94,6 +94,14 @@ logger = structlog.get_logger(__name__)
 _INSTANT_ACK_FRAME = ": ack\n\n"
 _HEARTBEAT_FRAME = ": keepalive\n\n"
 
+# Client-facing ``errorText`` for the v5 ``error`` chunk. Never the exception's
+# own text: a pydantic-ai ``UserError`` or a provider ``ModelHTTPError`` reads
+# as gibberish in a toast at best and echoes a response body at worst.
+_USAGE_LIMIT_ERROR_TEXT = (
+    "Usage limit reached for this session. Please start a new conversation."
+)
+_GENERIC_ERROR_TEXT = "An unexpected error occurred. Please try again."
+
 # Idle timeout after which the consumer emits a keepalive. Chosen to sit well
 # below common ALB/CloudFront idle-timeout defaults (60s) without adding
 # meaningful traffic.
@@ -470,6 +478,24 @@ class FilePartInput(BaseModel):
     url: str  # data URL or HTTP URL
 
 
+class PageContext(BaseModel):
+    """Which page the web chat user is currently viewing.
+
+    Sent with every stream request so the support sub-agent can say "you're
+    already on Settings → Team" instead of always sending a link. Only
+    ``pathname`` is consumed in phase 1 (handed to
+    ``PlatformDeps.current_path`` and matched against the packaged route
+    catalog — never echoed back to the client). ``search`` is accepted but
+    currently unused; extra keys the web client sends (``carrier_id``,
+    ``screen_id``, ``referrer``, ``manifest_version``, …) are ignored rather
+    than rejected, since Pydantic drops unknown fields on a plain
+    ``BaseModel`` by default.
+    """
+
+    pathname: str = Field(max_length=512, pattern=r"^/[^\s?#]*$")
+    search: str | None = Field(default=None, max_length=1024)
+
+
 class StreamRequest(BaseModel):
     """Body for the ``/stream`` endpoint.
 
@@ -490,6 +516,10 @@ class StreamRequest(BaseModel):
         default=None,
         max_length=10,
         description="Optional file attachments (images, PDFs, text files).",
+    )
+    context: PageContext | None = Field(
+        default=None,
+        description="The page the web chat user is currently viewing.",
     )
 
     @model_validator(mode="after")
@@ -733,6 +763,7 @@ async def stream_conversation(
         file_parts=body.files,
         client_id=client.id,
         user_id=current_user.id,
+        page_context=body.context,
     )
 
 
@@ -966,7 +997,12 @@ async def stream_global_conversation(
     )
 
     return _build_streaming_response(
-        db, service, run, file_parts=body.files, user_id=current_user.id
+        db,
+        service,
+        run,
+        file_parts=body.files,
+        user_id=current_user.id,
+        page_context=body.context,
     )
 
 
@@ -1037,6 +1073,7 @@ def _build_streaming_response(
     file_parts: list[FilePartInput] | None = None,
     client_id: int | None = None,
     user_id: int | None = None,
+    page_context: PageContext | None = None,
 ) -> StreamingResponse:
     """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
 
@@ -1057,6 +1094,10 @@ def _build_streaming_response(
             (non-carrier) conversations.
         user_id: Owning user id; forwarded to ``persist_result`` for the
             same reason.
+        page_context: The page the web chat user is currently viewing, if
+            the client sent one. Backfilled onto
+            ``PlatformDeps.current_path`` (pathname only — never ``search``)
+            for older-pin safety.
     """
     from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
@@ -1083,6 +1124,13 @@ def _build_streaming_response(
     # Merged onto the assistant message's ``attachments`` column at
     # end-of-stream so a page reload re-renders the cards from the DB.
     emitted_file_cards: list[dict[str, str]] = []
+
+    # Dedupe guard: ``get_task_guide`` may be called more than once for the
+    # same guide within a single turn (e.g. the model re-checks itself); the
+    # UI only needs the card once per stream. Persistence of the card is out
+    # of scope for phase 1 — the assistant message's markdown numbered steps
+    # (already required for Telegram) are what survives a page reload.
+    emitted_guide_cards: list[dict[str, Any]] = []
 
     async def _emit_narration(text: str) -> None:
         """Push a Vercel AI v5 ``data-narration`` UIMessageStream chunk.
@@ -1159,6 +1207,88 @@ def _build_streaming_response(
             )
         )
 
+    async def _emit_guide_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-guide`` chunk for an interactive guide.
+
+        ``get_task_guide`` (support sub-agent, fleetmule-agents) calls
+        ``deps.guide_callback`` with a superset payload —
+        ``{guide_id, title, start_url, steps:[{n, screen_id, screen_title,
+        action_id, label, text, url|null, needs?, permission?}]}`` — which is
+        passed through unchanged after validation; this route never reshapes
+        it. Only ``guide_id`` (non-empty str), ``title`` (non-empty str) and
+        a non-empty ``steps`` list — each step a dict with an int ``n`` and a
+        str ``text`` — are required; anything else is logged and dropped so
+        a misbehaving tool can't sink the whole stream.
+
+        Deduped per stream on ``guide_id``: a guide already emitted this
+        turn is not re-sent, matching the file-card accumulator's shape.
+
+        ``transient=True`` — same rationale as ``_emit_file_card``: phase 1
+        persistence is the markdown numbered steps already required for
+        Telegram, not the card itself (deferred to a later core change).
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        guide_id = payload.get("guide_id")
+        title = payload.get("title")
+        steps = payload.get("steps")
+        if not isinstance(guide_id, str) or not guide_id:
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_guide_id",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+        if not isinstance(title, str) or not title:
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_title",
+                guide_id=guide_id,
+            )
+            return
+        if not isinstance(steps, list) or not steps:
+            logger.warning(
+                "chat_guide_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_empty_steps",
+                guide_id=guide_id,
+            )
+            return
+        for step in steps:
+            if (
+                not isinstance(step, dict)
+                or not isinstance(step.get("n"), int)
+                or not isinstance(step.get("text"), str)
+                or not step.get("text")
+            ):
+                logger.warning(
+                    "chat_guide_card_invalid_payload",
+                    conversation_id=str(conversation_id),
+                    reason="bad_step",
+                    guide_id=guide_id,
+                )
+                return
+        if any(c.get("guide_id") == guide_id for c in emitted_guide_cards):
+            return
+        emitted_guide_cards.append(payload)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-guide",
+                    "data": payload,
+                    "transient": True,
+                }
+            )
+        )
+
     # Wire the streaming callbacks onto PlatformDeps so fleetmule_agents can
     # stream sub-agent narration and hand file cards back to the UI. Mutating
     # in place is safe: prepare_run() constructs PlatformDeps with both
@@ -1194,6 +1324,34 @@ def _build_streaming_response(
         frontend_base_url = _settings_module.get_settings().FRONTEND_BASE_URL
         if frontend_base_url:
             run.platform_deps.frontend_base_url = frontend_base_url
+
+    # Page-aware support: the web chat sends the pathname of the page the
+    # user is currently viewing (see ``PageContext``) so the support
+    # sub-agent's tools can say "you're already on Settings → Team" instead
+    # of always sending a link. Only the pathname (never ``search``) is
+    # handed to the agent; it is matched against the packaged route catalog
+    # and never echoed back to the client. ``current_path`` postdates the
+    # currently-pinned ``fleetmule-agents`` tag, so this is ``hasattr``-guarded
+    # like ``bot_api_key``/``frontend_base_url`` above — deploying this route
+    # before the agents pin bump lands is safe. Only fill in when unset, so
+    # a caller-supplied value (or a future core default) is never overwritten.
+    if (
+        page_context is not None
+        and hasattr(run.platform_deps, "current_path")
+        and getattr(run.platform_deps, "current_path", None) is None
+    ):
+        run.platform_deps.current_path = page_context.pathname
+
+    # Lets ``get_task_guide`` (support sub-agent) push an interactive
+    # ``data-guide`` card down the SSE stream instead of only returning
+    # numbered markdown steps. ``guide_callback`` postdates the
+    # currently-pinned ``fleetmule-agents`` tag — same ``hasattr`` guard and
+    # only-fill-when-unset rule as ``current_path`` above.
+    if (
+        hasattr(run.platform_deps, "guide_callback")
+        and getattr(run.platform_deps, "guide_callback", None) is None
+    ):
+        run.platform_deps.guide_callback = _emit_guide_card
 
     # Lets the orchestrator hand a long job to the background worker instead
     # of making the user wait for it. Wired only with a known user and a
@@ -1342,6 +1500,28 @@ def _build_streaming_response(
             adapter = VercelAIAdapter(
                 agent=run.orchestrator,
                 run_input=submit_msg,
+                # The adapter's default, ``"server"``, installs pydantic-ai's
+                # ``ReinjectSystemPrompt(replace_existing=True)`` on the run.
+                # That capability drops every ``ModelRequest`` left with no
+                # parts — and pydantic-ai's own empty-response recovery
+                # re-enters the model with exactly such a request
+                # (``ModelRequest(parts=[])``) when a leg answers with zero
+                # parts, which gemini-2.5-flash does for some prompts
+                # (finish_reason STOP, no content). The processed history then
+                # ends in the empty ``ModelResponse`` and the run dies before
+                # any further model call with ``UserError("Processed history
+                # must end with a ModelRequest")`` — QA bug #7, "Where do I
+                # invite someone to my team?" from the dashboard.
+                #
+                # ``"client"`` skips the capability, and nothing is lost: the
+                # orchestrator carries its prompt as ``instructions`` (re-sent
+                # on every request regardless of history) and has no
+                # ``system_prompt`` to reinject; and the only UI message the
+                # adapter ever sees is the one ``_build_submit_message``
+                # composed from ``body.message`` — the browser's message list
+                # never reaches this endpoint, so there is no client-authored
+                # system prompt to strip either.
+                manage_system_prompt="client",
             )
 
             async def _on_complete(result: Any) -> None:
@@ -1385,6 +1565,57 @@ def _build_streaming_response(
                     )
 
             event_stream = adapter.build_event_stream()
+
+            async def _on_run_error(error: Exception) -> AsyncIterator[Any]:
+                """Log, mark, and tombstone a failure raised inside the run.
+
+                ``UIEventStream.transform_stream`` catches every exception
+                the agent run raises and hands it to ``on_error`` to become
+                the client ``error`` chunk — so the ``except`` blocks below
+                only ever see failures from *outside* the adapter. Without
+                this hook a mid-run crash reached the browser as a toast
+                carrying the raw exception text, persisted no assistant row,
+                and left no server-side trace at all: the request logged
+                ``chat_stream_completed`` with HTTP 200. Replaces the
+                adapter's default (``ErrorChunk(str(error))``) so the wire
+                text matches the paths below and never echoes internals.
+                """
+                from pydantic_ai.ui.vercel_ai.response_types import (  # noqa: PLC0415
+                    ErrorChunk,
+                )
+
+                if isinstance(error, UsageLimitExceeded):
+                    logger.warning(
+                        "chat_usage_limit_exceeded",
+                        conversation_id=str(conversation_id),
+                    )
+                    mark_turn_failed("usage_limit")
+                    error_text = _USAGE_LIMIT_ERROR_TEXT
+                else:
+                    logger.error(
+                        "chat_stream_failed",
+                        conversation_id=str(conversation_id),
+                        error_type=type(error).__name__,
+                        exc_info=error,
+                    )
+                    mark_turn_failed("agent_run_error")
+                    error_text = _GENERIC_ERROR_TEXT
+                try:
+                    await service.persist_error_tombstone(
+                        db, conversation_id, client_id=client_id, user_id=user_id
+                    )
+                except Exception:
+                    logger.warning(
+                        "chat_error_tombstone_failed",
+                        conversation_id=str(conversation_id),
+                        exc_info=True,
+                    )
+                yield ErrorChunk(error_text=error_text)
+
+            # Instance override: ``transform_stream`` resolves ``self.on_error``
+            # at call time, so this shadows the class method for this stream.
+            event_stream.on_error = _on_run_error
+
             native_stream = adapter.run_stream_native(
                 message_history=run.pydantic_history,
                 deps=run.platform_deps,
@@ -1423,13 +1654,7 @@ def _build_streaming_response(
             # via useChat().error / onError.
             await queue.put(
                 _encode_ui_message_chunk(
-                    {
-                        "type": "error",
-                        "errorText": (
-                            "Usage limit reached for this session. "
-                            "Please start a new conversation."
-                        ),
-                    }
+                    {"type": "error", "errorText": _USAGE_LIMIT_ERROR_TEXT}
                 )
             )
             await service.persist_error_tombstone(
@@ -1444,10 +1669,7 @@ def _build_streaming_response(
             mark_turn_failed("stream_error")
             await queue.put(
                 _encode_ui_message_chunk(
-                    {
-                        "type": "error",
-                        "errorText": "An unexpected error occurred. Please try again.",
-                    }
+                    {"type": "error", "errorText": _GENERIC_ERROR_TEXT}
                 )
             )
             await service.persist_error_tombstone(
