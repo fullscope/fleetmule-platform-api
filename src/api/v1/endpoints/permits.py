@@ -255,7 +255,7 @@ async def retry_permit(
     current_user: CurrentUser,
     permit: PermitDep,
 ) -> Any:
-    """Manually retry a failed permit by re-dispatching the automation task.
+    """Manually retry a failed permit by requesting it again.
 
     Re-runs the acquisition, which can enrol the vehicle with the state and
     charge the portal fee again. Nothing de-duplicates it, and a permit marked
@@ -335,7 +335,7 @@ async def renew_permit(
     """Manually trigger renewal for a permit.
 
     The source permit must have status completed or expired.  Creates a new
-    permit record with status=triggered and dispatches the automation task.
+    permit record with status=triggered and starts the acquisition again.
     Returns HTTP 202 with the new permit record.
     """
     if permit.status not in (PermitStatus.completed, PermitStatus.expired):
@@ -489,10 +489,9 @@ async def trigger_irp_extraction(
 ) -> Any:
     """Trigger re-extraction of IRP data from an existing document.
 
-    Dispatches a Celery task that loads the document, calls the AI
+    Starts a background job that loads the document, calls the AI
     extraction service, and persists the result.  Returns the current
-    IRP data record (or a stub if none exists yet) while the task runs
-    asynchronously.
+    IRP data record (or a stub if none exists yet) while that job runs.
     """
     # Retrieve or create the IRP data record
     stmt = (

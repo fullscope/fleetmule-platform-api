@@ -20,6 +20,8 @@ from pydantic import (
 )
 from sqlmodel import SQLModel
 
+from src.services.permit_failure_public import public_failure_view, scrub_message
+
 _PHONE_RE = re.compile(r"^[\d\s\+\-\(\)\.]{7,32}$")
 
 
@@ -70,6 +72,18 @@ class VehiclePermitRead(SQLModel):
     def _coerce_retry_count(cls, v: int | None) -> int:
         # DB column is NOT NULL with default 0, but legacy rows may carry NULL.
         return _coerce_int_none(v, 0)
+
+    @field_validator("error_message", mode="before")
+    @classmethod
+    def _scrub_error_message(cls, v: str | None) -> str | None:
+        # Read straight off the ``VehiclePermit.error_message`` column by
+        # SQLModel's ``from_attributes`` — no endpoint code sits between the
+        # DB row and this response, so this is the only place to catch a
+        # pre-PERM-LEAK-02 value (written from a raw failure detail/title)
+        # before it reaches the web app or the AI agent.
+        if v is None:
+            return v
+        return scrub_message(v)
 
     notes: str | None = None
     document_id: int | None = None
@@ -327,13 +341,36 @@ class SyncResultRead(SQLModel):
     status: str  # "dispatched"
     message: str
 
+    @field_validator("message", mode="before")
+    @classmethod
+    def _scrub_message(cls, v: str) -> str:
+        return scrub_message(v) if isinstance(v, str) else v
+
 
 class PermitTaskStatusResponse(SQLModel):
-    """Status of an async permit portal task (Celery AsyncResult)."""
+    """Status of an async permit portal task.
+
+    ``result`` is always the user-safe view — the endpoint builds it with
+    ``public_task_result``/``public_failure_view`` before this model ever
+    sees it, and the validator below re-applies the same projection as a
+    second, defense-in-depth pass so this schema can never ship
+    ``suggested_action``/``evidence``/``screenshot_url``/``s3_key``/a
+    ``linear_issue*`` key/raw exception text even if a future caller
+    constructs this model from an unsanitized dict.
+    """
 
     task_id: str
     status: str  # PENDING, STARTED, SUCCESS, FAILURE, RETRY
     result: dict | None = None
+
+    @field_validator("result", mode="before")
+    @classmethod
+    def _sanitize_result(cls, v: dict | None) -> dict | None:
+        if v is None or not isinstance(v, dict):
+            return v
+        from src.services.permit_failure_public import public_task_result
+
+        return public_task_result(v)
 
 
 class SchedulePermitRetryRequest(SQLModel):
@@ -385,6 +422,11 @@ class PermitRetryJobRead(SQLModel):
     source_failure_category: str | None = None
     source_failure_title: str | None = None
     created_at: datetime | None = None
+
+    @field_validator("source_failure_title", mode="before")
+    @classmethod
+    def _scrub_source_failure_title(cls, v: str | None) -> str | None:
+        return scrub_message(v) if isinstance(v, str) else v
 
 
 class PermitDocumentDispatchRead(SQLModel):
@@ -512,6 +554,14 @@ class CarrierPermitConfigRead(SQLModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
+    @field_validator("last_sync_error", mode="before")
+    @classmethod
+    def _scrub_last_sync_error(cls, v: str | None) -> str | None:
+        # Read straight off the DB column — no endpoint sits between it and
+        # this response, so this is the only sanitization point for a
+        # pre-PERM-LEAK-02 value written from a raw failure detail.
+        return scrub_message(v) if isinstance(v, str) else v
+
 
 class CarrierPermitConfigCreate(SQLModel):
     permit_type: PermitType
@@ -560,14 +610,29 @@ class PermitInventoryFetchRead(SQLModel):
     document_count: int = 0
     # One-line, user-facing headline for a failed run.
     error_message: str | None = None
-    # Structured failure (``PermitFailureSummary.to_dict()``) for a failed run —
-    # what the UI renders in its permit failure modal. Null on older runs, which
-    # predate the column, and on runs that did not fail.
+    # The public failure view (see ``public_failure_view``) for a failed
+    # run — what the UI renders in its permit failure modal, and what an
+    # agent tool result carries. Null on runs that did not fail. The DB
+    # column behind this (``PermitInventoryFetch.failure_summary``) still
+    # stores the FULL ``PermitFailureSummary.to_dict()`` — evidence,
+    # suggested_action, screenshot_url, all of it — for internal use; the
+    # model_validator below is what stands between that column and this
+    # response.
     failure_summary: dict | None = None
     started_at: datetime | None = None
     completed_at: datetime | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _sanitize_failure_fields(self) -> "PermitInventoryFetchRead":
+        if self.error_message is not None:
+            self.error_message = scrub_message(self.error_message)
+        if self.failure_summary is not None:
+            self.failure_summary = public_failure_view(
+                self.failure_summary, permit_type=self.permit_type
+            )
+        return self
 
 
 class PermitPortalVehicleRead(SQLModel):

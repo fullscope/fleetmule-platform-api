@@ -1155,30 +1155,40 @@ async def _finalize_permit_result(
 
     evidence = failure.setdefault("evidence", {})
     already_reported = isinstance(evidence, dict) and "linear_issue" in evidence
-    if already_reported:
-        return result
+    if not already_reported:
+        failure["retry_eligible"] = bool(failure.get("portal_issue")) and not auto_retry
+        try:
+            from src.services.permit_dev_alert_service import report_permit_failure
 
-    failure["retry_eligible"] = bool(failure.get("portal_issue")) and not auto_retry
-    try:
-        from src.services.permit_dev_alert_service import report_permit_failure
+            # `db=None`: this function does not otherwise touch the database, so
+            # opening a session here would exist solely to satisfy an unused
+            # parameter — see `report_permit_failure`'s docstring.
+            await report_permit_failure(
+                None,
+                source="automation",
+                portal=permit_type,
+                carrier_id=carrier_id,
+                error_message=message,
+                summary=failure,
+                vehicle_id=vehicle_id,
+                task_id=task_id,
+                user_id=user_id,
+                auto_retry=auto_retry,
+            )
+        except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+            logger.warning("permit_failure_linear_report_skipped", error=str(exc))
 
-        # `db=None`: this function does not otherwise touch the database, so
-        # opening a session here would exist solely to satisfy an unused
-        # parameter — see `report_permit_failure`'s docstring.
-        await report_permit_failure(
-            None,
-            source="automation",
-            portal=permit_type,
-            carrier_id=carrier_id,
-            error_message=message,
-            summary=failure,
-            vehicle_id=vehicle_id,
-            task_id=task_id,
-            user_id=user_id,
-            auto_retry=auto_retry,
-        )
-    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
-        logger.warning("permit_failure_linear_report_skipped", error=str(exc))
+    # `failure`/`evidence` may now carry a presigned S3 screenshot URL (AWS
+    # STS credentials) and a Linear issue reference — `report_permit_failure`
+    # just wrote them in place for the dev-alert/Linear services, which is
+    # the only place they belong. PERM-LEAK-02: nothing past this line may
+    # carry them further — `result["failure"]` becomes this task's Celery
+    # result (read verbatim by `get_permit_task_status`, and from there by
+    # the web app and the AI agent), so it is replaced with the public view
+    # here rather than relying on the API layer to catch it on the way out.
+    from src.services.permit_failure_public import public_failure_view
+
+    result["failure"] = public_failure_view(failure)
     return result
 
 
@@ -2579,7 +2589,6 @@ async def _get_document_browser(
                     "success": True,
                     "action": action,
                     "document_id": existing_doc.id,
-                    "s3_key": s3_key,
                     "filename": filename,
                     "dedup": True,
                 }
@@ -2632,7 +2641,6 @@ async def _get_document_browser(
                 "success": True,
                 "action": action,
                 "document_id": document.id,
-                "s3_key": s3_key,
                 "filename": filename,
                 "proof_only": is_proof_only,
             }

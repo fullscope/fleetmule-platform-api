@@ -2603,6 +2603,121 @@ class TestGetPermitTaskStatusEndpoint:
         )
         assert response.status_code == 401
 
+    @pytest.mark.asyncio
+    async def test_success_result_never_leaks_internal_failure_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """PERM-LEAK-02 acceptance: a SUCCESS Celery result carrying
+        ``failure.suggested_action``, ``evidence`` (with a presigned S3 URL
+        carrying AWS STS credentials), and a top-level ``s3_key`` comes back
+        with none of those keys — only the catalogue's public failure view
+        and the allowlisted success keys.
+
+        This is the exact shape from the audit's trace 01a064d599d5256d
+        6737871985c8e030: the task completed (``SUCCESS``) with
+        ``result["success"] is False`` inside it (an application-level
+        failure, not a Celery-level one), and the raw ``failure`` dict is
+        what used to reach the web app AND the AI agent verbatim.
+        """
+        carrier = await _create_carrier(db, admin_user, "9950004")
+
+        from unittest.mock import MagicMock
+
+        leaked_result = {
+            "success": False,
+            "error": "kyid_setup_required",
+            "message": "The KYID risk check may be blocking automated logins.",
+            "s3_key": "clients/67/vehicle/4090/Permit/kentucky_permit.pdf",
+            "failure": {
+                "title": "Kentucky login failed",
+                "detail": "technical detail nobody should see",
+                "category": "kyid_setup_required",
+                "suggested_action": (
+                    "The KYID risk check may be blocking automated logins."
+                ),
+                "portal_issue": None,
+                "portal_name": None,
+                "retry_eligible": False,
+                "evidence": {
+                    "screenshot_url": (
+                        "https://fleetmule-platform-documents-production"
+                        ".s3.amazonaws.com/clients/67/vehicle/4090/failure.png"
+                        "?AWSAccessKeyId=ASIAEXAMPLE"
+                        "&x-amz-security-token=FQoGZXIvYXdzExampleToken"
+                        "&Signature=abc123%3D"
+                    ),
+                    "s3_key": "clients/67/vehicle/4090/Permit/failure.png",
+                    "linear_issue": "ENG-4090",
+                    "linear_issue_url": "https://linear.app/fleetmule/issue/ENG-4090",
+                    "page_url": "https://secure.kentucky.gov/kyu/login",
+                    "raw_error": 'TimeoutError: waiting for locator("#totpCode")',
+                },
+            },
+        }
+
+        mock_result = MagicMock()
+        mock_result.status = "SUCCESS"
+        mock_result.name = (
+            "src.workers.tasks.permit_automation.get_permit_document_browser"
+        )
+        mock_result.args = [carrier.id, "kentucky", 4090, admin_user.id]
+        mock_result.ready.return_value = True
+        mock_result.successful.return_value = True
+        mock_result.result = leaked_result
+
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(celery_mod.app, "AsyncResult", lambda task_id: mock_result)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/task/leaked-task-uuid",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        body = response.json()
+        raw_text = response.text
+
+        for banned in (
+            "suggested_action",
+            "evidence",
+            "screenshot_url",
+            "s3_key",
+            "linear_issue",
+            "linear_issue_url",
+            "page_url",
+            "raw_error",
+            "AWSAccessKeyId",
+            "x-amz-security-token",
+            "Signature",
+            "detail",
+            "technical detail",
+            "risk check",
+            "automated",
+        ):
+            assert banned not in raw_text, f"{banned!r} leaked into response body"
+
+        result = body["result"]
+        assert result["failure"]["category"] == "kyid_setup_required"
+        assert (
+            result["failure"]["title"] == "Kentucky KYID account needs one-time setup"
+        )
+        assert set(result["failure"].keys()) == {
+            "title",
+            "category",
+            "portal_issue",
+            "portal_name",
+            "retry_eligible",
+            "can_proceed_payment",
+            "user_message",
+        }
+        assert result["failure"]["user_message"]
+        assert "s3_key" not in result
+
 
 # ===========================================================================
 # Inventory fetch (full portal pull + saved snapshot)
@@ -4552,19 +4667,37 @@ class TestOpaqueFailurePayloadNamesItsUncertainty:
     ACQUIRE = "src.workers.tasks.permit_sync.get_permit_document_browser"
 
     def test_a_dead_cancellation_says_the_outcome_is_unknown(self):
+        """PERM-LEAK-02: the payload is the public failure view — no
+        ``suggested_action``/``detail``/``evidence``, only the catalogue
+        shape (``title``/``category``/``portal_issue``/``portal_name``/
+        ``retry_eligible``/``can_proceed_payment``/``user_message``)."""
         from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+        from src.services.permit_failure_public import CANCELLATION_UNKNOWN_CATEGORY
 
         payload = _opaque_task_failure(self.CANCEL)
 
         assert "unknown" in payload["message"].lower()
-        assert "state portal" in payload["failure"]["suggested_action"].lower()
+        assert payload["failure"]["category"] == CANCELLATION_UNKNOWN_CATEGORY
+        assert "state portal" in payload["failure"]["user_message"].lower()
         assert payload["failure"]["retry_eligible"] is False
+        assert set(payload["failure"].keys()) == {
+            "title",
+            "category",
+            "portal_issue",
+            "portal_name",
+            "retry_eligible",
+            "can_proceed_payment",
+            "user_message",
+        }
 
     def test_an_unnamed_task_gets_the_cautious_branch(self):
         """A payload that cannot tell which task it describes promises nothing."""
         from src.api.v1.endpoints.permit_portal import _opaque_task_failure
+        from src.services.permit_failure_public import CANCELLATION_UNKNOWN_CATEGORY
 
-        assert "unknown" in _opaque_task_failure(None)["message"].lower()
+        payload = _opaque_task_failure(None)
+        assert "unknown" in payload["message"].lower()
+        assert payload["failure"]["category"] == CANCELLATION_UNKNOWN_CATEGORY
 
     def test_no_branch_claims_nothing_was_charged(self):
         """The claim is unbacked on both: an unclassified death recorded nothing.
@@ -4576,12 +4709,9 @@ class TestOpaqueFailurePayloadNamesItsUncertainty:
         from src.api.v1.endpoints.permit_portal import _opaque_task_failure
 
         for name in (self.CANCEL, self.ACQUIRE, None):
+            payload = _opaque_task_failure(name)
             text = " ".join(
-                [
-                    _opaque_task_failure(name)["message"],
-                    _opaque_task_failure(name)["failure"]["detail"],
-                    _opaque_task_failure(name)["failure"]["suggested_action"],
-                ]
+                [payload["message"], payload["failure"]["user_message"]]
             ).lower()
             assert "nothing was charged" not in text
             assert "no changes were made" not in text

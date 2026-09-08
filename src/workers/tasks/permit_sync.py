@@ -58,33 +58,67 @@ def _sync_preserves_status(status) -> bool:
 def _failure_result(exc: PermitOperationError) -> dict:
     """Convert a structured PermitOperationError into a task result dict.
 
-    Returns a dict the frontend can render in a failure modal: ``failure`` is
-    the full structured summary, while ``error``/``message`` stay populated for
-    the existing toast/branching fallbacks.
+    Returns a dict the frontend (and the AI agent) can render in a failure
+    modal: ``failure`` is the PUBLIC view (see ``_summary_result``'s
+    docstring), while ``error``/``message`` stay populated for the existing
+    toast/branching fallbacks.
     """
     return _summary_result(exc.summary)
 
 
 def _summary_result(summary: PermitFailureSummary) -> dict:
-    """Task result dict carrying a structured failure summary."""
+    """Task result dict carrying a structured failure summary.
+
+    Both ``failure`` and the top-level ``message`` are sanitized before this
+    function returns — PERM-LEAK-02. ``failure`` is built from
+    :func:`public_failure_view`, never ``summary.to_dict()`` directly, and
+    ``message`` (``summary.headline()``/``summary.detail``, both free text a
+    portal client wrote) is passed through :func:`scrub_message`. Every call
+    site in this module calls this only after ``report(summary)`` (the
+    dev-alert/Linear reporter) has already run and mutated ``summary.evidence``
+    in place with a presigned S3 screenshot URL and a Linear issue reference;
+    those channels already have the full object by the time this function
+    builds the Celery result, so none of ``evidence``, the raw ``detail``, or
+    unscrubbed free text may be carried into it. This dict is what is stored
+    in the Celery/Redis result backend and read verbatim by
+    ``get_permit_task_status`` — sanitizing here, not just on the way out of
+    the API, means none of it is ever written to the result backend at all.
+    """
+    from src.services.permit_failure_public import public_failure_view, scrub_message
+
+    # A portal-side outage leads with "the portal is having issues, try
+    # later" — its step-level detail only reads like a fault of ours.
+    # Anything else keeps the specifics, which is what the operator acts on.
+    message = summary.headline() if summary.portal_issue else summary.detail
     return {
         "success": False,
         "error": summary.category,
-        # A portal-side outage leads with "the portal is having issues, try
-        # later" — its step-level detail only reads like a fault of ours.
-        # Anything else keeps the specifics, which is what the operator acts on.
-        "message": summary.headline() if summary.portal_issue else summary.detail,
-        "failure": summary.to_dict(),
+        "message": scrub_message(message, category=summary.category),
+        "failure": public_failure_view(summary.to_dict()),
     }
 
 
 def _op_result_payload(op_result) -> dict:
-    """Task result dict for a completed portal operation, success or not."""
+    """Task result dict for a completed portal operation, success or not.
+
+    ``failure`` is the PUBLIC view and ``message`` is passed through
+    :func:`scrub_message` — see ``_summary_result``'s docstring for why this
+    is safe to build after the caller's ``report(op_result.failure, ...)``
+    has already run (every call site in this module reports before building
+    this payload).
+    """
+    from src.services.permit_failure_public import public_failure_view, scrub_message
+
+    error_code = op_result.error if isinstance(op_result.error, str) else None
     return {
         "success": op_result.success,
-        "message": op_result.message,
+        "message": scrub_message(op_result.message, category=error_code),
         "error": op_result.error,
-        "failure": op_result.failure.to_dict() if op_result.failure else None,
+        "failure": (
+            public_failure_view(op_result.failure.to_dict())
+            if op_result.failure
+            else None
+        ),
     }
 
 
