@@ -203,6 +203,17 @@ async def register_motive_webhook(
         motive_credential_service.get_webhook_secret(integration, encryption_svc)
         or generate_webhook_secret()
     )
+    # Motive POSTs an activation probe during create/enable (separate request,
+    # User-Agent: Ruby). Prod/staging 503 if the secret is not in the DB yet —
+    # persist it before the outbound call so HMAC can verify.
+    _persist_webhook(
+        integration,
+        webhook_id=None,
+        webhook_secret=secret,
+        encryption_svc=encryption_svc,
+        enabled=None,
+    )
+    await integration.save(db)
 
     try:
         hook = await motive_svc.reconcile_webhook(
