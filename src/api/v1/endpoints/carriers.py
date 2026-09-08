@@ -825,11 +825,19 @@ async def update_carrier_settings(
             current_settings["driver_score_weights"] = dsw_update
 
     if "winter_chains" in update_data:
-        wc_update = update_data["winter_chains"]
-        if wc_update is None:
+        if settings_in.winter_chains is None:
             current_settings.pop("winter_chains", None)
         else:
-            current_settings["winter_chains"] = wc_update
+            # ``enforcement`` and ``penalty`` are pydantic computed fields on
+            # ChainStateSeason, derived from core's CHAIN_LAWS table — a plain
+            # model_dump() would include them and we would persist a copy of
+            # the law into carrier.settings, stale the day a penalty changes.
+            # The season resolver ignores them on read; nothing should write
+            # them.
+            current_settings["winter_chains"] = settings_in.winter_chains.model_dump(
+                exclude_unset=True,
+                exclude={"states": {"__all__": {"enforcement", "penalty"}}},
+            )
 
     if "default_providers" in update_data:
         dp_update = update_data["default_providers"]
