@@ -46,6 +46,7 @@ from src.schemas.incident import (
     IncidentClaimRead,
     MatterTemplateRead,
 )
+from src.services import incident_activity
 from src.services.claim_analysis import analyze_claim_timeline
 from src.utils.filenames import is_inline_unsafe
 
@@ -81,9 +82,44 @@ async def _get_claim(
 
 
 def _actor_name(user: User) -> str:
-    parts = [user.first_name, user.last_name]
-    name = " ".join(p for p in parts if p)
-    return name or (user.email or "User")
+    return incident_activity.actor_display_name(user)
+
+
+async def _touch_incident(
+    db: AsyncSessionDep,
+    *,
+    incident_id: int,
+    actor: User,
+    action: str | None = None,
+    claim_id: int | None = None,
+    changes: dict | None = None,
+    label: str | None = None,
+) -> None:
+    """Roll a case-matter write up to its parent incident.
+
+    Always refreshes the incident's ``updated_by_*`` — work on a matter is
+    work on the incident, and the list column has to say so. ``action`` is
+    passed only when the write leaves no ``ClaimEvent`` of its own; stage moves
+    and logged events already appear on the merged feed through that timeline,
+    and logging them again here would show every one of them twice.
+    """
+    incident = await Incident.find(db, incident_id)
+    if incident is None:
+        return
+    if action is None:
+        incident_activity.stamp_updated(incident, actor)
+        db.add(incident)
+        await db.commit()
+        return
+    await incident_activity.touch(
+        db,
+        incident=incident,
+        actor=actor,
+        action=action,
+        claim_id=claim_id,
+        changes=changes,
+        label=label,
+    )
 
 
 def _user_is_admin(user: User) -> bool:
@@ -280,6 +316,10 @@ async def update_claim_pipeline(
     custom steps all arrive as one array — plus `current_step_id` for where the
     user is working. Moving the pointer logs a stage_advanced / stage_reverted
     event, so stepping backward when new information turns up is recorded.
+
+    Plain fields — `claim_type` (the matter's title), liability, handling,
+    amounts — are applied as sent and land on the incident's activity feed as
+    a single `incident.claim_updated` entry with the before/after values.
     """
     claim = await _get_claim(db, client.id, incident_id, claim_id)
 
@@ -295,6 +335,19 @@ async def update_claim_pipeline(
     # step of that kind.
     requested_stage = update_payload.pop("stage", None)
     raw_plan = update_payload.pop("stage_plan", None)
+
+    # A renamed matter keeps whatever the user typed, minus the padding; a
+    # title cleared to blank falls back to None so the row reads as untitled
+    # rather than as an empty string.
+    if "claim_type" in update_payload:
+        update_payload["claim_type"] = (
+            str(update_payload["claim_type"] or "").strip() or None
+        )
+
+    # Only the fields the user set directly. The stage move is deliberately
+    # excluded — it gets its own ClaimEvent below, which the activity feed
+    # already carries.
+    field_changes = incident_activity.diff(claim, update_payload)
 
     for k, v in update_payload.items():
         setattr(claim, k, v)
@@ -364,6 +417,15 @@ async def update_claim_pipeline(
     db.add(claim)
     await db.commit()
     await db.refresh(claim)
+    await _touch_incident(
+        db,
+        incident_id=incident_id,
+        actor=current_user,
+        action="incident.claim_updated" if field_changes else None,
+        claim_id=claim_id,
+        changes=field_changes or None,
+        label=claim.claim_number or claim.claim_type,
+    )
     return IncidentClaimRead.model_validate(claim_matter_service.read_payload(claim))
 
 
@@ -533,6 +595,8 @@ async def create_claim_event(
 
     await db.commit()
     await db.refresh(event)
+    # No action: the event *is* the activity entry, via the claim timeline.
+    await _touch_incident(db, incident_id=incident_id, actor=current_user)
     return await _serialize_event(db, event)
 
 
@@ -608,6 +672,7 @@ async def update_claim_event(
 
     await db.commit()
     await db.refresh(event)
+    await _touch_incident(db, incident_id=incident_id, actor=current_user)
     return await _serialize_event(db, event)
 
 
@@ -644,6 +709,7 @@ async def delete_claim_event(
         ClaimEventType.payment_made,
         ClaimEventType.payment_received,
     )
+    event_label = event.event_type.value.replace("_", " ")
     await db.delete(event)
 
     if was_payment:
@@ -651,6 +717,16 @@ async def delete_claim_event(
         await _recompute_claim_coverage(db, claim)
 
     await db.commit()
+    # Logged rather than stamp-only: deleting an event removes it from the
+    # timeline, so without this the removal leaves no trace anywhere.
+    await _touch_incident(
+        db,
+        incident_id=incident_id,
+        actor=current_user,
+        action="incident.claim_event_deleted",
+        claim_id=claim_id,
+        label=event_label,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -692,6 +768,7 @@ async def create_claim_stakeholder(
     incident_id: int,
     claim_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: ClaimStakeholderCreate,
 ) -> Any:
@@ -700,6 +777,14 @@ async def create_claim_stakeholder(
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    await _touch_incident(
+        db,
+        incident_id=incident_id,
+        actor=current_user,
+        action="incident.stakeholder_added",
+        claim_id=claim_id,
+        label=row.name,
+    )
     return ClaimStakeholderRead.model_validate(row.model_dump())
 
 
@@ -714,6 +799,7 @@ async def update_claim_stakeholder(
     claim_id: int,
     stakeholder_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: ClaimStakeholderUpdate,
 ) -> Any:
@@ -728,11 +814,23 @@ async def update_claim_stakeholder(
     ).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Stakeholder not found")
-    for k, v in data.model_dump(exclude_unset=True).items():
+    payload = data.model_dump(exclude_unset=True)
+    changes = incident_activity.diff(row, payload)
+    for k, v in payload.items():
         setattr(row, k, v)
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    if changes:
+        await _touch_incident(
+            db,
+            incident_id=incident_id,
+            actor=current_user,
+            action="incident.stakeholder_updated",
+            claim_id=claim_id,
+            changes=changes,
+            label=row.name,
+        )
     return ClaimStakeholderRead.model_validate(row.model_dump())
 
 
@@ -747,6 +845,7 @@ async def delete_claim_stakeholder(
     claim_id: int,
     stakeholder_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
 ) -> None:
     await _get_claim(db, client.id, incident_id, claim_id)
@@ -760,8 +859,17 @@ async def delete_claim_stakeholder(
     ).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Stakeholder not found")
+    name = row.name
     await db.delete(row)
     await db.commit()
+    await _touch_incident(
+        db,
+        incident_id=incident_id,
+        actor=current_user,
+        action="incident.stakeholder_deleted",
+        claim_id=claim_id,
+        label=name,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -803,6 +911,7 @@ async def create_claim_estimate(
     incident_id: int,
     claim_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: ClaimEstimateCreate,
 ) -> Any:
@@ -811,6 +920,14 @@ async def create_claim_estimate(
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    await _touch_incident(
+        db,
+        incident_id=incident_id,
+        actor=current_user,
+        action="incident.estimate_added",
+        claim_id=claim_id,
+        label=f"{row.kind.value.replace('_', ' ')} · {row.amount}",
+    )
     return ClaimEstimateRead.model_validate(row.model_dump())
 
 
@@ -825,6 +942,7 @@ async def update_claim_estimate(
     claim_id: int,
     estimate_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
     data: ClaimEstimateUpdate,
 ) -> Any:
@@ -839,11 +957,23 @@ async def update_claim_estimate(
     ).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Estimate not found")
-    for k, v in data.model_dump(exclude_unset=True).items():
+    payload = data.model_dump(exclude_unset=True)
+    changes = incident_activity.diff(row, payload)
+    for k, v in payload.items():
         setattr(row, k, v)
     db.add(row)
     await db.commit()
     await db.refresh(row)
+    if changes:
+        await _touch_incident(
+            db,
+            incident_id=incident_id,
+            actor=current_user,
+            action="incident.estimate_updated",
+            claim_id=claim_id,
+            changes=changes,
+            label=row.kind.value.replace("_", " "),
+        )
     return ClaimEstimateRead.model_validate(row.model_dump())
 
 
@@ -858,6 +988,7 @@ async def delete_claim_estimate(
     claim_id: int,
     estimate_id: int,
     client: ClientDep,
+    current_user: CurrentUser,
     db: AsyncSessionDep,
 ) -> None:
     await _get_claim(db, client.id, incident_id, claim_id)
@@ -871,8 +1002,17 @@ async def delete_claim_estimate(
     ).one_or_none()
     if row is None:
         raise HTTPException(status_code=404, detail="Estimate not found")
+    label = row.kind.value.replace("_", " ")
     await db.delete(row)
     await db.commit()
+    await _touch_incident(
+        db,
+        incident_id=incident_id,
+        actor=current_user,
+        action="incident.estimate_deleted",
+        claim_id=claim_id,
+        label=label,
+    )
 
 
 # ──────────────────────────────────────────────────────────────────
