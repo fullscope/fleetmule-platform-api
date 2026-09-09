@@ -16,6 +16,7 @@ from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
+    VEHICLE_UNIT_NUMBER_MAX_LENGTH,
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -1304,6 +1305,7 @@ def _extracted_registration(**overrides):
         "make": "  FREIGHTLINER ",
         "model": "Cascadia",
         "year": 2022,
+        "unit_number": " TRK-129 ",
         "license_plate": " XYZ-7788 ",
         "license_plate_state": "Illinois",
         "vehicle_type": "tractor",
@@ -1357,6 +1359,7 @@ class TestScanRegistration:
         assert data["license_plate"] == "XYZ-7788"
         assert data["license_plate_state"] == "IL"
         assert data["gvwr"] == "80,000 lb"
+        assert data["unit_number"] == "TRK-129"
         assert data["confidence_score"] == 0.93
         # The extractor returned these too; the form has nowhere to show them,
         # so nothing unreviewable travels toward a create call.
@@ -1370,6 +1373,64 @@ class TestScanRegistration:
 
         rows = await db.exec(select(Vehicle).where(Vehicle.client_id == tc.id))
         assert rows.all() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("dot", "read", "expected"),
+        [
+            ("SR222221", None, None),
+            ("SR222222", "   ", None),
+            ("SR222223", "X" * (VEHICLE_UNIT_NUMBER_MAX_LENGTH + 1), None),
+            (
+                "SR222224",
+                "X" * VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+                "X" * VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+            ),
+            ("SR222225", " TRK-129 ", "TRK-129"),
+        ],
+        ids=["absent", "blank", "wider-than-the-column", "at-the-limit", "padded"],
+    )
+    async def test_unit_number_normalisation(
+        self,
+        dot: str,
+        read: str | None,
+        expected: str | None,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """What the endpoint does with each shape of unit number it can read.
+
+        Absence has one spelling on the way out: the response type promises
+        ``string | null``, and a blank read returned as ``""`` would be a
+        second one, which a consumer testing ``!== null`` reads as a value.
+
+        A read wider than the column is dropped rather than truncated, the
+        same rule the year and the plate state already follow — the form
+        prefills what comes back, the user has no reason to doubt it, and
+        this is the field they cannot submit without.
+        """
+        tc = await _make_client(db, dot, f"Scan Unit {dot}")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(unit_number=read))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["unit_number"] == expected
 
     @pytest.mark.asyncio
     async def test_scan_registration_accepts_a_pdf_cab_card(

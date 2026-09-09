@@ -61,6 +61,46 @@ there, and both fail silently when broken:
   `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
   hold both rules.
 
+`tasks/domain_event_relay.py` drains the domain-event outbox `fm-core` writes
+to (see that repo's `CLAUDE.md`). **None of this is true at the pin in
+`pyproject.toml` until it moves past the `fleetmule-core` release carrying
+`domain_events`** — the table, the model and `emit_domain_event` all live
+there. `_outbox_available` is what makes that window survivable: nothing
+enforces the merge order (this repo's `test` job is `if: false`, so a branch
+landing before the pin bump still gets a green tick), and without the check
+beat would collect a `ModuleNotFoundError` four times a minute for as long as
+it lasted. With it the relay logs one line per process and does nothing; no row
+is written in that window either, so nothing is lost. Beat every 15s under a
+Redis `SET NX` lock,
+claiming with `FOR UPDATE SKIP LOCKED` so two passes take disjoint rows. Three
+things about it read like bugs and are not:
+
+- **Its lock TTL is longer than its beat interval**, the opposite of
+  `poll_due_tasks`. The lock is released in a `finally`, so the TTL only bounds
+  recovery from a killed worker; set under a pass's own duration it would
+  expire mid-pass and let every tick start another.
+- **It enqueues, then commits `published_at`** — never the reverse, and in one
+  transaction with whatever bookkeeping the subscribers wrote. A crash between
+  the two re-delivers, which is recoverable; committing first would lose the
+  dispatch with the row marked done. **Every subscriber must be idempotent.**
+- **A failed dispatch waits `RETRY_BACKOFF` before it is reconsidered.** The
+  usual cause is an unreachable broker, which fails the whole batch
+  identically, so retrying on each 15s tick would spend all five attempts
+  inside a minute and dead-letter the entire outbox over a blip. A
+  `SoftTimeLimitExceeded` is charged to no event at all: the batch stops there,
+  what was already dispatched is still committed, and the rest stay pending.
+  Terminal rows carry `failed_at`; `attempts = 0` there means the relay
+  declined to dispatch (soft-deleted carrier) rather than gave up.
+
+`dispatch_domain_event(db, event)` is the seam subscribers plug into and
+returns nothing today — the trigger catalog is a later workstream. It takes the
+session holding the claim on purpose: a subscriber's own run row has to commit
+with `published_at`, or a crash between two commits leaves a run recorded for
+an event still pending. Like `automation_runner`, the relay stays off
+`AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent runs,
+so behind them it would be delivering the events that wake the next runs from
+behind the last ones.
+
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 
 ## Architecture
@@ -101,13 +141,15 @@ The lifespan is composed inside `_mcp_http_app.lifespan(app)` so FastMCP's `Stre
 
 ### Route Hierarchy (src/api/v1/api.py)
 
-Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vehicles/vin-decode`, `/esign` (global), `/twilio`
+Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vin-decode` (and its doubled twin — see below), `/esign` (global), `/twilio`
 Carrier-nested: `/carriers/{client_id}/{drivers,candidates,documents,esign,vehicles,tasks,compliance,credentials,insurance-contacts,scheduled-tasks,search,users,bot-groups,bot-dms}`
 Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carriers/{client_id}/candidates/{driver_id}/pev`
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
-VIN decode really is served at `/api/v1/vehicles/vehicles/vin-decode`: `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment. The doubled path is what the committed agent tool manifest carries, so a client that calls the tidier `/api/v1/vehicles/vin-decode` gets a 404 — and straightening it would break the pinned manifest until `fleetmule-agents` is re-released.
+VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
+
+Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.
 
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
