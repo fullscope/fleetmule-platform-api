@@ -61,11 +61,17 @@ class ExportColumn:
       the spreadsheet formats
     * ``money``    — integer **cents**
     * ``datetime`` — an aware/naive ``datetime`` (rendered in UTC)
+
+    ``width`` is a **relative weight** for the PDF statement's column layout
+    (see ``_column_widths``); it is meaningless to CSV and XLSX, which size
+    themselves.  Leave it unset to take the default for the ``kind``, and raise
+    it on the column carrying the longest free text.
     """
 
     key: str
     header: str
     kind: Literal["text", "money", "datetime"] = "text"
+    width: float | None = None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -231,6 +237,45 @@ def _logo_html() -> str:
     return f"<div class='wordmark'>{COMPANY_NAME}</div>"
 
 
+# Relative column weights for a column that does not declare its own.  A date
+# and a free-text cell get the same share; money renders short and fixed-length,
+# so it gets less.
+_DEFAULT_WIDTHS: dict[str, float] = {"text": 2.0, "money": 1.4, "datetime": 2.0}
+
+
+def _column_widths(columns: list[ExportColumn]) -> list[str]:
+    """Percentage width per column, for the statement table's cells.
+
+    xhtml2pdf has no automatic table layout: a column is sized from whatever
+    explicit width its cells carry, and a cell with no child nodes at all — an
+    empty string, which is exactly what a top-up row's blank Carrier renders as
+    — pins its column to the width of its own padding (``tables.py``: "If there
+    are no child nodes, nothing within the column can change the width").  Later
+    rows only ever widen a column that was never sized, so one blank cell
+    collapses the column to ~4pt for the whole table and its text is drawn on
+    top of the next column (ENG-765).
+
+    Emitting a width on **every** cell takes the decision away from that code
+    path: xhtml2pdf reads the explicit width first and never consults the
+    child-node fallback.  Both the header and the body cells need it — a body
+    cell is processed after the header and would otherwise overwrite it.
+    """
+    if not columns:
+        return []
+    weights = [
+        column.width if column.width is not None else _DEFAULT_WIDTHS[column.kind]
+        for column in columns
+    ]
+    # `or 1.0` only guards a spec that weighted every column at 0 — a division
+    # error is a worse answer than an evenly split table.
+    total = sum(weights) or 1.0
+    widths = [round(weight / total * 100, 4) for weight in weights]
+    # Absorb the rounding drift in the last column so the row always sums to
+    # 100% and reportlab has no remainder to distribute on its own.
+    widths[-1] = round(100 - sum(widths[:-1]), 4)
+    return [f"{width}%" for width in widths]
+
+
 def render_statement_html(
     columns: list[ExportColumn],
     rows: list[dict[str, Any]],
@@ -245,17 +290,18 @@ def render_statement_html(
     def _align(column: ExportColumn) -> str:
         return "num" if column.kind == "money" else ""
 
+    widths = _column_widths(columns)
     head_html = "".join(
-        f"<th class='{_align(column)}'>{_escape(column.header)}</th>"
-        for column in columns
+        f"<th class='{_align(column)}' width='{width}'>{_escape(column.header)}</th>"
+        for column, width in zip(columns, widths, strict=True)
     )
     if rows:
         body_html = "".join(
             "<tr>"
             + "".join(
-                f"<td class='{_align(column)}'>"
+                f"<td class='{_align(column)}' width='{width}'>"
                 f"{_escape(_cell(column, row.get(column.key), fmt='pdf'))}</td>"
-                for column in columns
+                for column, width in zip(columns, widths, strict=True)
             )
             + "</tr>"
             for row in rows
