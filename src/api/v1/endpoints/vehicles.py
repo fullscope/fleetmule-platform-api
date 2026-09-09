@@ -5,7 +5,11 @@ import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
-from fleetmule_core.models.driver import VehicleStatus, VehicleType
+from fleetmule_core.models.driver import (
+    VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+    VehicleStatus,
+    VehicleType,
+)
 from fleetmule_core.services import fleet_service
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -688,6 +692,13 @@ class RegistrationScanResult(BaseModel):
     is its ``gross_vehicle_weight``) and each is mapped by hand: a typo has to
     fail here rather than return null, which is how the VIN decode next door
     came to answer with no year.
+
+    ``unit_number`` needs two things from a fleetmule-core release later than
+    the tag this repo pins: the extractor field of the same name, and
+    ``VEHICLE_UNIT_NUMBER_MAX_LENGTH``. The second is imported at module
+    scope, so an older pin fails at import rather than on a request — loud,
+    and before any traffic reaches it. The core release and the pin bump land
+    before this does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -696,6 +707,7 @@ class RegistrationScanResult(BaseModel):
     make: str | None = None
     model: str | None = None
     year: int | None = None
+    unit_number: str | None = None
     license_plate: str | None = None
     license_plate_state: str | None = None
     vehicle_type: str | None = None
@@ -768,6 +780,13 @@ async def scan_registration(
     plate_state = normalize_permit_state(data.license_plate_state)
     this_year = datetime.now(UTC).year
     year = data.year if data.year and 1900 <= data.year <= this_year + 2 else None
+    # Same rule for the unit number: a read wider than the column is a
+    # mis-read rather than a long unit. Dropped, not truncated — the form
+    # would prefill the truncation, the user has no reason to doubt it, and
+    # it is the field they cannot submit without.
+    unit_number = _read_text(data.unit_number)
+    if unit_number and len(unit_number) > VEHICLE_UNIT_NUMBER_MAX_LENGTH:
+        unit_number = None
 
     return RegistrationScanResult(
         # Cards print VINs in spaced groups; the form wants 17 unbroken chars.
@@ -775,6 +794,7 @@ async def scan_registration(
         make=_read_text(data.make),
         model=_read_text(data.model),
         year=year,
+        unit_number=unit_number,
         license_plate=_read_text(data.license_plate),
         license_plate_state=plate_state if len(plate_state) == 2 else None,
         vehicle_type=_read_text(data.vehicle_type),
