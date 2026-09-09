@@ -89,15 +89,117 @@ async def supersede_existing_permit_documents(
     return superseded_count
 
 
+async def current_permit_document(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    vehicle_id: int,
+    permit_type: str,
+) -> EntityDocument | None:
+    """The vehicle's live permit document for this portal, or ``None``.
+
+    "Live" is the complement of what :func:`supersede_existing_permit_documents`
+    acts on — same document_type forms, same exclusion of ``rejected``
+    (a reviewer's explicit verdict) and ``expired`` (already superseded) — so a
+    document this returns is exactly one the next attach would have superseded.
+    Newest first, since older live copies pre-date the supersede behaviour.
+    """
+    forms = permit_doc_types_for(permit_type, include_aliases=False)
+    stmt = (
+        select(EntityDocument)
+        .where(
+            EntityDocument.client_id == client_id,
+            EntityDocument.entity_type == EntityType.vehicle,
+            EntityDocument.entity_id == vehicle_id,
+            func.lower(EntityDocument.document_type).in_(forms),
+            EntityDocument.status != DocumentStatus.rejected,
+            EntityDocument.status != DocumentStatus.expired,
+        )
+        .order_by(EntityDocument.created_at.desc(), EntityDocument.id.desc())
+    )
+    result = await db.execute(stmt)
+    return result.scalars().first()
+
+
+def _is_portal_written(file: EntityDocumentFile) -> bool:
+    """Whether a file row describes a PDF one of the permit flows wrote.
+
+    Keys are the discriminator, because they are namespaced per writer: this
+    service writes ``permits/…``, the browser-automation and portal endpoints
+    write ``clients/{id}/vehicle/{id}/Permit/…``, and an operator's own upload
+    is filed under its *document type* (``…/{sanitized document_type}/…``), so
+    it can never land in either namespace. An operator who files a permit scan
+    themselves keeps it — a fetch must never overwrite a human's file.
+    """
+    return file.s3_key.startswith("permits/") or "/Permit/" in file.s3_key
+
+
+async def _file_to_refresh(
+    db: AsyncSession, document: EntityDocument, s3_key: str
+) -> EntityDocumentFile | None:
+    """The file row a refreshed permit PDF should overwrite, if any.
+
+    Prefers the row already pointing at ``s3_key`` (the same object this
+    service writes for a given permit, so the common re-fetch case updates the
+    row describing the object we just overwrote), then a portal-written primary
+    file, then a lone portal-written file (documents written by the
+    browser-automation path carry one file and no primary flag). When nothing
+    qualifies — an operator's own upload, or files they added through
+    ``create_document_file`` — the caller appends instead of overwriting.
+    """
+    result = await db.execute(
+        select(EntityDocumentFile).where(EntityDocumentFile.document_id == document.id)
+    )
+    files = list(result.scalars().all())
+    for f in files:
+        if f.s3_key == s3_key:
+            return f
+    portal_written = [f for f in files if _is_portal_written(f)]
+    for f in portal_written:
+        if f.is_primary:
+            return f
+    return portal_written[0] if len(portal_written) == 1 else None
+
+
 async def attach_permit_document(
     db: AsyncSession,
     permit: VehiclePermit,
     document_bytes: bytes,
     filename: str = "permit.pdf",
     content_type: str = "application/pdf",
+    *,
+    refresh_current: bool = False,
 ) -> EntityDocument:
-    """Upload permit document to S3, create EntityDocument + EntityDocumentFile, and link to permit."""
+    """Upload permit document to S3, create EntityDocument + EntityDocumentFile, and link to permit.
+
+    With ``refresh_current=True`` the vehicle's existing live permit document
+    for this portal (see :func:`current_permit_document`) is refreshed in place
+    — the fresh bytes overwrite its primary file row — instead of a new
+    ``EntityDocument`` being created and the old one superseded. Callers that
+    re-read the *same* permit from the portal (inventory fetch) pass it, so a
+    carrier re-running "Fetch Inventory" keeps one permit document per vehicle
+    instead of collecting a new copy per run (ENG-756). Acquisition paths
+    (automation, renewal) leave it ``False``: the permit they just obtained and
+    paid for is genuinely a new document, and the one it replaces is worth
+    keeping as superseded history.
+
+    Byte-comparing old and new to skip the upload was considered and rejected:
+    portals that render the permit with ``page.pdf()`` (Kentucky) emit
+    different bytes for identical content on every run, so a content hash would
+    never match there — precisely the carrier and portal that reported this.
+    """
     s3_key = f"permits/{permit.client_id}/{permit.vehicle_id}/{permit.id}/{filename}"
+
+    existing = (
+        await current_permit_document(
+            db,
+            client_id=permit.client_id,
+            vehicle_id=permit.vehicle_id,
+            permit_type=str(permit.permit_type),
+        )
+        if refresh_current
+        else None
+    )
 
     s3_service = get_s3_service()
     s3_service.upload_file(
@@ -105,6 +207,38 @@ async def attach_permit_document(
         object_name=s3_key,
         content_type=content_type,
     )
+
+    if existing is not None:
+        doc_file = await _file_to_refresh(db, existing, s3_key)
+        if doc_file is None:
+            doc_file = EntityDocumentFile(document_id=existing.id, is_primary=True)
+        doc_file.filename = filename
+        doc_file.mime_type = content_type
+        doc_file.size_bytes = len(document_bytes)
+        doc_file.s3_key = s3_key
+        doc_file.uploaded_at = datetime.now(UTC)
+        await doc_file.save(db)
+
+        # A vehicle can still hold older live copies from before this path
+        # existed; collapse them so the refreshed document is the only one.
+        await supersede_existing_permit_documents(
+            db,
+            client_id=permit.client_id,
+            vehicle_id=permit.vehicle_id,
+            permit_type=str(permit.permit_type),
+            exclude_document_id=existing.id,
+        )
+
+        permit.document_id = existing.id
+        await permit.save(db)
+
+        logger.info(
+            "permit_document_refreshed",
+            permit_id=permit.id,
+            document_id=existing.id,
+            s3_key=s3_key,
+        )
+        return existing
 
     # Supersede any earlier permit document of the same type on this vehicle
     # before creating the new one, so re-runs of the automation don't

@@ -274,6 +274,83 @@ class TestFetchFullInventorySuccess:
         assert portal_client.doc_calls == [(MATCH_VIN, "T-1")]
 
 
+class TestFetchDoesNotAccumulatePermitDocuments:
+    """ENG-756 — re-running a fetch must not leave a new copy of the permit.
+
+    Runs the real ``attach_permit_document`` (S3 stubbed) so the assertion is
+    about what lands in the database, not about how the worker calls it.
+    """
+
+    async def test_second_fetch_refreshes_the_same_document(self, db):
+        from unittest.mock import MagicMock
+
+        from fleetmule_core.models.document import (
+            DocumentStatus,
+            EntityDocument,
+            EntityDocumentFile,
+            EntityType,
+        )
+
+        carrier = await _create_carrier(db, "FT000010")
+        await _create_config_and_credential(db, carrier.id)
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="T-1", type="tractor", vin=MATCH_VIN
+        )
+        await vehicle.save(db)
+
+        from src.workers.tasks.permit_sync import _fetch_full_inventory
+
+        for run, doc_bytes in enumerate((b"%PDF-1.4 run one", b"%PDF-1.4 run two"), 1):
+            fetch = await _create_fetch(db, carrier.id)
+            portal_client = _FakePortalClient(
+                vehicles=[{"VIN": MATCH_VIN, "UnitNumber": "T-1"}],
+                doc_bytes=doc_bytes,
+            )
+            with (
+                patch(_PATCH_DB, _db_ctx(db)),
+                patch(_PATCH_GET_CLIENT, return_value=portal_client),
+                patch(_PATCH_GET_BROWSER, return_value=None),
+                patch(
+                    "src.services.permit_document_service.get_s3_service",
+                    lambda: MagicMock(),
+                ),
+            ):
+                result = await _fetch_full_inventory(
+                    fetch.id, carrier.id, "kentucky", user_id=None
+                )
+            assert result["documents"] == 1, f"run {run}"
+
+        docs = (
+            (
+                await db.execute(
+                    select(EntityDocument).where(
+                        EntityDocument.client_id == carrier.id,
+                        EntityDocument.entity_type == EntityType.vehicle,
+                        EntityDocument.entity_id == vehicle.id,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(docs) == 1
+        assert docs[0].status == DocumentStatus.pending_review
+
+        files = (
+            (
+                await db.execute(
+                    select(EntityDocumentFile).where(
+                        EntityDocumentFile.document_id == docs[0].id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert len(files) == 1
+        assert files[0].size_bytes == len(b"%PDF-1.4 run two")
+
+
 class TestFetchFullInventoryFailure:
     async def test_no_active_config_marks_failed(self, db):
         """A fetch with no active permit config lands in the failed state."""
