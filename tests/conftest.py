@@ -18,6 +18,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 import os  # noqa: E402
 from datetime import timedelta
+from unittest.mock import AsyncMock, patch
 
 import boto3
 import pytest
@@ -224,6 +225,53 @@ async def db(engine: AsyncEngine):
 
         await async_session.close()
         await transaction.rollback()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_portal_claims():
+    """Keep the permit portal claims off any Redis the developer has running.
+
+    ``claim_enrollment`` reads ``fleetmule_core``'s own settings, whose
+    ``REDIS_URL`` defaults to ``redis://localhost:6379/0`` — so on a machine
+    with Redis up the claim writes real keys with a one-hour TTL. Those outlive
+    the test that made them and even the whole run, so an enrollment test
+    passes once and then 409s for the next hour, and unrelated tests that
+    happen to reuse carrier/vehicle id 1 poison each other.
+
+    The pre-existing cancellation claim (`_claim_cancellation`) has exactly the
+    same problem and is covered here too: its 480s TTL is why the
+    remove-vehicle tests have been flaky, passing or 409-ing depending on how
+    long ago the suite last ran.
+
+    Granting by default matches the production fallback for an unreachable
+    Redis. Tests that are *about* a guard patch its target themselves
+    (`src.api.v1.endpoints.permit_portal.claim_enrollment`), and a patch applied
+    inside the test wins over this one.
+    """
+    with (
+        patch(
+            "src.api.v1.endpoints.permit_portal.claim_enrollment",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.api.v1.endpoints.permit_portal._claim_cancellation",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "src.api.v1.endpoints.permit_portal._release_cancellation_claim",
+            AsyncMock(),
+        ),
+        patch(
+            "fleetmule_core.services.permit_enrollment_service.claim_enrollment",
+            AsyncMock(return_value=True),
+        ),
+        patch(
+            "fleetmule_core.services.permit_enrollment_service."
+            "release_enrollment_claim",
+            AsyncMock(),
+        ),
+    ):
+        yield
 
 
 @pytest_asyncio.fixture(scope="function")

@@ -7,7 +7,7 @@ interactions only.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from math import ceil
 from typing import TYPE_CHECKING, Any
 
@@ -30,6 +30,13 @@ from fleetmule_core.models.permit import (
     PermitPortalVehicle,
     PermitRetryJob,
     PermitType,
+)
+from fleetmule_core.services.permit_automation_service import (
+    ensure_permit_inventory_fetch_task,
+)
+from fleetmule_core.services.permit_enrollment_service import (
+    claim_enrollment,
+    release_enrollment_claim,
 )
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
@@ -65,17 +72,16 @@ from src.schemas.permit import (
 )
 from src.services.permit_fetch_service import (
     ACTIVE_FETCH_STATUSES,
-    close_stale_fetch,
-    stale_reason,
+    INVENTORY_FETCH_COOLDOWN,
+    FetchBlocked,
+    dispatch_inventory_fetch,
+    prepare_inventory_fetch,
 )
+from src.services.permit_inventory_audit import missing_tractor_count
 
 router = APIRouter()
 logger = structlog.get_logger(__name__)
 
-# Minimum spacing between "Fetch Inventory" runs for the same carrier + portal.
-# Guards against rapid re-clicks — each run hits the external portal (and New
-# York fires a fresh OSCAR email per request), so we throttle to once per window.
-_INVENTORY_FETCH_COOLDOWN = timedelta(minutes=10)
 
 # Required vehicle fields per portal type (beyond VIN which is checked separately).
 # Mirror of PORTAL_REQUIRED_FIELDS in fleetmule-web/src/lib/permit-validation.ts.
@@ -231,6 +237,33 @@ async def create_permit_config(
                 "already exists for this carrier."
             ),
         ) from exc
+    # First portal for this carrier means the nightly inventory sweep becomes
+    # meaningful — provision it now rather than leaving a permanently no-op
+    # automation on every carrier that never touches permits. Idempotent, and
+    # ``require_portal=False`` because the config that makes it true was created
+    # in this same, not-yet-committed transaction.
+    try:
+        await ensure_permit_inventory_fetch_task(db, client.id, require_portal=False)
+        # ``ensure_`` only flushes — it follows the ``compliance_service``
+        # convention where the caller owns the transaction. ``config.save()``
+        # above already committed, so this flush sits in a *fresh* transaction
+        # that request teardown closes without committing: without this commit
+        # the row is silently rolled back and the carrier never gets a sweep.
+        await db.commit()
+    except Exception as exc:
+        # A failed flush poisons the transaction, so the rollback is not
+        # optional — without it the session stays unusable for the rest of the
+        # request. The config is saved and is what the caller asked for; a
+        # missing automation row is recoverable (``ensure_system_automations``
+        # backfills it) and must not turn a successful create into a 500.
+        await db.rollback()
+        logger.warning(
+            "permit_inventory_sweep_provision_failed",
+            client_id=client.id,
+            permit_type=str(config.permit_type),
+            error=str(exc)[:200],
+        )
+
     logger.info(
         "carrier_permit_config_created",
         config_id=config.id,
@@ -542,140 +575,37 @@ async def start_inventory_fetch(
     # Validate config + credential up front (fast 422 vs. a failing worker job).
     await _load_config_and_credential(db, client.id, permit_type)
 
-    # Reject a duplicate concurrent run for the same portal. (New York parks in
-    # ``in_progress`` while it waits for OSCAR's CSV email, so this also blocks a
-    # second request while one is still outstanding.)
-    existing_result = await db.execute(
-        select(PermitInventoryFetch)
-        .where(
-            PermitInventoryFetch.client_id == client.id,
-            PermitInventoryFetch.permit_type == permit_type,
-            PermitInventoryFetch.status.in_(
-                [PermitFetchStatus.pending, PermitFetchStatus.in_progress]
-            ),
+    # The duplicate-run guard, the 10-minute cooldown, and New York's
+    # reuse-one-row rule all live in ``permit_fetch_service`` so the daily
+    # sweep applies exactly the same ones — the single-slot browser queue
+    # cannot afford the two drifting.
+    try:
+        fetch = await prepare_inventory_fetch(
+            db,
+            client_id=client.id,
+            permit_type=permit_type,
+            requested_by=current_user.id,
+            notify_on_complete=request_body.notify_on_complete,
         )
-        .order_by(PermitInventoryFetch.id.desc())
-    )
-    for existing in existing_result.scalars().all():
-        reason = stale_reason(existing)
-        if reason is None:
+    except FetchBlocked as blocked:
+        if blocked.reason == "already_running":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="An inventory fetch is already in progress for this portal.",
-            )
-        # Wreckage from a run nothing is executing any more (revoked while
-        # queued, or a worker that died mid-fetch). Close it instead of letting
-        # it lock the portal out forever — the beat sweeper does the same, this
-        # just spares the operator the wait.
-        close_stale_fetch(existing, reason)
-        await existing.save(db)
-        logger.info(
-            "permit_inventory_fetch_stale_closed",
-            client_id=client.id,
-            permit_type=permit_type,
-            fetch_id=existing.id,
-            reason=reason,
-            status=str(existing.status),
-        )
+            ) from blocked
+        retry_after = blocked.retry_after or INVENTORY_FETCH_COOLDOWN
+        minutes = max(1, ceil(retry_after.total_seconds() / 60))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=(
+                "Too many requests. Inventory can only be fetched once "
+                f"every 10 minutes — please try again in about {minutes} "
+                f"minute{'s' if minutes != 1 else ''}."
+            ),
+            headers={"Retry-After": str(int(retry_after.total_seconds()))},
+        ) from blocked
 
-    # Throttle repeat triggers: at most one fetch per portal every 10 minutes,
-    # measured from the most recent run's start (falling back to when it was
-    # queued). The 409 above already covers a run that is still pending/
-    # in_progress; this additionally blocks rapid re-clicks after one finished.
-    recent_result = await db.execute(
-        select(PermitInventoryFetch)
-        .where(
-            PermitInventoryFetch.client_id == client.id,
-            PermitInventoryFetch.permit_type == permit_type,
-        )
-        .order_by(PermitInventoryFetch.id.desc())
-        .limit(1)
-    )
-    recent = recent_result.scalars().first()
-    # A cancelled run is exempt: cancelling is how the operator frees the portal
-    # up, so charging them the full window afterwards would defeat it. (The run
-    # they stopped did a fraction of the portal work a completed one does.)
-    if recent is not None and recent.status != PermitFetchStatus.cancelled:
-        last_triggered = recent.started_at or recent.created_at
-        if last_triggered is not None:
-            if last_triggered.tzinfo is None:
-                last_triggered = last_triggered.replace(tzinfo=UTC)
-            elapsed = datetime.now(UTC) - last_triggered
-            if elapsed < _INVENTORY_FETCH_COOLDOWN:
-                retry_after = _INVENTORY_FETCH_COOLDOWN - elapsed
-                minutes = max(1, ceil(retry_after.total_seconds() / 60))
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail=(
-                        "Too many requests. Inventory can only be fetched once "
-                        f"every 10 minutes — please try again in about {minutes} "
-                        f"minute{'s' if minutes != 1 else ''}."
-                    ),
-                    headers={"Retry-After": str(int(retry_after.total_seconds()))},
-                )
-
-    # New York's fetch is one record per carrier (routing keys off carrier id, not
-    # a per-run id), so re-running reuses the same row instead of piling up
-    # history — reset it in place. Every other portal keeps a row per run.
-    fetch = None
-    if permit_type == PermitType.new_york:
-        prior_result = await db.execute(
-            select(PermitInventoryFetch)
-            .where(
-                PermitInventoryFetch.client_id == client.id,
-                PermitInventoryFetch.permit_type == permit_type,
-            )
-            .order_by(PermitInventoryFetch.id.desc())
-            .limit(1)
-        )
-        fetch = prior_result.scalars().first()
-
-    if fetch is not None:
-        fetch.status = PermitFetchStatus.pending
-        fetch.notify_on_complete = request_body.notify_on_complete
-        fetch.requested_by = current_user.id
-        fetch.cancel_requested = False
-        fetch.error_message = None
-        fetch.failure_summary = None
-        fetch.started_at = None
-        fetch.completed_at = None
-        fetch.total_count = 0
-        fetch.processed_count = 0
-        fetch.matched_count = 0
-        fetch.document_count = 0
-        fetch.celery_task_id = None
-    else:
-        fetch = PermitInventoryFetch(
-            client_id=client.id,
-            permit_type=permit_type,
-            status=PermitFetchStatus.pending,
-            notify_on_complete=request_body.notify_on_complete,
-            requested_by=current_user.id,
-        )
-    await fetch.save(db)
-
-    from src.workers.celery_app import app as celery_app
-
-    # New York OSCAR returns its inventory asynchronously as an emailed CSV
-    # ("Request Vehicle List (HUT)"), so it runs a two-phase flow: phase 1 fires
-    # the request and leaves the job ``in_progress``; the inbound CSV (or the
-    # timeout sweeper) completes it. Every other portal lists synchronously.
-    if permit_type == PermitType.new_york:
-        task_name = "src.workers.tasks.permit_sync.request_hut_vehicle_list"
-    else:
-        task_name = "src.workers.tasks.permit_sync.fetch_full_inventory"
-
-    task = celery_app.send_task(
-        task_name,
-        args=[fetch.id, client.id, permit_type.value, current_user.id]
-        if permit_type != PermitType.new_york
-        else [fetch.id, client.id, current_user.id],
-        queue="permits",
-    )
-    task_id = task.id if task is not None else None
-    if task_id:
-        fetch.celery_task_id = task_id
-        await fetch.save(db)
+    task_id = await dispatch_inventory_fetch(db, fetch)
 
     logger.info(
         "permit_inventory_fetch_started",
@@ -867,7 +797,7 @@ async def get_inventory_snapshot(
 
     # Resolve the carrier's own unit number for each VIN-matched unit so the UI
     # can surface the fleet unit number rather than the portal's.
-    from fleetmule_core.models.driver import Vehicle, VehicleType
+    from fleetmule_core.models.driver import Vehicle
 
     matched_ids = {v.matched_vehicle_id for v in vehicles if v.matched_vehicle_id}
     fleet_unit_by_id: dict[int, str | None] = {}
@@ -885,15 +815,9 @@ async def get_inventory_snapshot(
 
     # Reverse view: active fleet tractors that never surfaced in the portal
     # snapshot (missing from the permits). Trailers are excluded per product ask.
-    tractor_result = await db.execute(
-        select(Vehicle.id).where(
-            Vehicle.client_id == client.id,
-            Vehicle.type == VehicleType.tractor,
-            Vehicle.archived_at.is_(None),
-        )
-    )
-    tractor_ids = set(tractor_result.scalars().all())
-    fleet_tractors_missing = len(tractor_ids - matched_ids)
+    # Shared with the daily sweep, which turns the same list into an alert or a
+    # batch of enrollments — the two must not drift.
+    missing_count, fleet_total = await missing_tractor_count(db, client.id, permit_type)
 
     return PermitInventorySnapshotRead(
         fetch=(
@@ -902,8 +826,8 @@ async def get_inventory_snapshot(
             else None
         ),
         vehicles=vehicle_reads,
-        fleet_tractors_total=len(tractor_ids),
-        fleet_tractors_missing=fleet_tractors_missing,
+        fleet_tractors_total=fleet_total,
+        fleet_tractors_missing=missing_count,
     )
 
 
@@ -925,7 +849,13 @@ async def add_vehicle_to_portal(
 
     For HTTP-only portals (e.g. Oregon): runs synchronously, returns 200.
     For browser/hybrid portals (e.g. Kentucky): dispatches Celery task, returns 202.
-    Returns HTTP 404 if the portal does not support ADD_VEHICLE.
+    Returns HTTP 404 if the portal does not support ADD_VEHICLE, and HTTP 409
+    when this vehicle is already being enrolled on this portal — by an earlier
+    click, by the Telegram button on the missing-units alert, or by the nightly
+    sweep's auto-enrollment. All three share one claim
+    (``permit_enrollment_service.claim_enrollment``), because on the portals
+    that charge per vehicle a second enrollment is a second bill and New Mexico
+    issues no credit for the year it cancels.
     """
     if not has_capability(permit_type, PortalCapability.ADD_VEHICLE):
         info = get_portal(permit_type)
@@ -936,31 +866,62 @@ async def add_vehicle_to_portal(
 
     portal_info = get_portal(permit_type)
 
-    # HTTP-only portals: run synchronously (fast, no browser needed)
-    if portal_info.access_mode == "http":
-        from fleetmule_core.models.driver import Vehicle
+    # Resolve and tenant-check the vehicle before claiming: a vehicle_id
+    # belonging to another carrier must 404 here, not consume a claim keyed on
+    # an id this carrier does not own.
+    from fleetmule_core.models.driver import Vehicle
 
-        vehicle = await db.get(Vehicle, request_body.vehicle_id)
-        if not vehicle or vehicle.client_id != client.id:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Vehicle not found",
-            )
-
-        config, credential = await _load_config_and_credential(
-            db, client.id, permit_type
+    vehicle = await db.get(Vehicle, request_body.vehicle_id)
+    if not vehicle or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Vehicle not found",
         )
-        portal_client = _instantiate_portal_client(permit_type, credential, config)
-        cache = await _get_cookie_cache()
+
+    if not await claim_enrollment(client.id, permit_type, vehicle.id):
+        logger.info(
+            "permit_add_vehicle_already_in_flight",
+            client_id=client.id,
+            permit_type=permit_type,
+            vehicle_id=vehicle.id,
+            user_id=current_user.id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"{portal_info.name} is already enrolling this vehicle. Wait "
+                "for it to finish before starting another — running two can "
+                "enroll (and bill) the vehicle twice."
+            ),
+        )
+
+    # HTTP-only portals: run synchronously (fast, no browser needed).
+    # Wrapped so that every way out other than a successful enrollment hands
+    # the claim back — a portal that rejected the VIN, a login that failed, a
+    # timeout. The vehicle is not enrolled in any of those cases, so locking it
+    # out for the claim's full hour would just block the operator's retry.
+    if portal_info.access_mode == "http":
+        # Setup only. Everything up to (but NOT including) the add_vehicle call
+        # provably enrolled nothing, so a failure here hands the claim back
+        # rather than locking the operator's retry out for the full hour.
         try:
-            await portal_client.ensure_session(
-                cookie_cache=cache,
-                carrier_id=client.id,
-                portal_name=permit_type.value,
+            config, credential = await _load_config_and_credential(
+                db, client.id, permit_type
             )
-        finally:
-            if cache and hasattr(cache, "_redis"):
-                await cache._redis.aclose()
+            portal_client = _instantiate_portal_client(permit_type, credential, config)
+            cache = await _get_cookie_cache()
+            try:
+                await portal_client.ensure_session(
+                    cookie_cache=cache,
+                    carrier_id=client.id,
+                    portal_name=permit_type.value,
+                )
+            finally:
+                if cache and hasattr(cache, "_redis"):
+                    await cache._redis.aclose()
+        except Exception:
+            await release_enrollment_claim(client.id, permit_type, vehicle.id)
+            raise
 
         overrides = request_body.model_dump(exclude_unset=True)
         vehicle_data = {
@@ -986,7 +947,12 @@ async def add_vehicle_to_portal(
             message=op_result.message,
             user_id=current_user.id,
         )
+        # A raised exception from here on is the *unknown* case — a timeout or
+        # a reset can land after the portal has already accepted the vehicle —
+        # so the claim is deliberately kept and left to expire. Only a portal
+        # that answered "no" is a definite non-enrollment.
         if not op_result.success:
+            await release_enrollment_claim(client.id, permit_type, vehicle.id)
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=op_result.error or op_result.message,
@@ -1001,17 +967,23 @@ async def add_vehicle_to_portal(
     # Browser/hybrid portals: dispatch to Celery (slow, needs Playwright)
     from src.workers.celery_app import app as celery_app
 
-    task = celery_app.send_task(
-        "src.workers.tasks.permit_sync.add_vehicle_to_portal",
-        args=[
-            client.id,
-            permit_type.value,
-            request_body.vehicle_id,
-            current_user.id,
-            request_body.model_dump(exclude_unset=True),
-        ],
-        queue="permits",
-    )
+    try:
+        task = celery_app.send_task(
+            "src.workers.tasks.permit_sync.add_vehicle_to_portal",
+            args=[
+                client.id,
+                permit_type.value,
+                request_body.vehicle_id,
+                current_user.id,
+                request_body.model_dump(exclude_unset=True),
+            ],
+            queue="permits",
+        )
+    except Exception:
+        # The message never left, so nothing is in flight — hand the claim back
+        # rather than locking the vehicle out until the TTL expires.
+        await release_enrollment_claim(client.id, permit_type, vehicle.id)
+        raise
     task_id = task.id if task is not None else "mock"
     logger.info(
         "permit_add_vehicle_dispatched",

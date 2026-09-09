@@ -122,6 +122,9 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     """Parse carrier.settings JSON into the API response model."""
     from fleetmule_core.services.assistant_settings import resolve_assistant_settings
     from fleetmule_core.services.chains_season import resolve_chains_settings
+    from fleetmule_core.services.permit_auto_enroll import (
+        resolve_auto_enroll_settings,
+    )
     from fleetmule_core.services.provider_defaults import resolve_default_providers
 
     rd = (
@@ -156,6 +159,10 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     # Winter chains resolves to a complete (disabled) config when unset, so the
     # settings form renders the same shape whether or not the carrier opted in.
     chains = resolve_chains_settings(raw)
+    # Same reasoning as winter chains: resolve to a complete (disabled) config
+    # so the settings form renders without null checks whether or not the
+    # carrier has ever opened it.
+    auto_enroll = resolve_auto_enroll_settings(raw)
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
@@ -166,6 +173,7 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
         default_providers=dp,
         assistant=asst,
         winter_chains=chains,
+        permit_auto_enroll=auto_enroll,
     )
 
 
@@ -830,6 +838,13 @@ async def update_carrier_settings(
             current_settings.pop("winter_chains", None)
         else:
             current_settings["winter_chains"] = wc_update
+
+    if "permit_auto_enroll" in update_data:
+        pae_update = update_data["permit_auto_enroll"]
+        if pae_update is None:
+            current_settings.pop("permit_auto_enroll", None)
+        else:
+            current_settings["permit_auto_enroll"] = pae_update
 
     if "default_providers" in update_data:
         dp_update = update_data["default_providers"]

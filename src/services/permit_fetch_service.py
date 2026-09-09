@@ -17,12 +17,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import structlog
 from fleetmule_core.integrations.permits.http_base import PermitFailureSummary
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
     PermitType,
 )
+from sqlmodel import select
+
+logger = structlog.get_logger(__name__)
 
 # A cancel is cooperative: the worker polls the flag between units and inside
 # every long portal call, so a live run acknowledges one within ~35s. Past this
@@ -201,3 +205,182 @@ def close_stale_fetch(fetch: PermitInventoryFetch, reason: str) -> None:
     fetch.status = PermitFetchStatus.failed
     fetch.error_message = failure.headline()[:2000]
     fetch.failure_summary = failure.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# Starting a run
+# ---------------------------------------------------------------------------
+
+# At most one fetch per portal every 10 minutes, measured from the most recent
+# run's start (falling back to when it was queued). The duplicate-run guard
+# already covers a run that is still pending/in_progress; this additionally
+# blocks rapid re-triggers after one has finished.
+INVENTORY_FETCH_COOLDOWN = timedelta(minutes=10)
+
+
+class FetchBlocked(Exception):
+    """A fetch cannot be started right now, and why.
+
+    Carries the reason as data rather than as an HTTP error so both callers can
+    use it: the endpoint turns ``already_running`` into 409 and ``cooling_down``
+    into 429, while the daily sweep just skips the portal and records the reason
+    in its run output.
+    """
+
+    def __init__(self, reason: str, *, retry_after: timedelta | None = None) -> None:
+        self.reason = reason
+        self.retry_after = retry_after
+        super().__init__(reason)
+
+
+async def prepare_inventory_fetch(
+    db,
+    *,
+    client_id: int,
+    permit_type: PermitType,
+    requested_by: int | None,
+    notify_on_complete: bool = False,
+    audit_on_complete: bool = False,
+) -> PermitInventoryFetch:
+    """Create (or reuse) the job row for a new inventory fetch.
+
+    The shared half of "start a fetch", so the permits screen and the daily
+    sweep cannot drift on the two rules that keep a single-slot browser queue
+    from being buried:
+
+    1. **One live run per portal.** A pending/in_progress row that is still
+       plausibly running blocks a second (``already_running``). One that is
+       wreckage — revoked while queued, or a worker that died mid-fetch — is
+       closed here instead of blocking the portal forever, the same thing the
+       beat sweeper does on its own schedule.
+    2. **A cooldown after the last run.** Ten minutes from the most recent run's
+       start (``cooling_down``). A cancelled run is exempt: cancelling is how an
+       operator frees the portal up, and charging them the full window
+       afterwards would defeat it — and the run they stopped did a fraction of
+       the portal work a completed one does.
+
+    Raises :class:`FetchBlocked` rather than an HTTP error; the caller decides
+    what a block means. Does not dispatch — see
+    :func:`dispatch_inventory_fetch`.
+    """
+    existing_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client_id,
+            PermitInventoryFetch.permit_type == permit_type,
+            PermitInventoryFetch.status.in_(ACTIVE_FETCH_STATUSES),
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+    )
+    for existing in existing_result.scalars().all():
+        reason = stale_reason(existing)
+        if reason is None:
+            raise FetchBlocked("already_running")
+        close_stale_fetch(existing, reason)
+        await existing.save(db)
+        logger.info(
+            "permit_inventory_fetch_stale_closed",
+            client_id=client_id,
+            permit_type=permit_type,
+            fetch_id=existing.id,
+            reason=reason,
+            status=str(existing.status),
+        )
+
+    recent_result = await db.execute(
+        select(PermitInventoryFetch)
+        .where(
+            PermitInventoryFetch.client_id == client_id,
+            PermitInventoryFetch.permit_type == permit_type,
+        )
+        .order_by(PermitInventoryFetch.id.desc())
+        .limit(1)
+    )
+    recent = recent_result.scalars().first()
+    if recent is not None and recent.status != PermitFetchStatus.cancelled:
+        last_triggered = recent.started_at or recent.created_at
+        if last_triggered is not None:
+            if last_triggered.tzinfo is None:
+                last_triggered = last_triggered.replace(tzinfo=UTC)
+            elapsed = datetime.now(UTC) - last_triggered
+            if elapsed < INVENTORY_FETCH_COOLDOWN:
+                raise FetchBlocked(
+                    "cooling_down", retry_after=INVENTORY_FETCH_COOLDOWN - elapsed
+                )
+
+    # New York's fetch is one record per carrier (routing keys off carrier id,
+    # not a per-run id), so re-running reuses the same row instead of piling up
+    # history — reset it in place. Every other portal keeps a row per run.
+    fetch = None
+    if permit_type == PermitType.new_york:
+        prior_result = await db.execute(
+            select(PermitInventoryFetch)
+            .where(
+                PermitInventoryFetch.client_id == client_id,
+                PermitInventoryFetch.permit_type == permit_type,
+            )
+            .order_by(PermitInventoryFetch.id.desc())
+            .limit(1)
+        )
+        fetch = prior_result.scalars().first()
+
+    if fetch is not None:
+        fetch.status = PermitFetchStatus.pending
+        fetch.notify_on_complete = notify_on_complete
+        fetch.audit_on_complete = audit_on_complete
+        fetch.requested_by = requested_by
+        fetch.cancel_requested = False
+        fetch.error_message = None
+        fetch.failure_summary = None
+        fetch.started_at = None
+        fetch.completed_at = None
+        fetch.total_count = 0
+        fetch.processed_count = 0
+        fetch.matched_count = 0
+        fetch.document_count = 0
+        fetch.celery_task_id = None
+    else:
+        fetch = PermitInventoryFetch(
+            client_id=client_id,
+            permit_type=permit_type,
+            status=PermitFetchStatus.pending,
+            notify_on_complete=notify_on_complete,
+            audit_on_complete=audit_on_complete,
+            requested_by=requested_by,
+        )
+    await fetch.save(db)
+    return fetch
+
+
+async def dispatch_inventory_fetch(db, fetch: PermitInventoryFetch) -> str | None:
+    """Send the Celery message for a prepared fetch row; return its task id.
+
+    New York OSCAR returns its inventory asynchronously as an emailed CSV
+    ("Request Vehicle List (HUT)"), so it runs a two-phase flow: phase 1 fires
+    the request and leaves the job ``in_progress``; the inbound CSV (or the
+    timeout sweeper) completes it. Every other portal lists synchronously.
+
+    Deliberately takes no ``countdown``/``eta``. ``fetch_full_inventory`` runs
+    with ``acks_late=False``, so a delayed message is acked the moment the
+    worker receives it and then held in that worker's memory until it is due —
+    a deploy or restart in between drops it silently, with the job row left
+    ``pending`` until the stale sweeper writes it off. Spreading work belongs in
+    *when the sender runs* (the sweep's per-carrier slot), not in a delay on the
+    message.
+    """
+    from src.workers.celery_app import app as celery_app
+
+    permit_type = fetch.permit_type
+    if permit_type == PermitType.new_york:
+        task_name = "src.workers.tasks.permit_sync.request_hut_vehicle_list"
+        args = [fetch.id, fetch.client_id, fetch.requested_by]
+    else:
+        task_name = "src.workers.tasks.permit_sync.fetch_full_inventory"
+        args = [fetch.id, fetch.client_id, str(permit_type), fetch.requested_by]
+
+    task = celery_app.send_task(task_name, args=args, queue="permits")
+    task_id = task.id if task is not None else None
+    if task_id:
+        fetch.celery_task_id = task_id
+        await fetch.save(db)
+    return task_id

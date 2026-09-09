@@ -1109,6 +1109,16 @@ class TestAddVehicleToPortalEndpoint:
     ):
         """POSTing add-vehicle for Kentucky returns 202."""
         carrier = await _create_carrier(db, admin_user, "9700001")
+        # A real vehicle: the endpoint resolves and tenant-checks it on the
+        # request path (like remove-vehicle does), so a fabricated id is a 404
+        # rather than a dispatch the worker later discards.
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="4201",
+            vin="1FUJGLDR8CLBP8834",
+            type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
 
         dispatched: list = []
 
@@ -1124,7 +1134,7 @@ class TestAddVehicleToPortalEndpoint:
 
         monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
 
-        payload = {"vehicle_id": 42}
+        payload = {"vehicle_id": vehicle.id}
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=kentucky",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -1134,6 +1144,43 @@ class TestAddVehicleToPortalEndpoint:
         data = response.json()
         assert data["status"] == "dispatched"
         assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_add_vehicle_for_another_carriers_vehicle_is_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Tenant check on the request path, not in the worker: a foreign id
+        must never reach a dispatched enrollment."""
+        carrier = await _create_carrier(db, admin_user, "9700002")
+        other = await _create_carrier(db, admin_user, "9700003")
+        foreign = Vehicle(
+            client_id=other.id,
+            unit_number="7",
+            vin="1FUJGLDR8CLBP8835",
+            type=VehicleType.tractor,
+        )
+        await foreign.save(db)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **k: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": foreign.id},
+        )
+
+        assert response.status_code == 404
+        assert dispatched == []
 
     @pytest.mark.asyncio
     async def test_add_vehicle_uninvestigated_portal_returns_404(
