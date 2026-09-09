@@ -4,6 +4,9 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
+# ``_run_agent_with_retry`` lives in ``headless_run`` — both unattended runners
+# need the same backoff — and is re-exported here. The sleep and the logger it
+# uses have to be patched where the function actually runs.
 from src.workers.tasks.agent_runner import (
     _GEMINI_BACKOFF_BASE,
     _GEMINI_MAX_RETRIES,
@@ -44,7 +47,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
 
         with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+            "src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             result = await _run_agent_with_retry(agent, "prompt", deps=deps)
 
@@ -66,7 +69,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
 
         with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+            "src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             result = await _run_agent_with_retry(agent, "prompt", deps=deps)
 
@@ -92,7 +95,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
 
         with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+            "src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             with pytest.raises(RuntimeError, match="429 RESOURCE_EXHAUSTED"):
                 await _run_agent_with_retry(agent, "prompt", deps=deps)
@@ -109,7 +112,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
 
         with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+            "src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             with pytest.raises(RuntimeError, match="500 Internal Server Error"):
                 await _run_agent_with_retry(agent, "prompt", deps=deps)
@@ -124,7 +127,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
 
         with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+            "src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             with pytest.raises(RuntimeError, match="429 Too Many Requests"):
                 await _run_agent_with_retry(agent, "prompt", deps=deps)
@@ -141,7 +144,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
 
         with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
+            "src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock
         ) as mock_sleep:
             with pytest.raises(RuntimeError, match="RESOURCE_EXHAUSTED"):
                 await _run_agent_with_retry(agent, "prompt", deps=deps)
@@ -167,10 +170,8 @@ class TestRunAgentWithRetry:
         agent.run = AsyncMock(side_effect=[_make_rate_limit_error(), expected])
         deps = MagicMock()
 
-        with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
-        ):
-            with patch("src.workers.tasks.agent_runner.logger") as mock_logger:
+        with patch("src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock):
+            with patch("src.workers.headless_run.logger") as mock_logger:
                 await _run_agent_with_retry(agent, "prompt", deps=deps)
 
         mock_logger.warning.assert_called_once_with(
@@ -219,9 +220,7 @@ class TestRunAgentWithRetry:
         deps = MagicMock()
         model = MagicMock()
 
-        with patch(
-            "src.workers.tasks.agent_runner.asyncio.sleep", new_callable=AsyncMock
-        ):
+        with patch("src.workers.headless_run.asyncio.sleep", new_callable=AsyncMock):
             result = await _run_agent_with_retry(
                 agent, "prompt", deps=deps, model=model
             )

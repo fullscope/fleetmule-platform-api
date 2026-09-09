@@ -125,6 +125,10 @@ def _make_mock_db(
     mock_result.fetchone.return_value = (idempotency_status,)
     mock_result.first.return_value = MagicMock() if membership_found else None
     mock_db.execute = AsyncMock(return_value=mock_result)
+    # SQLModel sessions answer both; the preflight uses ``exec``, and an
+    # AsyncMock would otherwise invent a truthy row for it and report a
+    # membership that is not there.
+    mock_db.exec = AsyncMock(return_value=mock_result)
 
     mock_db.add = MagicMock()
     mock_db.commit = AsyncMock()

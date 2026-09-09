@@ -106,12 +106,47 @@ async def sync_one_carrier(
         counts = await agent_work.sync_blocked_candidate_tasks(
             db, carrier=carrier, candidates=[candidate]
         )
+        # And record what *moved*, which is what the event-driven triggers
+        # read. A driver edit is not a domain event — filling in a licence
+        # number emits nothing — so without this the transition engine only
+        # ever sees provider results and document uploads, and a block cleared
+        # by hand is never announced as cleared.
+        #
+        # Alongside the task sync above rather than instead of it, and safely
+        # so: both key work on ``blocked:{driver_id}:{step}:{reason}``, so
+        # whichever runs first creates and the other touches. Retiring the
+        # older path is a separate decision, because it is also what converts
+        # a carrier's *standing* backlog into tasks on first enable, and
+        # transitions alone would only ever cover what changes from now on.
+        await _record_readiness_transitions(db, carrier, candidate)
     else:
         counts = await agent_work.sync_blocked_candidate_tasks(db, carrier=carrier)
 
     await db.commit()
     if counts["created"] or counts["closed"]:
         logger.info("agent_work_sync_complete", client_id=client_id, **counts)
+
+
+async def _record_readiness_transitions(db: AsyncSession, carrier, candidate) -> None:
+    """Sync one candidate's step states, swallowing failures.
+
+    Guarded because this is the newer half of a path that already worked: the
+    task sync above has done its job by the time we get here, and a failure in
+    the transition engine must not roll that back or make the post-save hook
+    look broken. The daily compliance scan re-syncs regardless, so a dropped
+    pass costs freshness rather than correctness.
+    """
+    from fleetmule_core.services.hiring_readiness_service import sync_readiness
+
+    try:
+        await sync_readiness(db, candidate=candidate, carrier=carrier)
+    except Exception:
+        logger.warning(
+            "readiness_sync_failed",
+            client_id=carrier.id,
+            driver_id=candidate.id,
+            exc_info=True,
+        )
 
 
 @app.task(

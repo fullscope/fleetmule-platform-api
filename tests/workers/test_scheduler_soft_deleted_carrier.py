@@ -12,6 +12,7 @@ this repo's pytest config).
 
 from __future__ import annotations
 
+import itertools
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
@@ -33,10 +34,21 @@ def _db_ctx(db):
     return _ctx()
 
 
+_usdot = itertools.count(88_200_001)
+
+
 async def _make_carrier(
     db: AsyncSession, *, name: str, deleted: bool = False
 ) -> Client:
-    carrier = Client(name=name, driver_count=0, vehicle_count=0)
+    # ``usdot_number`` is NOT NULL and unique. Omitting it made both tests in
+    # this file fail at the insert, so neither had exercised the scheduler for
+    # some time.
+    carrier = Client(
+        name=name,
+        usdot_number=str(next(_usdot)),
+        driver_count=0,
+        vehicle_count=0,
+    )
     if deleted:
         carrier.deleted_at = datetime.now(UTC)
     await carrier.save(db)
