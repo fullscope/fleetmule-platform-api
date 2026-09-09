@@ -26,6 +26,13 @@ between runs and can serve N concurrent requests.  Per-request state
 (db, user, client_id) is injected via ``run(deps=platform_deps)`` at
 call time.  The producer/consumer queue pattern is retained so that
 the streaming generator remains isolated inside its own asyncio.Task.
+
+Concurrency across requests is N conversations, not N runs per conversation:
+a ``/stream`` on a conversation whose previous turn is still running is
+answered 409 (see ``_ConversationRunRegistry``).  A conversation is only ever
+addressed by the id in the path — there is no id-less stream route and no
+"most recent conversation" fallback on the server; that selection is the
+client's, and ``POST .../conversations`` always inserts a fresh row.
 """
 
 from __future__ import annotations
@@ -143,6 +150,98 @@ class _StreamMetrics(TypedDict):
     first_model_frame_ms: int | None
     heartbeat_count: int
     disconnected: bool
+
+
+# ── Per-conversation run guard ────────────────────────────────────────────────
+#
+# One conversation, one live run. ``prepare_run()`` loads the history and
+# persists the user message *before* the model is called, so two overlapping
+# streams on one conversation each build a history that lacks the other's
+# turn and then persist assistant rows that interleave in ``chat_messages``.
+# QA sweep gs-e2e-6 hit exactly this: two browser sessions of one user landed
+# on the same conversation and the second ``/stream`` was accepted seven
+# seconds into the first. The second caller now gets 409 instead of a silent
+# merge. Queueing was rejected: it would pin an HTTP connection for the whole
+# of a turn the caller cannot see, while the web client already serialises
+# turns per tab and can render a 409.
+#
+# In-process on purpose. The run itself is in-process — a producer task tied
+# to the request, cancelled with it, one worker per container — so the claim
+# lives exactly as long as that task and needs no TTL. Several API tasks
+# behind a load balancer would need the same claim in Redis (``SET NX EX``);
+# this registry is the single place to swap.
+
+_STREAM_CONFLICT_DETAIL = (
+    "A response is already streaming in this conversation. "
+    "Wait for it to finish before sending another message."
+)
+
+
+class _RunClaim:
+    """Ownership of one conversation's live run. ``release`` is idempotent."""
+
+    __slots__ = ("_registry", "_released", "conversation_id")
+
+    def __init__(
+        self, conversation_id: UUID, registry: _ConversationRunRegistry
+    ) -> None:
+        self.conversation_id = conversation_id
+        self._registry = registry
+        self._released = False
+
+    def release(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        self._registry._drop(self)
+
+
+class _ConversationRunRegistry:
+    """Which conversations have a run in flight in this process.
+
+    Single-threaded asyncio: ``claim`` has no await between the check and the
+    insert, so two requests cannot both win.
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[UUID, _RunClaim] = {}
+
+    def claim(self, conversation_id: UUID) -> _RunClaim | None:
+        """Take the conversation's slot, or ``None`` if a run already holds it."""
+        if conversation_id in self._active:
+            return None
+        claim = _RunClaim(conversation_id, self)
+        self._active[conversation_id] = claim
+        return claim
+
+    def is_active(self, conversation_id: UUID) -> bool:
+        return conversation_id in self._active
+
+    def _drop(self, claim: _RunClaim) -> None:
+        # Only the claim holding the slot may free it: a late release from a
+        # finished run must not evict the run that has since replaced it.
+        if self._active.get(claim.conversation_id) is claim:
+            del self._active[claim.conversation_id]
+
+
+_active_runs = _ConversationRunRegistry()
+
+
+def _claim_conversation_run(conversation_id: UUID) -> _RunClaim:
+    """Claim the conversation for this request or raise 409.
+
+    Call after the ownership check (a non-owner keeps seeing 404, never a
+    hint that someone is streaming) and before ``prepare_run`` (a rejected
+    turn must leave no user message behind).
+    """
+    claim = _active_runs.claim(conversation_id)
+    if claim is None:
+        logger.warning("chat_stream_conflict", conversation_id=str(conversation_id))
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=_STREAM_CONFLICT_DETAIL,
+        )
+    return claim
 
 
 def _encode_ui_message_chunk(payload: dict[str, Any]) -> str:
@@ -742,29 +841,38 @@ async def stream_conversation(
     except ImportError:
         pass  # Usage service not yet installed — skip enforcement.
 
-    service = ChatService()
-    run = await service.prepare_run(
-        db=db,
-        client_id=client.id,
-        user=current_user,
-        conversation_id=conversation_id,
-        message=body.message,
-        files=[
-            {"filename": f.filename or "", "mediaType": f.mediaType} for f in body.files
-        ]
-        if body.files
-        else None,
-    )
+    run_claim = _claim_conversation_run(conversation_id)
+    try:
+        service = ChatService()
+        run = await service.prepare_run(
+            db=db,
+            client_id=client.id,
+            user=current_user,
+            conversation_id=conversation_id,
+            message=body.message,
+            files=[
+                {"filename": f.filename or "", "mediaType": f.mediaType}
+                for f in body.files
+            ]
+            if body.files
+            else None,
+        )
 
-    return _build_streaming_response(
-        db,
-        service,
-        run,
-        file_parts=body.files,
-        client_id=client.id,
-        user_id=current_user.id,
-        page_context=body.context,
-    )
+        return _build_streaming_response(
+            db,
+            service,
+            run,
+            file_parts=body.files,
+            client_id=client.id,
+            user_id=current_user.id,
+            page_context=body.context,
+            run_claim=run_claim,
+        )
+    except BaseException:
+        # Nothing is streaming if we never got a response out the door — the
+        # producer task that would otherwise release the claim does not exist.
+        run_claim.release()
+        raise
 
 
 @conversation_router.delete("/{conversation_id}", status_code=204)
@@ -982,28 +1090,35 @@ async def stream_global_conversation(
 
     await _get_global_conversation_or_404(db, conversation_id, current_user.id)
 
-    service = ChatService()
-    run = await service.prepare_run(
-        db=db,
-        client_id=None,
-        user=current_user,
-        conversation_id=conversation_id,
-        message=body.message,
-        files=[
-            {"filename": f.filename or "", "mediaType": f.mediaType} for f in body.files
-        ]
-        if body.files
-        else None,
-    )
+    run_claim = _claim_conversation_run(conversation_id)
+    try:
+        service = ChatService()
+        run = await service.prepare_run(
+            db=db,
+            client_id=None,
+            user=current_user,
+            conversation_id=conversation_id,
+            message=body.message,
+            files=[
+                {"filename": f.filename or "", "mediaType": f.mediaType}
+                for f in body.files
+            ]
+            if body.files
+            else None,
+        )
 
-    return _build_streaming_response(
-        db,
-        service,
-        run,
-        file_parts=body.files,
-        user_id=current_user.id,
-        page_context=body.context,
-    )
+        return _build_streaming_response(
+            db,
+            service,
+            run,
+            file_parts=body.files,
+            user_id=current_user.id,
+            page_context=body.context,
+            run_claim=run_claim,
+        )
+    except BaseException:
+        run_claim.release()
+        raise
 
 
 @global_conversation_router.delete("/conversations/{conversation_id}", status_code=204)
@@ -1074,6 +1189,7 @@ def _build_streaming_response(
     client_id: int | None = None,
     user_id: int | None = None,
     page_context: PageContext | None = None,
+    run_claim: _RunClaim | None = None,
 ) -> StreamingResponse:
     """Build a ``StreamingResponse`` that streams Vercel AI SSE frames.
 
@@ -1098,6 +1214,9 @@ def _build_streaming_response(
             the client sent one. Backfilled onto
             ``PlatformDeps.current_path`` (pathname only — never ``search``)
             for older-pin safety.
+        run_claim: The conversation's run slot taken by the endpoint. Released
+            when the producer task ends, however it ends, so a follow-up turn
+            is accepted the moment this one is over and not before.
     """
     from pydantic_ai.exceptions import UsageLimitExceeded  # noqa: PLC0415
     from pydantic_ai.ui.vercel_ai import VercelAIAdapter  # noqa: PLC0415
@@ -1687,6 +1806,13 @@ def _build_streaming_response(
     producer_task = asyncio.create_task(
         _producer(), name=f"chat-producer-{conversation_id}"
     )
+    if run_claim is not None:
+        # The claim lives exactly as long as the run: completed, failed, or
+        # cancelled by a disconnect, the task's end is the run's end — the
+        # assistant row or tombstone is already written by then. The consumer
+        # releases synchronously once it has awaited the task (below); this
+        # callback covers a response body that is never iterated at all.
+        producer_task.add_done_callback(lambda _task: run_claim.release())
 
     async def _event_generator() -> AsyncIterator[str]:
         """Drain the queue to the client, emitting idle-keepalive SSE comments.
@@ -1729,6 +1855,8 @@ def _build_streaming_response(
                 pass
             except Exception as exc:
                 logger.debug("chat_producer_cleanup_error", error=str(exc))
+            if run_claim is not None:
+                run_claim.release()
             logger.info(
                 "chat_stream_completed",
                 conversation_id=str(conversation_id),
