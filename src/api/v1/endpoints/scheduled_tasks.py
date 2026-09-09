@@ -64,6 +64,14 @@ logger = structlog.get_logger(__name__)
 #: equals a real ``task_type``, so every comparison below is simply False.
 _EVENT_AGENT_TYPE = getattr(ScheduledTaskType, "event_agent", None)
 
+#: ``ScheduledTaskType.compliance_reminder``, resolved the same way and for the
+#: same reason — it arrives in the same unreleased core. Every refusal below
+#: compares against it, so at the old pin they are all simply False and these
+#: routes behave exactly as they did before this change: there are no reminder
+#: rows to refuse yet, because the seeder that would create them is gated on a
+#: handler this app declares and core has no type for.
+_COMPLIANCE_REMINDER_TYPE = getattr(ScheduledTaskType, "compliance_reminder", None)
+
 
 def _is_llm_event_trigger(task) -> bool:
     """Is *task* an event trigger that wakes the orchestrator?
@@ -93,6 +101,12 @@ DAILY_BRIEF_ENABLEMENT_PATH = (
 EVENT_AGENT_ENABLEMENT_PATH = (
     "POST /carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/llm-enablement"
 )
+
+#: Where a compliance reminder is switched on and its lead time set. Named for
+#: the same reason as the constants above: three refusals point at it — create,
+#: update and trigger — and a path that drifts in one of them sends the caller,
+#: a person or a model, somewhere that 404s.
+COMPLIANCE_REMINDER_PATH = "PUT /carriers/{client_id}/compliance-reminders/{preset_id}"
 
 #: What a carrier may change on its own brief row through the generic update
 #: route. *When* it arrives, and nothing else: the switch has its own endpoint,
@@ -362,6 +376,23 @@ async def create_scheduled_task(
             ),
         )
 
+    # Compliance reminders are seeded from a shipped catalog, one row per
+    # preset per carrier, and this route is on the agent-tagged router. Refused
+    # for the same reason as the three above: the rows already exist, and a
+    # hand-built one would name no preset, so nothing could schedule it and its
+    # handler would fail on every run.
+    if _COMPLIANCE_REMINDER_TYPE is not None and (
+        data.get("task_type") == _COMPLIANCE_REMINDER_TYPE.value
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "compliance_reminder tasks can't be created directly. Every "
+                "carrier already has a row per shipped preset; switch one on "
+                f"with {COMPLIANCE_REMINDER_PATH}."
+            ),
+        )
+
     # cron_agent-specific validations
     if data.get("task_type") == ScheduledTaskType.cron_agent.value:
         if not data.get("agent_prompt"):
@@ -442,23 +473,22 @@ async def get_scheduled_task(
     operation_id="update_scheduled_task",
     summary="Update a scheduled task (partial update)",
     description=(
-        "Partial update — only send the fields you want to change; "
-        "task_type cannot be changed after creation (delete and recreate "
-        "instead). Touching any schedule field (schedule_type, "
-        "interval_minutes, run_at_time, days_of_week, timezone, run_once_at) "
-        "re-validates the whole schedule and recomputes next_run_at from now; "
-        "sending schedule_type also clears the fields the new type does not "
-        "use. Setting status back to 'active' likewise re-arms the task from "
-        "now, so resuming a paused automation waits for its next slot instead "
-        "of firing immediately. If the task is system-managed "
-        "(is_system=true), only the status field may be updated "
-        "(pause/resume) — any other field returns 403. The compliance_scan "
-        "system task is mandatory and can never be paused (403). The "
-        "fmcsa_auto_sync and document_ai_backfill system tasks are also "
-        "mandatory unless the carrier's automation policy explicitly allows "
-        "pausing them (see the admin automation-policy endpoint) — "
-        "otherwise pausing them also returns 403. Resuming (status=active) "
-        "is always allowed."
+        # Refusals first, and the whole block kept under 400 characters: the
+        # generated manifest truncates this field there, so anything below the
+        # cut is read by no sub-agent. What a model most needs is which calls
+        # it must not retry — the schedule mechanics below are recoverable by
+        # reading the error, a wrongly-retried refusal is not.
+        "Partial update; send only the fields you change. task_type is "
+        "immutable. Refusals, not retryable: compliance_reminder 403 (use the "
+        "compliance-reminders route); daily_brief 403 except "
+        "run_at_time/timezone; proactive_followup 403; compliance_scan 403 on "
+        "pause; fmcsa_auto_sync and document_ai_backfill 403 on pause unless "
+        "carrier policy allows. Resuming is always allowed. "
+        "Any other system row takes status only. Touching any schedule field "
+        "(schedule_type, interval_minutes, run_at_time, days_of_week, "
+        "timezone, run_once_at) re-validates the whole schedule and recomputes "
+        "next_run_at from now; sending schedule_type also clears the fields "
+        "the new type does not use."
     ),
 )
 async def update_scheduled_task(
@@ -518,6 +548,26 @@ async def update_scheduled_task(
         await db.refresh(task)
         return task
 
+    if task.task_type == _COMPLIANCE_REMINDER_TYPE:
+        # The same gate the daily brief has, and for the same reason: a
+        # reminder is a recurring outbound message, and this route is a tool.
+        # The ``is_system`` branch below would otherwise let its ``status`` be
+        # toggled, so the assistant could start the very thing the paused seed
+        # exists to hold — and the untagged reminder router would be
+        # decorative.
+        #
+        # Refusing every field, unlike the brief. The brief allows
+        # ``run_at_time``/``timezone`` because it has no other way to set them;
+        # a reminder's schedule comes from its preset and its lead time has a
+        # route of its own, so there is nothing here that route cannot do.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Compliance reminders are switched on and configured with "
+                f"{COMPLIANCE_REMINDER_PATH}."
+            ),
+        )
+
     if task.is_system:
         # System tasks can only have their status toggled (pause/resume)
         update_fields = set(task_in.model_dump(exclude_unset=True).keys())
@@ -546,6 +596,10 @@ async def update_scheduled_task(
             # already expects. Without this exemption the automations page
             # shows a pause control that answers 403 on every carrier without
             # the flag — including for the trigger the platform paused itself.
+            #
+            # The other config-scheduled type does not need naming here: a
+            # compliance reminder is refused outright above and never reaches
+            # this branch.
             if task.task_type != _EVENT_AGENT_TYPE and (
                 not system_automations_pausable(client)
             ):
@@ -585,11 +639,22 @@ async def update_scheduled_task(
         # trigger that ships paused would be a 422 about a field that does not
         # apply, and the whole LLM path would be unreachable through the API.
         #
-        # ``next_run_at`` stays NULL, which is the only thing keeping these
-        # rows out of ``poll_due_tasks`` — its ``next_run_at <= now`` drops a
-        # NULL rather than matching it. Forced rather than merely left alone,
-        # so no edit can hand the row to the scheduler, which would dispatch it
-        # to a runner with no handler for the type.
+        # The other config-scheduled type never arrives here: a compliance
+        # reminder is refused outright further up, so this needs no second
+        # member and stays a comparison rather than a set test.
+        #
+        # Keyed on the set rather than on ``event_agent``, because the
+        # validation skip is a property of every config-scheduled type and a
+        # third one should inherit it rather than 422 on a field it has not
+        # got. What actually arrives here today is an event trigger: the other
+        # member is refused above.
+        #
+        # An event trigger is woken by a domain event, never by the clock.
+        # ``next_run_at`` staying NULL is the only thing keeping these rows out
+        # of ``poll_due_tasks`` — its ``next_run_at <= now`` drops a NULL
+        # rather than matching it. Forced rather than merely left alone, so no
+        # edit can hand the row to the scheduler, which would dispatch it to a
+        # runner with no handler for the type.
         task.next_run_at = None
     elif _SCHEDULE_FIELDS & update_data.keys() or reactivated:
         _validate_schedule_or_422(task)
@@ -650,12 +715,12 @@ async def delete_scheduled_task(
         # manifest truncates this field there, and what a sub-agent never
         # reads is the refusals — so they go near the front, not after the
         # polling advice.
-        "Runs a scheduled task now, outside its schedule. Three types always "
-        "refuse and must not be retried: proactive_followup and daily_brief "
-        "return 403 (outbound messages, managed from Molly settings), "
-        "event_agent returns 422 (its runs are about a specific event; a "
-        "manual one has none). Otherwise returns the created run "
-        "(status=pending); poll list_scheduled_task_runs for the outcome."
+        "Runs a scheduled task now, outside its schedule. Four types always "
+        "refuse and must not be retried: proactive_followup, daily_brief and "
+        "compliance_reminder return 403 (outbound messages, each managed from "
+        "its own settings page); event_agent returns 422 (its runs are about a "
+        "specific event; a manual one has none). Otherwise returns the created "
+        "run (status=pending); poll list_scheduled_task_runs."
     ),
 )
 async def trigger_scheduled_task(
@@ -695,6 +760,21 @@ async def trigger_scheduled_task(
                 "The daily brief runs on its own morning schedule and can't be "
                 "triggered manually. Switch it on with "
                 f"{DAILY_BRIEF_ENABLEMENT_PATH}."
+            ),
+        )
+
+    if task.task_type == _COMPLIANCE_REMINDER_TYPE:
+        # Same policy as the daily brief, and the same reason: a trigger is not
+        # a schedule, but it is still an unsolicited outbound message, and it
+        # would send from a row a carrier deliberately left switched off. The
+        # period dedup key does not help — a paused reminder has claimed no key
+        # for this period, so the manual run's message goes out.
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Compliance reminders send on the obligation's own schedule "
+                "and can't be triggered manually. Switch one on with "
+                f"{COMPLIANCE_REMINDER_PATH}."
             ),
         )
 

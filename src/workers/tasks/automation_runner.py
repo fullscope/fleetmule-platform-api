@@ -2081,6 +2081,47 @@ async def _last_delivered_run_at(db, task):
     return _ensure_utc(oldest_started_at or oldest_created_at)
 
 
+async def _handle_compliance_reminder(db, task, _run):
+    """One carrier's reminder about one compliance obligation.
+
+    The row names a preset in ``constants/compliance_reminders``; everything
+    about *when* this fires and *what* it says comes from there, so the handler
+    is a lookup, a sweep and a result.
+
+    Reads the lead time off the row rather than the preset. The preset carries
+    the shipped default and the row carries what the carrier chose on the setup
+    page, so using the preset here would leave that field silently doing
+    nothing — the same reason the scheduling helpers take a task.
+    """
+    from fleetmule_core.constants.compliance_reminders import BY_ID
+    from fleetmule_core.schemas.compliance_reminder import ComplianceReminderConfig
+    from pydantic import ValidationError
+
+    from src.services.compliance_reminder_sweep import build_reminder
+
+    try:
+        config = ComplianceReminderConfig.model_validate(task.config or {})
+    except ValidationError as exc:
+        # A row whose config no longer names a shipped preset — a preset
+        # retired from the catalog, or a hand-edited row. Raising is right:
+        # the run records a failure somebody can see, where returning a skip
+        # would leave a reminder that quietly never sends again.
+        raise ValueError(
+            f"compliance_reminder task {task.id} has an unusable config: {exc}"
+        ) from exc
+
+    preset = BY_ID[config.preset_id]
+    lead_days = config.lead_days if config.lead_days is not None else preset.lead_days
+
+    return await build_reminder(
+        db,
+        preset=preset,
+        client_id=task.client_id,
+        lead_days=lead_days,
+        now=datetime.now(UTC),
+    )
+
+
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
     ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
@@ -2090,3 +2131,12 @@ AUTOMATION_HANDLERS = {
     ScheduledTaskType.proactive_followup: _handle_proactive_followup,
     ScheduledTaskType.daily_brief: _handle_daily_brief,
 }
+
+# Registered only when this deploy's fleetmule-core carries the type. The
+# member arrives in a release later than the pin, and a dict key naming it
+# unconditionally is an AttributeError at import — which would take down every
+# automation, not just this one. The registry doubles as this app's declaration
+# of what it can run, so at the old pin core correctly seeds no reminder rows.
+_COMPLIANCE_REMINDER_TYPE = getattr(ScheduledTaskType, "compliance_reminder", None)
+if _COMPLIANCE_REMINDER_TYPE is not None:
+    AUTOMATION_HANDLERS[_COMPLIANCE_REMINDER_TYPE] = _handle_compliance_reminder

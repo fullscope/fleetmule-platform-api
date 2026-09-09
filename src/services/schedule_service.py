@@ -10,6 +10,13 @@ Four schedule types are supported (see
 ``once``      a single run at ``run_once_at``; the caller marks the task
               ``completed`` once that run has been dispatched.
 
+Two task types do not use those columns at all — ``event_agent`` and
+``compliance_reminder``, which core groups as ``SCHEDULED_BY_CONFIG``. Their
+cadence comes from ``config``, and :func:`compute_next_run` answers for them
+*before* it looks at ``schedule_type``, because the value that column carries
+for them is the enum's default and means nothing. They are named individually
+here rather than read from that set; see the note above its two constants.
+
 This module deliberately lives in ``src/services`` rather than next to either
 consumer: both the ``scheduled-tasks`` REST endpoints (``src/api/v1/endpoints``)
 and the Celery Beat poller (``src/workers/tasks``) need identical next-run
@@ -27,7 +34,31 @@ from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fleetmule_core.models.scheduled_task import ScheduleType
+from fleetmule_core.models.scheduled_task import ScheduledTaskType, ScheduleType
+
+#: ``ScheduledTaskType.compliance_reminder`` if this deploy's ``fleetmule-core``
+#: has it, and the rescheduling helper if that release is installed at all.
+#:
+#: Both arrive in a core release later than the pin this repo declares, and this
+#: module sits on the start-up import chain — the endpoints and the Celery
+#: scheduler both reach it — so a bare ``from fleetmule_core...`` here is not a
+#: skipped feature, it is a process that will not boot. ``getattr`` never
+#: equals a real ``task_type`` and the guarded import leaves ``None``, so at the
+#: old pin the branch below is simply unreachable and this function answers
+#: exactly as it did before the change. There are no reminder rows to schedule
+#: then either: core has no type for them, so nothing seeds one.
+#:
+#: ``SCHEDULED_BY_CONFIG`` is deliberately *not* imported. It is a name in an
+#: existing module rather than a module of its own, so reaching for it early is
+#: an ``ImportError`` that no ``ModuleNotFoundError`` guard catches — see
+#: ``tests/unit/test_src_imports_at_the_pin.py``. Adopt it once the pin moves.
+_COMPLIANCE_REMINDER_TYPE = getattr(ScheduledTaskType, "compliance_reminder", None)
+_EVENT_AGENT_TYPE = getattr(ScheduledTaskType, "event_agent", None)
+
+try:
+    from fleetmule_core.services.compliance_reminder_catalog import next_run_for
+except ModuleNotFoundError:  # pragma: no cover — the pin window
+    next_run_for = None
 
 __all__ = [
     "DEFAULT_TIMEZONE",
@@ -154,6 +185,24 @@ def compute_next_run(task: Any, *, now: datetime | None = None) -> datetime | No
     the API layer can price a not-yet-persisted schedule.
     """
     now = _as_utc(now) if now is not None else datetime.now(UTC)
+
+    task_type = getattr(task, "task_type", None)
+    if task_type is not None and task_type in (
+        _COMPLIANCE_REMINDER_TYPE,
+        _EVENT_AGENT_TYPE,
+    ):
+        # These rows carry ``schedule_type=interval`` with no
+        # ``interval_minutes``, which every branch below reads as "the schedule
+        # is spent" and answers ``None``. The scheduler acts on that by marking
+        # the task ``completed``, so falling through would retire a compliance
+        # reminder after its first send and unsubscribe an event trigger the
+        # first time anything asked what it was due for.
+        if task_type == _COMPLIANCE_REMINDER_TYPE and next_run_for is not None:
+            return next_run_for(task, now=now)
+        # An event trigger is woken by a domain event, never by the clock, and
+        # ``next_run_at`` staying NULL is what keeps it out of ``poll_due_tasks``.
+        return None
+
     schedule_type = _normalize_schedule_type(getattr(task, "schedule_type", None))
 
     if schedule_type is ScheduleType.once:
