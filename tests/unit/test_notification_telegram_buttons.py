@@ -50,6 +50,12 @@ def test_rows_are_preserved():
         {"text": "", "url": "/a"},
         {"text": "Scheme", "url": "javascript:alert(1)"},
         {"text": "Relative", "url": "carriers/1"},
+        # The payload arrives as JSON off a queue, so a non-string url is
+        # reachable: it must drop the button, not raise out of the dispatch
+        # and lose the whole alert.
+        {"text": "Numeric url", "url": 123},
+        {"text": "List url", "url": ["/a"]},
+        {"text": "Dict url", "url": {"href": "/a"}},
         "not a dict",
     ],
 )

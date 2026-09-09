@@ -32,6 +32,7 @@ from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.v1.endpoints import permit_portal as permit_portal_endpoint
 from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
@@ -420,6 +421,50 @@ class TestCreatePermitConfigEndpoint:
         assert data["auto_sync"] is True
         assert data["sync_interval_minutes"] == 120
         assert data["config_data"] == {"kyu": "741231"}
+        assert data["id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_config_survives_a_failed_sweep_provision(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A failed sweep provision is logged, not turned into a 500.
+
+        The config is already committed by the time the sweep row is seeded,
+        so a failure there must not lose the carrier the thing it asked for.
+        The trap is the recovery itself: ``db.rollback()`` expires every
+        in-session object regardless of ``expire_on_commit=False``, so reading
+        ``config`` afterwards raises MissingGreenlet and 500s the request that
+        the fallback exists to keep alive.
+        """
+        carrier = await _create_carrier(db, admin_user, "9400012")
+        # Read before the request: the endpoint's own rollback expires every
+        # object in this session, ``carrier`` included, and re-reading one here
+        # would fail the test on the very trap it is checking the endpoint for.
+        carrier_id = carrier.id
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("scheduled_tasks unavailable")
+
+        monkeypatch.setattr(
+            permit_portal_endpoint, "ensure_permit_inventory_fetch_task", _boom
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier_id}/permits/config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permit_type": "kentucky", "config_data": {"kyu": "741232"}},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["permit_type"] == "kentucky"
+        assert data["client_id"] == carrier_id
+        assert data["config_data"] == {"kyu": "741232"}
         assert data["id"] is not None
 
     @pytest.mark.asyncio

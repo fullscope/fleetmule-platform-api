@@ -311,18 +311,10 @@ async def prepare_inventory_fetch(
     # New York's fetch is one record per carrier (routing keys off carrier id,
     # not a per-run id), so re-running reuses the same row instead of piling up
     # history — reset it in place. Every other portal keeps a row per run.
-    fetch = None
-    if permit_type == PermitType.new_york:
-        prior_result = await db.execute(
-            select(PermitInventoryFetch)
-            .where(
-                PermitInventoryFetch.client_id == client_id,
-                PermitInventoryFetch.permit_type == permit_type,
-            )
-            .order_by(PermitInventoryFetch.id.desc())
-            .limit(1)
-        )
-        fetch = prior_result.scalars().first()
+    # ``recent`` is already that row — same carrier, same portal, highest id —
+    # so it is reused rather than re-queried: this path runs for every carrier
+    # on every nightly sweep.
+    fetch = recent if permit_type == PermitType.new_york else None
 
     if fetch is not None:
         fetch.status = PermitFetchStatus.pending

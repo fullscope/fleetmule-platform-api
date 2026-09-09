@@ -229,6 +229,15 @@ def _inline_keyboard(buttons: object, base_url: str) -> dict | None:
                     continue
                 built.append({"text": str(text), "callback_data": str(callback_data)})
                 continue
+            if not isinstance(url, str):
+                # The payload is JSON off a queue, so the type is a claim, not
+                # a guarantee. ``startswith`` on a non-string raises, and this
+                # function's whole contract is that a malformed button costs
+                # the keyboard and never the message.
+                logger.warning(
+                    "telegram_button_url_not_a_string", url_type=type(url).__name__
+                )
+                continue
             if url.startswith("/"):
                 url = f"{base_url}{url}"
             elif not url.startswith(("http://", "https://")):

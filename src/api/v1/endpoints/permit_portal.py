@@ -248,8 +248,21 @@ async def create_permit_config(
     # automation on every carrier that never touches permits. Idempotent, and
     # ``require_portal=False`` because the config that makes it true was created
     # in this same, not-yet-committed transaction.
+    # Serialise the saved config *now*, before anything below can roll the
+    # session back. ``rollback()`` expires every in-session object regardless
+    # of ``expire_on_commit=False``, and reading an expired attribute in an
+    # async context raises MissingGreenlet (see
+    # ``src/workers/tasks/automation_runner.py`` for the same trap). Held as a
+    # plain schema rather than as locals + a re-fetch, because the response
+    # body touches every column: the answer to "what did we just create" must
+    # not depend on the session still being usable.
+    created = CarrierPermitConfigRead.model_validate(config)
+    # ``client`` and ``current_user`` are session-bound too, and the log lines
+    # below run on both paths.
+    client_id = client.id
+    user_id = current_user.id
     try:
-        await ensure_permit_inventory_fetch_task(db, client.id, require_portal=False)
+        await ensure_permit_inventory_fetch_task(db, client_id, require_portal=False)
         # ``ensure_`` only flushes — it follows the ``compliance_service``
         # convention where the caller owns the transaction. ``config.save()``
         # above already committed, so this flush sits in a *fresh* transaction
@@ -265,19 +278,19 @@ async def create_permit_config(
         await db.rollback()
         logger.warning(
             "permit_inventory_sweep_provision_failed",
-            client_id=client.id,
-            permit_type=str(config.permit_type),
+            client_id=client_id,
+            permit_type=str(created.permit_type),
             error=str(exc)[:200],
         )
 
     logger.info(
         "carrier_permit_config_created",
-        config_id=config.id,
-        client_id=client.id,
-        permit_type=config.permit_type,
-        user_id=current_user.id,
+        config_id=created.id,
+        client_id=client_id,
+        permit_type=str(created.permit_type),
+        user_id=user_id,
     )
-    return config
+    return created
 
 
 @router.patch(
