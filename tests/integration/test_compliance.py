@@ -3102,3 +3102,102 @@ class TestGetBasicScoresIncludeAdjusted:
         assert hos["adjusted_measure"] == 0.0
         assert hos["adjusted_delta_pct"] == -100.0
         assert hos["dispute_adjusted_violation_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_default_survives_old_core_without_dispute_kwarg(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Merge-order guard: pinned core without the kwarg must not 502 /basics.
+
+        Before the core pin bump, ``resolve_basic_scores`` has no
+        ``include_dispute_adjustments`` parameter. Passing it unconditionally
+        raised TypeError → 502 for every caller, including the default path.
+        """
+        from src.api.v1.endpoints.compliance import _basics_cache
+
+        carrier = await _make_client_with_dot(db, usdot="ADJHTTP3")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._seed_hos_removed(db, carrier)
+        _basics_cache.clear()
+
+        async def old_resolve_basic_scores(
+            db,
+            *,
+            client_id,
+            dot_number,
+            qcmobile_basics,
+            is_passenger_carrier,
+            fmcsa_service,
+            total_power_units,
+            mcs150_mileage,
+            sms_scores,
+        ):
+            return ([], "local")
+
+        fmcsa, sms = self._fmcsa_patches()
+        with (
+            fmcsa,
+            sms,
+            patch(
+                "fleetmule_core.services.basic_scores_service.resolve_basic_scores",
+                new=old_resolve_basic_scores,
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["basic_scores"] == []
+
+    @pytest.mark.asyncio
+    async def test_adjusted_flag_degrades_on_old_core_without_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Opt-in adjusted callers degrade gracefully until the core pin lands."""
+        from src.api.v1.endpoints.compliance import _basics_cache
+
+        carrier = await _make_client_with_dot(db, usdot="ADJHTTP4")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        _basics_cache.clear()
+
+        async def old_resolve_basic_scores(
+            db,
+            *,
+            client_id,
+            dot_number,
+            qcmobile_basics,
+            is_passenger_carrier,
+            fmcsa_service,
+            total_power_units,
+            mcs150_mileage,
+            sms_scores,
+        ):
+            return ([], "local")
+
+        fmcsa, sms = self._fmcsa_patches()
+        with (
+            fmcsa,
+            sms,
+            patch(
+                "fleetmule_core.services.basic_scores_service.resolve_basic_scores",
+                new=old_resolve_basic_scores,
+            ),
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/compliance/basics",
+                params={"include_adjusted": "true"},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["basic_scores"] == []

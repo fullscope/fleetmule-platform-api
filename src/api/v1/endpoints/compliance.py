@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import time
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -188,14 +189,61 @@ def _stale_basics_cache(
     contract. A different dispute_version of the same flag is fine.
     """
     flag = str(int(include_adjusted))
+    candidates: list[_CachedBasics] = []
     for key, cached in _basics_cache.items():
         parsed = _parse_basics_cache_key(key)
         if parsed is None:
             continue
         k_dot, k_cid, k_flag, _ver = parsed
         if k_dot == dot and k_cid == str(client_id) and k_flag == flag:
-            return cached
-    return None
+            candidates.append(cached)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda cached: cached.expires_at)
+
+
+def _supports_include_dispute_adjustments(fn: Any) -> bool:
+    """Return True when callable accepts include_dispute_adjustments kwarg."""
+    try:
+        return "include_dispute_adjustments" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _attach_include_dispute_adjustments(
+    kwargs: dict[str, Any],
+    fn: Any,
+    *,
+    include_adjusted: bool,
+    client_id: int,
+    unsupported_log_event: str,
+) -> dict[str, Any]:
+    """Pass ``include_dispute_adjustments`` only when the pinned core supports it.
+
+    Merge-order guard: fleetmule-api can land before a core pin bump. Calling
+    ``resolve_basic_scores(..., include_dispute_adjustments=...)`` against an
+    older core raises ``TypeError`` and the broad handler turns that into a 502
+    for every ``/basics`` caller — including the default ``include_adjusted=
+    false`` path. Skip the kwarg when unsupported so today's callers stay up.
+    """
+    if _supports_include_dispute_adjustments(fn):
+        kwargs["include_dispute_adjustments"] = include_adjusted
+    elif include_adjusted:
+        logger.warning(unsupported_log_event, client_id=client_id)
+    return kwargs
+
+
+def _drop_superseded_basics_cache_entries(
+    *,
+    dot: str,
+    client_id: int,
+    include_adjusted: bool,
+) -> None:
+    """Drop same-flag siblings before storing a fresher dispute_version entry."""
+    cache_prefix = _basics_cache_key(dot, client_id, include_adjusted, "")
+    stale_keys = [key for key in _basics_cache if key.startswith(cache_prefix)]
+    for key in stale_keys:
+        _basics_cache.pop(key, None)
 
 
 async def _dispute_adjustment_cache_version(db: AsyncSession, client_id: int) -> str:
@@ -217,6 +265,7 @@ async def _dispute_adjustment_cache_version(db: AsyncSession, client_id: int) ->
         iso = stamp.isoformat() if stamp is not None else "0"
         return f"{int(count or 0)}:{iso}"
     except Exception:
+        await db.rollback()
         logger.warning(
             "basics_dispute_version_failed",
             client_id=client_id,
@@ -679,7 +728,11 @@ async def get_basic_scores(
         )
 
     dot = client.usdot_number
-    dispute_version = await _dispute_adjustment_cache_version(db, client.id)
+    dispute_version = (
+        await _dispute_adjustment_cache_version(db, client.id)
+        if include_adjusted
+        else "0"
+    )
     cache_key = _basics_cache_key(dot, client.id, include_adjusted, dispute_version)
     now = time.monotonic()
 
@@ -767,18 +820,27 @@ async def get_basic_scores(
             if mileage is None and profile is not None:
                 mileage = profile.mcs150_mileage
 
-            basic_scores, source = await resolve_basic_scores(
-                db,
+            resolve_kwargs = _attach_include_dispute_adjustments(
+                {
+                    "db": db,
+                    "client_id": client.id,
+                    "dot_number": dot,
+                    "qcmobile_basics": carrier.basics,
+                    "is_passenger_carrier": carrier.is_passenger_carrier or False,
+                    "fmcsa_service": fmcsa_service,
+                    "total_power_units": pu,
+                    "mcs150_mileage": mileage,
+                    "sms_scores": sms_scores,
+                },
+                resolve_basic_scores,
+                include_adjusted=include_adjusted,
                 client_id=client.id,
-                dot_number=dot,
-                qcmobile_basics=carrier.basics,
-                is_passenger_carrier=carrier.is_passenger_carrier or False,
-                fmcsa_service=fmcsa_service,
-                total_power_units=pu,
-                mcs150_mileage=mileage,
-                sms_scores=sms_scores,
-                include_dispute_adjustments=include_adjusted,
+                unsupported_log_event=(
+                    "adjusted_basics_requested_but_core_does_not_support_it"
+                ),
             )
+
+            basic_scores, source = await resolve_basic_scores(**resolve_kwargs)
 
             carrier_overview = CarrierSafetyOverview(
                 safety_rating=carrier.safety_rating,
@@ -809,6 +871,11 @@ async def get_basic_scores(
                 source=source,
             )
 
+            _drop_superseded_basics_cache_entries(
+                dot=dot,
+                client_id=client.id,
+                include_adjusted=include_adjusted,
+            )
             _basics_cache[cache_key] = _CachedBasics(
                 data=response,
                 expires_at=time.monotonic() + _BASICS_CACHE_TTL_SECONDS,
@@ -926,14 +993,22 @@ async def predict_basic_scores(
     mileage = profile.mcs150_mileage if profile is not None else None
 
     try:
-        projections = await project_basic_measures_monthly(
-            db,
+        predict_kwargs = _attach_include_dispute_adjustments(
+            {
+                "db": db,
+                "client_id": client.id,
+                "months_ahead": months_ahead,
+                "total_power_units": pu,
+                "mcs150_mileage": mileage,
+            },
+            project_basic_measures_monthly,
+            include_adjusted=include_adjusted,
             client_id=client.id,
-            months_ahead=months_ahead,
-            total_power_units=pu,
-            mcs150_mileage=mileage,
-            include_dispute_adjustments=include_adjusted,
+            unsupported_log_event=(
+                "adjusted_prediction_requested_but_core_does_not_support_it"
+            ),
         )
+        projections = await project_basic_measures_monthly(**predict_kwargs)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

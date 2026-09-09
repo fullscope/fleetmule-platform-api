@@ -23,6 +23,7 @@ from fastapi import (
     status,
 )
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
+from fleetmule_core.models.client import Client
 from fleetmule_core.models.dispute import (
     Dispute,
     DisputeDocument,
@@ -67,13 +68,13 @@ _MAX_DISPUTE_DOC_BYTES = 25 * 1024 * 1024  # 25 MB
 logger = structlog.get_logger(__name__)
 
 
-def _invalidate_basics_cache(client: object) -> None:
+def _invalidate_basics_cache(client: Client) -> None:
     """Resolved disputes change the adjusted CSA view — drop the BASIC cache."""
     from src.api.v1.endpoints.compliance import invalidate_basics_cache
 
     invalidate_basics_cache(
-        usdot_number=getattr(client, "usdot_number", None),
-        client_id=getattr(client, "id", None),
+        usdot_number=client.usdot_number,
+        client_id=client.id,
     )
 
 
