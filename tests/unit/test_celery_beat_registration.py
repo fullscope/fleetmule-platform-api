@@ -55,6 +55,18 @@ def test_the_prompt_evolution_pass_is_schedulable(app):
     assert entry["task"] in app.tasks
 
 
+def test_the_domain_event_relay_is_schedulable(app):
+    """Beat is the relay's only trigger, and the outbox does not drain itself.
+
+    A missing entry here is silent in the worst way: emitters keep writing
+    rows, the table keeps growing, and every event-driven reaction on the
+    platform simply never happens.
+    """
+    entry = app.conf.beat_schedule["relay-domain-events"]
+    assert entry["task"] in app.tasks
+    assert entry["schedule"] == 15.0
+
+
 def test_quest_sites_daily_and_monthly_are_schedulable(app):
     daily = app.conf.beat_schedule["sync-quest-sites-daily"]
     monthly = app.conf.beat_schedule["sync-quest-sites-full-monthly"]

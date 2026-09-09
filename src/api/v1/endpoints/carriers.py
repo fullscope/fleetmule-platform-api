@@ -56,7 +56,6 @@ from fleetmule_core.rbac.errors import (
 )
 from fleetmule_core.services.client_service import list_clients_for_user
 from fleetmule_core.services.compliance_service import (
-    ensure_system_automations,
     system_automations_pausable,
 )
 from sqlalchemy import func
@@ -97,6 +96,7 @@ from src.schemas.client import (
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
+from src.services.system_automations import seed_system_automations
 
 log = structlog.get_logger()
 
@@ -453,7 +453,7 @@ async def create_carrier(
     db.add(membership)
 
     # Seed system automations for the new carrier (idempotent).
-    await ensure_system_automations(
+    await seed_system_automations(
         db, carrier.id, pausable=system_automations_pausable(carrier)
     )
 
@@ -534,7 +534,7 @@ async def update_carrier(
 
     await carrier.save(db)
 
-    await ensure_system_automations(
+    await seed_system_automations(
         db, carrier.id, pausable=system_automations_pausable(carrier)
     )
     await db.commit()
@@ -833,11 +833,19 @@ async def update_carrier_settings(
             current_settings["driver_score_weights"] = dsw_update
 
     if "winter_chains" in update_data:
-        wc_update = update_data["winter_chains"]
-        if wc_update is None:
+        if settings_in.winter_chains is None:
             current_settings.pop("winter_chains", None)
         else:
-            current_settings["winter_chains"] = wc_update
+            # ``enforcement`` and ``penalty`` are pydantic computed fields on
+            # ChainStateSeason, derived from core's CHAIN_LAWS table — a plain
+            # model_dump() would include them and we would persist a copy of
+            # the law into carrier.settings, stale the day a penalty changes.
+            # The season resolver ignores them on read; nothing should write
+            # them.
+            current_settings["winter_chains"] = settings_in.winter_chains.model_dump(
+                exclude_unset=True,
+                exclude={"states": {"__all__": {"enforcement", "penalty"}}},
+            )
 
     if "permit_auto_enroll" in update_data:
         pae_update = update_data["permit_auto_enroll"]

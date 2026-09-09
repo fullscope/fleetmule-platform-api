@@ -39,6 +39,20 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.scheduler.poll_due_tasks",
         "schedule": 60.0,
     },
+    "relay-domain-events": {
+        # Drain the domain-event outbox: fleetmule-core writes a row inside the
+        # transaction that made something happen, and this is what carries it
+        # onward. 15s because the latency here is the latency of every
+        # event-driven reaction the platform has — it sits in front of the
+        # agent runs, not beside them.
+        #
+        # A float rather than a crontab is right at this interval: beat keeps
+        # its clock in an ephemeral schedule file, so a deploy restarts the
+        # countdown and costs one cycle. At 15 seconds that is nothing; the
+        # rule about wall clocks applies to the daily jobs further down.
+        "task": "src.workers.tasks.domain_event_relay.relay_domain_events",
+        "schedule": 15.0,
+    },
     "reap-zombie-automation-runs": {
         # Reset runs stuck in `running` longer than the hard time_limit.
         # Handles the case where a worker was SIGKILL'd before it could write
@@ -49,6 +63,25 @@ app.conf.beat_schedule = {
     "process-pev-retries": {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
+    },
+    "sweep-agent-work": {
+        # Reconcile agent-created work with the reasons behind it. The
+        # post-save path keeps it current minute to minute; this is the safety
+        # net that closes work whose reason cleared through a path that did not
+        # say so, and that drains what a first enable capped. Daily is enough
+        # for both — it is not how the work gets created in the first place.
+        #
+        # ``crontab`` rather than a raw 86400.0, and the distinction only bites
+        # at this interval. Beat keeps ``last_run_at`` in ``celerybeat-schedule``
+        # in the container CWD (see Dockerfile), which is ephemeral per ECS
+        # task — so every deploy restarts the countdown, and a service that
+        # deploys more than once a day would never reach a 24h interval at all.
+        # The other float entries here are all ≤6h, where losing the clock costs
+        # one cycle; here it costs every cycle. It matters more than usual
+        # because this is the safety net: silently never running is the failure
+        # that hides the failures it exists to catch.
+        "task": "src.workers.tasks.agent_work_sweep.sweep_agent_work",
+        "schedule": crontab(hour=7, minute=30),
     },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
@@ -129,9 +162,6 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
-    # Motive is webhook-driven — there is deliberately NO event-polling entry
-    # here. This job only refreshes driver mappings, which Motive safety
-    # events depend on (webhooks carry driver_id with no name).
     "poll-motive-driver-sync": {
         "task": "src.workers.tasks.motive_driver_sync.poll_motive_driver_sync",
         "schedule": crontab(hour=3, minute=30),  # Run daily at 3:30 AM UTC
@@ -224,6 +254,9 @@ if settings.PERMIT_HEALTH_CHECK_ENABLED:
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
+    # Domain-event outbox relay (DB-only; deliberately on the default queue —
+    # it is what wakes the agent workers, so it must not queue behind them)
+    "src.workers.tasks.domain_event_relay",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
     "src.workers.tasks.overlay_ai_detect",
@@ -250,6 +283,7 @@ app.conf.include = [
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
+    "src.workers.tasks.agent_work_sweep",
     "src.workers.tasks.driver_post_save",
     # AI screening review (CDL, MVR, PSP, Clearinghouse)
     "src.workers.tasks.screening_ai_review",
@@ -263,8 +297,6 @@ app.conf.include = [
     "src.workers.tasks.samsara_maintenance_sync",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
-    # Motive telematics — webhook-driven safety events (no polling), plus
-    # driver-mapping sync and webhook-ledger retention.
     "src.workers.tasks.motive_safety_event",
     "src.workers.tasks.motive_driver_sync",
     "src.workers.tasks.motive_retention",

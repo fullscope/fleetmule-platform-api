@@ -1269,10 +1269,31 @@ def _evict_expired_vins(now: datetime) -> None:
         _vin_cache.clear()
 
 
+# Served at two paths, both real, and neither may be removed.
+#
+# ``vin_router`` is mounted under prefix ``/vehicles`` and the route below
+# repeats the segment, so the historical spelling is the doubled
+# ``/api/v1/vehicles/vehicles/vin-decode``. The committed agent tool manifest
+# carries that one and fleetmule-agents consumes the manifest by pin, so it
+# keeps answering — and stays the only one in the OpenAPI schema, or the
+# manifest would grow a second tool for a single call.
+#
+# ``/vin-decode`` is what anyone writing the URL by hand reaches for. It did
+# not exist until ENG-643, by which time fleetmule-platform-web had already
+# been moved onto it, so every VIN decode from the browser 404'd in between.
+#
+# When fleetmule-agents is next re-released off a regenerated manifest, the
+# doubled path can become the alias and this one the documented route.
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
     operation_id="vin_decode",
+)
+@vin_router.get(
+    "/vin-decode",
+    response_model=VINDecodeResult,
+    operation_id="vin_decode_alias",
+    include_in_schema=False,
 )
 async def vin_decode(
     current_user: CurrentUser,

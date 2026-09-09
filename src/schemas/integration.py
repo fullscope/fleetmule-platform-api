@@ -72,16 +72,11 @@ class CarrierIntegrationRead(SQLModel):
     # Whether a webhook is currently registered with the telematics provider
     # (Samsara or Motive). For Samsara, safety events arrive via
     # POST /webhooks/samsara/{token} instead of the interval poll.
-    # For Motive, OAuth alone leaves it False (connected but inert).
+    # For Motive, False until the webhook is enabled on Motive's side.
     webhook_registered: bool | None = None
     last_webhook_at: datetime | None = None
-    # Motive-only: the connected Motive company, for display.
     motive_company_name: str | None = None
-    # Motive-only. Whether the carrier has Motive OAuth app credentials in
-    # the credential vault. Populated by the list/get endpoints (it needs a
-    # DB lookup), not by the settings projection below.
     credentials_saved: bool | None = None
-    # Motive-only. Whether OAuth has completed (an access token exists).
     oauth_connected: bool | None = None
 
     @model_validator(mode="before")
@@ -112,53 +107,34 @@ class CarrierIntegrationRead(SQLModel):
             }
             base["company_name"] = settings_dict.get("company_name")
             base["quickmanage_client_id"] = settings_dict.get("quickmanage_client_id")
-            # Samsara: webhook_registered derived from ORM attribute.
-            # Motive: derived from settings JSON. Both are safe booleans.
-            # NEVER project *_encrypted keys or motive_webhook_token — this
-            # allow-list is what keeps credentials out of API responses.
-            base["webhook_registered"] = bool(
-                getattr(data, "samsara_webhook_id", None)
-            ) or bool(settings_dict.get("motive_webhook_id"))
+            # Never project *_encrypted keys or motive_webhook_token.
+            motive_registered = bool(settings_dict.get("motive_webhook_id")) and (
+                settings_dict.get("motive_webhook_enabled") is not False
+            )
+            base["webhook_registered"] = (
+                bool(getattr(data, "samsara_webhook_id", None)) or motive_registered
+            )
             base["motive_company_name"] = settings_dict.get("motive_company_name")
             base["oauth_connected"] = bool(
-                settings_dict.get("motive_refresh_token_encrypted")
+                settings_dict.get("motive_api_key_encrypted")
+                or settings_dict.get("motive_refresh_token_encrypted")
             )
             return base
         return data
 
 
 class MotiveStatus(SQLModel):
-    """Motive setup progress for a carrier, used to gate the connect UI."""
+    """Motive connect progress for the UI."""
 
-    #: Whether Motive OAuth app credentials exist in the credential vault.
     credentials_saved: bool
-    #: Whether the carrier's Motive API key is stored. Independent of OAuth —
-    #: the key is saved on entry even if webhook registration then fails.
     api_key_saved: bool = False
-    #: Whether OAuth has completed (an access token exists).
+    #: Alias of ``api_key_saved`` for older clients.
     oauth_connected: bool
-    #: Whether a webhook is registered — i.e. events will actually arrive.
     webhook_registered: bool
-    #: Whether this deployment has APP_MOTIVE__REDIRECT_URI set.
-    deployment_configured: bool
-    #: The callback URL each carrier must whitelist in their own Motive app.
-    redirect_uri: str | None = None
-
-
-class MotiveAuthorizeUrl(SQLModel):
-    """Step 2 of the Motive connect flow — the consent URL to redirect to."""
-
-    authorize_url: str
+    deployment_configured: bool = True
 
 
 class MotiveWebhookRegisterRequest(SQLModel):
-    """Step 2 — the carrier's Motive API key.
-
-    Motive's ``/v1/company_webhooks`` endpoints authenticate with an API key,
-    not the OAuth token, so this is a second credential. Write-only: it is
-    never returned by any endpoint.
-    """
-
     api_key: str = Field(min_length=1, max_length=255)
 
 
@@ -169,6 +145,7 @@ class MotiveWebhookRegisterResult(SQLModel):
     webhook_id: str | None = None
     actions: list[str] = Field(default_factory=list)
     enabled: bool = True
+    error: str | None = None
 
 
 class ValidateResult(SQLModel):

@@ -54,6 +54,7 @@ _TASK_MODULES = (
     "src.workers.tasks.background_agent",
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.scheduler",
+    "src.workers.tasks.domain_event_relay",
 )
 
 #: DB-only beat job that cleans up after killed agent workers.
@@ -69,6 +70,11 @@ _STAYS_PUT = (
     "src.workers.tasks.automation_runner.execute_automation",
     "src.workers.tasks.scheduler.poll_due_tasks",
     _SWEEP_CLAIM_DEADLINES,
+    # The outbox relay is what *starts* event-driven agent runs. Behind them it
+    # would be the delivery of the events that wake the next ones, queued
+    # behind the last ones — and its own beat interval is 15s, so it is the
+    # most sensitive job on the platform to a wedged queue.
+    "src.workers.tasks.domain_event_relay.relay_domain_events",
 )
 
 #: Every name above that must resolve to a real task today. A routing assertion
