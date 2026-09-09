@@ -56,8 +56,19 @@ LOCK_KEY = "relay_domain_events:lock"
 #: ``scheduler.poll_due_tasks``. A TTL under a pass's own duration would expire
 #: the lock while the pass is still running and let every tick start another —
 #: survivable, because ``SKIP LOCKED`` keeps two passes off each other's rows,
-#: but it turns the lock into decoration.
-LOCK_TTL_SECONDS = 60
+#: but it turns the lock into decoration. Worse, the ``finally`` that releases
+#: it carries no ownership token, so the expired pass would then delete a lock
+#: another pass now holds.
+#:
+#: So it is bounded by the pass's own ceiling rather than by a guess: the hard
+#: ``time_limit`` is the longest a pass can run, and the TTL matches it. The
+#: task decorator below takes these constants rather than repeating the
+#: numbers, so raising a limit and forgetting the TTL cannot happen quietly —
+#: which is the decoration this comment warns about, and nothing at runtime
+#: would notice it.
+RELAY_SOFT_TIME_LIMIT_SECONDS = 60
+RELAY_HARD_TIME_LIMIT_SECONDS = 90
+LOCK_TTL_SECONDS = RELAY_HARD_TIME_LIMIT_SECONDS
 
 #: Rows claimed per pass. At the 15s beat that is a ceiling of 800 events a
 #: minute; a pass that comes back full is logged, because a relay that is
@@ -149,8 +160,8 @@ async def dispatch_domain_event(db: AsyncSession, event: DomainEvent) -> list[st
 
 @app.task(
     name="src.workers.tasks.domain_event_relay.relay_domain_events",
-    soft_time_limit=60,
-    time_limit=90,
+    soft_time_limit=RELAY_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=RELAY_HARD_TIME_LIMIT_SECONDS,
 )
 def relay_domain_events() -> int:
     """Publish one batch of pending domain events. Returns how many were handled.
@@ -281,7 +292,23 @@ async def relay_once(db: AsyncSession) -> int:
             continue
 
         try:
-            enqueued = await dispatch_domain_event(db, event)
+            # A savepoint, because the seam is handed *this* session so a
+            # subscriber can write its bookkeeping in the same transaction as
+            # ``published_at``. Without one, a subscriber whose exception is a
+            # database error — an IntegrityError on its own "already handled
+            # this" row, a lost connection — aborts the transaction, and every
+            # statement after it raises ``PendingRollbackError``: the
+            # ``db.add(event)`` recording the failure, the rest of the batch,
+            # and the commit below. Nothing persists, so ``attempts`` never
+            # rises, the backoff never engages, and the same batch is
+            # re-claimed and re-failed on every tick for ever.
+            #
+            # It also bounds a *plain* exception: whatever the subscriber
+            # inserted before raising is still in the session and would be
+            # committed below, leaving half-written bookkeeping behind an event
+            # recorded as undelivered — which the retry then duplicates.
+            async with db.begin_nested():
+                enqueued = await dispatch_domain_event(db, event)
         except SoftTimeLimitExceeded as exc:
             # The pass ran out of time; this event did nothing wrong. Counting
             # it — and the rest of the batch behind it — as failures would
@@ -289,12 +316,23 @@ async def relay_once(db: AsyncSession) -> int:
             # run and dead-letter them for it. So the batch stops here and the
             # rest stay pending for the next tick, untouched.
             #
-            # What has already been dispatched is still committed below. The
-            # soft limit is an exception, not a kill — the hard limit is 30s
-            # further out, which is ample for a commit — and throwing the
-            # record away would re-deliver every event this pass had already
-            # handed to a subscriber. Recoverable, but only because consumers
-            # are idempotent, and there is no reason to spend that.
+            # What has already been dispatched is committed below *when the
+            # signal lands here*, which is not the common case and must not be
+            # read as a guarantee. The worker is prefork, so the soft limit
+            # arrives as SIGUSR1 and CPython raises it in whatever frame the
+            # main thread happens to be executing; while this pass is parked on
+            # database I/O — its dominant state — that frame belongs to the
+            # event loop rather than to this ``try``. ``run_async`` handles
+            # exactly that: the coroutine is cancelled, the commit below never
+            # runs, the transaction rolls back, and every event this pass had
+            # already handed to a subscriber is re-delivered next tick.
+            #
+            # That is recoverable and only that — delivery is at-least-once and
+            # consumers are idempotent — but it is the ordinary outcome, not
+            # the exceptional one. Breaking rather than counting the batch as
+            # failed is still right: it costs nothing in the case the signal
+            # does land here, and in the case it does not, nothing this branch
+            # writes survives anyway.
             timed_out = exc
             break
         except Exception as exc:  # noqa: BLE001 — recorded on the row, retried

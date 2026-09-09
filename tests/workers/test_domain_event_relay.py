@@ -34,11 +34,25 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.domain_event import DomainEvent
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.workers.tasks import domain_event_relay
+
+# Skipped, not a collection error, while the pin predates the fleetmule-core
+# release carrying ``domain_events`` — which is the window this file's subject
+# is explicitly built for (``_outbox_available``), and which the merge order
+# does not enforce: this repo's ``test`` job is ``if: false``, so the relay can
+# land before the pin moves. A module-scope ``from ... import DomainEvent``
+# there is not one skipped file, it is a **collection error**, and pytest
+# aborts the entire run on one of those — so nobody could run any of the suite
+# locally for as long as the window lasted.
+pytest.importorskip(
+    "fleetmule_core.models.domain_event",
+    reason="fleetmule-core pin predates domain_events; the relay no-ops too",
+)
+
+from fleetmule_core.models.domain_event import DomainEvent  # noqa: E402
 
 _usdot = itertools.count(90_000_001)
 
@@ -81,6 +95,11 @@ def _db_ctx(db: AsyncSession):
 async def _reload(db: AsyncSession, event: DomainEvent) -> DomainEvent:
     await db.refresh(event)
     return event
+
+
+async def _all_event_ids(db: AsyncSession) -> list[int]:
+    rows = (await db.exec(select(DomainEvent.id).order_by(DomainEvent.id))).all()
+    return list(rows)
 
 
 async def _pending_ids(db: AsyncSession) -> list[int]:
@@ -362,6 +381,66 @@ class TestFailures:
         assert bad.attempts == 1
         assert good.published_at is not None
 
+    async def test_a_failed_subscribers_partial_writes_do_not_survive(
+        self, db: AsyncSession
+    ):
+        """The seam is handed the claim's own session, so its writes are ours.
+
+        A subscriber that inserts its bookkeeping and *then* raises leaves that
+        row in the session, and the commit at the end of the pass persists it —
+        behind an event recorded as undelivered, which the retry then
+        duplicates. The savepoint around the dispatch is what confines the
+        subscriber's work to the event it was for.
+
+        Half of what the savepoint buys is not portable and is deliberately not
+        asserted here: on PostgreSQL a subscriber whose exception is a
+        *database* error aborts the whole transaction, so without the savepoint
+        the failure row, the rest of the batch and the commit all raise
+        ``PendingRollbackError`` and the batch is re-claimed for ever. SQLite
+        leaves the session usable after a failed statement, so that case looks
+        identical either way here — see the module docstring on ``SKIP
+        LOCKED``.
+        """
+        carrier = await _carrier(db, name="Relay Carrier")
+        # The good one first, so its ``published_at`` is pending — unflushed —
+        # when the savepoint opens. A savepoint that swallowed the batch's
+        # earlier work would roll that back too, which is the way this fix
+        # could quietly make the head-of-line failure above worse.
+        good = await _event(db, carrier, event_type="psp_completed")
+        bad = await _event(db, carrier, event_type="mvr_completed")
+        before = len(await _all_event_ids(db))
+
+        async def _dispatch(inner_db, event):
+            if event.id == bad.id:
+                inner_db.add(
+                    DomainEvent(
+                        client_id=carrier.id,
+                        event_type="alert_created",
+                        source="service",
+                    )
+                )
+                await inner_db.flush()
+                raise RuntimeError("subscriber blew up after writing")
+            return []
+
+        with patch.object(
+            domain_event_relay,
+            "dispatch_domain_event",
+            new_callable=AsyncMock,
+            side_effect=_dispatch,
+        ):
+            assert await domain_event_relay.relay_once(db) == 2
+
+        assert len(await _all_event_ids(db)) == before, (
+            "the subscriber's write outlived the dispatch that failed"
+        )
+        await _reload(db, bad)
+        await _reload(db, good)
+        assert bad.published_at is None
+        assert bad.attempts == 1
+        assert bad.last_attempt_at is not None, "or the backoff never engages"
+        assert good.published_at is not None
+
 
 class TestTheSoftTimeLimit:
     async def test_a_timeout_is_not_charged_to_the_events(self, db: AsyncSession):
@@ -402,13 +481,21 @@ class TestTheSoftTimeLimit:
     async def test_what_was_already_dispatched_is_still_committed(
         self, db: AsyncSession
     ):
-        """Throwing the record away would re-deliver every event this pass had
-        already handed to a subscriber.
+        """When the signal lands *here*, the pass records what it managed.
 
         The soft limit is an exception, not a kill — the hard limit is 30s
-        further out — so there is time to record what happened, and no reason
-        to spend a duplicate delivery instead. Recoverable is not the same as
-        free.
+        further out — so there is time to commit, and throwing the record away
+        would re-deliver every event this pass had already handed to a
+        subscriber. Recoverable is not the same as free.
+
+        Read what this pins narrowly. It raises ``SoftTimeLimitExceeded`` from
+        inside the awaited dispatch, which is one of the two frames it can
+        arrive in and not the likelier one: the worker is prefork, so the
+        signal is raised wherever the main thread is executing, and while the
+        pass is parked on database I/O that is the event loop rather than this
+        ``try``. There ``run_async`` cancels the coroutine and the commit below
+        never runs at all. This test is the good case; the other one is why the
+        module docstring does not promise it.
         """
         carrier = await _carrier(db, name="Relay Carrier")
         first = await _event(db, carrier, event_type="mvr_completed")
@@ -568,6 +655,21 @@ class TestTheCeleryTask:
 
         interval = app.conf.beat_schedule["relay-domain-events"]["schedule"]
         assert domain_event_relay.LOCK_TTL_SECONDS > interval
+
+    def test_the_lock_ttl_outlives_the_pass_it_protects(self):
+        """The beat interval is the wrong bound — the pass's own ceiling is.
+
+        Clearing the interval says nothing about a pass that runs long: at a
+        TTL under ``time_limit`` the lock expires while the pass is still
+        working, another tick acquires it, and this pass's ``finally`` then
+        deletes a lock it no longer owns — there is no ownership token. Read
+        off the registered task rather than off the constants, so raising one
+        limit and forgetting the other fails here.
+        """
+        task = domain_event_relay.relay_domain_events
+        assert task.time_limit is not None, "read the registered task, not a stub"
+        assert task.soft_time_limit < task.time_limit
+        assert domain_event_relay.LOCK_TTL_SECONDS >= task.time_limit
 
 
 class TestTheWholePipe:

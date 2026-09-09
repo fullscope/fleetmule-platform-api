@@ -78,19 +78,37 @@ things about it read like bugs and are not:
 - **Its lock TTL is longer than its beat interval**, the opposite of
   `poll_due_tasks`. The lock is released in a `finally`, so the TTL only bounds
   recovery from a killed worker; set under a pass's own duration it would
-  expire mid-pass and let every tick start another.
+  expire mid-pass, let every tick start another, and then have the first pass's
+  `finally` delete a lock another pass holds — there is no ownership token. So
+  the bound is the pass's own ceiling, not the beat interval: `LOCK_TTL_SECONDS`
+  is read off the task's hard `time_limit` so raising one and forgetting the
+  other cannot happen quietly.
 - **It enqueues, then commits `published_at`** — never the reverse, and in one
   transaction with whatever bookkeeping the subscribers wrote. A crash between
   the two re-delivers, which is recoverable; committing first would lose the
   dispatch with the row marked done. **Every subscriber must be idempotent.**
+  Each dispatch runs inside a savepoint, because that shared transaction is
+  also how a subscriber can break the pass: a database error inside one would
+  otherwise abort the transaction, and then the row recording the failure, the
+  rest of the batch and the commit all raise `PendingRollbackError` — so
+  `attempts` never rises, the backoff never engages, and the same batch is
+  re-claimed and re-failed every 15s for ever. The savepoint also keeps a
+  subscriber's partial writes from being committed behind an event recorded as
+  undelivered.
 - **A failed dispatch waits `RETRY_BACKOFF` before it is reconsidered.** The
   usual cause is an unreachable broker, which fails the whole batch
   identically, so retrying on each 15s tick would spend all five attempts
   inside a minute and dead-letter the entire outbox over a blip. A
-  `SoftTimeLimitExceeded` is charged to no event at all: the batch stops there,
-  what was already dispatched is still committed, and the rest stay pending.
-  Terminal rows carry `failed_at`; `attempts = 0` there means the relay
-  declined to dispatch (soft-deleted carrier) rather than gave up.
+  `SoftTimeLimitExceeded` is charged to no event at all: the batch stops there
+  and the rest stay pending. What was already dispatched is committed *only if
+  the signal lands in that handler* — the worker is prefork, so the soft limit
+  arrives as SIGUSR1 and is raised in whatever frame the main thread is in,
+  which while the pass is parked on DB I/O is the event loop rather than the
+  relay; `run_async` then cancels the coroutine, the commit never runs, and the
+  pass re-delivers next tick. Recoverable, because delivery is at-least-once,
+  but it is the ordinary outcome and not a guarantee to build on. Terminal rows
+  carry `failed_at`; `attempts = 0` there means the relay declined to dispatch
+  (soft-deleted carrier) rather than gave up.
 
 `dispatch_domain_event(db, event)` is the seam subscribers plug into and
 returns nothing today — the trigger catalog is a later workstream. It takes the
