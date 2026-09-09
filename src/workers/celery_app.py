@@ -39,6 +39,20 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.scheduler.poll_due_tasks",
         "schedule": 60.0,
     },
+    "relay-domain-events": {
+        # Drain the domain-event outbox: fleetmule-core writes a row inside the
+        # transaction that made something happen, and this is what carries it
+        # onward. 15s because the latency here is the latency of every
+        # event-driven reaction the platform has — it sits in front of the
+        # agent runs, not beside them.
+        #
+        # A float rather than a crontab is right at this interval: beat keeps
+        # its clock in an ephemeral schedule file, so a deploy restarts the
+        # countdown and costs one cycle. At 15 seconds that is nothing; the
+        # rule about wall clocks applies to the daily jobs further down.
+        "task": "src.workers.tasks.domain_event_relay.relay_domain_events",
+        "schedule": 15.0,
+    },
     "reap-zombie-automation-runs": {
         # Reset runs stuck in `running` longer than the hard time_limit.
         # Handles the case where a worker was SIGKILL'd before it could write
@@ -240,6 +254,9 @@ if settings.PERMIT_HEALTH_CHECK_ENABLED:
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
+    # Domain-event outbox relay (DB-only; deliberately on the default queue —
+    # it is what wakes the agent workers, so it must not queue behind them)
+    "src.workers.tasks.domain_event_relay",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
     "src.workers.tasks.overlay_ai_detect",
