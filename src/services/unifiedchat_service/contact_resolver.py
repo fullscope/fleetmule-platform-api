@@ -13,10 +13,14 @@ the conversation-start endpoint, and the contact-create endpoint).
 from __future__ import annotations
 
 import sqlalchemy as sa
+import structlog
 from fleetmule_core.integrations.sms.base import BaseSmsService
+from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.uc_contact import UcContact
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+logger = structlog.get_logger(__name__)
 
 
 def normalize_phone(phone: str | None) -> str | None:
@@ -33,6 +37,119 @@ def normalize_email(email: str | None) -> str | None:
         return None
     stripped = email.strip().lower()
     return stripped or None
+
+
+# Separators an admin might type into a free-text phone field. Stripped from
+# both sides before comparing, so "(347) 968-2822" and "+13479682822" meet.
+_PHONE_SEPARATORS = ("+", "-", "(", ")", " ", ".", "/", "\u00a0")
+
+
+def _digits_only(column):
+    """Portable digits-only SQL expression for a free-text phone column.
+
+    Nested ``replace()`` rather than ``regexp_replace`` because the test suite
+    runs on SQLite and only Postgres has the latter. Anything outside the
+    separator set simply fails to match, which is today's behavior anyway.
+    """
+    expr = column
+    for char in _PHONE_SEPARATORS:
+        expr = sa.func.replace(expr, char, "")
+    return expr
+
+
+def phone_match_digits(phone: str | None) -> set[str]:
+    """Digit strings that all denote the same number as ``phone``.
+
+    ``UcContact.phone_number`` is E.164 (``+13479682822``) while ``Driver.phone``
+    is whatever an admin typed — in practice usually the bare national number
+    (``3479682822``). A NANP number therefore yields both forms, with and
+    without its ``1`` country code, so the two representations match. A
+    non-NANP number yields its digits alone: stripping a leading digit from an
+    international number would match a different subscriber.
+    """
+    normalized = normalize_phone(phone)
+    if not normalized:
+        return set()
+    digits = normalized.lstrip("+")
+    if not digits.isdigit():
+        return set()
+
+    variants = {digits}
+    if len(digits) == 11 and digits.startswith("1"):
+        variants.add(digits[1:])
+    elif len(digits) == 10:
+        variants.add(f"1{digits}")
+    return variants
+
+
+def phone_column_matches(column, phone: str | None):
+    """SQL condition asserting ``column`` holds the same number as ``phone``.
+
+    Both sides reduce to digits and a NANP number matches with or without its
+    country code, so an E.164 value finds a row stored as the national number
+    and the reverse. Returns None when ``phone`` carries no usable digits, so
+    callers can drop the phone branch rather than match everything.
+    """
+    normalized = normalize_phone(phone)
+    digits = phone_match_digits(normalized)
+    if not digits:
+        return None
+    return sa.or_(column == normalized, _digits_only(column).in_(digits))
+
+
+async def find_driver_for_phone(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    phone_number: str | None,
+) -> Driver | None:
+    """Return ``carrier_id``'s driver reachable at ``phone_number``, or None.
+
+    Matches on digits so the country code cannot cause a miss: an inbound SMS
+    arrives as ``+13479682822`` while the driver row holds ``3479682822``, and
+    those are one person.
+
+    A driver still on the roster outranks an archived one on the same number: a
+    rehire leaves the old archived row beside the new one, and reading that pair
+    as ambiguous would refuse to link the person who just texted in. When only
+    archived rows match the link is still made — the person is still that
+    person, and declining would turn a former driver into a stranger.
+
+    Returns None when more than one driver of the winning tier matches. Two
+    drivers on one phone is a data question, and picking one would silently
+    attribute the conversation — along with every AI summary and call action
+    that reads ``contact.driver_id`` — to the wrong person.
+    """
+    candidates = phone_match_digits(phone_number)
+    if not candidates:
+        return None
+
+    # Unbounded on purpose: a phone match returns a handful of rows at most,
+    # and the roster preference has to see every one of them to apply.
+    stmt = (
+        select(Driver)
+        .where(
+            Driver.client_id == carrier_id,
+            Driver.phone.is_not(None),
+            _digits_only(Driver.phone).in_(candidates),
+        )
+        .order_by(Driver.id.asc())
+    )
+    result = await db.exec(stmt)
+    matches = result.all()
+
+    on_roster = [driver for driver in matches if driver.archived_at is None]
+    preferred = on_roster or matches
+
+    if len(preferred) != 1:
+        if preferred:
+            logger.warning(
+                "driver_phone_match_ambiguous",
+                carrier_id=carrier_id,
+                driver_ids=[driver.id for driver in preferred],
+            )
+        return None
+    return preferred[0]
 
 
 async def find_contact_for_carrier(
@@ -56,7 +173,9 @@ async def find_contact_for_carrier(
     ``carrier_id`` is set — carrier-scoped lookups stay isolated.
 
     Phone input is normalized to E.164 defensively so callers that forget to
-    normalize still get a correct match. Email is matched case-insensitively.
+    normalize still get a correct match, and the stored side is compared on
+    digits too so a row written raw — or written with a country code the
+    inbound number lacks — still matches. Email is matched case-insensitively.
 
     If multiple rows match (legacy duplicates predating this invariant), the
     oldest is returned so behavior is deterministic and merges stay stable.
@@ -69,7 +188,15 @@ async def find_contact_for_carrier(
     if norm_email:
         conditions.append(sa.func.lower(UcContact.email) == norm_email)
     if norm_phone:
-        conditions.append(UcContact.phone_number == norm_phone)
+        # Digit comparison, not equality: rows written raw by callers that
+        # skipped normalization are what made an existing contact look absent
+        # and got a second one created for the same person.
+        phone_condition = phone_column_matches(UcContact.phone_number, norm_phone)
+        conditions.append(
+            phone_condition
+            if phone_condition is not None
+            else UcContact.phone_number == norm_phone
+        )
     if telegram:
         conditions.append(UcContact.telegram_id == telegram)
     if not conditions:
