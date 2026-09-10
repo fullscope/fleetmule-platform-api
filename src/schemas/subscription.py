@@ -175,6 +175,13 @@ class ClientCustomPriceRead(BaseModel):
     custom_annual_price_cents: int | None = None
     updated_by: int | None = None
     updated_at: datetime | None = None
+    # What the PUT did to the client's live subscription (all false/0 on a GET,
+    # and when the client has no live subscription).  Same contract as
+    # ``ClientConfigRead`` — see the field notes there.
+    canceled_subscription: bool = False
+    refunded_cents: int = 0
+    repriced_subscription: bool = False
+    switched_to_custom: bool = False
 
 
 class ClientCustomPriceUpdate(BaseModel):
@@ -272,9 +279,14 @@ class ClientConfigRead(BaseModel):
     # active custom subscription (immediate cancel + prorated card refund).
     canceled_subscription: bool = False
     refunded_cents: int = 0
-    # Set on the PUT response when a non-zero custom-price change was applied to
-    # the client's active custom subscription in place (prorated on next invoice).
+    # Set on the PUT response when a non-zero custom price was pushed to the
+    # client's live subscription — it bills that amount from the next billing
+    # date, with the already-paid period untouched (no proration).
     repriced_subscription: bool = False
+    # True when that push also moved them off a standard tier onto the custom
+    # price (which drops any pending truck-count auto-upgrade).  Always implies
+    # ``repriced_subscription``.
+    switched_to_custom: bool = False
 
 
 class ClientConfigUpdate(BaseModel):
