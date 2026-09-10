@@ -15,9 +15,7 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
-@app.task(
-    name="src.workers.tasks.safety_score_finalize.poll_finalize_monthly_scores"
-)
+@app.task(name="src.workers.tasks.safety_score_finalize.poll_finalize_monthly_scores")
 def poll_finalize_monthly_scores() -> None:
     """Dispatch previous-month finalize for every active telematics integration."""
     return run_async(_poll())

@@ -715,7 +715,11 @@ class TestDriverSafetyPeriodSummaryEndpoint:
         integration = await _make_integration(db, carrier)
         driver = await _make_driver(db, carrier, email="period@example.com")
         await _make_safety_event(
-            db, carrier, integration, external_event_id="evt-period-1", driver_id=driver.id
+            db,
+            carrier,
+            integration,
+            external_event_id="evt-period-1",
+            driver_id=driver.id,
         )
 
         response = await client.get(
