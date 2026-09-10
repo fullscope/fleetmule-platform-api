@@ -109,15 +109,23 @@ async def find_driver_for_phone(
     arrives as ``+13479682822`` while the driver row holds ``3479682822``, and
     those are one person.
 
-    Returns None when more than one driver matches. Two drivers sharing a phone
-    is a data question, and picking one would silently attribute the
-    conversation — along with every AI summary and call action that reads
-    ``contact.driver_id`` — to the wrong person.
+    A driver still on the roster outranks an archived one on the same number: a
+    rehire leaves the old archived row beside the new one, and reading that pair
+    as ambiguous would refuse to link the person who just texted in. When only
+    archived rows match the link is still made — the person is still that
+    person, and declining would turn a former driver into a stranger.
+
+    Returns None when more than one driver of the winning tier matches. Two
+    drivers on one phone is a data question, and picking one would silently
+    attribute the conversation — along with every AI summary and call action
+    that reads ``contact.driver_id`` — to the wrong person.
     """
     candidates = phone_match_digits(phone_number)
     if not candidates:
         return None
 
+    # Unbounded on purpose: a phone match returns a handful of rows at most,
+    # and the roster preference has to see every one of them to apply.
     stmt = (
         select(Driver)
         .where(
@@ -126,20 +134,22 @@ async def find_driver_for_phone(
             _digits_only(Driver.phone).in_(candidates),
         )
         .order_by(Driver.id.asc())
-        .limit(2)
     )
     result = await db.exec(stmt)
     matches = result.all()
 
-    if len(matches) != 1:
-        if matches:
+    on_roster = [driver for driver in matches if driver.archived_at is None]
+    preferred = on_roster or matches
+
+    if len(preferred) != 1:
+        if preferred:
             logger.warning(
                 "driver_phone_match_ambiguous",
                 carrier_id=carrier_id,
-                driver_ids=[d.id for d in matches],
+                driver_ids=[driver.id for driver in preferred],
             )
         return None
-    return matches[0]
+    return preferred[0]
 
 
 async def find_contact_for_carrier(

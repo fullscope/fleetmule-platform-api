@@ -7,6 +7,8 @@ OR'd query, phone normalization, and carrier scoping are verified end-to-end.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.uc_contact import UcContact
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -196,12 +198,14 @@ async def _make_driver(
     carrier_id: int,
     phone: str | None,
     first_name: str = "Test",
+    archived_at: datetime | None = None,
 ) -> Driver:
     driver = Driver(
         first_name=first_name,
         last_name="Driver",
         client_id=carrier_id,
         phone=phone,
+        archived_at=archived_at,
     )
     await driver.save(db)
     return driver
@@ -271,6 +275,64 @@ class TestFindDriverForPhone:
         await _make_driver(db, carrier_id=1, phone="+14155550000", first_name="B")
         found = await find_driver_for_phone(
             db, carrier_id=1, phone_number="+14155550000"
+        )
+        assert found is None
+
+    async def test_rehire_links_the_driver_still_on_the_roster(self, db: AsyncSession):
+        """A rehire leaves the archived row beside the new one. Reading that
+        pair as ambiguous would refuse to link the person who just texted in."""
+        await _make_driver(
+            db,
+            carrier_id=1,
+            phone="3479682822",
+            first_name="Archived",
+            archived_at=datetime.now(UTC),
+        )
+        rehired = await _make_driver(
+            db, carrier_id=1, phone="+13479682822", first_name="Rehired"
+        )
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+        assert found is not None
+        assert found.id == rehired.id
+
+    async def test_archived_driver_still_links_when_it_is_the_only_match(
+        self, db: AsyncSession
+    ):
+        """A former driver is still that person — declining here would turn
+        them into a stranger and drop their history off the thread."""
+        archived = await _make_driver(
+            db,
+            carrier_id=1,
+            phone="2125550100",
+            archived_at=datetime.now(UTC),
+        )
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+12125550100"
+        )
+        assert found is not None
+        assert found.id == archived.id
+
+    async def test_two_drivers_on_the_roster_remain_ambiguous(self, db: AsyncSession):
+        """The roster preference must not paper over genuine ambiguity."""
+        await _make_driver(db, carrier_id=1, phone="4155550000", first_name="A")
+        await _make_driver(db, carrier_id=1, phone="+14155550000", first_name="B")
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+14155550000"
+        )
+        assert found is None
+
+    async def test_two_archived_drivers_remain_ambiguous(self, db: AsyncSession):
+        now = datetime.now(UTC)
+        await _make_driver(
+            db, carrier_id=1, phone="5105550000", first_name="A", archived_at=now
+        )
+        await _make_driver(
+            db, carrier_id=1, phone="+15105550000", first_name="B", archived_at=now
+        )
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+15105550000"
         )
         assert found is None
 
