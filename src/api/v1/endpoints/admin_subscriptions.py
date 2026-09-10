@@ -512,6 +512,34 @@ def _clears_active_custom_interval(
     return not _incoming_custom_price(sub, body)  # None or 0 clears the offer
 
 
+def _effective_custom_price_body(
+    body: ClientConfigUpdate, existing: ClientDiscount | None
+) -> ClientConfigUpdate:
+    """Resolve ``body``'s custom-price fields against what is already stored.
+
+    ``ClientConfigUpdate.custom_price_cents``/``custom_annual_price_cents``
+    default to ``None`` so a partial body (say, only ``min_balance_cents``)
+    still validates — but ``None`` is also the "clear this interval's offer"
+    value, which for a client billed on it triggers an immediate cancel +
+    refund. An **omitted** field must mean "leave this interval alone"; only
+    a field the caller *explicitly* sent — including an explicit ``null`` or
+    ``0`` — may mean "clear it". ``model_fields_set`` is what tells the two
+    apart (a raw ``model_dump()`` cannot). ``ClientCustomPriceUpdate`` sidesteps
+    this by making both fields required, so it needs no such patch.
+    """
+    unset_updates: dict[str, int | None] = {}
+    fields_set = body.model_fields_set
+    if "custom_price_cents" not in fields_set:
+        unset_updates["custom_price_cents"] = (
+            existing.custom_price_cents if existing else None
+        )
+    if "custom_annual_price_cents" not in fields_set:
+        unset_updates["custom_annual_price_cents"] = (
+            existing.custom_annual_price_cents if existing else None
+        )
+    return body.model_copy(update=unset_updates) if unset_updates else body
+
+
 async def _cancel_for_cleared_custom_price(
     db: AsyncSessionDep,
     *,
@@ -721,6 +749,13 @@ async def set_client_config(
     to its default, so an omitted ``min_balance_cents`` clears a negotiated credit
     limit just as an omitted ``free_use_*`` clears a free-use grant.  The drawer
     always sends the client's complete config; a partial body will drop terms.
+
+    ``custom_price_cents``/``custom_annual_price_cents`` are the one exception:
+    omitting one means "leave that interval's custom price as it is", never
+    "clear it" — clearing the interval a live custom subscription is billed on
+    cancels + refunds it, and a partial body (e.g. one that only touches
+    ``min_balance_cents``) must not do that as a side effect. Send an explicit
+    ``null``/``0`` to actually clear one. See ``_effective_custom_price_body``.
     """
     user = await User.find(db, user_id)
     if user is None:
@@ -729,16 +764,17 @@ async def set_client_config(
     # Detect + perform the cancel FIRST (before mutating pricing) so a Stripe
     # failure aborts the whole save with nothing half-applied.
     sub = await subscription_service.get_subscription(db, user_id)
+    discount_row = await subscription_service.get_discount(db, user_id)
+    # An omitted custom-price field means "unchanged" — resolve it against the
+    # stored row before it drives either the cancel decision below or the
+    # pricing write further down.
+    body = _effective_custom_price_body(body, discount_row)
     # Snapshot of what this client is billed on *before* this save (captured by
     # value so a later write can't move it) — drives the clear→cancel and
     # set/change→apply branches below.
     sub_is_live = _is_live_sub(sub)
     was_custom = bool(sub_is_live and sub.is_custom_price)
-    old_custom_cents = (
-        _custom_price_for_sub(await subscription_service.get_discount(db, user_id), sub)
-        if sub_is_live
-        else None
-    )
+    old_custom_cents = _custom_price_for_sub(discount_row, sub) if sub_is_live else None
     # The tier they'd be moved off if the custom price is applied (None when they
     # are already on a custom price) — names the plan in the client's notice.
     from_tier_name: str | None = None
