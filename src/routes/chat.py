@@ -401,7 +401,12 @@ def _with_attachment_urls(
     if not attachments:
         return attachments
 
-    s3 = get_s3_service()
+    # Built lazily and inside the guard: ``S3Service.__init__`` makes a real
+    # ``head_bucket`` call, so a credentials or reachability failure raises
+    # here — and ``NoCredentialsError`` is not a ``ClientError``. Constructing
+    # it above the try would 500 the whole transcript on exactly the failure
+    # this function promises to survive.
+    s3 = None
     out: list[dict[str, Any]] = []
     for att in attachments:
         item = dict(att)
@@ -414,10 +419,15 @@ def _with_attachment_urls(
         # the client's claim at upload time.
         mime = item.get("stored_mime") or item.get("mediaType")
         try:
+            if s3 is None:
+                s3 = get_s3_service()
             item["url"] = s3.get_presigned_download_url(
                 s3_key,
                 expiration=_ATTACHMENT_URL_TTL_SECONDS,
-                filename=item.get("filename"),
+                # The sanitized name written at upload; the browser-declared
+                # one can carry a quote or control char and yield a malformed
+                # Content-Disposition (S3 400s, dead link).
+                filename=item.get("stored_filename") or item.get("filename"),
                 content_type=mime,
                 # Markup served inline is stored XSS, and an unknown type gets
                 # content-sniffed — `is_inline_unsafe` treats both as unsafe.
