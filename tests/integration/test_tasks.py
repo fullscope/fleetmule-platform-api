@@ -1501,6 +1501,58 @@ class TestTasksAssignmentCrossTenant:
         assert notif_result.first() is None
         send_task.assert_not_called()
 
+    @pytest.mark.asyncio
+    async def test_editing_a_task_whose_assignee_left_the_carrier_still_saves(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A departed assignee must not make an existing task un-editable.
+
+        The web client resends the whole ``assignee_ids`` array on every save,
+        so a guard that validated the full list would 422 a title-only edit
+        the moment one assignee's carrier role was removed — with no way to
+        recover except deselecting them. Only NEWLY added ids are checked; the
+        stale one is left alone, and the wrapper still refuses to notify them.
+        """
+        carrier = await _make_carrier(db, "9997005")
+        await _add_membership(db, admin_user, carrier)
+
+        # Assigned while a member, then offboarded: the role row is gone but
+        # the id survives on the task.
+        other_carrier = await _make_carrier(db, "9997006", "Other Carrier LLC 3")
+        departed, _ = await _make_non_admin_member(
+            db, other_carrier, admin_user, "departed_assignee@example.com"
+        )
+        task = await _make_task(
+            db, carrier.id, title="Legacy task", assignee_ids=[departed.id]
+        )
+
+        send_task = MagicMock()
+        monkeypatch.setattr(celery.current_app, "send_task", send_task)
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Legacy task renamed", "assignee_ids": [departed.id]},
+        )
+
+        assert response.status_code == 200, response.text
+
+        await db.refresh(task)
+        assert task.title == "Legacy task renamed"
+        assert task.assignee_ids == [departed.id]
+
+        # Nothing new was assigned, so nobody is notified either way.
+        notif_result = await db.exec(
+            select(UserNotification).where(UserNotification.user_id == departed.id)
+        )
+        assert notif_result.first() is None
+        send_task.assert_not_called()
+
 
 # ---------------------------------------------------------------------------
 # Attachment visibility

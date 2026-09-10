@@ -479,9 +479,15 @@ async def update_task(
             detail="Only the task creator can reassign this task",
         )
 
-    # Only for the ids actually being set — a ``None`` means "clear the list".
+    # Only the ids being NEWLY added. The web client resends the whole
+    # ``assignee_ids`` array on every edit (TaskFormSheet), so validating the
+    # full list would make a task permanently un-editable once any assignee
+    # leaves the carrier — a title-only save would 422 on a name nobody
+    # touched. Removing a departed assignee stays possible; adding a
+    # non-member never does.
     if update_data.get("assignee_ids"):
-        await _assert_assignees_are_members(db, client.id, update_data["assignee_ids"])
+        newly_added = set(update_data["assignee_ids"]) - set(task.assignee_ids or [])
+        await _assert_assignees_are_members(db, client.id, sorted(newly_added))
 
     # Capture the prior assignee set so we can notify only newly-added users.
     prior_assignee_ids = set(task.assignee_ids or [])
@@ -1302,7 +1308,12 @@ async def update_subtask(
     await _ensure_task_visible(db, task, current_user, client.id)
     update_data = body.model_dump(exclude_unset=True)
 
-    if update_data.get("assignee_id") is not None:
+    # Same delta rule as ``update_task``: re-submitting the assignee a subtask
+    # already has must not fail after that person leaves the carrier.
+    if (
+        update_data.get("assignee_id") is not None
+        and update_data["assignee_id"] != subtask.assignee_id
+    ):
         await _assert_assignees_are_members(db, client.id, [update_data["assignee_id"]])
 
     old_completed = subtask.is_completed

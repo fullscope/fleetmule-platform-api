@@ -8,15 +8,17 @@ cannot be patched from here; every call site in this repo goes through
 :func:`notify_task_assigned_if_member` instead, which re-checks membership
 immediately before dispatch.
 
-This is defence in depth, not the primary control: every write path that
-sets a task/subtask ``assignee_id`` in this repo (``create_task``,
-``update_task`` reassignment, subtask create/update, and the AI-created-task
-path) already rejects or drops a non-member assignee before it is persisted
-(see ``src/api/v1/endpoints/tasks.py`` and
-``src/services/unifiedchat_service/conversation/analysis_service.py``). This
-wrapper exists for what those checks cannot see: an assignee who was a member
-at assignment time and has since left the carrier, or any future write path
-that forgets to validate.
+This is defence in depth. The four HTTP write paths that set a task or
+subtask assignee (``create_task``, ``update_task`` reassignment, subtask
+create/update — all in ``src/api/v1/endpoints/tasks.py``) reject a non-member
+before anything is persisted. The AI-created-task path does **not**:
+``analysis_service._resolve_assignee`` deliberately falls back to
+``UcConversation.assignee_id`` for direct conversations, and that column is
+writable through ``PATCH /unifiedchat/conversations/{id}`` with no membership
+check of its own, so a foreign assignee id can still be *stored* on a task
+there. This wrapper is what stops it being *delivered*, and it also covers
+the case no write-time check can see: an assignee who was a member when the
+task was assigned and has since left the carrier.
 """
 
 from __future__ import annotations
