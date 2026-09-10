@@ -2391,6 +2391,154 @@ class TestConfigClearsCustomPrice:
         assert refreshed.is_custom_price is True
         assert refreshed.tier_id is None
 
+    async def test_partial_body_omitting_custom_price_leaves_live_sub_untouched(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # Regression: a partial body that never mentions the custom-price fields
+        # (e.g. one that only touches an unrelated field) must NOT be read as
+        # "clear the offer" — that would cancel + refund a live custom
+        # subscription as a side effect of an unrelated edit.
+        carrier = await _make_carrier(db, usdot="8881049")
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_partial_body",
+        )
+        await sub.save(db)
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"min_balance_cents": -25_000},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["canceled_subscription"] is False
+        assert body["refunded_cents"] == 0
+        assert body["custom_price_cents"] == 90_000
+        assert body["min_balance_cents"] == -25_000
+        assert len(fake.cancel_calls) == 0
+        assert len(fake.refund_calls) == 0
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "active"
+        row = await subscription_service.get_discount(db, test_user.id)
+        assert row.custom_price_cents == 90_000
+
+    async def test_explicit_null_custom_price_still_cancels(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # An explicit ``null`` on the field the live sub is billed on keeps
+        # today's behaviour: it still cancels + refunds.
+        carrier = await _make_carrier(db, usdot="8881050")
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_explicit_null",
+        )
+        await sub.save(db)
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "discount_cents": 0,
+                "custom_price_cents": None,
+                "custom_annual_price_cents": None,
+                "free_use_start_at": None,
+                "free_use_end_at": None,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["canceled_subscription"] is True
+        assert body["custom_price_cents"] is None
+        assert len(fake.cancel_calls) == 1
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "canceled"
+
+    async def test_explicit_zero_custom_price_still_cancels(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # An explicit ``0`` on the field the live sub is billed on also keeps
+        # today's behaviour: it still cancels + refunds.
+        carrier = await _make_carrier(db, usdot="8881051")
+        await give_carrier_access(db, test_user, carrier)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_explicit_zero",
+        )
+        await sub.save(db)
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "discount_cents": 0,
+                "custom_price_cents": 0,
+                "custom_annual_price_cents": None,
+                "free_use_start_at": None,
+                "free_use_end_at": None,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["canceled_subscription"] is True
+        assert body["custom_price_cents"] is None
+        assert len(fake.cancel_calls) == 1
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "canceled"
+
 
 class TestAdminCustomPriceEndpointApplies:
     """The standalone PUT /custom-price shares the config drawer's contract."""
