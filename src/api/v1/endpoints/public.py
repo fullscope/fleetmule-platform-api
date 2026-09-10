@@ -1733,7 +1733,24 @@ async def sign_application(
     # Mark as completed
     driver.application_status = ApplicationStatus.submitted
     # driver.application_progress = 100
+
+    # Mirror what was just submitted onto the recruiter-facing candidate row.
+    # Until this ran, an applicant's license data lived only on the
+    # application: the review screen showed the issuing state while Edit
+    # Candidate still showed its empty placeholder, and the screening orders
+    # that read the Driver row refused to start for want of a state that had in
+    # fact been collected (ENG-768). Never overwrites a recruiter's own entry.
+    from fleetmule_core.services.hiring_service import sync_driver_from_application
+
+    synced_fields = sync_driver_from_application(driver, app_obj)
     await driver.save(db)
+    if synced_fields:
+        logger.info(
+            "candidate_synced_from_submitted_application",
+            driver_id=driver.id,
+            client_id=driver.client_id,
+            fields=synced_fields,
+        )
 
     # Log Candidate Activity
     candidate_activity = CandidateActivity(
