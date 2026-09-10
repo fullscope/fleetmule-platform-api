@@ -488,3 +488,144 @@ class TestCrossTenantIsolation:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert resp.status_code == 404
+
+
+class TestChatAttachmentUrls:
+    """Persisted attachments are re-signed on read (GET .../messages).
+
+    The optimistic message the client renders on send still holds the AI SDK's
+    base64 data URL; what is persisted is an S3 key. Without the call site
+    below, the transcript comes back with no ``url`` and every image degrades
+    to a filename tile on the next refresh — the bug this guards.
+    """
+
+    async def test_listing_messages_signs_persisted_attachments(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_settings,
+    ):
+        """The carrier surface returns a signed ``url`` for a stored key."""
+        _chat_enabled_settings(test_settings)
+
+        carrier = await _make_carrier(db, "7710001")
+        await _add_membership(db, admin_user, carrier)
+        assert admin_user.id is not None
+        conv = await _make_conversation(db, carrier.id, admin_user.id)
+
+        msg = ChatMessage(
+            conversation_id=conv.id,
+            role="user",
+            content="Here is the cab card",
+            attachments=[
+                {
+                    "filename": "cab-card.png",
+                    "stored_filename": "cab-card.png",
+                    "mediaType": "image/png",
+                    "stored_mime": "image/png",
+                    "s3_key": f"clients/{carrier.id}/chat-uploads/{conv.id}/r1/cab-card.png",
+                }
+            ],
+        )
+        await msg.save(db)
+
+        s3 = MagicMock()
+        s3.get_presigned_download_url.return_value = "https://s3.example/signed?sig=1"
+        with patch("src.routes.chat.get_s3_service", return_value=s3):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/messages",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        items = response.json()
+        assert len(items) == 1
+        assert items[0]["attachments"][0]["url"] == "https://s3.example/signed?sig=1"
+
+    async def test_another_user_cannot_read_the_conversation(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        test_user: User,
+        test_token: str,
+        test_settings,
+    ):
+        """Chat conversations are user-private: no key is signed for a peer."""
+        _chat_enabled_settings(test_settings)
+
+        carrier = await _make_carrier(db, "7710002")
+        await _add_membership(db, admin_user, carrier)
+        await _add_membership(db, test_user, carrier)
+        assert admin_user.id is not None
+        conv = await _make_conversation(db, carrier.id, admin_user.id)
+
+        msg = ChatMessage(
+            conversation_id=conv.id,
+            role="user",
+            content="Private",
+            attachments=[
+                {
+                    "filename": "private.png",
+                    "mediaType": "image/png",
+                    "s3_key": f"clients/{carrier.id}/chat-uploads/{conv.id}/r1/private.png",
+                }
+            ],
+        )
+        await msg.save(db)
+
+        s3 = MagicMock()
+        with patch("src.routes.chat.get_s3_service", return_value=s3):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/messages",
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+
+        assert response.status_code == 404
+        s3.get_presigned_download_url.assert_not_called()
+
+    async def test_presign_failure_degrades_instead_of_500(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_settings,
+    ):
+        """S3 being unreachable costs the preview, not the whole transcript."""
+        _chat_enabled_settings(test_settings)
+
+        carrier = await _make_carrier(db, "7710003")
+        await _add_membership(db, admin_user, carrier)
+        assert admin_user.id is not None
+        conv = await _make_conversation(db, carrier.id, admin_user.id)
+
+        msg = ChatMessage(
+            conversation_id=conv.id,
+            role="user",
+            content="Still readable",
+            attachments=[
+                {
+                    "filename": "doc.pdf",
+                    "mediaType": "application/pdf",
+                    "s3_key": f"clients/{carrier.id}/chat-uploads/{conv.id}/r1/doc.pdf",
+                }
+            ],
+        )
+        await msg.save(db)
+
+        # Construction is what fails on a credentials/reachability problem.
+        with patch(
+            "src.routes.chat.get_s3_service", side_effect=RuntimeError("no creds")
+        ):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/messages",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        items = response.json()
+        assert items[0]["content"] == "Still readable"
+        assert items[0]["attachments"][0].get("url") is None

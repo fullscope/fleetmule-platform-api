@@ -48,6 +48,7 @@ from uuid import UUID, uuid4
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
+from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.chat import ChatConversation, ChatMessage
 from fleetmule_core.models.user import SystemRoleEnum
 from fleetmule_core.models.user_chat_preference import UserChatPreference
@@ -75,6 +76,7 @@ from src.utils.extractors import (
     extract_for_chat,
     is_extractable,
 )
+from src.utils.filenames import is_inline_unsafe
 
 if TYPE_CHECKING:
     # Runtime-only pydantic-ai types used solely as type annotations. Kept
@@ -371,6 +373,77 @@ async def _attach_extraction_metadata(
 
     msg.attachments = updated
     await msg.save(db)
+
+
+# Short-lived: the transcript is re-fetched on every page load, so a link only
+# has to outlive the render that used it. Anything longer widens the window in
+# which a leaked URL is still usable.
+_ATTACHMENT_URL_TTL_SECONDS = 900
+
+
+def _with_attachment_urls(
+    attachments: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Add a short-lived ``url`` to persisted attachments that only have a key.
+
+    A user-uploaded file reaches the browser twice. On the turn it is sent, the
+    optimistic message still holds the AI SDK's base64 data URL, so an image
+    renders inline. After a refresh that is gone and only the stored row
+    remains — ``filename``/``mediaType``/``s3_key`` and no ``url`` — so the UI
+    fell back to a filename tile and the preview silently disappeared.
+
+    Signing on read rather than storing a URL keeps the link short-lived and
+    means nothing has to be re-signed or invalidated when it expires.
+
+    Assistant-delivered attachments already carry their own ``url`` and are
+    left untouched.
+    """
+    if not attachments:
+        return attachments
+
+    # Built lazily and inside the guard: ``S3Service.__init__`` makes a real
+    # ``head_bucket`` call, so a credentials or reachability failure raises
+    # here — and ``NoCredentialsError`` is not a ``ClientError``. Constructing
+    # it above the try would 500 the whole transcript on exactly the failure
+    # this function promises to survive.
+    s3 = None
+    out: list[dict[str, Any]] = []
+    for att in attachments:
+        item = dict(att)
+        s3_key = item.get("s3_key")
+        if item.get("url") or not s3_key:
+            out.append(item)
+            continue
+
+        # Prefer the type the object was actually stored with; ``mediaType`` is
+        # the client's claim at upload time.
+        mime = item.get("stored_mime") or item.get("mediaType")
+        try:
+            if s3 is None:
+                s3 = get_s3_service()
+            item["url"] = s3.get_presigned_download_url(
+                s3_key,
+                expiration=_ATTACHMENT_URL_TTL_SECONDS,
+                # The sanitized name written at upload; the browser-declared
+                # one can carry a quote or control char and yield a malformed
+                # Content-Disposition (S3 400s, dead link).
+                filename=item.get("stored_filename") or item.get("filename"),
+                content_type=mime,
+                # Markup served inline is stored XSS, and an unknown type gets
+                # content-sniffed — `is_inline_unsafe` treats both as unsafe.
+                # Images fall through to `inline` so they can render in an
+                # <img>; everything else downloads.
+                disposition="attachment" if is_inline_unsafe(mime) else "inline",
+            )
+        except Exception:
+            # A transcript that renders without previews beats one that 500s.
+            logger.warning(
+                "chat_attachment_presign_failed", s3_key=s3_key, exc_info=True
+            )
+            item["url"] = None
+        out.append(item)
+
+    return out
 
 
 async def _build_submit_message(
@@ -789,7 +862,7 @@ async def list_messages(
             input_tokens=m.input_tokens,
             output_tokens=m.output_tokens,
             created_at=m.created_at,
-            attachments=m.attachments,
+            attachments=_with_attachment_urls(m.attachments),
         )
         for m in msgs
     ]
@@ -1068,7 +1141,7 @@ async def list_global_messages(
             input_tokens=m.input_tokens,
             output_tokens=m.output_tokens,
             created_at=m.created_at,
-            attachments=m.attachments,
+            attachments=_with_attachment_urls(m.attachments),
         )
         for m in msgs
     ]
