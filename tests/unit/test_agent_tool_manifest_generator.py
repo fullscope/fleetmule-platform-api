@@ -109,6 +109,52 @@ class TestGeneratedManifestIsClean:
         assert "_unusable" not in manifest
         assert manifest["entry_count"] == len(manifest["tools"])
 
+    def test_every_refusal_survives_the_summary_truncation(self):
+        """A refusal below the 400-character cut is read by no sub-agent.
+
+        The manifest keeps only the head of a route's description, so a
+        "this call always fails, do not retry" sentence written lower down
+        looks delivered and is not — the model retries a 403 it was never
+        told about. These two routes are the ones that refuse by task type,
+        so their refusals are what has to be inside the cap.
+
+        Read off the committed file rather than off the source string,
+        because the file is what ``fm-agents`` builds its tools from.
+        """
+        import json  # noqa: PLC0415
+
+        manifest_path = (
+            Path(__file__).resolve().parents[2]
+            / "artifacts"
+            / "agent_tool_manifest.json"
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        by_id = {t["operation_id"]: t for t in manifest["tools"]}
+
+        expected = {
+            "update_scheduled_task": [
+                "compliance_reminder 403",
+                "daily_brief 403",
+                "proactive_followup 403",
+                "compliance_scan 403",
+            ],
+            "trigger_scheduled_task": [
+                "compliance_reminder",
+                "daily_brief",
+                "proactive_followup",
+                "event_agent",
+            ],
+        }
+        for operation_id, phrases in expected.items():
+            tool = by_id.get(operation_id)
+            assert tool is not None, f"{operation_id} left the manifest"
+            summary = tool["summary"]
+            for phrase in phrases:
+                assert phrase in summary, (
+                    f"{operation_id}: {phrase!r} is not in the shipped summary "
+                    f"({len(summary)} chars) — it fell below the truncation."
+                )
+
     def test_committed_manifest_publishes_the_marker(self):
         """Consumers read the marker from the file, so the file must carry it."""
         import json  # noqa: PLC0415

@@ -263,6 +263,19 @@ VIN decode answers at two paths and both are real. `vin_router` is mounted under
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.
 
+**The committed manifest can be legitimately ahead of the pin, and the PR gate
+goes red for it.** `artifacts/agent_tool_manifest.json` is generated from the
+live OpenAPI schema, so any enum value that arrives with a newer
+`fleetmule-core` — a new `ScheduledTaskType`, say — is absent when the generator
+runs at the current pin. A branch that lands the routes before the pin bump
+therefore commits a manifest the gate cannot reproduce, and
+"Verify agent tool manifest is up-to-date" fails until the bump lands. That red
+check is the expected state for the window, **not** something to fix by
+committing a regenerated manifest: doing so drops the new values, and the next
+push to `main` after the pin bump regenerates them straight back, so the only
+thing achieved is a manifest that was briefly wrong in the other direction. Fix
+it by merging the pin bump, which is what the merge order in the PR says.
+
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
 `scheduled_tasks.brief_router` uses that same pattern as a **security**
@@ -283,7 +296,29 @@ not cover). `delete_scheduled_task` is already covered by its `is_system` guard.
 `proactive_followup` carries the same three refusals for the same reason, and a
 fourth write route added later needs a fourth — which is what
 `test_every_write_route_the_agent_can_reach_refuses_the_brief` enumerates, so
-the gap fails a test rather than going quiet in production.
+the gap fails a test rather than going quiet in production. That sweep sends
+`{"status": "active"}` and nothing else, deliberately: any second field is
+refused by the generic `is_system` guard whatever the task type, so a sweep
+sending one goes green without ever reaching the type's own refusal.
+
+`compliance_reminders.router` is the third router on that pattern, mounted at
+`/carriers/{client_id}/compliance-reminders` — its own prefix rather than a
+path under `scheduled-tasks`, whose router already claims
+`GET /{scheduled_task_id}` and would match a sibling path first and 422 on the
+integer. It carries the `GET` and the `PUT` that switch a reminder on and set
+its lead time, and the tagged router refuses `compliance_reminder` on *every*
+write: `create_scheduled_task` (422), `update_scheduled_task` (403, with no
+per-field carve-out — unlike the brief, a reminder's schedule comes from its
+preset and its lead time has a route of its own) and `trigger_scheduled_task`
+(403, an unsolicited send from a row the carrier left switched off, for which
+no period dedup key has been claimed). `update_compliance_reminder` is also in
+`CRITICAL_OPERATION_IDS`, which fails if an `agent:*` tag is ever added.
+
+Both routes' `description=` strings keep every refusal inside the first 400
+characters, because that is where the generated manifest truncates: a refusal
+below the cut is read by no sub-agent, so the model retries a 403 it was never
+told about. `test_every_refusal_survives_the_summary_truncation` reads them
+back out of the committed manifest.
 
 ### MCP Server (src/mcp/)
 

@@ -536,6 +536,27 @@ api_router.include_router(
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks"],
 )
+# compliance_reminders imports three fleetmule-core modules that arrive in a
+# release later than this repo's pin, so it is imported under a guard: at the
+# old pin the feature is simply absent, which is correct — core has no
+# task_type for it either, so no carrier holds a row to configure.
+try:
+    from src.api.v1.endpoints import compliance_reminders
+except ModuleNotFoundError:  # pragma: no cover — the pin window
+    compliance_reminders = None
+
+# compliance_reminders: the reminder setup page. Its own prefix rather than a
+# path under scheduled-tasks, whose router already claims /{scheduled_task_id}
+# and would match this one first. Deliberately NO ``agent:*`` tag: these are
+# recurring outbound messages, and the agent acts as the signed-in user, so an
+# untagged router is the only thing that keeps switching one on a human
+# decision — the same mechanism the daily brief's enablement route uses.
+if compliance_reminders is not None:
+    api_router.include_router(
+        compliance_reminders.router,
+        prefix="/carriers/{client_id}/compliance-reminders",
+        tags=["compliance-reminders"],
+    )
 # notification_automations: carrier-configured "notify_channels" automation
 # rules (Notification Automations Phase 2, fleetmule-core#150)
 api_router.include_router(
