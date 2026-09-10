@@ -181,6 +181,23 @@ async def _send_safety_event_videos(
                 del video_files
                 continue
 
+            pending_user_ids: list[int] = []
+            for user in users:
+                if await _user_is_telegram_eligible(db, user, client_id, event_type):
+                    pending_user_ids.append(user.id)
+            pending_group_ids = list(group_chat_ids)
+            users_by_id = {u.id: u for u in users}
+
+            # Do not persist dashcam clips when nobody will receive them.
+            if not pending_user_ids and not pending_group_ids:
+                logger.debug(
+                    "safety_video_no_telegram_recipients",
+                    event_id=evt.id,
+                    client_id=client_id,
+                )
+                del video_files
+                continue
+
             oversized_files = [
                 item for item in video_files if len(item[1]) > MAX_TELEGRAM_VIDEO_BYTES
             ]
@@ -197,13 +214,6 @@ async def _send_safety_event_videos(
                     raise RuntimeError(
                         "safety video oversized S3 upload/presign failed"
                     )
-
-            pending_user_ids: list[int] = []
-            for user in users:
-                if await _user_is_telegram_eligible(db, user, client_id, event_type):
-                    pending_user_ids.append(user.id)
-            pending_group_ids = list(group_chat_ids)
-            users_by_id = {u.id: u for u in users}
 
             try:
                 for user in users:
@@ -667,12 +677,12 @@ def _upload_videos_and_presign_links(
                 video_filename=filename,
             )
             continue
+        # Default disposition is attachment. inline + video/mp4 lets
+        # Telegram's preview crawler fetch and play the clip.
         url = s3.get_presigned_download_url(
             key,
             expiration=_PRESIGNED_LINK_EXPIRATION_SECONDS,
             filename=filename,
-            content_type="video/mp4",
-            disposition="inline",
         )
         if not url:
             logger.error(
