@@ -20,9 +20,13 @@ from sqlmodel import and_, func, select
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.safety_event import (
+    DriverSafetyPeriodSummary,
+    EvaluationResetRead,
     MediaUrlResponse,
+    PeriodEventMetrics,
     SafetyEventRead,
     SafetyEventSummary,
+    ScoreSnapshotRead,
 )
 
 router = APIRouter()
@@ -257,18 +261,241 @@ async def list_driver_safety_events(
         else None
     )
 
-    events = await safety_event_service.get_driver_safety_events(
+    try:
+        events = await safety_event_service.get_driver_safety_events(
+            db,
+            client_id=client.id,
+            driver_id=driver_id,
+            behavior_labels=parsed_labels,
+            event_state=event_state.value if event_state else None,
+            start_date=start_date,
+            end_date=end_date,
+            limit=limit,
+            offset=offset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return await _enrich_events(db, events, client.id)
+
+
+def _metrics_schema(raw: dict) -> PeriodEventMetrics:
+    return PeriodEventMetrics(
+        total_events=raw["total_events"],
+        needs_review_count=raw["needs_review_count"],
+        needs_coaching_count=raw["needs_coaching_count"],
+        coached_count=raw["coached_count"],
+        behavior_counts=raw["behavior_counts"],
+        most_common_behavior=raw.get("most_common_behavior"),
+        last_event_time=raw.get("last_event_time"),
+    )
+
+
+def _snapshot_schema(row) -> ScoreSnapshotRead | None:
+    if row is None:
+        return None
+    return ScoreSnapshotRead.model_validate(row)
+
+
+def _reset_schema(row) -> EvaluationResetRead | None:
+    if row is None:
+        return None
+    return EvaluationResetRead.model_validate(row)
+
+
+@router.get(
+    "/driver/{driver_id}/period-summary",
+    response_model=DriverSafetyPeriodSummary,
+    dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="get_driver_safety_period_summary",
+)
+async def get_driver_safety_period_summary(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    period: str = Query(
+        default="since_reset",
+        pattern="^(since_reset|this_month|last_month|custom)$",
+        description="Evaluation window: since_reset | this_month | last_month | custom",
+    ),
+    start_date: str | None = None,
+    end_date: str | None = None,
+    compare: bool = Query(
+        default=True,
+        description="Include prior-period metrics and score snapshots when available",
+    ),
+) -> Any:
+    """Server-side period metrics for the Events tab (no 100-row client cap).
+
+    Event coaching states (``coached``, ``needs_coaching``, …) are counted in
+    place — coached events still contribute to ``total_events`` and the
+    behavior breakdown. An evaluation reset only changes the window start;
+    it never mutates provider coaching state.
+    """
+    from fleetmule_core.models.carrier_integration import TelematicsProvider
+    from fleetmule_core.services import driver_safety_score_service as score_svc
+
+    driver = await Driver.find(db, driver_id)
+    if driver is None or driver.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    try:
+        start, end, label, latest_reset = await score_svc.resolve_period_window(
+            db,
+            client_id=client.id,
+            driver_id=driver_id,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    current_raw = await score_svc.compute_event_period_metrics(
         db,
         client_id=client.id,
         driver_id=driver_id,
-        behavior_labels=parsed_labels,
-        event_state=event_state.value if event_state else None,
-        start_date=start_date,
-        end_date=end_date,
-        limit=limit,
-        offset=offset,
+        start=start,
+        end=end,
     )
-    return await _enrich_events(db, events, client.id)
+
+    prior_metrics: PeriodEventMetrics | None = None
+    prior_label: str | None = None
+    score_current = None
+    score_prior = None
+
+    if compare:
+        # Prior window: pre-reset span of equal length, or previous calendar month.
+        if period == "since_reset" and latest_reset is not None:
+            duration = end - start
+            prior_end = start
+            prior_start = prior_end - duration
+            prior_label = "Before coaching reset"
+        elif period == "last_month":
+            # Compare last month to the month before it.
+            from fleetmule_core.services.driver_safety_score_service import (
+                previous_calendar_month_bounds,
+            )
+
+            prior_start_d, prior_end_d = previous_calendar_month_bounds(start.date())
+            prior_start = datetime(
+                prior_start_d.year, prior_start_d.month, prior_start_d.day, tzinfo=UTC
+            )
+            prior_end = datetime(
+                prior_end_d.year,
+                prior_end_d.month,
+                prior_end_d.day,
+                23,
+                59,
+                59,
+                999000,
+                tzinfo=UTC,
+            )
+            prior_label = prior_start_d.strftime("%B %Y")
+        else:
+            # this_month / custom / since_reset without reset → prior calendar month
+            from fleetmule_core.services.driver_safety_score_service import (
+                previous_calendar_month_bounds,
+            )
+
+            prior_start_d, prior_end_d = previous_calendar_month_bounds(end.date())
+            prior_start = datetime(
+                prior_start_d.year, prior_start_d.month, prior_start_d.day, tzinfo=UTC
+            )
+            prior_end = datetime(
+                prior_end_d.year,
+                prior_end_d.month,
+                prior_end_d.day,
+                23,
+                59,
+                59,
+                999000,
+                tzinfo=UTC,
+            )
+            prior_label = prior_start_d.strftime("%B %Y")
+
+        prior_raw = await score_svc.compute_event_period_metrics(
+            db,
+            client_id=client.id,
+            driver_id=driver_id,
+            start=prior_start,
+            end=prior_end,
+        )
+        prior_metrics = _metrics_schema(prior_raw)
+
+        # Prefer Samsara snapshot; fall back to Motive for telematics score compare.
+        month_start = start.date().replace(day=1)
+        score_current = _snapshot_schema(
+            await score_svc.get_score_snapshot(
+                db,
+                driver_id=driver_id,
+                provider=TelematicsProvider.samsara,
+                period_start=month_start,
+            )
+        ) or _snapshot_schema(
+            await score_svc.get_score_snapshot(
+                db,
+                driver_id=driver_id,
+                provider=TelematicsProvider.motive,
+                period_start=month_start,
+            )
+        )
+
+        prior_month_start = prior_start.date().replace(day=1)
+        score_prior = _snapshot_schema(
+            await score_svc.get_score_snapshot(
+                db,
+                driver_id=driver_id,
+                provider=TelematicsProvider.samsara,
+                period_start=prior_month_start,
+            )
+        ) or _snapshot_schema(
+            await score_svc.get_score_snapshot(
+                db,
+                driver_id=driver_id,
+                provider=TelematicsProvider.motive,
+                period_start=prior_month_start,
+            )
+        )
+
+    return DriverSafetyPeriodSummary(
+        period=period,
+        period_label=label,
+        start=start,
+        end=end,
+        current=_metrics_schema(current_raw),
+        prior=prior_metrics,
+        prior_label=prior_label,
+        score_current=score_current,
+        score_prior=score_prior,
+        latest_reset=_reset_schema(latest_reset),
+    )
+
+
+@router.get(
+    "/driver/{driver_id}/score-snapshots",
+    response_model=list[ScoreSnapshotRead],
+    dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="list_driver_score_snapshots",
+)
+async def list_driver_score_snapshots(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    driver_id: int,
+    limit: int = Query(default=24, ge=1, le=120),
+) -> Any:
+    """List stored monthly telematics score snapshots for a driver."""
+    from fleetmule_core.services import driver_safety_score_service as score_svc
+
+    driver = await Driver.find(db, driver_id)
+    if driver is None or driver.client_id != client.id:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    rows = await score_svc.list_score_snapshots(
+        db, client_id=client.id, driver_id=driver_id, limit=limit
+    )
+    return [ScoreSnapshotRead.model_validate(r) for r in rows]
 
 
 @router.get(

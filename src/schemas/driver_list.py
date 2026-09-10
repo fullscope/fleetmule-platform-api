@@ -92,6 +92,8 @@ class DriverListItemExtended(SQLModel):
     # Driver sub-scores
     safety_score_samsara: int | None = None
     safety_score_samsara_updated_at: datetime | None = None
+    safety_score_motive: int | None = None
+    safety_score_motive_updated_at: datetime | None = None
     safety_score_mvr: int | None = None
     safety_score_psp: int | None = None
     safety_score_roadside_inspection: int | None = None

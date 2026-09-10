@@ -698,3 +698,322 @@ class TestSafetyEventMediaUrlsEndpoint:
 
         assert response.status_code == 404
         assert "No video footage" in response.json()["detail"]
+
+
+class TestDriverSafetyPeriodSummaryEndpoint:
+    """Test GET .../safety-events/driver/{id}/period-summary"""
+
+    @pytest.mark.asyncio
+    async def test_period_summary_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2500001")
+        integration = await _make_integration(db, carrier)
+        driver = await _make_driver(db, carrier, email="period@example.com")
+        await _make_safety_event(
+            db, carrier, integration, external_event_id="evt-period-1", driver_id=driver.id
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/period-summary"
+            "?period=this_month",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["period"] == "this_month"
+        assert data["current"]["total_events"] == 1
+        assert data["current"]["needs_review_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_period_summary_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2500002")
+        driver = await _make_driver(db, carrier, email="period-403@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/period-summary",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
+
+    @pytest.mark.asyncio
+    async def test_period_summary_other_carrier_driver_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier_a = await _make_carrier(db, admin_user, usdot="2500003")
+        carrier_b = await _make_carrier(db, admin_user, usdot="2500004")
+        driver_b = await _make_driver(db, carrier_b, email="other-carrier@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier_a.id}/safety-events/driver/{driver_b.id}/period-summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_period_summary_custom_without_start_date_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2500005")
+        driver = await _make_driver(db, carrier, email="custom-422@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/period-summary"
+            "?period=custom",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422
+
+
+class TestDriverScoreSnapshotsEndpoint:
+    """Test GET .../safety-events/driver/{id}/score-snapshots"""
+
+    @pytest.mark.asyncio
+    async def test_list_score_snapshots_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from datetime import date
+
+        from fleetmule_core.models.driver_safety_score_snapshot import (
+            DriverSafetyScoreSnapshot,
+            SafetyScorePeriodType,
+        )
+
+        carrier = await _make_carrier(db, admin_user, usdot="2510001")
+        driver = await _make_driver(db, carrier, email="snap@example.com")
+        snap = DriverSafetyScoreSnapshot(
+            client_id=carrier.id,
+            driver_id=driver.id,
+            provider=TelematicsProvider.samsara,
+            period_type=SafetyScorePeriodType.calendar_month,
+            period_start=date(2026, 8, 1),
+            period_end=date(2026, 8, 31),
+            score=88,
+            score_normalized=88,
+            is_final=True,
+            synced_at=datetime.now(UTC),
+        )
+        await snap.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/score-snapshots",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["score"] == 88
+        assert data[0]["is_final"] is True
+        assert "client_id" not in data[0]
+        assert "driver_id" not in data[0]
+
+    @pytest.mark.asyncio
+    async def test_list_score_snapshots_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2510002")
+        driver = await _make_driver(db, carrier, email="snap-403@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/score-snapshots",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
+
+    @pytest.mark.asyncio
+    async def test_list_score_snapshots_other_carrier_driver_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier_a = await _make_carrier(db, admin_user, usdot="2510003")
+        carrier_b = await _make_carrier(db, admin_user, usdot="2510004")
+        driver_b = await _make_driver(db, carrier_b, email="snap-other@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier_a.id}/safety-events/driver/{driver_b.id}/score-snapshots",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+
+class TestDriverEvaluationResetsEndpoint:
+    """Test GET/POST .../drivers/{id}/evaluation-resets"""
+
+    @pytest.mark.asyncio
+    async def test_create_and_list_evaluation_reset(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2520001")
+        driver = await _make_driver(db, carrier, email="reset@example.com")
+
+        # Empty body must be accepted (all fields optional — MCP agent surface).
+        created = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/evaluation-resets",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert created.status_code == 201
+        body = created.json()
+        assert body["reason"] == "coaching"
+        assert body["note"] is None
+
+        listed = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/evaluation-resets",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+
+    @pytest.mark.asyncio
+    async def test_list_evaluation_resets_without_permission_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2520002")
+        driver = await _make_driver(db, carrier, email="reset-403@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/evaluation-resets",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code in (403, 404)
+
+    @pytest.mark.asyncio
+    async def test_create_evaluation_reset_viewer_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+    ):
+        from fleetmule_core.rbac.carrier_role_service import assign_carrier_role
+
+        carrier = await _make_carrier(db, admin_user, usdot="2520003")
+        driver = await _make_driver(db, carrier, email="reset-viewer@example.com")
+        membership = UserClientMembership(
+            user_id=test_user.id,
+            client_id=carrier.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await assign_carrier_role(
+            db,
+            user=test_user,
+            carrier_id=carrier.id,
+            role_name="viewer",
+            actor=admin_user,
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/evaluation-resets",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"reason": "coaching"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_evaluation_reset_other_carrier_driver_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier_a = await _make_carrier(db, admin_user, usdot="2520004")
+        carrier_b = await _make_carrier(db, admin_user, usdot="2520005")
+        driver_b = await _make_driver(db, carrier_b, email="reset-other@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier_a.id}/drivers/{driver_b.id}/evaluation-resets",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_create_evaluation_reset_future_reset_at_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2520006")
+        driver = await _make_driver(db, carrier, email="reset-future@example.com")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/evaluation-resets",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"reset_at": "2099-01-01T00:00:00Z"},
+        )
+
+        assert response.status_code == 422
+
+
+class TestDriverSafetyEventsDateFilter:
+    @pytest.mark.asyncio
+    async def test_malformed_start_date_returns_422(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="2530001")
+        driver = await _make_driver(db, carrier, email="bad-date@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}"
+            "?start_date=not-a-date",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 422

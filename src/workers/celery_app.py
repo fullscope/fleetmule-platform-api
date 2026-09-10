@@ -140,6 +140,12 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.samsara_maintenance_sync.poll_samsara_maintenance",
         "schedule": 6 * 60 * 60.0,  # every 6 hours
     },
+    "finalize-monthly-safety-scores": {
+        # Freeze prior calendar-month Samsara/Motive score snapshots so MoM
+        # comparison does not drift after the live Driver score moves on.
+        "task": "src.workers.tasks.safety_score_finalize.poll_finalize_monthly_scores",
+        "schedule": crontab(hour=4, minute=15),  # daily 04:15 UTC
+    },
     "poll-imap-inboxes": {
         # Read incoming email for custom inboxes straight from their IMAP
         # server. 2 min keeps inbound mail near-real-time without hammering
@@ -295,6 +301,7 @@ app.conf.include = [
     # Samsara driver auto-match + safety-score sync (runs independently of
     # whether safety events themselves arrive via poll or webhook)
     "src.workers.tasks.samsara_maintenance_sync",
+    "src.workers.tasks.safety_score_finalize",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
     "src.workers.tasks.motive_safety_event",

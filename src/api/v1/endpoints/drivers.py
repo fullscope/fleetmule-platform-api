@@ -27,6 +27,7 @@ from src.schemas.driver import (
     DriverTerminateRequest,
     DriverUpdate,
 )
+from src.schemas.safety_event import EvaluationResetCreate, EvaluationResetRead
 from src.schemas.vehicle import VehicleAssignmentRead
 from src.services import attribution_read
 from src.utils.recruiter import resolve_recruiter_assignment
@@ -165,6 +166,68 @@ async def list_driver_vehicle_assignments(
     """List all vehicle assignments for a driver."""
     rows = await fleet_service.list_driver_assignments(db, driver.id, client.id)
     return [VehicleAssignmentRead.model_validate(r) for r in rows]
+
+
+@router.get(
+    "/{driver_id}/evaluation-resets",
+    response_model=list[EvaluationResetRead],
+    dependencies=[Depends(require_carrier_permission("safety.view"))],
+    operation_id="list_driver_evaluation_resets",
+)
+async def list_driver_evaluation_resets(
+    driver: DriverDep,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> Any:
+    """List Fleetmule evaluation resets (coaching window starts) for a driver.
+
+    These are independent of Samsara/Motive event ``coached`` state.
+    """
+    from fleetmule_core.services import driver_safety_score_service as score_svc
+
+    rows = await score_svc.list_evaluation_resets(
+        db, client_id=client.id, driver_id=driver.id, limit=limit
+    )
+    return [EvaluationResetRead.model_validate(r) for r in rows]
+
+
+@router.post(
+    "/{driver_id}/evaluation-resets",
+    response_model=EvaluationResetRead,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_carrier_permission("drivers.edit"))],
+    operation_id="create_driver_evaluation_reset",
+)
+async def create_driver_evaluation_reset(
+    driver: DriverDep,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    body: EvaluationResetCreate = EvaluationResetCreate(),
+) -> Any:
+    """Start a new evaluation window after coaching/training.
+
+    Does **not** change provider coaching states on safety events. Past events
+    remain for before/after comparison; new metrics count from ``reset_at``.
+    """
+    from fleetmule_core.services import driver_safety_score_service as score_svc
+
+    try:
+        row = await score_svc.create_evaluation_reset(
+            db,
+            client_id=client.id,
+            driver_id=driver.id,
+            reset_at=body.reset_at,
+            reason=body.reason,
+            note=body.note,
+            created_by_user_id=current_user.id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    await db.commit()
+    await db.refresh(row)
+    return EvaluationResetRead.model_validate(row)
 
 
 @router.patch(
