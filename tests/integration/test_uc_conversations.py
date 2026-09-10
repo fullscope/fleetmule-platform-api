@@ -40,6 +40,7 @@ from src.db.models import (
     UcMessage,
 )
 from src.main import app
+from tests.conftest import requires_agent_policy_core
 
 BASE = "/api/v1/unifiedchat/conversations"
 
@@ -929,6 +930,48 @@ class TestUpdateConversation:
         await db.refresh(conv)
         assert conv.assignee_id == assignee.id
 
+    @requires_agent_policy_core
+    async def test_a_service_account_cannot_be_the_assignee(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Molly holds a carrier role, so the membership check alone would make her
+        the assignee by id. A person on the same carrier is still assigned, or a
+        guard refusing everyone would pass."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        molly = User(
+            email="molly@agents.fleetmule.internal",
+            first_name="Molly",
+            is_active=True,
+            is_service=True,
+        )
+        await molly.save(db)
+        await _grant_membership(db, molly, role_name="viewer")
+        person = await _make_user(db, "assignee-person@test.com")
+
+        refused = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"assignee_id": molly.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert refused.status_code == 400
+        assert refused.json()["detail"] == (
+            "A service account cannot be a conversation assignee"
+        )
+        await db.refresh(conv)
+        assert conv.assignee_id is None
+
+        allowed = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"assignee_id": person.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert allowed.status_code == 200
+        await db.refresh(conv)
+        assert conv.assignee_id == person.id
+
     async def test_update_conversation_forbidden_cross_tenant(
         self, uc_client: tuple, db: AsyncSession
     ):
@@ -1371,6 +1414,42 @@ class TestConversationMembers:
         )
         assert listed.status_code == 200
         assert [m["user_id"] for m in listed.json()] == [member.id]
+
+    @requires_agent_policy_core
+    async def test_a_service_account_cannot_be_added_as_a_member(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Molly holds a carrier role, so the membership check alone admits her
+        by id although no picker offers her. Members are staff; a person on the
+        same carrier still gets in, or a guard refusing everyone would pass."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        molly = User(
+            email="molly@agents.fleetmule.internal",
+            first_name="Molly",
+            is_active=True,
+            is_service=True,
+        )
+        await molly.save(db)
+        await _grant_membership(db, molly, role_name="viewer")
+        person = await _make_user(db, "staff@test.com")
+
+        refused = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": molly.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        allowed = await ac.post(
+            BASE + f"/{conv.id}/members",
+            json={"user_id": person.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert refused.status_code == 400
+        assert allowed.status_code == 201
+        assert [m["user_id"] for m in allowed.json()] == [person.id]
 
     async def test_add_member_is_idempotent(self, uc_client: tuple, db: AsyncSession):
         """Adding the same member twice never produces a duplicate."""

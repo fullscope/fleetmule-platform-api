@@ -14,6 +14,7 @@ from sqlmodel import select
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
+from src.deps.rbac import MOLLY_SERVICE_ROLE, not_service_account
 from src.schemas.client_users import ClientUserInvite, ClientUserRead
 
 log = structlog.get_logger()
@@ -77,6 +78,12 @@ async def list_client_users(
         .where(
             UserCarrierRole.carrier_id == client.id,
             User.is_active == True,  # noqa: E712
+            # Service accounts are not people. Molly holds ``molly_agent`` on
+            # any carrier that enabled the autonomy policy, which without this
+            # puts her in the members table and — because this same route backs
+            # the task-assignee picker — makes her an assignable owner of work
+            # nobody will ever do.
+            not_service_account(),
         )
         .distinct()
     )
@@ -150,6 +157,19 @@ async def invite_client_user(
                 detail="You do not have permission to invite users",
             )
 
+        # Molly's service role is not a role a person is given. It exists so
+        # ``agent_identity_service`` has something to grant her, and handing it
+        # to a human would give them the permission set chosen for her
+        # unattended runs.
+        if data.carrier_role == MOLLY_SERVICE_ROLE:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "molly_agent is the assistant's own service role and "
+                    "cannot be assigned to a person."
+                ),
+            )
+
         # Resolve the requested carrier role.
         role_row = await db.exec(
             select(CarrierRole).where(CarrierRole.name == data.carrier_role)
@@ -164,6 +184,16 @@ async def invite_client_user(
         # Check if the user already exists.
         result = await db.exec(select(User).where(User.email == data.email))
         existing_user = result.one_or_none()
+
+        # A service account is never a member anyone invites. Its address is a
+        # fixed internal one, so refusing it by name leaks nothing — and letting
+        # it through would hand Molly's account whatever role the invite names,
+        # outside the identity service that is the only thing meant to grant one.
+        if existing_user is not None and getattr(existing_user, "is_service", False):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="That address belongs to a service account and cannot be invited.",
+            )
 
         if existing_user:
             membership_result = await db.exec(

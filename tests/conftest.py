@@ -16,6 +16,7 @@ import authlib.deprecate  # noqa: F401
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import importlib.util  # noqa: E402
 import os  # noqa: E402
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
@@ -64,6 +65,20 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
 )
 from src.main import app
 from src.settings import Settings, get_settings
+
+#: Whether the pinned ``fleetmule-core`` carries Molly's service identity and the
+#: agent autonomy policy. ``users.is_service``, the identity service and the
+#: policy arrive in one release, so one marker covers every test that needs them.
+#: Keyed on the release having shipped rather than on a symbol a test reads, so a
+#: later rename fails those tests instead of skipping them. Delete it in the
+#: commit that moves the pin past that release.
+AGENT_POLICY_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy") is not None
+)
+requires_agent_policy_core = pytest.mark.skipif(
+    not AGENT_POLICY_IN_CORE,
+    reason="fleetmule-core pin predates the agent autonomy policy",
+)
 
 
 @pytest.fixture(scope="session")
