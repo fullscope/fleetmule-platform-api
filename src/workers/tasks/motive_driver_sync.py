@@ -148,6 +148,7 @@ async def _sync(integration_id: int) -> dict:
             sync_motive_monthly_scores,
         )
 
+        score_sync_error: str | None = None
         score_result: dict = {}
         live_result: dict = {}
         try:
@@ -157,7 +158,7 @@ async def _sync(integration_id: int) -> dict:
                 motive_svc,
                 encryption_svc,
                 api_key=access_token,
-                update_live_driver=True,
+                update_live_driver=False,
             )
             live_result = await sync_motive_live_scores(
                 db,
@@ -165,7 +166,6 @@ async def _sync(integration_id: int) -> dict:
                 motive_svc,
                 encryption_svc,
                 api_key=access_token,
-                driver_ids=score_result.get("no_data_driver_ids") or [],
             )
             await db.commit()
         except Exception:
@@ -177,6 +177,9 @@ async def _sync(integration_id: int) -> dict:
             await db.rollback()
             score_result = {}
             live_result = {}
+            score_sync_error = (
+                "Motive scorecard sync failed; driver mappings were saved."
+            )
             integration = await CarrierIntegration.find(db, integration_id)
             if integration is None:
                 return result
@@ -202,21 +205,23 @@ async def _sync(integration_id: int) -> dict:
                 )
 
         integration.last_sync_at = datetime.now(UTC)
-        integration.last_sync_error = None
-        integration.last_sync_summary = format_sync_summary(
-            {
-                "Drivers matched": {
-                    "new": result.get("matched", 0),
-                    "updated": result.get("events_backfilled", 0),
-                },
-                "Safety scores": {
-                    "updated": (
-                        score_result.get("updated", 0) + live_result.get("updated", 0)
-                    ),
-                    "snapshots": score_result.get("snapshots", 0),
-                },
+        integration.last_sync_error = score_sync_error
+        summary: dict = {
+            "Drivers matched": {
+                "new": result.get("matched", 0),
+                "updated": result.get("events_backfilled", 0),
+            },
+        }
+        if score_sync_error:
+            summary["Safety scores"] = {"error": "failed"}
+        else:
+            summary["Safety scores"] = {
+                "updated": (
+                    score_result.get("updated", 0) + live_result.get("updated", 0)
+                ),
+                "snapshots": score_result.get("snapshots", 0),
             }
-        )
+        integration.last_sync_summary = format_sync_summary(summary)
         await integration.save(db)
 
         logger.info(
@@ -228,5 +233,6 @@ async def _sync(integration_id: int) -> dict:
             scores_updated=(
                 score_result.get("updated", 0) + live_result.get("updated", 0)
             ),
+            score_sync_error=score_sync_error,
         )
         return {**result, "scores": {**score_result, "live": live_result}}
