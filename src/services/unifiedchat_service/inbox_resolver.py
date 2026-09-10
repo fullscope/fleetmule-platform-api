@@ -24,6 +24,7 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.services.unifiedchat_service.contact_resolver import phone_column_matches
 from src.services.unifiedchat_service.providers import sends_from_own_mailbox
 
 logger = structlog.get_logger(__name__)
@@ -328,10 +329,16 @@ async def find_carrier_ids_with_contact_phone(
     """
     if not phone_number:
         return []
+    # Compared on digits, not raw text: the caller ID arrives E.164 while a
+    # contact row may hold the national form, and a miss here silently drops
+    # the owning carrier's operators out of the call's audience.
+    phone_condition = phone_column_matches(UcContact.phone_number, phone_number)
+    if phone_condition is None:
+        return []
     result = await db.exec(
         select(UcContact.carrier_id)
         .where(
-            UcContact.phone_number == phone_number,
+            phone_condition,
             UcContact.carrier_id.is_not(None),
         )
         .distinct()

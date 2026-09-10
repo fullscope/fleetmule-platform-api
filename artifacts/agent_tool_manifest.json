@@ -11933,7 +11933,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-clearinghouse-check/{task_id}/status",
-      "summary": "Poll the status of a dispatched Clearinghouse browser check task."
+      "summary": "Poll the status of a dispatched Clearinghouse check."
     },
     {
       "agent_domains": [
@@ -14144,7 +14144,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/portal/task/{task_id}",
-      "summary": "Get the status of an async permit portal task."
+      "summary": "Get the status of a dispatched permit portal task."
     },
     {
       "agent_domains": [
@@ -24524,7 +24524,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/candidates/{candidate_id}/run-clearinghouse-check",
-      "summary": "Run an FMCSA Clearinghouse check through the browser automation flow."
+      "summary": "Run an FMCSA Clearinghouse check for this candidate."
     },
     {
       "agent_domains": [
@@ -27107,7 +27107,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/permits/{permit_id}/retry",
-      "summary": "Manually retry a failed permit by re-dispatching the automation task."
+      "summary": "Manually retry a failed permit by requesting it again."
     },
     {
       "agent_domains": [
