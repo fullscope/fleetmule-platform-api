@@ -34,11 +34,21 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from celery.exceptions import SoftTimeLimitExceeded
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.domain_event import DomainEvent
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.workers.tasks import domain_event_relay
+
+# ``domain_events`` is not in any released fleetmule-core yet, and the relay is
+# written to survive that window — it catches the ``ModuleNotFoundError`` and
+# no-ops. A bare import here does not skip in that window: it is a collection
+# error, and pytest aborts the *whole run* on one, so the file written to prove
+# the graceful path is what makes the suite unrunnable for everybody until the
+# pin moves.
+DomainEvent = pytest.importorskip(
+    "fleetmule_core.models.domain_event",
+    reason="fleetmule-core does not carry domain_events at the pinned tag",
+).DomainEvent
 
 _usdot = itertools.count(90_000_001)
 
