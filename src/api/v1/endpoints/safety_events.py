@@ -423,8 +423,8 @@ async def get_driver_safety_period_summary(
         )
         prior_metrics = _metrics_schema(prior_raw)
 
-        # Prefer Samsara snapshot; fall back to Motive for telematics score compare.
-        month_start = start.date().replace(day=1)
+        # Snapshot for the month containing each window's end (not its start).
+        month_start = end.date().replace(day=1)
         score_current = _snapshot_schema(
             await score_svc.get_score_snapshot(
                 db,
@@ -441,7 +441,7 @@ async def get_driver_safety_period_summary(
             )
         )
 
-        prior_month_start = prior_start.date().replace(day=1)
+        prior_month_start = prior_end.date().replace(day=1)
         score_prior = _snapshot_schema(
             await score_svc.get_score_snapshot(
                 db,

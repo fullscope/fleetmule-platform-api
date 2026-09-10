@@ -141,33 +141,53 @@ async def _sync(integration_id: int) -> dict:
             encryption_svc,
             access_token=access_token,
         )
+        await db.commit()
 
-        # Month-to-date snapshots + rolling 30-day live Motive score.
         from fleetmule_core.services.driver_safety_score_service import (
             sync_motive_live_scores,
             sync_motive_monthly_scores,
         )
 
-        score_result = await sync_motive_monthly_scores(
-            db,
-            integration,
-            motive_svc,
-            encryption_svc,
-            api_key=access_token,
-            update_live_driver=False,
-            is_final=False,
-        )
-        live_result = await sync_motive_live_scores(
-            db,
-            integration,
-            motive_svc,
-            encryption_svc,
-            api_key=access_token,
-        )
-        await db.commit()
+        score_result: dict = {}
+        live_result: dict = {}
+        try:
+            score_result = await sync_motive_monthly_scores(
+                db,
+                integration,
+                motive_svc,
+                encryption_svc,
+                api_key=access_token,
+                update_live_driver=True,
+            )
+            live_result = await sync_motive_live_scores(
+                db,
+                integration,
+                motive_svc,
+                encryption_svc,
+                api_key=access_token,
+                driver_ids=score_result.get("no_data_driver_ids") or [],
+            )
+            await db.commit()
+        except Exception:
+            logger.warning(
+                "motive_score_sync_failed",
+                integration_id=integration_id,
+                exc_info=True,
+            )
+            await db.rollback()
+            score_result = {}
+            live_result = {}
+            integration = await CarrierIntegration.find(db, integration_id)
+            if integration is None:
+                return result
 
-        # Recompute composite only for drivers whose live Motive score was written.
-        for driver_id in live_result.get("updated_driver_ids") or []:
+        recompute_ids = list(
+            dict.fromkeys(
+                (score_result.get("updated_driver_ids") or [])
+                + (live_result.get("updated_driver_ids") or [])
+            )
+        )
+        for driver_id in recompute_ids:
             try:
                 app.send_task(
                     "src.workers.tasks.driver_scoring_sync.recompute_driver_score",
@@ -190,7 +210,9 @@ async def _sync(integration_id: int) -> dict:
                     "updated": result.get("events_backfilled", 0),
                 },
                 "Safety scores": {
-                    "updated": live_result.get("updated", 0),
+                    "updated": (
+                        score_result.get("updated", 0) + live_result.get("updated", 0)
+                    ),
                     "snapshots": score_result.get("snapshots", 0),
                 },
             }
@@ -203,6 +225,8 @@ async def _sync(integration_id: int) -> dict:
             matched=result.get("matched", 0),
             unmatched=result.get("unmatched", 0),
             events_backfilled=result.get("events_backfilled", 0),
-            scores_updated=live_result.get("updated", 0),
+            scores_updated=(
+                score_result.get("updated", 0) + live_result.get("updated", 0)
+            ),
         )
         return {**result, "scores": {**score_result, "live": live_result}}

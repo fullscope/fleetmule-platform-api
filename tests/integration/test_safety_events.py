@@ -791,6 +791,63 @@ class TestDriverSafetyPeriodSummaryEndpoint:
 
         assert response.status_code == 422
 
+    @pytest.mark.asyncio
+    async def test_period_summary_since_reset_uses_current_month_score(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from fleetmule_core.models.driver_evaluation_reset import (
+            DriverEvaluationReset,
+            EvaluationResetReason,
+        )
+        from fleetmule_core.models.driver_safety_score_snapshot import (
+            DriverSafetyScoreSnapshot,
+            SafetyScorePeriodType,
+        )
+        from fleetmule_core.services.driver_safety_score_service import (
+            calendar_month_bounds,
+        )
+
+        carrier = await _make_carrier(db, admin_user, usdot="2500006")
+        driver = await _make_driver(db, carrier, email="since-reset-score@example.com")
+        reset_at = datetime.now(UTC) - timedelta(days=95)
+        reset = DriverEvaluationReset(
+            client_id=carrier.id,
+            driver_id=driver.id,
+            reset_at=reset_at,
+            reason=EvaluationResetReason.coaching,
+        )
+        await reset.save(db)
+
+        month_start, month_end = calendar_month_bounds(datetime.now(UTC).date())
+        snap = DriverSafetyScoreSnapshot(
+            client_id=carrier.id,
+            driver_id=driver.id,
+            provider=TelematicsProvider.samsara,
+            period_type=SafetyScorePeriodType.calendar_month,
+            period_start=month_start,
+            period_end=month_end,
+            score=77,
+            score_normalized=77,
+            is_final=False,
+            synced_at=datetime.now(UTC),
+        )
+        await snap.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/period-summary",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["period"] == "since_reset"
+        assert data["score_current"] is not None
+        assert data["score_current"]["score"] == 77
+
 
 class TestDriverScoreSnapshotsEndpoint:
     """Test GET .../safety-events/driver/{id}/score-snapshots"""

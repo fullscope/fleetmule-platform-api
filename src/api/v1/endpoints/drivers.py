@@ -2,7 +2,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Body,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+    status,
+)
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
@@ -204,7 +213,7 @@ async def create_driver_evaluation_reset(
     client: ClientDep,
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    body: EvaluationResetCreate = EvaluationResetCreate(),
+    body: EvaluationResetCreate | None = Body(default=None),
 ) -> Any:
     """Start a new evaluation window after coaching/training.
 
@@ -213,14 +222,15 @@ async def create_driver_evaluation_reset(
     """
     from fleetmule_core.services import driver_safety_score_service as score_svc
 
+    payload = body or EvaluationResetCreate()
     try:
         row = await score_svc.create_evaluation_reset(
             db,
             client_id=client.id,
             driver_id=driver.id,
-            reset_at=body.reset_at,
-            reason=body.reason,
-            note=body.note,
+            reset_at=payload.reset_at,
+            reason=payload.reason,
+            note=payload.note,
             created_by_user_id=current_user.id,
         )
     except ValueError as exc:
