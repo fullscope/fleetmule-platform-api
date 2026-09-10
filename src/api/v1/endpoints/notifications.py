@@ -5,7 +5,11 @@ from typing import Any
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.notification import NotificationType, UserNotification
+from fleetmule_core.models.notification import (
+    NotificationType,
+    UserNotification,
+    in_app_visible,
+)
 from sqlmodel import func, select
 
 from src.api.deps import AsyncSessionDep, CarrierScope, CurrentUser
@@ -74,25 +78,38 @@ _VALID_CATEGORIES = set(NOTIFICATION_CATEGORY_MAP.keys())
 
 
 def _visible_notifications_filter(carrier_ids: list[int]) -> "sa.ColumnElement[bool]":
-    """Build the carrier-access predicate shared by all notification endpoints.
+    """Build the visibility predicate shared by all notification endpoints.
 
-    A ``UserNotification`` row is visible only when either:
-      - ``client_id IS NULL`` (platform/global notifications), or
-      - ``client_id`` is in the caller's current accessible carrier-id set,
-        resolved from explicit ``user_carrier_roles`` membership
-        (``get_carrier_ids`` / ``CarrierScope`` — the same canonical
-        membership query used by every other carrier-scoped dependency).
+    Two independent reasons a row is not the caller's to see.
 
-    There is no admin bypass here: a notification for a carrier the caller
-    no longer belongs to must never be returned, since its ``action_url``
-    would route to a carrier page the caller cannot open.
+    **Carrier access.** A row qualifies only when either ``client_id IS NULL``
+    (platform/global notifications) or ``client_id`` is in the caller's current
+    accessible carrier-id set, resolved from explicit ``user_carrier_roles``
+    membership (``get_carrier_ids`` / ``CarrierScope`` — the same canonical
+    membership query used by every other carrier-scoped dependency). There is
+    no admin bypass here: a notification for a carrier the caller no longer
+    belongs to must never be returned, since its ``action_url`` would route to
+    a carrier page the caller cannot open.
+
+    **In-app suppression.** A keyed send writes a row for every recipient it
+    reached, including one who turned in-app off for that type — that row is
+    the ledger the dedup key matches on next run, and skipping it is what would
+    let a rerun re-send the email. ``in_app_visible`` is fleetmule-core's own
+    clause for excluding them, used here rather than spelled out so there is
+    one definition. Without it, switching a notification type off does the
+    opposite of what it says: the email stops and the bell entry appears
+    anyway.
     """
+    suppression = in_app_visible()
     if carrier_ids:
-        return sa.or_(
-            UserNotification.client_id.is_(None),
-            UserNotification.client_id.in_(carrier_ids),
+        return sa.and_(
+            suppression,
+            sa.or_(
+                UserNotification.client_id.is_(None),
+                UserNotification.client_id.in_(carrier_ids),
+            ),
         )
-    return UserNotification.client_id.is_(None)
+    return sa.and_(suppression, UserNotification.client_id.is_(None))
 
 
 async def _carrier_name_map(
@@ -395,6 +412,11 @@ async def mark_all_as_read(
         select(UserNotification).where(
             UserNotification.user_id == current_user.id,
             UserNotification.is_read == False,  # noqa: E712
+            # Marking one read is what records that the recipient saw it. A
+            # ledger row was never shown to them, so it must not acquire that
+            # claim — and it is invisible to every read above, so nothing here
+            # would ever clear it again.
+            in_app_visible(),
         )
     )
     notifications = result.all()
@@ -427,9 +449,19 @@ async def _get_user_notification(
     user_id: int,
     notification_id: int,
 ) -> UserNotification:
-    """Fetch a notification ensuring it belongs to the given user."""
+    """Fetch a notification ensuring it is the given user's to act on.
+
+    A suppressed ledger row belongs to the user in the ``user_id`` sense and is
+    not theirs to read or delete: it is not on any surface they can see, and
+    deleting one would drop the dedup state that stops the next run mailing
+    them again.
+    """
     notification = await UserNotification.find(db, notification_id)
-    if notification is None or notification.user_id != user_id:
+    if (
+        notification is None
+        or notification.user_id != user_id
+        or notification.in_app_suppressed
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Notification not found",
