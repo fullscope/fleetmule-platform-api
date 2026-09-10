@@ -875,3 +875,48 @@ class TestGlobalConversationOwnershipIsolation:
             headers={"Authorization": f"Bearer {super_admin_token}"},
         )
         assert response.status_code == 404
+
+
+class TestGlobalChatAttachmentUrls:
+    """The global surface re-signs persisted attachments on read too."""
+
+    async def test_listing_global_messages_signs_persisted_attachments(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_settings,
+    ):
+        _chat_enabled_settings(test_settings)
+
+        assert admin_user.id is not None
+        conv = await _make_global_conversation(db, admin_user.id, "With an image")
+
+        msg = ChatMessage(
+            conversation_id=conv.id,
+            role="user",
+            content="Global image",
+            attachments=[
+                {
+                    "filename": "shot.png",
+                    "stored_filename": "shot.png",
+                    "mediaType": "image/png",
+                    "stored_mime": "image/png",
+                    "s3_key": f"chat-uploads/{conv.id}/r1/shot.png",
+                }
+            ],
+        )
+        await msg.save(db)
+
+        s3 = MagicMock()
+        s3.get_presigned_download_url.return_value = "https://s3.example/global?sig=1"
+        with patch("src.routes.chat.get_s3_service", return_value=s3):
+            response = await client.get(
+                f"/api/v1/chat/conversations/{conv.id}/messages",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200, response.text
+        items = response.json()
+        assert items[0]["attachments"][0]["url"] == "https://s3.example/global?sig=1"
