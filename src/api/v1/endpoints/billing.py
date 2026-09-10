@@ -619,11 +619,16 @@ _TOPUP_COLUMNS = [
     billing_export.ExportColumn("receipt_number", "Receipt #"),
 ]
 
+# The three text columns are very unevenly sized on this table — a Type is one
+# short label, a Description carries a screening kind plus a full driver name —
+# so they declare PDF widths rather than splitting the row evenly.  Weights are
+# relative; the values below leave Type wide enough for "Clearinghouse" and
+# Carrier wide enough for a typical company name on one line.
 _LEDGER_COLUMNS = [
     billing_export.ExportColumn("created_at", "Date", "datetime"),
-    billing_export.ExportColumn("entry_type", "Type"),
-    billing_export.ExportColumn("carrier_name", "Carrier"),
-    billing_export.ExportColumn("description", "Description"),
+    billing_export.ExportColumn("entry_type", "Type", width=1.3),
+    billing_export.ExportColumn("carrier_name", "Carrier", width=2.6),
+    billing_export.ExportColumn("description", "Description", width=3.6),
     billing_export.ExportColumn("amount_cents", "Amount", "money"),
     billing_export.ExportColumn("balance_after_cents", "Balance", "money"),
 ]
