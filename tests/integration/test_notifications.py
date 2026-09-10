@@ -854,3 +854,180 @@ class TestNotificationsCarrierScoping:
         items = {item["title"]: item for item in response.json()["items"]}
         assert items["Carrier notif"]["carrier_name"] == "Acme Trucking"
         assert items["Global notif"]["carrier_name"] is None
+
+
+# ---------------------------------------------------------------------------
+# Ledger rows must never reach the bell
+# ---------------------------------------------------------------------------
+
+
+class TestSuppressedRowsAreNotNotifications:
+    """``in_app_suppressed`` rows are dedup bookkeeping, not notifications.
+
+    A keyed send writes a row for *every* recipient it reached, including one
+    who turned in-app off for that type — that row is the ledger the key
+    matches on next run, and skipping it is what would let a rerun re-send the
+    email. The flag carries the preference instead, and every in-app read has
+    to exclude it (``in_app_visible`` in fleetmule-core).
+
+    Without that, turning a notification type off does the opposite of what it
+    says: the email stops and the bell entry appears anyway.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_ledger_row_is_not_listed(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        await _create_notification(db, test_user.id, title="Visible")
+        await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert [n["title"] for n in data["items"]] == ["Visible"]
+        assert data["total"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_ledger_row_is_not_in_the_unread_badge(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        await _create_notification(db, test_user.id, title="Visible")
+        await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/unread-count",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_a_ledger_row_is_not_in_the_category_counts(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        await _create_notification(db, test_user.id, title="Visible")
+        await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+
+        response = await client.get(
+            "/api/v1/notifications/category-counts",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        total = sum(c["total"] for c in response.json())
+        assert total == 1
+
+    @pytest.mark.asyncio
+    async def test_a_ledger_row_is_not_on_the_calendar(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """The calendar builds its own query rather than reusing the listing's,
+        so the shared predicate reaching it is worth asserting rather than
+        assuming."""
+        from datetime import UTC, datetime
+
+        await _create_notification(db, test_user.id, title="Visible")
+        await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+        month = datetime.now(UTC).strftime("%Y-%m")
+
+        response = await client.get(
+            f"/api/v1/notifications/calendar?month={month}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        assert sum(day["count"] for day in response.json()) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_ledger_row_cannot_be_deleted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Deleting one would drop the dedup state that stops the next run
+        mailing this recipient again."""
+        ledger = await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+
+        response = await client.delete(
+            f"/api/v1/notifications/{ledger.id}",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 404
+        assert await db.get(UserNotification, ledger.id) is not None
+
+    @pytest.mark.asyncio
+    async def test_a_ledger_row_cannot_be_fetched_by_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """It is not the recipient's notification to read or delete."""
+        ledger = await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+
+        response = await client.post(
+            f"/api/v1/notifications/{ledger.id}/read",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_read_all_leaves_ledger_rows_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """Marking one read is what proves the recipient saw it. A row they
+        were never shown must not acquire that claim."""
+        ledger = await _create_notification(
+            db, test_user.id, title="Ledger only", in_app_suppressed=True
+        )
+
+        response = await client.post(
+            "/api/v1/notifications/read-all",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 200
+        await db.refresh(ledger)
+        assert ledger.is_read is False
