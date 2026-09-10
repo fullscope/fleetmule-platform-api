@@ -7335,7 +7335,8 @@
               "cron_agent",
               "document_ai_backfill",
               "proactive_followup",
-              "daily_brief"
+              "daily_brief",
+              "event_agent"
             ],
             "title": "ScheduledTaskType",
             "type": "string"
@@ -29746,7 +29747,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/trigger",
-      "summary": "Creates a new run record and dispatches it to the Celery worker immediately, outside its normal interval schedule. Returns the created run (initially status=pending); poll list_scheduled_task_runs or get_scheduled_task to see final status/output."
+      "summary": "Runs a scheduled task now, outside its schedule. Three types always refuse and must not be retried: proactive_followup and daily_brief return 403 (outbound messages, managed from Molly settings), event_agent returns 422 (its runs are about a specific event; a manual one has none). Otherwise returns the created run (status=pending); poll list_scheduled_task_runs for the outcome."
     },
     {
       "agent_domains": [
@@ -32460,6 +32461,11 @@
                   "alert_nudge_enabled": {
                     "default": true,
                     "title": "Alert Nudge Enabled",
+                    "type": "boolean"
+                  },
+                  "event_agents_enabled": {
+                    "default": false,
+                    "title": "Event Agents Enabled",
                     "type": "boolean"
                   },
                   "proactive_followups_enabled": {

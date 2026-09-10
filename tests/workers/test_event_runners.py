@@ -1,0 +1,498 @@
+"""The two things that execute an event-driven run.
+
+``event_handler_runner`` runs a named Python function; ``event_agent_runner``
+wakes the orchestrator. They are separate on purpose — only one of them costs a
+carrier's AI allowance — and they share ``headless_run`` for the questions where
+two answers would be one too many.
+
+What is tested hardest here is the *failure* path, because it is the one nobody
+sees until it matters. A run row is written twice: ``running`` when the work
+starts and a terminal status when it ends, and the second write has to survive
+the thing it is reporting on. When the work fails *at the database* the session
+it shares is left needing a rollback, so an ``except`` clause that writes the
+status without recovering first raises ``PendingRollbackError`` out of
+``commit()`` — leaving a run stuck at ``running``, the real error replaced by
+SQLAlchemy's complaint about it, and nothing on the automations page.
+
+asyncio_mode = "auto" — bare ``async def test_*`` needs no decorator.
+"""
+
+from __future__ import annotations
+
+import itertools
+from contextlib import asynccontextmanager
+from unittest.mock import patch
+
+import fleetmule_core.models  # noqa: F401 — registers every table on the metadata
+import pytest
+import pytest_asyncio
+from celery.exceptions import SoftTimeLimitExceeded
+
+# Skipped, not a collection error, while the ``fleetmule-core`` pin predates
+# the release carrying these models — which is the window this repo ships into
+# by design (the code under test guards for it too). A module-scope
+# ``from fleetmule_core... import`` there is not one skipped file: pytest
+# aborts the *entire run* on a collection error, so nobody can run any of the
+# suite until the pin moves.
+pytest.importorskip(
+    "fleetmule_core.models.domain_event",
+    reason="fleetmule-core pin predates the domain-event outbox",
+)
+pytest.importorskip(
+    "fleetmule_core.models.candidate_step_state",
+    reason="fleetmule-core pin predates candidate_step_states",
+)
+
+from fleetmule_core.models.carrier import Carrier
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.domain_event import DomainEvent
+from fleetmule_core.models.scheduled_task import (
+    RunStatus,
+    ScheduledTask,
+    ScheduledTaskRun,
+    ScheduledTaskStatus,
+    ScheduledTaskType,
+    TriggeredBy,
+)
+from fleetmule_core.models.user import User, UserRole
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import StaticPool
+from sqlmodel import SQLModel, col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.workers import headless_run
+from src.workers.headless_run import HeadlessRunResult
+from src.workers.tasks import event_agent_runner, event_handler_runner
+
+_seq = itertools.count(66_000_001)
+
+
+@pytest_asyncio.fixture
+async def db():
+    """A session that owns its transaction, like the real worker's.
+
+    The shared ``db`` fixture binds to an already-begun ``Connection`` so the
+    whole test can be unwound at teardown. Under that scheme an explicit
+    mid-test ``rollback()`` unwinds the *entire* outer transaction — including
+    the carrier, task and run committed during setup — which is the opposite
+    of what production does and would make the failure tests below pass for
+    the wrong reason, or fail for one.
+
+    Bound to the engine instead, matching ``get_async_db()``: ``commit()`` is
+    durable and ``rollback()`` undoes only the work since the last one. Same
+    reasoning, and the same shape, as ``sqlmodel_db`` in
+    ``tests/integration/test_automation_document_ai_backfill.py``.
+    """
+    engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(SQLModel.metadata.create_all)
+
+    async with AsyncSession(engine, expire_on_commit=False) as session:
+        yield session
+
+    await engine.dispose()
+
+
+_HANDLER_CONFIG = {
+    "catalog_key": "hiring_step_blocked_post",
+    "handler": "hiring_step_blocked_post",
+    "event_types": ["hiring_step_blocked"],
+    "entity_types": ["driver"],
+    "mode": "deterministic",
+}
+
+_LLM_CONFIG = {
+    "catalog_key": "screening_verdict_summary",
+    "event_types": ["screening_complete"],
+    "entity_types": ["driver"],
+    "mode": "llm",
+    "autonomy": "report_only",
+}
+
+
+async def _carrier(db: AsyncSession, *, deleted: bool = False) -> Carrier:
+    carrier = Carrier(
+        name="Runners LLC",
+        usdot_number=str(next(_seq)),
+        driver_count=0,
+        vehicle_count=0,
+        settings={"assistant": {"event_agents_enabled": True}},
+    )
+    if deleted:
+        from datetime import UTC, datetime
+
+        carrier.deleted_at = datetime.now(UTC)
+    await carrier.save(db)
+    return carrier
+
+
+async def _owner(db: AsyncSession, carrier: Carrier) -> User:
+    """An active ``carrier_owner``, which is who a seeded trigger runs as."""
+    role = (
+        await db.exec(
+            select(CarrierRole).where(col(CarrierRole.name) == "carrier_owner")
+        )
+    ).first()
+    if role is None:
+        role = CarrierRole(name="carrier_owner", description="owner")
+        await role.save(db)
+    user = User(
+        email=f"owner{next(_seq)}@example.com",
+        hashed_password="x",
+        first_name="Olive",
+        last_name="Owner",
+        role=UserRole.manager,
+        is_active=True,
+    )
+    await user.save(db)
+    await UserCarrierRole(
+        user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
+    ).save(db)
+    return user
+
+
+async def _setup(
+    db: AsyncSession, *, config: dict | None = None, carrier: Carrier | None = None
+) -> tuple[Carrier, ScheduledTask, DomainEvent, ScheduledTaskRun]:
+    carrier = carrier or await _carrier(db)
+    task = ScheduledTask(
+        client_id=carrier.id,
+        name="trigger",
+        task_type=ScheduledTaskType.event_agent,
+        status=ScheduledTaskStatus.active,
+        config=config or _HANDLER_CONFIG,
+    )
+    await task.save(db)
+    event = DomainEvent(
+        client_id=carrier.id,
+        event_type=(config or _HANDLER_CONFIG)["event_types"][0],
+        entity_type="driver",
+        entity_id=1,
+        entity_name="Dana Candidate",
+    )
+    await event.save(db)
+    run = ScheduledTaskRun(
+        scheduled_task_id=task.id,
+        client_id=carrier.id,
+        status=RunStatus.pending,
+        triggered_by=TriggeredBy.event,
+        trigger_event_id=event.id,
+    )
+    await run.save(db)
+    await db.commit()
+    return carrier, task, event, run
+
+
+def _db_ctx(db: AsyncSession):
+    @asynccontextmanager
+    async def _ctx():
+        yield db
+
+    return _ctx
+
+
+class TestDeterministicRunner:
+    async def test_success_records_what_the_handler_did(self, db: AsyncSession):
+        _c, task, event, run = await _setup(db)
+
+        async def _handler(_db, _ctx):
+            return {"created": 1}
+
+        with (
+            patch.object(event_handler_runner, "get_async_db", _db_ctx(db)),
+            patch.dict(
+                "src.workers.tasks.event_handlers.EVENT_HANDLERS",
+                {"hiring_step_blocked_post": _handler},
+            ),
+        ):
+            assert (
+                await event_handler_runner._execute(task.id, run.id, event.id) is True
+            )
+
+        await db.refresh(run)
+        assert run.status is RunStatus.success
+        assert run.output_data["event_id"] == event.id
+        assert run.output_data["created"] == 1
+        # The line a person reads on the automations page.
+        assert run.output_text == "hiring_step_blocked_post: 1 created."
+        assert run.duration_ms is not None
+
+    async def test_missing_rows_report_not_visible_rather_than_failing(
+        self, db: AsyncSession
+    ):
+        """The relay enqueues before it commits, so arriving early is normal."""
+        _c, task, event, run = await _setup(db)
+        with patch.object(event_handler_runner, "get_async_db", _db_ctx(db)):
+            assert (
+                await event_handler_runner._execute(task.id, 9_999_999, event.id)
+                is False
+            )
+
+    async def test_a_run_somebody_already_took_is_not_run_again(self, db: AsyncSession):
+        _c, task, event, run = await _setup(db)
+        run.status = RunStatus.success
+        db.add(run)
+        await db.commit()
+
+        called = False
+
+        async def _handler(_db, _ctx):
+            nonlocal called
+            called = True
+            return {}
+
+        with (
+            patch.object(event_handler_runner, "get_async_db", _db_ctx(db)),
+            patch.dict(
+                "src.workers.tasks.event_handlers.EVENT_HANDLERS",
+                {"hiring_step_blocked_post": _handler},
+            ),
+        ):
+            assert (
+                await event_handler_runner._execute(task.id, run.id, event.id) is True
+            )
+        assert called is False
+
+    async def test_soft_deleted_carrier_fails_the_run_legibly(self, db: AsyncSession):
+        carrier = await _carrier(db, deleted=True)
+        _c, task, event, run = await _setup(db, carrier=carrier)
+        with patch.object(event_handler_runner, "get_async_db", _db_ctx(db)):
+            assert (
+                await event_handler_runner._execute(task.id, run.id, event.id) is True
+            )
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == "Carrier is no longer active."
+
+    async def test_handler_this_deploy_cannot_run_says_so(self, db: AsyncSession):
+        """Reachable in the window between the fm-core release and this one."""
+        _c, task, event, run = await _setup(
+            db, config={**_HANDLER_CONFIG, "handler": "hiring_step_blocked_post"}
+        )
+        with (
+            patch.object(event_handler_runner, "get_async_db", _db_ctx(db)),
+            patch.dict(
+                "src.workers.tasks.event_handlers.EVENT_HANDLERS", {}, clear=True
+            ),
+        ):
+            assert (
+                await event_handler_runner._execute(task.id, run.id, event.id) is True
+            )
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert "hiring_step_blocked_post" in run.error_message
+
+    async def test_a_handler_that_fails_at_the_database_still_records_why(
+        self, db: AsyncSession
+    ):
+        """The regression this file exists for.
+
+        A handler that trips a constraint leaves the session needing a
+        rollback. Writing the failure straight onto it raises
+        ``PendingRollbackError`` out of ``commit()`` instead: the run stays at
+        ``running`` until the zombie reaper finds it, and the error that caused
+        it is replaced by SQLAlchemy's complaint about the error.
+        """
+        _c, task, event, run = await _setup(db)
+
+        async def _handler(_db, _ctx):
+            # Exactly what a second insert against ``uq_run_per_task_event``
+            # does — the handlers write dedup-keyed rows, so this is the
+            # ordinary way for one to fail, not an exotic one.
+            _db.add(
+                ScheduledTaskRun(
+                    scheduled_task_id=task.id,
+                    client_id=task.client_id,
+                    status=RunStatus.pending,
+                    triggered_by=TriggeredBy.event,
+                    trigger_event_id=event.id,
+                )
+            )
+            await _db.flush()
+
+        with (
+            patch.object(event_handler_runner, "get_async_db", _db_ctx(db)),
+            patch.dict(
+                "src.workers.tasks.event_handlers.EVENT_HANDLERS",
+                {"hiring_step_blocked_post": _handler},
+            ),
+        ):
+            assert (
+                await event_handler_runner._execute(task.id, run.id, event.id) is True
+            )
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed, "run left stuck at running"
+        assert "IntegrityError" in run.error_message
+        assert run.finished_at is not None
+
+    async def test_timeout_is_recorded_before_celery_is_told(self, db: AsyncSession):
+        """Marked first, then re-raised — otherwise the row sits at running."""
+        _c, task, event, run = await _setup(db)
+
+        async def _handler(_db, _ctx):
+            raise SoftTimeLimitExceeded()
+
+        with (
+            patch.object(event_handler_runner, "get_async_db", _db_ctx(db)),
+            patch.dict(
+                "src.workers.tasks.event_handlers.EVENT_HANDLERS",
+                {"hiring_step_blocked_post": _handler},
+            ),
+            pytest.raises(SoftTimeLimitExceeded),
+        ):
+            await event_handler_runner._execute(task.id, run.id, event.id)
+
+        await db.refresh(run)
+        assert run.status is RunStatus.timeout
+        assert run.error_message == "Handler exceeded its time limit."
+
+
+class TestSummaryLine:
+    """What the automations page says a run did has to match what it did."""
+
+    def test_a_run_that_did_nothing_says_so(self):
+        assert event_handler_runner._summarise("h", {"skipped": "no candidate"}) == (
+            "h: nothing to do (no candidate)."
+        )
+
+    def test_counts_are_named(self):
+        assert event_handler_runner._summarise("h", {"created": 2}) == "h: 2 created."
+
+    def test_zero_is_not_dressed_up_as_success(self):
+        assert event_handler_runner._summarise("h", {"created": 0}) == "h: 0 created."
+
+    def test_a_result_with_no_counts_does_not_invent_one(self):
+        assert event_handler_runner._summarise("h", {}) == "h: no changes."
+
+
+class TestAgentRunner:
+    async def test_preflight_refusal_is_worded_for_the_carrier(self, db: AsyncSession):
+        """A carrier-fixable reason lands in the row the automations page shows."""
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG)
+
+        with (
+            patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+            patch.object(
+                event_agent_runner, "_run", side_effect=AssertionError("must not run")
+            ),
+            patch("src.workers.agent_support.ensure_worker_agents_configured"),
+        ):
+            assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        # No creator and no active owner on this carrier.
+        assert "nobody to run as" in run.error_message
+
+    async def test_the_model_path_is_the_one_that_charges_credit(
+        self, db: AsyncSession
+    ):
+        """The single difference between the two headless callers.
+
+        Charging the deterministic path would spend a carrier's AI allowance on
+        arithmetic, so this keyword is the whole reason the parameter exists —
+        and nothing else asserts it arrives.
+        """
+        carrier = await _carrier(db)
+        owner = await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        await db.commit()
+
+        seen: dict = {}
+        real_preflight = headless_run.preflight_headless_run
+
+        async def _spy(db_, **kwargs):
+            seen.update(kwargs)
+            return kwargs["user"]
+
+        async def _fake_run(**kwargs):
+            return HeadlessRunResult(
+                output="A summary.", input_tokens=11, output_tokens=22
+            )
+
+        with (
+            patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+            patch.object(headless_run, "preflight_headless_run", _spy),
+            patch.object(event_agent_runner, "_run", _fake_run),
+            patch("src.workers.agent_support.ensure_worker_agents_configured"),
+        ):
+            assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+        assert seen["charge_credits"] is True
+        assert seen["client_id"] == carrier.id
+        # Resolved through the real identity rule, not handed in by the test.
+        assert seen["user"].id == owner.id
+        assert real_preflight is headless_run.preflight_headless_run
+
+        await db.refresh(run)
+        assert run.status is RunStatus.success
+        assert run.output_text == "A summary."
+        assert run.input_tokens == 11
+        assert run.output_tokens == 22
+
+    async def test_an_agent_failing_at_the_database_still_records_why(
+        self, db: AsyncSession
+    ):
+        """Same recovery as the deterministic runner — an agent tool writes too."""
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        await db.commit()
+
+        async def _spy(db_, **kwargs):
+            return kwargs["user"]
+
+        async def _fake_run(**kwargs):
+            # An agent tool writing a row that collides — a failed *flush*,
+            # which is what actually leaves the session needing a rollback. An
+            # ``execute()`` that merely errors does not, so a test using one
+            # passes with or without the recovery.
+            kwargs["db"].add(
+                ScheduledTaskRun(
+                    scheduled_task_id=task.id,
+                    client_id=task.client_id,
+                    status=RunStatus.pending,
+                    triggered_by=TriggeredBy.event,
+                    trigger_event_id=event.id,
+                )
+            )
+            await kwargs["db"].flush()
+            return HeadlessRunResult(output="")
+
+        with (
+            patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+            patch.object(headless_run, "preflight_headless_run", _spy),
+            patch.object(event_agent_runner, "_run", _fake_run),
+            patch("src.workers.agent_support.ensure_worker_agents_configured"),
+        ):
+            assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed, "run left stuck at running"
+        assert run.error_message
+
+
+class TestAutonomyPrompt:
+    """``report_only`` is told to the model; it is not a sandbox."""
+
+    def test_report_only_forbids_settings_changes(self):
+        text = event_agent_runner._prefix(
+            event_type="screening_complete", entity_name="Dana", autonomy="report_only"
+        )
+        assert "about Dana" in text
+        assert "must not change carrier settings" in text
+
+    def test_acting_mode_drops_only_that_clause(self):
+        text = event_agent_runner._prefix(
+            event_type="screening_complete", entity_name=None, autonomy="act_tasks"
+        )
+        assert "about" not in text.split("Triggering event:")[1].split("\n")[0]
+        assert "must not change carrier settings" not in text
+        # The external-contact rule holds in both modes.
+        assert "must not message a driver" in text

@@ -44,6 +44,9 @@ _PROBE_QUEUE = "agents-probe"
 
 _AGENT_TASKS = (
     "src.workers.tasks.agent_runner.execute_cron_agent",
+    # A multi-minute model run, unlike its deterministic sibling, which stays
+    # on the default queue in ``_STAYS_PUT`` below.
+    "src.workers.tasks.event_agent_runner.execute_event_agent",
     "src.workers.tasks.background_agent.execute_background_agent",
 )
 
@@ -55,6 +58,8 @@ _TASK_MODULES = (
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.scheduler",
     "src.workers.tasks.domain_event_relay",
+    "src.workers.tasks.event_handler_runner",
+    "src.workers.tasks.event_agent_runner",
 )
 
 #: DB-only beat job that cleans up after killed agent workers.
@@ -75,6 +80,10 @@ _STAYS_PUT = (
     # behind the last ones — and its own beat interval is 15s, so it is the
     # most sensitive job on the platform to a wedged queue.
     "src.workers.tasks.domain_event_relay.relay_domain_events",
+    # A deterministic handler makes no model call — it is DB work measured in
+    # milliseconds. The agent queue exists to keep long model runs away from
+    # timer-driven work, not to collect everything the assistant touches.
+    "src.workers.tasks.event_handler_runner.execute_event_handler",
 )
 
 #: Every name above that must resolve to a real task today. A routing assertion

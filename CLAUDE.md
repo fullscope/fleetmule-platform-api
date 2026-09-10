@@ -92,14 +92,57 @@ things about it read like bugs and are not:
   Terminal rows carry `failed_at`; `attempts = 0` there means the relay
   declined to dispatch (soft-deleted carrier) rather than gave up.
 
-`dispatch_domain_event(db, event)` is the seam subscribers plug into and
-returns nothing today — the trigger catalog is a later workstream. It takes the
-session holding the claim on purpose: a subscriber's own run row has to commit
-with `published_at`, or a crash between two commits leaves a run recorded for
-an event still pending. Like `automation_runner`, the relay stays off
-`AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent runs,
-so behind them it would be delivering the events that wake the next runs from
-behind the last ones.
+`dispatch_domain_event(db, event, redis=…)` is the seam subscribers plug into.
+It takes
+the session holding the claim on purpose: a subscriber's own run row has to
+commit with `published_at`, or a crash between two commits leaves a run
+recorded for an event still pending. Like `automation_runner`, the relay stays
+off `AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent
+runs, so behind them it would be delivering the events that wake the next runs
+from behind the last ones.
+
+It feeds `services/event_trigger_dispatch.py`, which turns one event into runs
+for the carrier's `event_agent` subscriptions. Four gates, cheapest first:
+match (type, entity, source, payload conditions) → the carrier's
+`assistant.event_agents_enabled` → a daily cap → a Redis cooldown keyed on the
+*entity*, not the event. Only the last step is a guarantee: the run row's
+`uq_run_per_task_event` is what makes a redelivery a no-op, and everything
+above it only makes refusing cheaper. Redis being absent or broken dispatches
+rather than refuses — the index still holds, so an outage costs coalescing and
+not correctness.
+
+**The message goes out before the run row commits**, keeping the relay's own
+ordering. That leaves a window where a worker cannot see the run yet, which
+`event_handler_runner` and `event_agent_runner` handle by retrying rather than
+giving up; if the transaction rolled back instead, the row never appears, the
+retries run out, and the event is still pending for the next pass. Committing
+first would close that window and open a worse one — a run nobody executes and
+an event marked done.
+
+Two runners, on purpose. `event_handler_runner` executes a named function from
+`event_handlers.EVENT_HANDLERS`: no model call, no credit check, default queue.
+`event_agent_runner` wakes the orchestrator, charges `CATEGORY_MOLLY_AGENT`,
+and is routed to the agent queue by `AGENT_TASK_GLOBS`. Charging the
+deterministic path would spend a carrier's AI allowance on arithmetic and stop
+it noticing things the moment the allowance ran out.
+
+`workers/headless_run.py` is what `event_agent_runner` and `agent_runner`
+share — the two callers that run a model unattended, not the deterministic
+one, which needs no identity at all. It carries membership, credit, the Gemini
+backoff, the turn note, and the one-shot output guard. The guard is the half
+that is easy to leave behind and the one that matters most: nobody is reading,
+so an answer ending in "Would you like me to?" is not a short report but no
+report, and without the guard it is recorded as a successful run and — on the
+scheduled path — delivered to a customer. It buys exactly one corrective turn
+and then fails the run. Identity is deliberately *not* shared: a scheduled
+automation runs as its author or not at all, while a platform-seeded trigger
+has no author and stands in as an active `carrier_owner` via
+`resolve_system_run_identity`. Giving the scheduled path that fallback would
+hand a run whose author is gone access nobody granted.
+
+`EVENT_HANDLERS` is also the contract with `fm-core`: the catalog there is
+seeded against `frozenset(EVENT_HANDLERS)`, so a subscription is never written
+for a handler this deploy cannot run.
 
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 

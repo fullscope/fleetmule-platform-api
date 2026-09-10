@@ -534,10 +534,47 @@ async def _handle_compliance_scan(db, task, run):
 
 
 async def _compliance_scan_system(db, task):
-    """System task: run the compliance scan engine."""
+    """System task: run the compliance scan engine, and the time-based sweeps.
+
+    The two sweeps ride along here rather than getting a beat entry of their
+    own because they answer the same kind of question this scan already asks —
+    what is true today that nobody has been told about — and because both are
+    idempotent per period, so sharing the scan's cadence costs nothing.
+
+    They are the producers for the events nothing else emits: everything else
+    is woken by a change, and "a candidate has been stuck for three days" and
+    "this document expires next month" are both facts about time passing that
+    no state change announces.
+
+    Each is guarded separately. A sweep that fails must not take the alert scan
+    down with it — the alerts are what this task exists for, and the sweeps are
+    what it grew.
+    """
     from fleetmule_core.services.compliance_service import generate_client_alerts
 
     scan_result = await generate_client_alerts(task.client_id, db)
+
+    stalled = 0
+    expiring = 0
+    try:
+        # Imported inside the guard, not above it. ``readiness_sweeps`` arrives
+        # in a ``fleetmule-core`` release later than the pin this ships
+        # against, and an ImportError raised at the top of this function takes
+        # the *alert scan* down with it — the mandatory automation, for every
+        # carrier, until the pin moves. That is the exact opposite of what the
+        # docstring above promises, and it is why the sibling
+        # ``_record_readiness_transitions`` imports inside its guard too.
+        from fleetmule_core.services import readiness_sweeps
+
+        stalled = await readiness_sweeps.emit_stalled_candidates(db, task.client_id)
+        expiring = await readiness_sweeps.notify_expiring_documents(db, task.client_id)
+        await db.commit()
+    except Exception:
+        # Logged and swallowed, deliberately: the alert scan above has already
+        # committed its work, and reporting the whole run failed would hide
+        # that from the automations page.
+        await db.rollback()
+        logger.exception("compliance_scan_sweeps_failed", client_id=task.client_id)
 
     return {
         "output_text": (
@@ -547,7 +584,11 @@ async def _compliance_scan_system(db, task):
             f"Resolved: {scan_result['auto_resolved']}, "
             f"Active: {scan_result['total_active']}."
         ),
-        "output_data": scan_result,
+        "output_data": {
+            **scan_result,
+            "stalled_candidates": stalled,
+            "expiring_documents": expiring,
+        },
     }
 
 

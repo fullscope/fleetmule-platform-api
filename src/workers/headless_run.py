@@ -1,0 +1,441 @@
+"""The parts of an unattended Molly run that are not about the clock.
+
+``agent_runner`` was the only headless caller, so everything a headless run
+needs lived inside it: resolving whose identity the run acts under, checking
+that identity still has access, checking the carrier's credit, building the
+orchestrator, and guarding against a reply that reads as though somebody is
+sitting there. Event-driven runs need all of it and none of the scheduling
+around it, so it lives here.
+
+What stayed behind in ``agent_runner`` is what is genuinely about a *scheduled*
+run: the Celery task, the run-row lifecycle with its zombie reclaim, and the
+delivery of the output to the carrier's channels. Splitting it that way means
+the two callers cannot drift on the questions that matter — who is this running
+as, may it run at all, and what counts as a usable answer — while each keeps its
+own answer to when.
+
+**The output guard is the half that is easy to leave behind.** An unattended run
+that comes back with "Would you like me to open a task for that?" has produced
+nothing, and there is nobody to reply: without the guard it is recorded as a
+successful summary and, on the scheduled path, delivered to a customer. It is
+one corrective turn and then a failure, and it belongs to *every* headless
+caller rather than to whichever one was written first.
+
+**Identity is the interesting one.** A scheduled automation runs as the person
+who saved it, which is a real answer with a real audit trail. An event-driven
+trigger is seeded by the platform and has no author, so it needs a stand-in:
+today an active ``carrier_owner``, and the service identity the governance
+workstream introduces once that exists. The fallback is deliberately narrow —
+an owner, active, of this carrier — because "run as somebody" is an authority
+question and the wrong answer is a run acting with more access than anyone
+intended.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any
+
+import structlog
+from fleetmule_core.models.carrier_role import CarrierRole
+from fleetmule_core.models.scheduled_task import ScheduledTask
+from fleetmule_core.models.user import User
+from fleetmule_core.models.user_carrier_role import UserCarrierRole
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
+
+logger = structlog.get_logger()
+
+#: The carrier role a system-owned run stands in as when it has no author.
+#: Owner rather than admin: it is the role every carrier is guaranteed to have,
+#: and picking the widest available role would make the stand-in an escalation.
+_SYSTEM_RUN_ROLE = "carrier_owner"
+
+
+class HeadlessPreflightError(RuntimeError):
+    """A run that cannot start, with a message meant for the person reading it.
+
+    Raised for the things a carrier can fix — a deactivated author, an author
+    who lost access, a spent credit limit — as opposed to the things that are
+    ours. The message lands in ``ScheduledTaskRun.error_message`` and is shown
+    in the automations UI, so it says what to do rather than what went wrong.
+    """
+
+
+class HeadlessOutputError(RuntimeError):
+    """The run finished but produced nothing worth recording.
+
+    Deliberately *not* a :class:`HeadlessPreflightError`: both end the run with
+    a message the carrier reads, but one means the run never started and the
+    other means it ran, was paid for, and came back asking a question. A caller
+    that reports the second as the first tells an operator the preflight
+    refused a run that in fact made two model calls.
+    """
+
+
+@dataclass
+class HeadlessRunResult:
+    """What one orchestrator run produced."""
+
+    output: str
+    input_tokens: int = 0
+    output_tokens: int = 0
+    turn_note: dict = field(default_factory=dict)
+    trace_id: str | None = None
+
+
+async def resolve_system_run_identity(
+    db: AsyncSession, task: ScheduledTask
+) -> User | None:
+    """Whose identity a run of *task* acts under, or ``None`` if nobody can.
+
+    ``created_by`` first: a scheduled automation runs as the person who saved
+    it, and that is the answer with an audit trail behind it. Falling back only
+    when there is no author at all — a platform-seeded trigger — rather than
+    whenever the author is unusable, because an automation whose creator was
+    deactivated should say so rather than quietly run as somebody else.
+
+    The fallback is an active ``carrier_owner`` of this carrier, chosen by id
+    so the same carrier resolves to the same person on every run: an identity
+    that moves between runs makes an audit trail unreadable.
+    """
+    if task.created_by is not None:
+        return await db.get(User, task.created_by)
+
+    owner = (
+        await db.exec(
+            select(User)
+            .join(UserCarrierRole, col(UserCarrierRole.user_id) == col(User.id))
+            .join(
+                CarrierRole, col(CarrierRole.id) == col(UserCarrierRole.carrier_role_id)
+            )
+            .where(
+                col(UserCarrierRole.carrier_id) == task.client_id,
+                col(CarrierRole.name) == _SYSTEM_RUN_ROLE,
+                col(User.is_active).is_(True),
+            )
+            .order_by(col(User.id))
+            .limit(1)
+        )
+    ).first()
+    return owner
+
+
+async def preflight_headless_run(
+    db: AsyncSession,
+    *,
+    client_id: int,
+    user: User | None,
+    charge_credits: bool,
+) -> User:
+    """Check a run may start, and return the identity it runs as.
+
+    Raises :class:`HeadlessPreflightError` with a message for the carrier.
+
+    A caller that resolved the identity itself may refuse before getting here,
+    with a reason this function cannot know — ``agent_runner`` says "the
+    creator is missing" because the identity it looked for was an author. What
+    is left is what every headless run needs regardless of whose identity it
+    turned out to be.
+
+    *charge_credits* is the one thing that differs between the two callers, and
+    it is not a convenience: a deterministic handler makes no model call, so
+    charging its run against the monthly AI allowance would spend a carrier's
+    budget on arithmetic — and, worse, would stop deterministic work the moment
+    the allowance ran out, which is exactly when somebody most needs the
+    platform still noticing things.
+    """
+    if user is None:
+        # Deliberately does not say *why* there is nobody: this function is
+        # handed an identity, it does not resolve one, so "no creator" and "no
+        # owner to stand in" are both guesses from here. The caller that did
+        # the resolving is the only one that knows which.
+        raise HeadlessPreflightError(
+            "This automation has nobody to run as — re-save it as an active "
+            "member of this carrier."
+        )
+    if not user.is_active:
+        raise HeadlessPreflightError(
+            "This automation's creator is missing or deactivated — "
+            "re-save the automation as an active user to run it."
+        )
+
+    membership = (
+        await db.exec(
+            select(UserCarrierRole).where(
+                col(UserCarrierRole.user_id) == user.id,
+                col(UserCarrierRole.carrier_id) == client_id,
+            )
+        )
+    ).first()
+    if membership is None:
+        raise HeadlessPreflightError(
+            "This automation's creator no longer has access to this carrier — "
+            "re-save the automation as an active member of this carrier."
+        )
+
+    if charge_credits:
+        from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
+            CATEGORY_MOLLY_AGENT,
+        )
+        from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
+            check_credit_limit,
+        )
+
+        allowed, _used, _limit = await check_credit_limit(
+            db, client_id, CATEGORY_MOLLY_AGENT
+        )
+        if not allowed:
+            raise HeadlessPreflightError(
+                "Monthly AI agent credit limit reached for this carrier — "
+                "contact your administrator or wait for next month's reset."
+            )
+
+    return user
+
+
+def build_headless_deps(
+    *,
+    user: User,
+    client_id: int,
+    db: AsyncSession,
+    surface_name: str,
+    metadata: dict[str, Any],
+) -> Any:
+    """The ``PlatformDeps`` an unattended run needs.
+
+    Imported here rather than at module scope for the reason every other worker
+    does it: ``fleetmule_agents`` pulls in the model layer, and a worker that
+    never runs an agent should not pay for it at import.
+    """
+    from fleetmule_agents.core.deps import PlatformDeps  # noqa: PLC0415
+
+    from src.settings import get_settings  # noqa: PLC0415
+
+    settings = get_settings()
+
+    # api_base_url feeds the auto-generated REST tools, which make real HTTP
+    # calls back to this API. Sourced from the agents config because
+    # ``APP_AGENTS_CONFIG`` honours container networking and localhost would be
+    # wrong from a separate worker container; the localhost fallback is for
+    # unit tests that stub the preflight so ``configure()`` never ran.
+    from fleetmule_agents.core.config import _current_config  # noqa: PLC0415
+
+    try:
+        api_base_url = _current_config().api_base_url
+    except Exception:
+        api_base_url = f"http://localhost:{settings.API_PORT or 8000}"
+
+    return PlatformDeps(
+        external_user_id=str(user.id),
+        api_base_url=api_base_url,
+        bot_api_key=settings.BOT_API_KEY.get_secret_value(),
+        frontend_base_url=settings.FRONTEND_BASE_URL,
+        client_id=client_id,
+        progress_callback=None,
+        metadata={"surface": surface_name, **metadata},
+        db=db,
+        user=user,
+        system_role=getattr(user, "role", None),
+        surface="web",
+    )
+
+
+# ── The one-shot output guard ────────────────────────────────────────────────
+# A headless run has nobody to answer a clarifying question, confirm an
+# assumption or reply "yes". Output that solicits a reply is not a short report,
+# it is no report — and on the scheduled path it would be delivered to a
+# customer's Telegram or email as though it were one.
+
+_MIN_REPORT_LENGTH = 40
+
+_INTERACTIVE_PHRASES = (
+    "would you like",
+    "let me know",
+    "shall i",
+    "do you want",
+    "which company",
+    "please confirm",
+    "please clarify",
+)
+
+# Routing markers ``fleetmule_agents`` emits when a sub-agent call could not be
+# completed (see ``fleetmule_agents.core.delegation``) — internal state, not a
+# finished report.
+_DELEGATION_SENTINELS = (
+    "[SUB_AGENT_NO_CLIENT",
+    "[SUB_AGENT_UNAVAILABLE",
+    "[SUB_AGENT_QUOTA",
+)
+
+_CORRECTIVE_MESSAGE = (
+    "There is no human in this conversation and nobody can reply. Do not ask "
+    "questions or offer options. Proceed with reasonable assumptions (state "
+    "them) and produce the complete final report now."
+)
+
+#: Gemini answers a burst of concurrent runs with 429/RESOURCE_EXHAUSTED. Each
+#: wait is longer than the last so Celery workers spread out rather than
+#: retrying in step.
+_GEMINI_MAX_RETRIES = 3
+_GEMINI_BACKOFF_BASE = 3.0  # seconds — doubles each attempt: 3s, 6s, 12s
+
+
+def _looks_interactive(text: str) -> bool:
+    """Does this output look like it is waiting on a human reply?
+
+    True when it is empty or very short, ends with a question mark, contains a
+    phrase that solicits a reply, or is mostly a delegation sentinel rather
+    than a finished report.
+    """
+    stripped = (text or "").strip()
+    if len(stripped) < _MIN_REPORT_LENGTH:
+        return True
+    if stripped.endswith("?"):
+        return True
+    lowered = stripped.lower()
+    if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
+        return True
+    if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):
+        return True
+    return False
+
+
+async def _run_agent_with_retry(agent, prompt: str, *, deps, **run_kwargs):
+    """Run a pydantic-ai agent, backing off on Gemini 429s.
+
+    Only a rate limit is retried; anything else propagates on the spot so the
+    caller records the real failure rather than one three waits later.
+    ``**run_kwargs`` is forwarded verbatim to ``agent.run()``.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(_GEMINI_MAX_RETRIES):
+        try:
+            return await agent.run(prompt, deps=deps, **run_kwargs)
+        except Exception as exc:
+            last_exc = exc
+            exc_str = str(exc)
+            is_rate_limit = "429" in exc_str and "RESOURCE_EXHAUSTED" in exc_str
+            is_last_attempt = attempt >= _GEMINI_MAX_RETRIES - 1
+
+            if is_rate_limit and not is_last_attempt:
+                delay = _GEMINI_BACKOFF_BASE * (2**attempt)
+                logger.warning(
+                    "gemini_rate_limited_retrying",
+                    attempt=attempt + 1,
+                    max_retries=_GEMINI_MAX_RETRIES,
+                    delay_seconds=delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            raise
+
+    # Unreachable: the loop either returns or raises.
+    raise last_exc  # type: ignore[misc]
+
+
+async def run_headless_orchestrator(
+    *,
+    prompt: str,
+    system_prompt_prefix: str,
+    deps: Any,
+    model: Any,
+    span_name: str,
+    client_id: int,
+    log_context: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
+) -> HeadlessRunResult:
+    """Run the orchestrator unattended and return an answer fit to record.
+
+    Raises :class:`HeadlessOutputError` when the model will not produce one —
+    after a single corrective turn, because a run that has already been told
+    there is nobody to talk to and asked again anyway is not going to be talked
+    round by a third attempt.
+
+    *span_name* separates the two callers in Logfire and is a fixed string per
+    call site, never a value off the run: it is what the backend groups on.
+
+    *telemetry*, when given, is filled in as the run proceeds — ``trace_id``
+    before the first model call and ``turn_note`` after each turn. It is how a
+    caller keeps the correlation for a run that **raised**, which is the run
+    that most needs one: the return value never arrives, and a usage row
+    written without a trace cannot be tied back to the turn that failed.
+    """
+    from fleetmule_agents.core.limits import default_usage_limits  # noqa: PLC0415
+    from fleetmule_agents.core.turn_note import (  # noqa: PLC0415
+        build_turn_note,
+        current_trace_id,
+        molly_turn_span,
+    )
+    from fleetmule_agents.orchestrator import build_orchestrator  # noqa: PLC0415
+
+    progress = telemetry if telemetry is not None else {}
+
+    orchestrator, _subs = build_orchestrator(
+        user_id=None,
+        surface_tools=None,
+        system_prompt_prefix=system_prompt_prefix,
+        surface="web",
+    )
+
+    # Built inside the span so the note carries the run's trace id. An empty
+    # history is what makes ``all_messages()`` right here: everything it
+    # returns is this run's own work.
+    with molly_turn_span(span_name, client_id=client_id):
+        # Read first — if the run raises, this is the only correlation the
+        # failure row will have.
+        trace_id = current_trace_id()
+        progress["trace_id"] = trace_id
+        result = await _run_agent_with_retry(
+            orchestrator,
+            prompt,
+            deps=deps,
+            model=model,
+            message_history=[],
+            usage_limits=default_usage_limits(),
+        )
+        turn_note = build_turn_note(result.all_messages())
+        progress["turn_note"] = turn_note
+
+    usage = result.usage()
+    input_tokens = usage.input_tokens or 0
+    output_tokens = usage.output_tokens or 0
+
+    if _looks_interactive(result.output or ""):
+        logger.warning("headless_run_corrective_turn", **(log_context or {}))
+        with molly_turn_span(span_name, client_id=client_id):
+            result = await _run_agent_with_retry(
+                orchestrator,
+                _CORRECTIVE_MESSAGE,
+                deps=deps,
+                model=model,
+                message_history=result.all_messages(),
+                usage_limits=default_usage_limits(),
+            )
+            turn_note = build_turn_note(result.all_messages())
+            progress["turn_note"] = turn_note
+
+        # Both turns were paid for, so both are charged.
+        usage = result.usage()
+        input_tokens += usage.input_tokens or 0
+        output_tokens += usage.output_tokens or 0
+
+        if _looks_interactive(result.output or ""):
+            # Says what happened, not what happens next: a scheduled run is
+            # retried on its next interval and an event-driven one is not, and
+            # this message is read by both.
+            raise HeadlessOutputError(
+                "The assistant asked a question instead of producing a report, "
+                "and did so again when told nobody could answer. Nothing was "
+                "recorded from this run."
+            )
+
+    return HeadlessRunResult(
+        output=result.output or "",
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        turn_note=turn_note,
+        trace_id=trace_id,
+    )

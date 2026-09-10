@@ -1273,7 +1273,15 @@ class TestComplianceScanHandler:
 
         assert "output_text" in result
         assert "Generated: 3" in result["output_text"]
-        assert result["output_data"] == scan_result
+        # The scan's own numbers, unchanged, plus what the sweeps that ride
+        # along here found. They are reported rather than folded in because
+        # "no alerts and two stalled candidates" and "no alerts and none" are
+        # different answers about the same run.
+        assert result["output_data"] == {
+            **scan_result,
+            "stalled_candidates": 0,
+            "expiring_documents": 0,
+        }
 
     async def test_custom_task_calls_compliance_scan_report(self):
         """For is_system=False, _compliance_scan_report is called (reads existing alerts)."""
