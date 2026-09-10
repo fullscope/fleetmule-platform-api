@@ -176,9 +176,13 @@ class ActionEventRead(SQLModel):
     error: str | None
     undone_at: datetime | None
     created_at: datetime | None
+    #: Whether an undo would be acted on rather than refused. Computed by the
+    #: undo service's own rule and required of the caller, so the activity
+    #: log's button cannot drift from the endpoint that answers it.
+    undoable: bool
 
     @classmethod
-    def from_model(cls, row: Any) -> ActionEventRead:
+    def from_model(cls, row: Any, *, undoable: bool) -> ActionEventRead:
         return cls(
             id=row.id,
             carrier_id=row.carrier_id,
@@ -202,6 +206,7 @@ class ActionEventRead(SQLModel):
             error=row.error,
             undone_at=row.undone_at,
             created_at=row.created_at,
+            undoable=undoable,
         )
 
 
