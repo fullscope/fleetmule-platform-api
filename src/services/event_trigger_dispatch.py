@@ -5,7 +5,7 @@ event it finds the carrier's active ``event_agent`` subscriptions, decides which
 of them this event is actually for, and creates a run — returning the Celery
 tasks the relay should enqueue once its transaction commits.
 
-Four gates, in this order, and the order is the point:
+Five gates, in this order, and the order is the point:
 
 1. **Match** — event type, entity type, source, and the payload conditions.
    Cheap, and most events match nothing.
@@ -13,12 +13,17 @@ Four gates, in this order, and the order is the point:
    whose output a person sees. Checked here rather than in each handler so
    there is one answer, and skipped for readiness recomputation, which writes
    derived state that has to keep up whether or not anybody is being told.
-3. **Daily cap** — counted in *run rows created today*, which is deliberate
+3. **Molly paused** — a trigger that wakes the orchestrator creates no run
+   while the carrier's autonomy policy holds her paused. Asked here and not only
+   by the runner, because a run the runner then refused would already count
+   against the daily cap below. The deterministic handlers are not her
+   autonomous work and keep going.
+4. **Daily cap** — counted in *run rows created today*, which is deliberate
    and not the same as attempts. A redelivery is the same occurrence arriving
    twice and must not spend a carrier's budget twice, and a near-duplicate the
    cooldown swallows was never work either. What the cap bounds is the runs
    that actually happen; what bounds the rest is the gate below it.
-4. **Cooldown** — a Redis ``SET NX`` per ``(trigger, entity)``. The unit is the
+5. **Cooldown** — a Redis ``SET NX`` per ``(trigger, entity)``. The unit is the
    *entity*, not the event: five documents expiring on one driver on one
    morning is one thing to tell somebody about.
 
@@ -50,6 +55,8 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import col, func, select
+
+from src.api.agent_action import paused_policy
 
 logger = structlog.get_logger()
 
@@ -98,6 +105,26 @@ async def _dispatched_today(db: AsyncSession, task_id: int, now: datetime) -> in
     ).one()
 
 
+async def _molly_paused(db: AsyncSession, carrier_id: int) -> bool:
+    """Whether the carrier's autonomy policy holds Molly paused right now.
+
+    A check that fails answers ``False``, so the run is created. This gate only
+    saves the daily cap from runs that would be refused: the runner asks again
+    before it starts anything and closes the run if she is paused. Failing
+    closed here would instead drop this event for the trigger for good. The
+    savepoint keeps a failed statement from aborting the relay's transaction,
+    which carries the rest of the batch.
+    """
+    try:
+        async with db.begin_nested():
+            return await paused_policy(db, carrier_id) is not None
+    except Exception:
+        logger.warning(
+            "event_trigger_pause_check_failed", carrier_id=carrier_id, exc_info=True
+        )
+        return False
+
+
 async def dispatch_event(
     db: AsyncSession,
     event: DomainEvent,
@@ -126,6 +153,9 @@ async def dispatch_event(
     ).all()
 
     gate_open = is_event_agents_enabled(carrier_settings)
+    # Asked at most once per event, and only once a trigger that would wake
+    # Molly gets past the gates before it: most events wake nothing.
+    molly_paused: bool | None = None
     dispatches: list[Dispatch] = []
 
     for task in triggers:
@@ -160,6 +190,18 @@ async def dispatch_event(
                 catalog_key=config.catalog_key,
             )
             continue
+
+        if config.mode == "llm":
+            if molly_paused is None:
+                molly_paused = await _molly_paused(db, event.client_id)
+            if molly_paused:
+                logger.debug(
+                    "event_trigger_molly_paused",
+                    scheduled_task_id=task.id,
+                    client_id=task.client_id,
+                    event_id=event.id,
+                )
+                continue
 
         attempted = await _dispatched_today(db, task.id, at)
         if attempted >= config.max_runs_per_day:

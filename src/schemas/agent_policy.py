@@ -26,11 +26,29 @@ from fleetmule_core.models.agent_policy import (
     AgentCapability,
 )
 from fleetmule_core.services.agent_policy.service import ResolvedAgentPolicy
+from fleetmule_core.services.agent_policy.taxonomy import (
+    CAPABILITY_FOR_ACTION,
+    is_tier_b,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from src.api.agent_action import policy_in_force
+from src.api.agent_action import governed_carriers, policy_in_force
 
 _HHMM_HELP = "expected 24-hour HH:MM, e.g. '22:00'"
+
+#: Capabilities holding an action that may ever run unattended. Every action in
+#: the others is Tier B and waits for a person at any level, so a surface that
+#: offers ``autonomous`` for one offers a setting that changes nothing. Derived
+#: from the taxonomy rather than listed, so a new action moves it.
+_AUTONOMOUS_CAPABILITIES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            capability.value
+            for action, capability in CAPABILITY_FOR_ACTION.items()
+            if not is_tier_b(action)
+        }
+    )
+)
 
 #: Fields where an explicit ``null`` is a value: it clears the map or the
 #: window, or lifts the daily credit ceiling. Every other field is NOT NULL.
@@ -95,7 +113,8 @@ class AgentPolicyRead(BaseModel):
     configured, and ``capped`` names each capability held lower than configured
     and the switch holding it. ``is_default`` is true when no policy has ever
     been saved, so every value is the shipped one. ``in_force`` is true only
-    where the policy decides what Molly does.
+    where the policy decides what Molly does. ``agent_actions_on`` is true where
+    a pause would hold her back, even while the policy is disabled.
     """
 
     # OpenAPI publishes the docstring above with the tagged GET, so it is
@@ -125,6 +144,16 @@ class AgentPolicyRead(BaseModel):
     #: recorded and reported only — see ``src/api/agent_action.py``.
     in_force: bool
 
+    #: Whether agent actions are switched on for this carrier. Where they are, a
+    #: pause holds her back whether or not the policy is enabled, because
+    #: fm-core's ``decide()`` asks about the pause first — so a surface can say
+    #: what pausing would do before anyone presses it.
+    agent_actions_on: bool
+
+    #: Capabilities where ``autonomous`` can let an action run unattended. In
+    #: every other capability each action waits for a person at any level.
+    autonomous_capabilities: list[str]
+
     @classmethod
     def from_resolved(cls, resolved: ResolvedAgentPolicy) -> AgentPolicyRead:
         return cls(
@@ -148,6 +177,8 @@ class AgentPolicyRead(BaseModel):
             demote_window_days=resolved.demote_window_days,
             is_default=resolved.is_default,
             in_force=policy_in_force(resolved.carrier_id, resolved.enabled),
+            agent_actions_on=resolved.carrier_id in governed_carriers(),
+            autonomous_capabilities=list(_AUTONOMOUS_CAPABILITIES),
         )
 
 

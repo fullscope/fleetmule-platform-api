@@ -904,6 +904,43 @@ class TestInForce:
 
         assert await self._in_force(client, carrier, admin_token) is False
 
+    @requires_agent_actions_core
+    @pytest.mark.parametrize(
+        ("allowlisted", "paused"),
+        [(True, True), (True, False), (False, True)],
+        ids=["on-paused", "on-not-paused", "off-paused"],
+    )
+    @pytest.mark.asyncio
+    async def test_agent_actions_on_says_where_a_pause_holds_with_the_policy_off(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        switch_on,
+        allowlisted: bool,
+        paused: bool,
+    ):
+        """The gate asks about the pause before it asks whether the policy is on,
+        so a disabled policy is not in force while a pause on it would hold —
+        whether or not anyone has pressed it yet."""
+        from datetime import UTC, datetime
+
+        carrier = await _carrier(db, usdot="AP700009")
+        await give_carrier_access(db, admin_user, carrier)
+        await CarrierAgentPolicy(
+            carrier_id=carrier.id,
+            enabled=False,
+            paused_at=datetime.now(UTC) if paused else None,
+        ).save(db)
+        switch_on(carrier.id if allowlisted else carrier.id + 1000)
+
+        response = await client.get(_url(carrier.id), headers=_auth(admin_token))
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert (body["in_force"], body["agent_actions_on"]) == (False, allowlisted)
+
     @pytest.mark.asyncio
     async def test_a_disabled_policy_is_not_in_force(
         self,
@@ -938,6 +975,146 @@ class TestInForce:
         monkeypatch.setattr("src.api.agent_action.AGENT_ACTIONS_IN_CORE", False)
 
         assert await self._in_force(client, carrier, admin_token) is False
+
+
+@requires_agent_actions_core
+class TestPausedPolicy:
+    """``paused_policy`` is what stops Molly's unattended runs.
+
+    A pause holds her wherever agent actions are switched on for the carrier,
+    enabled or not — the gate asks about the pause first — and everywhere else
+    it is recorded and stops nothing.
+    """
+
+    @pytest.fixture()
+    def switch_on(self, monkeypatch):
+        from fleetmule_core.settings import get_settings as get_core_settings
+
+        def _switch_on(*carrier_ids: int) -> None:
+            get_core_settings.cache_clear()
+            monkeypatch.setenv("APP_AGENT_ACTIONS_ENABLED", "true")
+            monkeypatch.setenv(
+                "APP_AGENT_ACTIONS_CARRIER_ALLOWLIST", ",".join(map(str, carrier_ids))
+            )
+            get_core_settings.cache_clear()
+
+        yield _switch_on
+        get_core_settings.cache_clear()
+
+    async def _carrier_with_policy(
+        self, db: AsyncSession, usdot: str, *, enabled: bool, paused: bool
+    ) -> Client:
+        from datetime import UTC, datetime
+
+        carrier = await _carrier(db, usdot=usdot)
+        await CarrierAgentPolicy(
+            carrier_id=carrier.id,
+            enabled=enabled,
+            paused_at=datetime.now(UTC) if paused else None,
+            pause_reason="Audit week" if paused else None,
+        ).save(db)
+        return carrier
+
+    @pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+    @pytest.mark.asyncio
+    async def test_a_pause_holds_her_wherever_agent_actions_are_on(
+        self, db: AsyncSession, switch_on, enabled: bool
+    ):
+        """Enabled or not, because the gate refuses her writes either way."""
+        from src.api.agent_action import paused_policy
+
+        carrier = await self._carrier_with_policy(
+            db, "AP710001", enabled=enabled, paused=True
+        )
+        switch_on(carrier.id)
+
+        policy = await paused_policy(db, carrier.id)
+
+        assert policy is not None
+        assert policy.pause_reason == "Audit week"
+
+    @pytest.mark.asyncio
+    async def test_the_gate_refuses_a_paused_carrier_whose_policy_is_off(
+        self, db: AsyncSession, switch_on
+    ):
+        """What the hold above rests on, read off fm-core's own ``decide()``.
+
+        Were a disabled policy's writes ungoverned, holding her runs there would
+        stop work the gate lets through.
+        """
+        from fleetmule_core.models.agent_action import AgentSourceKind
+        from fleetmule_core.services.agent_policy.service import (
+            DecisionReason,
+            decide,
+        )
+
+        carrier = await self._carrier_with_policy(
+            db, "AP710004", enabled=False, paused=True
+        )
+        switch_on(carrier.id)
+
+        async def _nothing_counted(*_args, **_kwargs) -> int:
+            return 0
+
+        decision = await decide(
+            db,
+            carrier_id=carrier.id,
+            action_type="create_task",
+            surface=AgentSourceKind.cron_agent,
+            count_actions_today=_nothing_counted,
+            count_credits_today=_nothing_counted,
+        )
+
+        assert decision.reason is DecisionReason.policy_paused
+
+    @pytest.mark.asyncio
+    async def test_a_policy_that_is_not_paused_holds_nothing(
+        self, db: AsyncSession, switch_on
+    ):
+        from src.api.agent_action import paused_policy
+
+        carrier = await self._carrier_with_policy(
+            db, "AP710002", enabled=True, paused=False
+        )
+        switch_on(carrier.id)
+
+        assert await paused_policy(db, carrier.id) is None
+
+    @pytest.mark.asyncio
+    async def test_a_carrier_nothing_governs_is_answered_without_a_query(
+        self, db: AsyncSession, switch_on
+    ):
+        """The worker asks before every run on every carrier; off the list is free."""
+        from src.api.agent_action import paused_policy
+
+        carrier = await self._carrier_with_policy(
+            db, "AP710003", enabled=True, paused=True
+        )
+        switch_on(carrier.id + 1000)
+
+        # ``None`` in place of the session: any query would raise.
+        assert await paused_policy(None, carrier.id) is None
+
+
+class TestAutonomousCapabilities:
+    @pytest.mark.asyncio
+    async def test_only_capabilities_with_an_unattended_action_offer_autonomy(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Screening orders and automation authoring are Tier B all the way down."""
+        carrier = await _carrier(db, usdot="AP720001")
+        await give_carrier_access(db, admin_user, carrier)
+
+        response = await client.get(_url(carrier.id), headers=_auth(admin_token))
+
+        assert response.status_code == 200
+        assert set(response.json()["autonomous_capabilities"]) == {
+            "document_filing",
+            "hiring_followup",
+            "inbox_triage",
+            "proactive_outreach",
+            "task_management",
+        }
 
 
 class TestPermissionGates:

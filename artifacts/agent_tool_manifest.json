@@ -11202,7 +11202,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/agent-policy",
-      "summary": "Read-only: Molly's autonomy policy for this carrier. Report its levels, pause, shadow mode and caps as limits in force only when ``in_force`` is true; otherwise they are recorded but not applied. Use ``effective_autonomy``, not ``autonomy``. Molly cannot change any of it — that needs someone who manages her settings, usually the owner or an admin; say so rather than offering to."
+      "summary": "Read-only: Molly's autonomy policy for this carrier. Its levels, shadow mode and caps apply only when ``in_force`` is true, and a pause whenever ``agent_actions_on`` is; otherwise they are recorded, not applied. Use ``effective_autonomy``, not ``autonomy``. Molly cannot change any of it — that needs someone who manages her settings, usually the owner or an admin; say so rather than offering to."
     },
     {
       "agent_domains": [

@@ -534,6 +534,131 @@ class TestAgentRunner:
         # No creator and no active owner on this carrier.
         assert "nobody to run as" in run.error_message
 
+    async def test_a_paused_molly_closes_the_run_before_it_starts(
+        self, db: AsyncSession
+    ):
+        """Nothing is configured, run or booked.
+
+        Closed the way a coalesced run is — one instant as its start and its
+        finish — so the activity feed leaves it out as work nobody did.
+        """
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        with (
+            patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+            patch.object(
+                headless_run,
+                "paused_policy",
+                new_callable=AsyncMock,
+                return_value=MagicMock(pause_reason=None),
+            ),
+            patch.object(
+                event_agent_runner, "_run", side_effect=AssertionError("must not run")
+            ),
+            patch.object(
+                event_agent_runner,
+                "_record_usage",
+                side_effect=AssertionError("must not book usage"),
+            ),
+            patch(
+                "src.workers.agent_support.ensure_worker_agents_configured"
+            ) as configured,
+        ):
+            assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == (
+            "Molly is paused for this carrier, so this run did not go ahead."
+        )
+        assert run.started_at is not None
+        assert run.started_at == run.finished_at
+        configured.assert_not_called()
+
+    async def test_a_run_a_worker_had_started_keeps_that_start(self, db: AsyncSession):
+        """Reclaimed from a killed worker, or a failed run redelivered.
+
+        That work happened, so the close keeps the times it recorded — the
+        activity feed would otherwise leave it out as a run nobody worked — and
+        says only that it was not run again.
+        """
+        from datetime import UTC, datetime, timedelta
+
+        carrier = await _carrier(db)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        started = datetime.now(UTC) - timedelta(hours=1)
+        finished = started + timedelta(minutes=5)
+        run.status = RunStatus.failed
+        run.started_at = started
+        run.finished_at = finished
+        run.duration_ms = 300_000
+        db.add(run)
+        await db.commit()
+
+        with patch.object(
+            headless_run,
+            "paused_policy",
+            new_callable=AsyncMock,
+            return_value=MagicMock(pause_reason=None),
+        ):
+            closed = await headless_run.close_run_while_paused(
+                db, run, client_id=carrier.id
+            )
+
+        assert closed is True
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == (
+            "Molly is paused for this carrier, so it was not run again."
+        )
+        # SQLite drops the offset on the way back.
+        assert run.started_at.replace(tzinfo=UTC) == started
+        assert run.finished_at.replace(tzinfo=UTC) == finished
+        assert run.duration_ms == 300_000
+
+    async def test_a_run_closed_before_anyone_ran_it_did_not_go_ahead(
+        self, db: AsyncSession
+    ):
+        """A start that is also its finish is a close, not work.
+
+        A trigger that could not confirm its run was queued closes it that way,
+        and a runner can still receive the run afterwards. Asked again while
+        Molly is paused, it did not go ahead — it was never run — and it takes
+        this instant, as any run closed unworked does.
+        """
+        from datetime import UTC, datetime, timedelta
+
+        carrier = await _carrier(db)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        closed = datetime.now(UTC) - timedelta(minutes=5)
+        run.status = RunStatus.failed
+        run.started_at = closed
+        run.finished_at = closed
+        run.duration_ms = 0
+        db.add(run)
+        await db.commit()
+
+        with patch.object(
+            headless_run,
+            "paused_policy",
+            new_callable=AsyncMock,
+            return_value=MagicMock(pause_reason=None),
+        ):
+            assert await headless_run.close_run_while_paused(
+                db, run, client_id=carrier.id
+            )
+
+        await db.refresh(run)
+        assert run.error_message == (
+            "Molly is paused for this carrier, so this run did not go ahead."
+        )
+        assert run.started_at == run.finished_at
+        # SQLite drops the offset on the way back.
+        assert run.finished_at.replace(tzinfo=UTC) > closed
+        assert run.duration_ms == 0
+
     async def test_the_model_path_is_the_one_that_charges_credit(
         self, db: AsyncSession
     ):

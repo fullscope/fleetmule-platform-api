@@ -2,7 +2,7 @@ import importlib.util
 
 from fastapi import APIRouter, Depends
 
-from src.api.agent_action import AGENT_ACTIONS_IN_CORE
+from src.api.agent_action import AGENT_ACTIONS_IN_CORE, AGENT_ACTIVITY_IN_CORE
 from src.api.v1.endpoints import (
     activity_log,
     admin,
@@ -115,6 +115,8 @@ if _AGENT_POLICY_IN_CORE:
     from src.api.v1.endpoints import agent_policy  # noqa: E402
 if AGENT_ACTIONS_IN_CORE:
     from src.api.v1.endpoints import agent_actions  # noqa: E402
+if AGENT_ACTIVITY_IN_CORE:
+    from src.api.v1.endpoints import agent_activity  # noqa: E402
 
 api_router = APIRouter()
 
@@ -505,6 +507,15 @@ if AGENT_ACTIONS_IN_CORE:
         agent_actions.me_router,
         prefix="/users",
         tags=["users", "agent-actions"],
+    )
+# agent-activity: what Molly did, read from every record of it. Reads only, and
+# tagged like the agent-action listing beside it; doing anything about an item
+# is left to the untagged agent-actions and agent-policy write routers above.
+if AGENT_ACTIVITY_IN_CORE:
+    api_router.include_router(
+        agent_activity.read_router,
+        prefix="/carriers/{client_id}/agent-activity",
+        tags=["molly", "agent-activity", "agent:tasks"],
     )
 # permits: fleet manages vehicle permits
 api_router.include_router(

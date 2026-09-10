@@ -91,9 +91,14 @@ def _past_its_deadline(action: AgentAction) -> bool:
     return expires_at <= datetime.now(UTC)
 
 
-async def _affordances(
+async def action_affordances(
     db: AsyncSession, action: AgentAction, user: User
 ) -> dict[str, bool]:
+    """What *user* may do about *action* now, by the rules its write routes enforce.
+
+    The activity feed asks this too, so a button there cannot offer what the
+    route behind it refuses.
+    """
     decidable = action.status is AgentActionStatus.proposed and not (
         _past_its_deadline(action)
     )
@@ -122,7 +127,9 @@ async def _locked(db: AsyncSession, carrier_id: int, action_id: int) -> AgentAct
 
 
 async def _read(db: AsyncSession, action: AgentAction, user: User) -> AgentActionRead:
-    return AgentActionRead.from_model(action, **await _affordances(db, action, user))
+    return AgentActionRead.from_model(
+        action, **await action_affordances(db, action, user)
+    )
 
 
 @read_router.get(
@@ -163,7 +170,9 @@ async def list_agent_actions(
         )
     ).all()
     items = [
-        AgentActionListItem.from_model(row, **await _affordances(db, row, current_user))
+        AgentActionListItem.from_model(
+            row, **await action_affordances(db, row, current_user)
+        )
         for row in rows[:limit]
     ]
     return AgentActionPage(
@@ -431,7 +440,7 @@ if APPROVAL_SURFACES_IN_CORE:
         items = [
             AgentApprovalItem(
                 **AgentActionListItem.fields_from(
-                    row, **await _affordances(db, row, current_user)
+                    row, **await action_affordances(db, row, current_user)
                 ),
                 carrier_name=names.get(row.client_id),
             )

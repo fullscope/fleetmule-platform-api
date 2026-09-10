@@ -10,6 +10,7 @@ Covers:
 7. _poll_due_tasks_async dispatches execute_automation.delay for non-cron_agent tasks
 8. _poll_due_tasks_async handles per-task errors without stopping the loop
 9. _calculate_next_run across every schedule_type, and one-time task retirement
+10. _poll_due_tasks_async holds Molly's runs while she is paused for their carrier
 
 All tests use unittest.mock — no real DB or Redis is touched.
 asyncio_mode = "auto" — bare ``async def test_*`` functions work without decorator.
@@ -42,6 +43,21 @@ def _make_db_ctx(db):
         yield db
 
     return _ctx()
+
+
+def _make_savepoint(db) -> MagicMock:
+    """Give *db* a ``begin_nested()`` that works as a savepoint, and return it.
+
+    Left to AsyncMock, ``begin_nested()`` returns a coroutine, which is not an
+    async context manager: the scheduler's pause check would raise before
+    asking anything, and its ``except`` would hold every carrier. Its
+    ``__aexit__`` records how each savepoint ended.
+    """
+    savepoint = MagicMock()
+    savepoint.__aenter__ = AsyncMock(return_value=None)
+    savepoint.__aexit__ = AsyncMock(return_value=False)
+    db.begin_nested = MagicMock(return_value=savepoint)
+    return savepoint
 
 
 def _make_mock_task(
@@ -390,6 +406,7 @@ class TestPollDueTasksAsync:
         mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
         mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
+        _make_savepoint(mock_db)
 
         mock_cron_agent_task = MagicMock()
         mock_automation_task = MagicMock()
@@ -505,6 +522,7 @@ class TestPollDueTasksAsync:
         mock_db = AsyncMock()
         mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
+        _make_savepoint(mock_db)
 
         refresh_call_count = 0
 
@@ -648,6 +666,7 @@ class TestPollDueTasksAsync:
         mock_db.add = MagicMock()  # .add() is synchronous in SQLAlchemy
         mock_db.exec = AsyncMock(return_value=mock_result)
         mock_db.refresh = AsyncMock(side_effect=lambda obj: None)
+        _make_savepoint(mock_db)
 
         delay_call_count = 0
 
@@ -917,3 +936,235 @@ class TestOneTimeTaskRetirement:
 
         assert task.next_run_at == next_run
         assert task.status == "active"
+
+
+# ---------------------------------------------------------------------------
+# 10. Molly's runs wait while she is paused
+# ---------------------------------------------------------------------------
+
+
+class TestPollDueTasksHoldsPausedMolly:
+    """A paused Molly's due runs are held: not run, not spent, and not skipped."""
+
+    @staticmethod
+    def _db(tasks: list) -> AsyncMock:
+        result = MagicMock()
+        result.all.return_value = tasks
+        db = AsyncMock()
+        db.add = MagicMock()
+        db.exec = AsyncMock(return_value=result)
+        db.refresh = AsyncMock(side_effect=lambda obj: None)
+        _make_savepoint(db)
+        return db
+
+    @staticmethod
+    def _modules(cron_agent: MagicMock, automation: MagicMock, run=None) -> dict:
+        return {
+            "fleetmule_core.models.scheduled_task": _make_core_module_mock(
+                run_cls=MagicMock(return_value=run or _make_mock_run())
+            ),
+            "sqlmodel": MagicMock(select=MagicMock(return_value=MagicMock())),
+            "src.workers.tasks.agent_runner": MagicMock(execute_cron_agent=cron_agent),
+            "src.workers.tasks.automation_runner": MagicMock(
+                execute_automation=automation
+            ),
+        }
+
+    async def test_a_paused_carrier_s_run_waits_with_its_schedule_untouched(self):
+        """No run row and no next occurrence, so it runs once she is resumed."""
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        due = datetime.now(UTC) - timedelta(minutes=1)
+        task = _make_mock_task(
+            task_id=7, client_id=11, task_type_value="cron_agent", next_run_at=due
+        )
+        db = self._db([task])
+        cron_agent, automation = MagicMock(), MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(db),
+            ),
+            patch.dict("sys.modules", self._modules(cron_agent, automation)),
+            patch(
+                "src.workers.tasks.scheduler.paused_policy",
+                new_callable=AsyncMock,
+                return_value=MagicMock(),
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        cron_agent.delay.assert_not_called()
+        db.add.assert_not_called()
+        db.commit.assert_not_called()
+        assert task.next_run_at == due
+
+    async def test_the_carrier_s_other_automations_run_without_asking(self):
+        """Only Molly's runs are held, so nothing else pays for the question."""
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        scan = _make_mock_task(
+            task_id=8, client_id=11, task_type_value="compliance_scan"
+        )
+        run = _make_mock_run(run_id=88, scheduled_task_id=8)
+        db = self._db([scan])
+        cron_agent, automation = MagicMock(), MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(db),
+            ),
+            patch.dict("sys.modules", self._modules(cron_agent, automation, run)),
+            patch(
+                "src.workers.tasks.scheduler.paused_policy",
+                new_callable=AsyncMock,
+                return_value=MagicMock(),
+            ) as asked,
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        automation.delay.assert_called_once_with(scan.id, run.id)
+        asked.assert_not_awaited()
+
+    async def test_a_paused_carrier_s_other_automations_still_run(self):
+        """The hold is Molly's alone: the same carrier's scan goes out beside it."""
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        due = datetime.now(UTC) - timedelta(minutes=1)
+        agent = _make_mock_task(
+            task_id=7, client_id=11, task_type_value="cron_agent", next_run_at=due
+        )
+        scan = _make_mock_task(
+            task_id=8, client_id=11, task_type_value="compliance_scan"
+        )
+        run = _make_mock_run(run_id=88, scheduled_task_id=8)
+        db = self._db([agent, scan])
+        cron_agent, automation = MagicMock(), MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(db),
+            ),
+            patch.dict("sys.modules", self._modules(cron_agent, automation, run)),
+            patch(
+                "src.workers.tasks.scheduler.paused_policy",
+                new_callable=AsyncMock,
+                return_value=MagicMock(),
+            ) as asked,
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        asked.assert_awaited_once_with(db, 11)
+        automation.delay.assert_called_once_with(scan.id, run.id)
+        cron_agent.delay.assert_not_called()
+        assert agent.next_run_at == due
+
+    async def test_each_carrier_is_asked_once_however_many_runs_are_due(self):
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        tasks = [
+            _make_mock_task(task_id=task_id, client_id=11, task_type_value="cron_agent")
+            for task_id in (1, 2)
+        ]
+        db = self._db(tasks)
+        cron_agent, automation = MagicMock(), MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(db),
+            ),
+            patch.dict("sys.modules", self._modules(cron_agent, automation)),
+            patch(
+                "src.workers.tasks.scheduler.paused_policy",
+                new_callable=AsyncMock,
+                return_value=MagicMock(),
+            ) as asked,
+        ):
+            await _poll_due_tasks_async()
+
+        asked.assert_awaited_once_with(db, 11)
+        cron_agent.delay.assert_not_called()
+
+    async def test_a_carrier_that_is_not_paused_runs_as_before(self):
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        task = _make_mock_task(task_id=9, client_id=12, task_type_value="cron_agent")
+        run = _make_mock_run(run_id=99, scheduled_task_id=9)
+        db = self._db([task])
+        cron_agent, automation = MagicMock(), MagicMock()
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(db),
+            ),
+            patch.dict("sys.modules", self._modules(cron_agent, automation, run)),
+            patch(
+                "src.workers.tasks.scheduler.paused_policy",
+                new_callable=AsyncMock,
+                return_value=None,
+            ),
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        cron_agent.delay.assert_called_once_with(task.id, run.id)
+
+    async def test_a_failed_check_holds_its_carrier_and_no_other(self):
+        """Failing closed for one carrier must not stop the rest of the pass.
+
+        On PostgreSQL a failed statement aborts the transaction, so what keeps
+        the next check and every dispatch working is that each check has its
+        own savepoint. A mock session stays usable after a failure, as SQLite
+        does, so this pins the failure ending in its savepoint rather than the
+        abort that savepoint prevents.
+        """
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        failing = _make_mock_task(task_id=1, client_id=11, task_type_value="cron_agent")
+        healthy = _make_mock_task(task_id=2, client_id=12, task_type_value="cron_agent")
+        run = _make_mock_run(run_id=22, scheduled_task_id=2)
+        db = self._db([failing, healthy])
+        cron_agent, automation = MagicMock(), MagicMock()
+
+        def check(_db, carrier_id):
+            if carrier_id == failing.client_id:
+                raise RuntimeError("policy lookup failed")
+            return None
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(db),
+            ),
+            patch.dict("sys.modules", self._modules(cron_agent, automation, run)),
+            patch(
+                "src.workers.tasks.scheduler.paused_policy",
+                new_callable=AsyncMock,
+                side_effect=check,
+            ),
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        cron_agent.delay.assert_called_once_with(healthy.id, run.id)
+        endings = db.begin_nested.return_value.__aexit__.await_args_list
+        assert [ending.args[0] for ending in endings] == [RuntimeError, None]
