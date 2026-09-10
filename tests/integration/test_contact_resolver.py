@@ -7,13 +7,16 @@ OR'd query, phone normalization, and carrier scoping are verified end-to-end.
 
 from __future__ import annotations
 
+from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.uc_contact import UcContact
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
     find_driver_contact_for_carrier,
+    find_driver_for_phone,
     normalize_phone,
+    phone_match_digits,
 )
 
 
@@ -185,3 +188,127 @@ class TestNormalizePhone:
     def test_none_passes_through(self):
         assert normalize_phone(None) is None
         assert normalize_phone("") is None
+
+
+async def _make_driver(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    phone: str | None,
+    first_name: str = "Test",
+) -> Driver:
+    driver = Driver(
+        first_name=first_name,
+        last_name="Driver",
+        client_id=carrier_id,
+        phone=phone,
+    )
+    await driver.save(db)
+    return driver
+
+
+class TestPhoneMatchDigits:
+    def test_nanp_number_yields_both_country_code_forms(self):
+        """The reported bug: the driver row holds the national number and the
+        inbound message carries +1, and those are one person."""
+        assert phone_match_digits("+13479682822") == {"13479682822", "3479682822"}
+        assert phone_match_digits("3479682822") == {"13479682822", "3479682822"}
+
+    def test_separators_do_not_change_the_digits(self):
+        assert phone_match_digits("(347) 968-2822") == phone_match_digits(
+            "+1 347 968 2822"
+        )
+
+    def test_international_number_keeps_every_digit(self):
+        """Stripping a leading digit off a non-NANP number would match a
+        different subscriber, so only the exact digits are returned."""
+        assert phone_match_digits("+442071838750") == {"442071838750"}
+
+    def test_unusable_input_yields_nothing(self):
+        assert phone_match_digits(None) == set()
+        assert phone_match_digits("   ") == set()
+
+
+class TestFindDriverForPhone:
+    async def test_finds_driver_stored_without_country_code(self, db: AsyncSession):
+        """The exact reported case."""
+        driver = await _make_driver(db, carrier_id=1, phone="3479682822")
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+        assert found is not None
+        assert found.id == driver.id
+
+    async def test_finds_driver_stored_with_formatting(self, db: AsyncSession):
+        driver = await _make_driver(db, carrier_id=1, phone="(212) 555-0100")
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+12125550100"
+        )
+        assert found is not None
+        assert found.id == driver.id
+
+    async def test_finds_driver_when_the_contact_side_lacks_the_country_code(
+        self, db: AsyncSession
+    ):
+        driver = await _make_driver(db, carrier_id=1, phone="+13479682822")
+        found = await find_driver_for_phone(db, carrier_id=1, phone_number="3479682822")
+        assert found is not None
+        assert found.id == driver.id
+
+    async def test_carrier_scope_isolates(self, db: AsyncSession):
+        """Another carrier's driver with the same number is never returned —
+        that would link one carrier's thread to another carrier's driver."""
+        await _make_driver(db, carrier_id=2, phone="3479682822")
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+        assert found is None
+
+    async def test_ambiguous_match_links_nothing(self, db: AsyncSession):
+        """Two drivers on one number is a data question; picking one would
+        misattribute the conversation."""
+        await _make_driver(db, carrier_id=1, phone="4155550000", first_name="A")
+        await _make_driver(db, carrier_id=1, phone="+14155550000", first_name="B")
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+14155550000"
+        )
+        assert found is None
+
+    async def test_no_match_returns_none(self, db: AsyncSession):
+        await _make_driver(db, carrier_id=1, phone="3479682822")
+        found = await find_driver_for_phone(
+            db, carrier_id=1, phone_number="+15005550123"
+        )
+        assert found is None
+
+    async def test_driver_without_a_phone_is_not_matched(self, db: AsyncSession):
+        await _make_driver(db, carrier_id=1, phone=None)
+        found = await find_driver_for_phone(db, carrier_id=1, phone_number="")
+        assert found is None
+
+
+class TestFindContactByPhoneAcrossFormats:
+    async def test_finds_contact_stored_without_country_code(self, db: AsyncSession):
+        """Rows written raw by paths that skipped normalization are still
+        found, instead of a duplicate being created for the same person."""
+        existing = await _make_contact(db, carrier_id=1, phone_number="3479682822")
+        found = await find_contact_for_carrier(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+        assert found is not None
+        assert found.id == existing.id
+
+    async def test_finds_contact_stored_with_formatting(self, db: AsyncSession):
+        existing = await _make_contact(db, carrier_id=1, phone_number="(347) 968-2822")
+        found = await find_contact_for_carrier(
+            db, carrier_id=1, phone_number="+13479682822"
+        )
+        assert found is not None
+        assert found.id == existing.id
+
+    async def test_a_different_number_still_does_not_match(self, db: AsyncSession):
+        await _make_contact(db, carrier_id=1, phone_number="3479682822")
+        found = await find_contact_for_carrier(
+            db, carrier_id=1, phone_number="+13479682823"
+        )
+        assert found is None
