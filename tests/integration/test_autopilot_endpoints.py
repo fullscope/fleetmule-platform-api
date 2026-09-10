@@ -20,6 +20,7 @@ from fleetmule_core.models.autopilot import (
     AutopilotActionStatus,
     AutopilotActionType,
     AutopilotActor,
+    AutopilotPatternRule,
     AutopilotRuleStatus,
     MessageCategory,
     MessageClassification,
@@ -1535,6 +1536,47 @@ class TestStarterTemplates:
         by_key = {t["key"]: t for t in listing.json()}
         assert by_key["mvr-results-to-dq-file"]["already_present"] is True
         assert by_key["rate-cons-to-dispatch"]["already_present"] is False
+
+    async def test_an_applied_template_stays_flagged_behind_busier_rules(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The flag was read off the first 500 rows of the Rule Manager listing,
+        which is ordered by activity — and a template nothing has counted since
+        it was applied sorts last. Behind 500 busier rules it fell out of that
+        window, and onboarding offered it again."""
+        carrier = await _carrier(db, "7770092")
+        await give_carrier_access(db, admin_user, carrier)
+        applied = await client.post(
+            f"{_base(carrier.id)}/templates/mvr-results-to-dq-file/apply",
+            headers=_auth(admin_token),
+            json={},
+        )
+        assert applied.status_code == 201, applied.text
+
+        # As many recently seen rules as the window the flag used to read.
+        seen = datetime.now(UTC)
+        db.add_all(
+            [
+                AutopilotPatternRule(
+                    carrier_id=carrier.id,
+                    pattern_key=f"dispatch:busy-{n}:route:none",
+                    category=MessageCategory.dispatch,
+                    subtype=f"busy-{n}",
+                    action_type=AutopilotActionType.route,
+                    last_seen_at=seen,
+                )
+                for n in range(500)
+            ]
+        )
+        await db.commit()
+
+        listing = await client.get(
+            f"{_base(carrier.id)}/templates", headers=_auth(admin_token)
+        )
+
+        assert listing.status_code == 200
+        by_key = {t["key"]: t for t in listing.json()}
+        assert by_key["mvr-results-to-dq-file"]["already_present"] is True
 
     async def test_unknown_template_is_404(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str

@@ -36,6 +36,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fleetmule_core.models.autopilot import (
     AutopilotActionType,
     AutopilotActor,
+    AutopilotPatternRule,
     AutopilotRuleStatus,
     MessageCategory,
     MessageClassification,
@@ -424,10 +425,20 @@ async def list_starter_templates(
     learning (or has already declined) that pattern, so onboarding can show it
     as handled instead of offering it a second time.
     """
-    existing = {
-        rule.pattern_key
-        for rule in await pattern_service.list_rules(db, client.id, limit=500)
-    }
+    # Every key the carrier holds, not a window of the Rule Manager listing.
+    # That listing is ordered by activity, so a window of it drops whichever
+    # rules sort last — and an applied template nothing has counted since is
+    # one of those, which onboarding would then offer a second time. One column
+    # per rule, with no order to depend on.
+    existing = set(
+        (
+            await db.exec(
+                select(AutopilotPatternRule.pattern_key).where(
+                    AutopilotPatternRule.carrier_id == client.id
+                )
+            )
+        ).all()
+    )
     out: list[StarterTemplateRead] = []
     for template in starter_templates.list_templates():
         # A template with no destination has exactly one possible key; one that
