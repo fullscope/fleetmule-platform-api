@@ -76,6 +76,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 from starlette.responses import JSONResponse, StreamingResponse
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -513,6 +514,7 @@ async def list_candidates(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_candidate",
+    openapi_extra=agent_action("create_candidate"),
 )
 async def create_candidate(
     db: AsyncSessionDep,
@@ -664,6 +666,7 @@ async def get_application_link(
     response_model=ApplicationLinkRead,
     dependencies=[Depends(require_carrier_permission("applications.manage_link"))],
     operation_id="update_application_link",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_application_link(
     db: AsyncSessionDep,
@@ -874,6 +877,7 @@ async def get_candidate(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_candidate(
     db: AsyncSessionDep,
@@ -922,6 +926,7 @@ async def update_candidate(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="archive_candidate",
+    openapi_extra=agent_action("update_driver"),
 )
 async def archive_candidate(
     db: AsyncSessionDep,
@@ -944,6 +949,7 @@ async def archive_candidate(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="restore_candidate",
+    openapi_extra=agent_action("update_driver"),
 )
 async def restore_candidate(
     db: AsyncSessionDep,
@@ -971,6 +977,7 @@ async def restore_candidate(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="transfer_candidate",
+    openapi_extra=agent_action("other"),
 )
 async def transfer_candidate(
     db: AsyncSessionDep,
@@ -1037,6 +1044,7 @@ async def transfer_candidate(
     response_model=AdvanceResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="advance_stage",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def advance_stage(
     db: AsyncSessionDep,
@@ -1126,6 +1134,7 @@ async def advance_stage(
     response_model=SendApplicationResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_application",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_application(
     db: AsyncSessionDep,
@@ -1188,6 +1197,7 @@ async def send_application(
     response_model=SendConsentsResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_consents",
+    openapi_extra=agent_action("send_agreement"),
 )
 async def send_consents(
     db: AsyncSessionDep,
@@ -1248,6 +1258,7 @@ async def send_consents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="withdraw_application",
+    openapi_extra=agent_action("update_driver"),
 )
 async def withdraw_application(
     db: AsyncSessionDep,
@@ -1278,6 +1289,7 @@ async def withdraw_application(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="withdraw_consents",
+    openapi_extra=agent_action("update_driver"),
 )
 async def withdraw_consents(
     db: AsyncSessionDep,
@@ -1308,6 +1320,7 @@ async def withdraw_consents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="reject_application",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def reject_application(
     db: AsyncSessionDep,
@@ -1416,6 +1429,7 @@ async def get_psp_pev_comparison(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="add_psp_pev_employer",
+    openapi_extra=agent_action("update_driver"),
 )
 async def add_psp_pev_employer(
     db: AsyncSessionDep,
@@ -1512,6 +1526,7 @@ def _build_application_response(app) -> dict:
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate_application",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_candidate_application(
     db: AsyncSessionDep,
@@ -1600,6 +1615,7 @@ async def update_candidate_application(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="add_candidate_application_entry",
+    openapi_extra=agent_action("update_driver"),
 )
 async def add_application_entry(
     db: AsyncSessionDep,
@@ -1684,6 +1700,7 @@ async def add_application_entry(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_candidate_application_entry",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_application_entry(
     db: AsyncSessionDep,
@@ -1759,6 +1776,7 @@ async def update_application_entry(
     response_model=DriverApplicationRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="delete_candidate_application_entry",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_application_entry(
     db: AsyncSessionDep,
@@ -2093,6 +2111,7 @@ async def export_candidate_consent_pdf(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_mvr",
+    openapi_extra=agent_action("order_mvr"),
 )
 async def run_mvr(
     db: AsyncSessionDep,
@@ -2135,6 +2154,7 @@ async def run_mvr(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_tazworks_mvr",
+    openapi_extra=agent_action("order_mvr"),
 )
 async def order_tazworks_mvr(
     db: AsyncSessionDep,
@@ -2194,6 +2214,7 @@ async def get_accusource_mvr_prefill(
     response_model=AccuSourceMvrOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_accusource_mvr",
+    openapi_extra=agent_action("order_mvr"),
 )
 async def order_accusource_mvr(
     db: AsyncSessionDep,
@@ -2322,6 +2343,7 @@ async def _run_mvr_and_debit(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_background_check",
+    openapi_extra=agent_action("other"),
 )
 async def run_background_check(
     db: AsyncSessionDep,
@@ -2380,6 +2402,7 @@ async def run_background_check(
     "/{candidate_id}/run-clearinghouse-check",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="query_clearinghouse_check",
+    openapi_extra=agent_action("run_clearinghouse"),
 )
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
@@ -2544,6 +2567,7 @@ async def get_clearinghouse_check_status(
     "/{candidate_id}/clearinghouse-retry",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="retry_clearinghouse_check",
+    openapi_extra=agent_action("run_clearinghouse"),
 )
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
@@ -2642,6 +2666,7 @@ async def retry_clearinghouse_check(
     "/{candidate_id}/clearinghouse-cancel",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_clearinghouse_check",
+    openapi_extra=agent_action("other"),
 )
 async def cancel_clearinghouse_check(
     db: AsyncSessionDep,
@@ -2728,6 +2753,7 @@ async def get_mvr_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="refresh_mvr_status",
+    openapi_extra=agent_action("update_driver"),
 )
 async def refresh_mvr_status(
     db: AsyncSessionDep,
@@ -2948,6 +2974,7 @@ async def get_clearinghouse_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cdl_review",
+    openapi_extra=agent_action("update_driver"),
 )
 async def cdl_review(
     db: AsyncSessionDep,
@@ -2978,6 +3005,7 @@ async def cdl_review(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="send_insurance_notification",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_insurance_notification(
     db: AsyncSessionDep,
@@ -3009,6 +3037,7 @@ async def send_insurance_notification(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="record_insurance_response",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_insurance_response(
     db: AsyncSessionDep,
@@ -3045,6 +3074,7 @@ async def record_insurance_response(
     response_model=MedStopLoginTestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="test_medstop_login",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def test_medstop_login(
     db: AsyncSessionDep,
@@ -3144,6 +3174,7 @@ async def test_medstop_login(
     response_model=MedStopFindApplicantResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="find_medstop_applicant",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def find_medstop_applicant(
     db: AsyncSessionDep,
@@ -3277,6 +3308,7 @@ async def get_medstop_registration_prefill(
     response_model=MedStopZipLookupResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="validate_medstop_zip",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def validate_medstop_zip(
     db: AsyncSessionDep,
@@ -3349,6 +3381,7 @@ async def validate_medstop_zip(
     response_model=MedStopRegisterApplicantResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="register_medstop_applicant",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def register_medstop_applicant(
     db: AsyncSessionDep,
@@ -3442,6 +3475,7 @@ async def register_medstop_applicant(
     response_model=MedStopSchedulePrefillResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_medstop_schedule_prefill",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def get_medstop_schedule_prefill(
     db: AsyncSessionDep,
@@ -3487,6 +3521,7 @@ async def get_medstop_schedule_prefill(
     response_model=MedStopLocationSearchResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="search_medstop_locations",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def search_medstop_locations(
     db: AsyncSessionDep,
@@ -3738,6 +3773,7 @@ async def _create_medstop_test_request_impl(
     response_model=MedStopCreateTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_medstop_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_medstop_drug_test(
     db: AsyncSessionDep,
@@ -3761,6 +3797,7 @@ async def order_medstop_drug_test(
     response_model=MedStopCreateTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_medstop_test_request",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def create_medstop_test_request(
     db: AsyncSessionDep,
@@ -3893,6 +3930,7 @@ async def get_accusource_drug_prefill(
     response_model=AccuSourceDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_accusource_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_accusource_drug_test(
     db: AsyncSessionDep,
@@ -4023,6 +4061,7 @@ async def get_quest_drug_prefill(
     response_model=QuestDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_quest_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_quest_drug_test(
     db: AsyncSessionDep,
@@ -4167,6 +4206,7 @@ async def get_i3screen_drug_prefill(
     response_model=I3ScreenDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="order_i3screen_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def order_i3screen_drug_test(
     db: AsyncSessionDep,
@@ -4281,6 +4321,7 @@ def _i3screen_site_item(site: Any) -> I3ScreenSiteItem:
     response_model=I3ScreenSiteListResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="list_i3screen_collection_sites",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def list_i3screen_collection_sites(
     db: AsyncSessionDep,
@@ -4337,6 +4378,7 @@ async def list_i3screen_collection_sites(
     response_model=I3ScreenScheduleResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_i3screen_drug_test",
+    openapi_extra=agent_action("order_drug_test"),
 )
 async def schedule_i3screen_drug_test(
     db: AsyncSessionDep,
@@ -4420,6 +4462,7 @@ async def schedule_i3screen_drug_test(
     response_model=QuestUiUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="get_quest_drug_ui_url",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def get_quest_drug_ui_url(
     db: AsyncSessionDep,
@@ -4574,6 +4617,7 @@ async def get_quest_drug_document(
     response_model=QuestDrugOrderResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_quest_drug_test",
+    openapi_extra=agent_action("other"),
 )
 async def cancel_quest_drug_test(
     db: AsyncSessionDep,
@@ -4783,6 +4827,7 @@ async def list_quest_collection_sites(
     response_model=MedStopCancelTestRequestResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_medstop_test_request",
+    openapi_extra=agent_action("other"),
 )
 async def cancel_medstop_test_request(
     db: AsyncSessionDep,
@@ -4831,6 +4876,7 @@ async def cancel_medstop_test_request(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_drug_test",
+    openapi_extra=agent_action("update_driver"),
 )
 async def schedule_drug_test(
     db: AsyncSessionDep,
@@ -4868,6 +4914,7 @@ async def schedule_drug_test(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_drug_test_result",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_drug_test_result(
     db: AsyncSessionDep,
@@ -4902,6 +4949,7 @@ async def record_drug_test_result(
     response_model=ScreeningRunResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="run_psp",
+    openapi_extra=agent_action("order_psp"),
 )
 async def run_psp(
     db: AsyncSessionDep,
@@ -5088,6 +5136,7 @@ async def run_psp(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="regenerate_psp_pdf",
+    openapi_extra=agent_action("file_document"),
 )
 async def regenerate_psp_pdf(
     db: AsyncSessionDep,
@@ -5217,6 +5266,7 @@ async def regenerate_psp_pdf(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="backfill_mvr_pdf",
+    openapi_extra=agent_action("file_document"),
 )
 async def backfill_mvr_pdf(
     db: AsyncSessionDep,
@@ -5320,6 +5370,7 @@ async def backfill_mvr_pdf(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="backfill_drug_pdf",
+    openapi_extra=agent_action("file_document"),
 )
 async def backfill_drug_pdf(
     db: AsyncSessionDep,
@@ -5459,6 +5510,7 @@ async def get_psp_status(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="refresh_psp",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def refresh_psp(
     candidate: DriverDep,
@@ -5482,6 +5534,7 @@ async def refresh_psp(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="complete_step_manually",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def complete_step_manually(
     db: AsyncSessionDep,
@@ -5513,6 +5566,7 @@ async def complete_step_manually(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="undo_step_completion",
+    openapi_extra=agent_action("advance_stage"),
 )
 async def undo_step_completion(
     db: AsyncSessionDep,
@@ -5544,6 +5598,7 @@ async def undo_step_completion(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_orientation",
+    openapi_extra=agent_action("update_driver"),
 )
 async def schedule_orientation(
     db: AsyncSessionDep,
@@ -5568,6 +5623,7 @@ async def schedule_orientation(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_orientation_result",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_orientation_result(
     db: AsyncSessionDep,
@@ -5663,6 +5719,7 @@ async def record_orientation_result(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="schedule_road_test",
+    openapi_extra=agent_action("update_driver"),
 )
 async def schedule_road_test(
     db: AsyncSessionDep,
@@ -5687,6 +5744,7 @@ async def schedule_road_test(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="record_road_test_result",
+    openapi_extra=agent_action("update_driver"),
 )
 async def record_road_test_result(
     db: AsyncSessionDep,
@@ -5774,6 +5832,7 @@ async def record_road_test_result(
     "/{candidate_id}/send-sms",
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_sms",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_sms(
     db: AsyncSessionDep,
@@ -5828,6 +5887,7 @@ async def send_sms(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_flag",
+    openapi_extra=agent_action("add_note"),
 )
 async def create_flag(
     db: AsyncSessionDep,
@@ -5874,6 +5934,7 @@ MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="scan_candidate_cdl",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def scan_cdl(
     current_user: CurrentUser,
@@ -6022,6 +6083,7 @@ async def get_cdl_documents(
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="ai_cdl_review",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def ai_cdl_review(
     db: AsyncSessionDep,
@@ -6191,6 +6253,7 @@ _STEP_DOC_TYPES: dict[str, list[str]] = {
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     tags=["agent:hiring"],
     operation_id="ai_review_step",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def ai_review_step(
     step_id: str,

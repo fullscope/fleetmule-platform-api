@@ -63,6 +63,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     CarrierDep,
@@ -532,6 +533,7 @@ async def get_carrier(
     dependencies=[Depends(require_carrier_permission("carriers.edit"))],
     tags=["agent:settings"],
     operation_id="update_carrier",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_carrier(
     db: AsyncSessionDep,
@@ -787,6 +789,7 @@ async def get_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="update_carrier_settings",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_carrier_settings(
     db: AsyncSessionDep,
@@ -953,6 +956,7 @@ async def update_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="reset_required_documents",
+    openapi_extra=agent_action("update_settings"),
 )
 async def reset_required_documents(
     db: AsyncSessionDep,
@@ -1509,6 +1513,7 @@ async def list_permissions_catalog(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="create_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def create_role(
     db: AsyncSessionDep,
@@ -1579,6 +1584,7 @@ async def create_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="update_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_role(
     db: AsyncSessionDep,
@@ -1648,6 +1654,7 @@ async def update_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="delete_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def delete_role(
     db: AsyncSessionDep,

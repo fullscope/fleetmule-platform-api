@@ -35,7 +35,10 @@ from httpx import AsyncClient  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 from sqlmodel import select  # noqa: E402
 
-from tests.conftest import give_carrier_access  # noqa: E402
+from tests.conftest import (  # noqa: E402
+    give_carrier_access,
+    requires_agent_actions_core,
+)
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -818,12 +821,123 @@ class TestTheShippedToolDescription:
         assert "Molly cannot change any of it" in summary, summary
         assert "owner" in summary, summary
 
-    def test_it_does_not_present_the_policy_as_in_force(self, summary: str):
-        """Nothing applies these settings to what she does yet, and a carrier
-        asking whether the pause button stopped her is told whatever this says.
-        Change it, and this, in the change that makes an action path call
-        ``decide()``."""
-        assert "not yet applied" in summary, summary
+    def test_it_ties_what_is_in_force_to_the_field(self, summary: str):
+        """The policy applies only where agent actions are switched on, and a
+        carrier asking whether the pause button stopped her is told whatever
+        this says — so the answer has to come from ``in_force``, not the prose."""
+        assert "in_force" in summary, summary
+        assert "not applied" in summary, summary
+
+
+class TestInForce:
+    """``in_force`` says what the policy middleware will actually do."""
+
+    @pytest.fixture()
+    def switch_on(self, monkeypatch):
+        from fleetmule_core.settings import get_settings as get_core_settings
+
+        def _switch_on(*carrier_ids: int) -> None:
+            get_core_settings.cache_clear()
+            monkeypatch.setenv("APP_AGENT_ACTIONS_ENABLED", "true")
+            monkeypatch.setenv(
+                "APP_AGENT_ACTIONS_CARRIER_ALLOWLIST", ",".join(map(str, carrier_ids))
+            )
+            get_core_settings.cache_clear()
+
+        yield _switch_on
+        get_core_settings.cache_clear()
+
+    async def _carrier_with_policy(
+        self, db: AsyncSession, admin_user: User, usdot: str, *, enabled: bool
+    ) -> Client:
+        carrier = await _carrier(db, usdot=usdot)
+        await give_carrier_access(db, admin_user, carrier)
+        await CarrierAgentPolicy(carrier_id=carrier.id, enabled=enabled).save(db)
+        return carrier
+
+    async def _in_force(self, client: AsyncClient, carrier: Client, token: str):
+        response = await client.get(_url(carrier.id), headers=_auth(token))
+        assert response.status_code == 200
+        return response.json()["in_force"]
+
+    @pytest.mark.asyncio
+    async def test_an_enabled_policy_is_recorded_only_while_agent_actions_are_off(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Every carrier, the day this deploys."""
+        carrier = await self._carrier_with_policy(
+            db, admin_user, "AP700001", enabled=True
+        )
+
+        assert await self._in_force(client, carrier, admin_token) is False
+
+    @requires_agent_actions_core
+    @pytest.mark.asyncio
+    async def test_it_is_in_force_where_agent_actions_are_on_for_the_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        switch_on,
+    ):
+        carrier = await self._carrier_with_policy(
+            db, admin_user, "AP700002", enabled=True
+        )
+        switch_on(carrier.id)
+
+        assert await self._in_force(client, carrier, admin_token) is True
+
+    @pytest.mark.asyncio
+    async def test_a_carrier_off_the_allowlist_is_not_in_force(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        switch_on,
+    ):
+        carrier = await self._carrier_with_policy(
+            db, admin_user, "AP700003", enabled=True
+        )
+        switch_on(carrier.id + 1000)
+
+        assert await self._in_force(client, carrier, admin_token) is False
+
+    @pytest.mark.asyncio
+    async def test_a_disabled_policy_is_not_in_force(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        switch_on,
+    ):
+        carrier = await self._carrier_with_policy(
+            db, admin_user, "AP700004", enabled=False
+        )
+        switch_on(carrier.id)
+
+        assert await self._in_force(client, carrier, admin_token) is False
+
+    @pytest.mark.asyncio
+    async def test_a_deploy_without_the_gate_is_not_in_force(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        switch_on,
+        monkeypatch,
+    ):
+        """The flag on means nothing until the middleware is mounted to act on it."""
+        carrier = await self._carrier_with_policy(
+            db, admin_user, "AP700005", enabled=True
+        )
+        switch_on(carrier.id)
+        monkeypatch.setattr("src.api.agent_action.AGENT_ACTIONS_IN_CORE", False)
+
+        assert await self._in_force(client, carrier, admin_token) is False
 
 
 class TestPermissionGates:

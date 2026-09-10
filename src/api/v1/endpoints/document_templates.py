@@ -17,6 +17,7 @@ from fleetmule_core.services.docs.templates import (
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -271,6 +272,7 @@ async def list_carrier_templates(
     tags=["agent:docs_esign"],
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="generate_document_from_template",
+    openapi_extra=agent_action("file_document"),
 )
 async def generate_document(
     db: AsyncSessionDep,

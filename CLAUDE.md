@@ -44,7 +44,7 @@ there, and both fail silently when broken:
   broker.** Nothing raises, nothing retries, and no metric moves — it simply
   never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
   `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
-  `agent_runner`, `background_agent`, `autopilot` — onto a dedicated queue, and
+  `agent_runner`, `background_agent`, `autopilot`, `agent_actions` — onto a dedicated queue, and
   it stays on the default until a worker consuming `agents` is actually running
   in that environment. Setting it is a deploy-time change, not a code change,
   and the value is stripped and rejected when blank for the same reason: a
@@ -57,7 +57,8 @@ there, and both fail silently when broken:
   agent runs included — a reaper behind the wedge it clears is useless. Work
   that sits *inside* a glob but must not follow it is listed by exact name in
   `AGENT_QUEUE_EXCEPTIONS` (exact names beat globs in Celery's router), the same
-  device the permit sweepers and the permit-health orchestrator use.
+  device the permit sweepers, the permit-health orchestrator and the two
+  agent-action sweeps use.
   `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
   hold both rules.
 
@@ -347,12 +348,16 @@ reading their tags. The tagged door into the same policy is closed too:
 `ClientSettingsUpdate` refuses an `agent` key with a 422 instead of letting
 `extra="ignore"` answer 200 over a no-op.
 
-**The policy is stored and reported, not yet enforced.** Nothing in this repo
-calls `decide()`, so its levels, pause, shadow mode and caps change nothing
-Molly does; `enabled` is the one live control, through the membership grant
-`agent_runner` reads. The GET's docstring tells the model to report the policy
-as configured rather than in force, and `/pause` says the same to a reader —
-both have to change in the change that makes an action path call `decide()`.
+**The policy is enforced only where agent actions are switched on.**
+`src/middleware/agent_policy.py`, and the in-process `gate_action` in
+`fleetmule_agents`, call `decide()` for Molly's writes on a carrier that
+`governed_carriers()` (`src/api/agent_action.py`) names — the gate mounted,
+fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` on, the carrier allowlisted. Anywhere
+else its levels, pause, shadow mode and caps change nothing she does, and
+`enabled` stays the one live control, through the membership grant
+`agent_runner` reads. `AgentPolicyRead.in_force` is computed from the same
+function, the GET's docstring tells the model to report limits as in force only
+when it is true, and `/pause` says the same to a reader.
 
 Her service account is kept out of every surface built for people, and each
 kind needs its own guard: lists and counts filter with `not_service_account()`
@@ -377,6 +382,59 @@ routes register, those tests run, and the committed `agent_tool_manifest.json`
 carries `get_agent_policy`. The guards now serve only a deploy on an older core:
 remove the marker and its uses, and those `_PIN_WINDOW_OPERATION_IDS` entries,
 once none runs one.
+
+**Every agent-reachable write says which governed action it is.** An
+`agent:*`-tagged write route declares
+`openapi_extra=agent_action("order_mvr")` (`src/api/agent_action.py`), and
+`scripts/generate_agent_tool_manifest.py` refuses to build while one lacks it,
+so a write is classified on the PR that tags it. `NO_SIDE_EFFECT` is only for a
+handler that writes nothing and sends nothing — a lookup sent as a POST, a
+preview, a presigned URL; anything else takes a real type, and `other` (always
+held for approval) when none fits. `test_agent_action_declarations.py` pins
+that every write declares one and how the screening, messaging and payment
+routes are classified.
+
+`src/middleware/agent_policy.py` is what reads them. It governs a write only
+when it carries `X-Bot-Api-Key` — the Tier-2 tools, the headless runners and the
+MCP proxy's in-process calls — to a route with a declared action, on a carrier
+fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` and
+`APP_AGENT_ACTIONS_CARRIER_ALLOWLIST` let through (off and empty by default).
+Those checks read no body and run no query, and they run first: with the flag
+off every request passes exactly as before. A person's bearer token is never
+governed, and neither is a route with no carrier to consult (`/users/me/*`,
+`/notifications/*`). A governed request is recorded and answered 409 (held for
+approval, queued, or recorded only), 403 `AGENT_POLICY_DENIED` or 413 — or sent
+on and settled from its response. A run names itself with
+`X-Fleetmule-Agent-Source` — an unattended source such as `cron_agent` or
+`background_agent` proposes for days, while a missing or unknown name is read
+as chat and lapses in five minutes — and its author with
+`X-Fleetmule-Requested-By`.
+
+`agent_actions.read_router` / `write_router` (`/carriers/{client_id}/agent-actions`)
+is the tag boundary again: the listing and detail are tagged `agent:tasks` so
+Molly can say what is waiting on a person, while approve, reject, undo and
+feedback are untagged and held by `CRITICAL_OPERATION_IDS`;
+`/users/me/agent-approvals/count` is untagged too. Undo and feedback are an
+approver's whoever asked — `service.can_undo`, which also computes each row's
+`can_undo` — and answer 403 to anyone else. Approving enqueues
+`tasks/agent_actions.execute_agent_action`, which replays the held request
+in-process as the approver (`services/agent_actions/executors.py`) — their
+permissions and the route's own audit apply — and records the outcome as
+Molly's. Scheduled-task writes are the exception to "controls are untagged":
+they stay tagged so Molly can still author automations, and declare
+`create_automation`, which is Tier B and so always held for a person wherever
+the policy is on.
+
+**None of that is mounted at a `fleetmule-core` pin without agent actions**,
+the same window as the policy's: `AGENT_ACTIONS_IN_CORE` in
+`src/api/agent_action.py` guards the middleware, the routers and the two beats,
+`tests/conftest.py` carries the same check, and
+`_PIN_WINDOW_OPERATION_IDS` names the roster entries allowed to be
+missing. The declarations are plain strings and are live either way. A manifest
+built at a pin that predates the policy's taxonomy carries each write's
+`action_type` but no `risk_tier`. The pin on `main` carries both, so
+all of it is live and the committed manifest carries `risk_tier` on every
+write entry.
 
 Both headless runners — `agent_runner` and `event_agent_runner` — act as Molly's
 service user instead of the identity they resolved (the creator, a trigger's
