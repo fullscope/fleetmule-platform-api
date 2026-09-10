@@ -16,6 +16,10 @@ class UserAdminRead(SQLModel):
     created_at: datetime
     has_google_login: bool
     last_active_at: datetime | None = None
+    # Surfaced for the admin user table: avatar, linked agent channels, 2FA.
+    google_picture: str | None = None
+    has_telegram: bool = False
+    totp_enabled: bool = False
 
 
 class UserAdminCreate(SQLModel):
@@ -257,3 +261,23 @@ class GrowthResponse(SQLModel):
     """Monthly growth time-series for carriers, users, and drivers."""
 
     data: list[GrowthDataPoint]
+
+
+# ---------------------------------------------------------------------------
+# Carrier automation policy
+# ---------------------------------------------------------------------------
+
+
+class CarrierAutomationPolicyUpdate(SQLModel):
+    """Body for PATCH /admin/carriers/{carrier_id}/automation-policy."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    system_automations_pausable: bool
+
+
+class CarrierAutomationPolicyRead(SQLModel):
+    """Response for the carrier automation-policy endpoint."""
+
+    carrier_id: int
+    system_automations_pausable: bool

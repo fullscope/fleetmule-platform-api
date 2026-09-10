@@ -762,6 +762,208 @@ class TestUploadDocumentSecurity:
 
 
 # ---------------------------------------------------------------------------
+# molly-doc-score-2: upload always dispatches the MVR/PSP screening review
+# ---------------------------------------------------------------------------
+
+
+class TestUploadDocumentScreeningReviewDispatch:
+    """POST /documents/upload always dispatches the MVR/PSP screening review
+    (link_and_dispatch_screening_review), independently of ``use_ai``."""
+
+    @pytest.mark.asyncio
+    async def test_upload_mvr_typed_document_without_use_ai_dispatches_screening_review(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A typed "MVR Report" upload dispatches the review immediately even
+        with use_ai off — the review task downloads the PDF itself."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Mvr",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+            ) as mock_task,
+        ):
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("mvr.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "MVR Report",
+                    "use_ai": "false",
+                },
+            )
+
+        assert resp.status_code == 201
+        mock_task.delay.assert_called_once()
+        kwargs = mock_task.delay.call_args.kwargs
+        assert kwargs["driver_id"] == driver.id
+        assert kwargs["screening_type"] == "mvr"
+        assert kwargs["send_notification"] is False
+        assert kwargs["source"] == "document"
+        assert kwargs["document_id"] is not None
+
+        await db.refresh(driver)
+        assert driver.mvr_report_document_id == kwargs["document_id"]
+
+    @pytest.mark.asyncio
+    async def test_upload_other_typed_document_without_use_ai_does_not_dispatch(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A generic "Other" upload with use_ai off never links (no
+        extraction ran to detect/promote the type), so no review dispatches
+        — it is picked up later by the document_ai_backfill automation."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200002"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Other",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with (
+            patch(
+                "src.api.v1.endpoints.documents.get_s3_service",
+                return_value=mock_s3,
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+            ) as mock_task,
+        ):
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("other.pdf", b"fakepdf", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "Other",
+                    "use_ai": "false",
+                },
+            )
+
+        assert resp.status_code == 201
+        mock_task.delay.assert_not_called()
+
+        await db.refresh(driver)
+        assert driver.mvr_report_document_id is None
+        assert driver.psp_report_document_id is None
+
+
+class TestExtractEndpointForcesRedispatch:
+    """POST /{document_id}/extract must pass ``force=True`` to
+    ``link_and_dispatch_screening_review`` so a manual re-analysis always
+    re-reviews, even when the existing review already covers this exact
+    document (molly-doc-score-2)."""
+
+    @pytest.mark.asyncio
+    async def test_extract_redispatches_review_even_when_already_covered(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        from unittest.mock import AsyncMock, MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200003"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Extract",
+            last_name="Force",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="MVR Report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            filename="mvr.pdf",
+            s3_key=f"test/mvr_{doc.id}.pdf",
+            size_bytes=1024,
+            mime_type="application/pdf",
+            is_primary=True,
+        )
+        await f.save(db)
+
+        # Existing review already covers this exact document — without
+        # force=True, link_and_dispatch_screening_review's de-dupe would
+        # skip the dispatch entirely (see
+        # test_screening_document_link_service.py for the unit-level case).
+        driver.ai_screening_reviews = {"mvr": {"score": 70, "document_id": doc.id}}
+        driver.mvr_report_document_id = doc.id
+        await driver.save(db)
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.extract_document_data",
+                new=AsyncMock(),
+            ),
+            patch(
+                "src.workers.tasks.screening_ai_review.run_screening_ai_review"
+            ) as mock_task,
+        ):
+            mock_task.delay = MagicMock()
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/extract",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        mock_task.delay.assert_called_once()
+        kwargs = mock_task.delay.call_args.kwargs
+        assert kwargs["driver_id"] == driver.id
+        assert kwargs["screening_type"] == "mvr"
+        assert kwargs["document_id"] == doc.id
+
+
+# ---------------------------------------------------------------------------
 # ENG-310 "global documents"
 # ---------------------------------------------------------------------------
 
@@ -1746,3 +1948,1020 @@ class TestDocumentComplianceRescanDispatch:
 
         assert resp.status_code == 200
         mock_scan.delay.assert_called_once_with(c.id)
+
+
+class TestHtmlDocumentUpload:
+    """HTML driver documents (portal print-outs saved as .html).
+
+    Accepted like any other document, but never handed back to the browser
+    with an inline disposition — the stored bytes are the uploader's own
+    markup.
+    """
+
+    _HTML = (
+        b"<!DOCTYPE html><html><body><h1>Motor Vehicle Record</h1>"
+        b"<script>alert(1)</script></body></html>"
+    )
+
+    @pytest.mark.asyncio
+    async def test_upload_html_driver_document(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An .html upload is stored and typed text/html."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200001"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Html",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("mvr_result.html", self._HTML, "text/html")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "MVR Report",
+                },
+            )
+
+        assert resp.status_code == 201
+        document_id = resp.json()["id"]
+
+        file_record = (
+            await db.exec(
+                select(EntityDocumentFile).where(
+                    EntityDocumentFile.document_id == document_id
+                )
+            )
+        ).one()
+        assert file_record.filename == "mvr_result.html"
+        # The database keeps the true type — that is what drives previews.
+        assert file_record.mime_type == "text/html"
+
+        # The stored object does not: markup is written as inert text with an
+        # attachment disposition pinned to it, so no URL minted for this key by
+        # any code path can render the markup in a browser.
+        upload_kwargs = mock_s3.upload_file.call_args.kwargs
+        assert upload_kwargs["content_type"] == "text/plain; charset=utf-8"
+        assert upload_kwargs["content_disposition"] == "attachment"
+        assert upload_kwargs["file_content"] == self._HTML  # bytes untouched
+
+    @pytest.mark.asyncio
+    async def test_upload_html_sent_as_octet_stream_is_typed_html(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Markup is typed by its content, so a generic header can't smuggle
+        HTML past the inline-disposition guard."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200002"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Sniff",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("report.html", self._HTML, "application/octet-stream")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "Other",
+                },
+            )
+
+        assert resp.status_code == 201
+        assert (
+            mock_s3.upload_file.call_args.kwargs["content_type"]
+            == "text/plain; charset=utf-8"
+        )
+        assert (
+            mock_s3.upload_file.call_args.kwargs["content_disposition"] == "attachment"
+        )
+
+    @pytest.mark.asyncio
+    async def test_html_download_is_forced_to_attachment(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An inline download request for HTML is downgraded to attachment.
+
+        Serving carrier-supplied markup inline from a presigned URL would be
+        stored XSS.
+        """
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200003"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Html",
+            last_name="Download",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="MVR Report",
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        file_record = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/driver/{driver.id}/MVR Report/mvr.html",
+            filename="mvr.html",
+            mime_type="text/html",
+            size_bytes=len(self._HTML),
+        )
+        await file_record.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/files/"
+                f"{file_record.id}/download?disposition=inline",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert (
+            mock_s3.get_presigned_download_url.call_args.kwargs["disposition"]
+            == "attachment"
+        )
+
+    @pytest.mark.asyncio
+    async def test_pdf_download_still_allows_inline(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The guard is markup-specific — PDFs still preview inline."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200004"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pdf",
+            last_name="Download",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.driver,
+            entity_id=driver.id,
+            document_type="CDL",
+            status=DocumentStatus.pending_review,
+        )
+        await doc.save(db)
+        file_record = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/driver/{driver.id}/CDL/cdl.pdf",
+            filename="cdl.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await file_record.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.object_exists.return_value = True
+        mock_s3.get_presigned_download_url.return_value = "https://s3.test/signed"
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.get(
+                f"/api/v1/carriers/{c.id}/documents/{doc.id}/files/"
+                f"{file_record.id}/download?disposition=inline",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert resp.status_code == 200
+        assert (
+            mock_s3.get_presigned_download_url.call_args.kwargs["disposition"]
+            == "inline"
+        )
+
+    @pytest.mark.asyncio
+    async def test_presign_accepts_html_content_type(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The presigned-upload allowlist covers HTML for entity documents."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200005"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Presign",
+            last_name="Html",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.generate_presigned_url.return_value = {
+            "url": "https://s3.test/upload",
+            "fields": {},
+        }
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/presign",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                json={
+                    "filename": "mvr_result.html",
+                    "content_type": "text/html",
+                    "entity_type": "driver",
+                    "entity_id": driver.id,
+                    "document_type": "MVR Report",
+                },
+            )
+
+        assert resp.status_code == 200
+        assert resp.json()["key"].endswith("mvr_result.html")
+
+        # A client-driven upload can't be trusted to set safe headers, so the
+        # policy signs them: inert type + attachment, both as conditions, so an
+        # upload that rewrites them is rejected by S3 itself.
+        presign_kwargs = mock_s3.generate_presigned_url.call_args.kwargs
+        assert presign_kwargs["content_type"] == "text/plain; charset=utf-8"
+        assert presign_kwargs["content_disposition"] == "attachment"
+
+    @pytest.mark.asyncio
+    async def test_pdf_upload_headers_are_unchanged(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Non-markup uploads keep their real type and no forced disposition."""
+        from unittest.mock import MagicMock
+
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="6200006"
+        )
+        driver = Driver(
+            client_id=c.id,
+            first_name="Pdf",
+            last_name="Upload",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await driver.save(db)
+
+        mock_s3 = MagicMock()
+        mock_s3.upload_file.return_value = True
+
+        with patch(
+            "src.api.v1.endpoints.documents.get_s3_service", return_value=mock_s3
+        ):
+            resp = await client.post(
+                f"/api/v1/carriers/{c.id}/documents/upload",
+                headers={"Authorization": f"Bearer {admin_token}"},
+                files={"file": ("cdl.pdf", b"%PDF-1.7 fake", "application/pdf")},
+                data={
+                    "entity_type": "driver",
+                    "entity_id": str(driver.id),
+                    "document_type": "CDL",
+                },
+            )
+
+        assert resp.status_code == 201
+        upload_kwargs = mock_s3.upload_file.call_args.kwargs
+        assert upload_kwargs["content_type"] == "application/pdf"
+        assert upload_kwargs["content_disposition"] is None
+
+
+# ---------------------------------------------------------------------------
+# GET /counts  (ENG-640)
+# ---------------------------------------------------------------------------
+
+
+class TestDocumentCounts:
+    """GET /api/v1/carriers/{client_id}/documents/counts
+
+    Exists so "which drivers have documents" is one call. Without it the only
+    way to answer is `list_documents` once per driver, which on a carrier with
+    a couple of hundred drivers is a couple of hundred calls returning whole
+    document rows — the sweep that spent a background run's whole token budget.
+    """
+
+    async def _driver(self, db: AsyncSession, client_id: int, name: str) -> Driver:
+        d = Driver(
+            client_id=client_id,
+            first_name=name,
+            last_name="Tester",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await d.save(db)
+        return d
+
+    @pytest.mark.asyncio
+    async def test_counts_one_row_per_entity_with_documents(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100001"
+        )
+        has_two = await self._driver(db, c.id, "Ada")
+        has_one = await self._driver(db, c.id, "Grace")
+        await self._driver(db, c.id, "Nobody")  # no documents at all
+
+        await _make_linked_doc(db, c.id, has_two.id)
+        await _make_linked_doc(db, c.id, has_two.id)
+        await _make_linked_doc(db, c.id, has_one.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        # The aggregate answer the caller came for, available from page 1
+        # without reading a single document row.
+        assert data["total"] == 2
+        by_id = {r["entity_id"]: r for r in data["items"]}
+        assert by_id[has_two.id]["document_count"] == 2
+        assert by_id[has_one.id]["document_count"] == 1
+        # A driver with no documents is absent rather than present with zero.
+        assert len(data["items"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_rows_name_the_entity(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Without the name the answer is a page of ids, and resolving those
+        means paging the drivers list too — the call this replaces."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100002"
+        )
+        driver = await self._driver(db, c.id, "Ada")
+        await _make_linked_doc(db, c.id, driver.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["entity_name"] == "Ada Tester"
+
+    @pytest.mark.asyncio
+    async def test_file_count_is_separate_from_document_count(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100003"
+        )
+        driver = await self._driver(db, c.id, "Ada")
+        doc = await _make_linked_doc(db, c.id, driver.id)
+        for n in range(3):
+            f = EntityDocumentFile(
+                document_id=doc.id,
+                s3_key=f"clients/{c.id}/d/{doc.id}/{n}.pdf",
+                filename=f"{n}.pdf",
+                mime_type="application/pdf",
+                size_bytes=10,
+            )
+            await f.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        row = data["items"][0]
+        # The join must not multiply the document count by its files.
+        assert row["document_count"] == 1
+        assert row["file_count"] == 3
+        # Nor the total: it counts entities, and this is the shape that would
+        # quietly turn one driver into three. The number is reported to the
+        # user as "N drivers have documents", so a total counting joined rows
+        # is a wrong answer delivered confidently rather than a visible error.
+        assert data["total"] == 1
+
+    @pytest.mark.asyncio
+    async def test_has_files_excludes_documents_with_no_file(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ "Has at least one file in their docs" is the stricter reading, and
+        it is the question that prompted this endpoint."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100004"
+        )
+        with_file = await self._driver(db, c.id, "Ada")
+        without = await self._driver(db, c.id, "Grace")
+
+        doc = await _make_linked_doc(db, c.id, with_file.id)
+        f = EntityDocumentFile(
+            document_id=doc.id,
+            s3_key=f"clients/{c.id}/d/{doc.id}/a.pdf",
+            filename="a.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await f.save(db)
+        await _make_linked_doc(db, c.id, without.id)  # row, but no file
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver", "has_files": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["items"][0]["entity_id"] == with_file.id
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_documents_are_not_counted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100005"
+        )
+        other = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100006"
+        )
+        mine = await self._driver(db, c.id, "Ada")
+        theirs = await self._driver(db, other.id, "Grace")
+        await _make_linked_doc(db, c.id, mine.id)
+        await _make_linked_doc(db, other.id, theirs.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["items"][0]["entity_id"] == mine.id
+
+    @pytest.mark.asyncio
+    async def test_a_document_pointing_at_another_carriers_driver_is_nameless(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``entity_id`` is polymorphic with no foreign key, so a row pointing
+        outside the carrier is a shape the schema permits. It must not
+        resolve to a name the caller is not entitled to see."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100007"
+        )
+        other = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100008"
+        )
+        foreign = await self._driver(db, other.id, "Grace")
+        await _make_linked_doc(db, c.id, foreign.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        assert row["entity_id"] == foreign.id
+        assert row["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_unlinked_documents_are_not_a_row(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100009"
+        )
+        await _make_unlinked_doc(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_vehicles_are_named_by_unit_number(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100010"
+        )
+        v = Vehicle(client_id=c.id, unit_number="TRK-42")
+        await v.save(db)
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.vehicle,
+            entity_id=v.id,
+            document_type="Registration",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "vehicle"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["entity_name"] == "TRK-42"
+
+    @pytest.mark.asyncio
+    async def test_counts_permission_denied(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        c = await _make_client_with_membership(db, test_user, usdot="2100011")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_entity_type_is_refused(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Refused in the schema rather than silently returning nothing — an
+        empty page reads to a model as "nobody has documents"."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100012"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "spaceship"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_has_files_keeps_the_entitys_full_document_count(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``has_files`` narrows which entities appear, not which of their
+        documents are counted — the docstring promises exactly that, and a
+        reader who assumed otherwise would misreport the tally."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100013"
+        )
+        driver = await self._driver(db, c.id, "Ada")
+        with_file = await _make_linked_doc(db, c.id, driver.id)
+        await _make_linked_doc(db, c.id, driver.id)  # same driver, no file
+        f = EntityDocumentFile(
+            document_id=with_file.id,
+            s3_key=f"clients/{c.id}/d/{with_file.id}/a.pdf",
+            filename="a.pdf",
+            mime_type="application/pdf",
+            size_bytes=10,
+        )
+        await f.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver", "has_files": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        assert row["document_count"] == 2
+        assert row["file_count"] == 1
+
+    @pytest.mark.asyncio
+    async def test_candidates_are_counted_and_named_like_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate is a Driver row in an earlier lifecycle stage, but a
+        separate `entity_type` on the document — so it is its own path through
+        both the tally and the name lookup, and "which candidates are missing
+        paperwork" is the same question the rollup exists for."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100014"
+        )
+        cand = Driver(
+            client_id=c.id,
+            first_name="Nova",
+            last_name="Applicant",
+            lifecycle_stage=LifecycleStage.screening,
+        )
+        await cand.save(db)
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.candidate,
+            entity_id=cand.id,
+            document_type="Pre-employment verification",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "candidate"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        assert data["items"][0]["entity_name"] == "Nova Applicant"
+        # The driver-typed rollup must not pick this row up: the document is
+        # filed against the candidate, and conflating the two would report a
+        # candidate's paperwork as a hired driver's.
+        driver_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert driver_resp.json()["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_total_answers_how_many_without_paging_the_rows(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The agent prompt tells the model to answer "how many" from page 1's
+        `total` and not to page for it. That is the whole reason this call
+        replaces a per-driver sweep, so it has to hold when the matching set
+        is larger than one page — the reported carrier had 195 drivers.
+        """
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100015"
+        )
+        with_files = 30
+        for n in range(with_files):
+            d = await self._driver(db, c.id, f"Has{n}")
+            doc = await _make_linked_doc(db, c.id, d.id)
+            f = EntityDocumentFile(
+                document_id=doc.id,
+                s3_key=f"clients/{c.id}/d/{doc.id}/a.pdf",
+                filename="a.pdf",
+                mime_type="application/pdf",
+                size_bytes=10,
+            )
+            await f.save(db)
+        # Noise the answer must exclude: a document row carrying no file, and
+        # a driver with nothing at all.
+        no_file = await self._driver(db, c.id, "NoFile")
+        await _make_linked_doc(db, c.id, no_file.id)
+        await self._driver(db, c.id, "Nothing")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver", "has_files": "true", "size": 10},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        # One page of rows, but the count is complete on it.
+        assert len(data["items"]) == 10
+        assert data["total"] == with_files
+        assert data["pages"] == 3
+
+    @pytest.mark.asyncio
+    async def test_the_carrier_itself_is_one_named_row(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """`carrier` is the one entity type whose name needs no lookup — the
+        row is the carrier the caller is already scoped to. It is also the
+        only branch keyed on an id rather than a query, so a carrier-typed
+        document filed against some other carrier's id must not borrow this
+        carrier's name."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100016"
+        )
+        for document_type in ("MC Authority", "Operating Authority"):
+            doc = EntityDocument(
+                client_id=c.id,
+                entity_type=EntityType.carrier,
+                entity_id=c.id,
+                document_type=document_type,
+                status=DocumentStatus.valid,
+            )
+            await doc.save(db)
+        stray = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.carrier,
+            entity_id=c.id + 9999,
+            document_type="MC Authority",
+            status=DocumentStatus.valid,
+        )
+        await stray.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "carrier"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        by_id = {r["entity_id"]: r for r in data["items"]}
+        assert by_id[c.id]["entity_name"] == c.name
+        assert by_id[c.id]["document_count"] == 2
+        # Counted, because the document is this carrier's; nameless, because
+        # the id it points at is not.
+        assert by_id[c.id + 9999]["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_inspection_is_counted_but_never_named(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The first of the three reasons a name comes back null: the type has
+        no display name at all. The tally still has to be right — a nameless
+        row is a real answer, not a lookup that failed."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100017"
+        )
+        doc = EntityDocument(
+            client_id=c.id,
+            entity_type=EntityType.inspection,
+            entity_id=4242,
+            document_type="Roadside inspection report",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "inspection"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["total"] == 1
+        row = data["items"][0]
+        assert row["entity_id"] == 4242
+        assert row["document_count"] == 1
+        assert row["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_blank_name_comes_back_null_not_empty(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """`first_name` and `last_name` are non-nullable but not non-empty, so
+        a blank row would join to `""` — a fourth `entity_name` state on top
+        of the three the tool description promises, and the one a model
+        reports as "named, with an empty name" rather than as a name it could
+        not get. Null is the state that already has a meaning."""
+        c = await _make_client_with_carrier_owner_access(
+            db, admin_user, usdot="2100018"
+        )
+        blank = Driver(
+            client_id=c.id,
+            first_name="",
+            last_name="",
+            lifecycle_stage=LifecycleStage.active,
+        )
+        await blank.save(db)
+        await _make_linked_doc(db, c.id, blank.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/documents/counts",
+            params={"entity_type": "driver"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        assert row["entity_id"] == blank.id
+        assert row["document_count"] == 1
+        assert row["entity_name"] is None
+
+
+class TestDocumentCountsDoesNotWidenFleetVisibility:
+    """A unit number is `fleet.view` data; this route is gated on
+    `documents.view`, and the two are not the same set.
+
+    `recruiter` and `driver_ops` hold `documents.view` without `fleet.view`,
+    so returning the name unconditionally would hand them fleet identity that
+    `list_vehicles` refuses them. Driver names are deliberately not treated
+    this way — `list_drivers` carries no permission gate, so withholding one
+    here would protect nothing.
+    """
+
+    async def _user_with_role(
+        self, db: AsyncSession, carrier: Client, role_name: str, email: str
+    ) -> str:
+        from datetime import timedelta
+
+        user = User(
+            email=email,
+            first_name="Role",
+            last_name="Tester",
+            hashed_password=get_password_hash("pass123"),
+            is_active=True,
+        )
+        await user.save(db)
+        result = await db.exec(select(CarrierRole).where(CarrierRole.name == role_name))
+        role = result.one()
+        db.add(
+            UserCarrierRole(
+                user_id=user.id, carrier_id=carrier.id, carrier_role_id=role.id
+            )
+        )
+        await db.commit()
+        return create_access_token(subject=user.id, expires_delta=timedelta(hours=1))
+
+    async def _carrier_with_documented_vehicle(
+        self, db: AsyncSession, usdot: str
+    ) -> Client:
+        carrier = Client(
+            name="Counts FleetVis Co",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await carrier.save(db)
+        v = Vehicle(client_id=carrier.id, unit_number="TRK-SECRET")
+        await v.save(db)
+        doc = EntityDocument(
+            client_id=carrier.id,
+            entity_type=EntityType.vehicle,
+            entity_id=v.id,
+            document_type="Registration",
+            status=DocumentStatus.valid,
+        )
+        await doc.save(db)
+        return carrier
+
+    @pytest.mark.asyncio
+    async def test_a_role_without_fleet_view_gets_counts_but_no_unit_number(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        carrier = await self._carrier_with_documented_vehicle(db, "2100020")
+        token = await self._user_with_role(
+            db, carrier, "recruiter", "recruiter_counts@example.com"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/documents/counts",
+            params={"entity_type": "vehicle"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        row = resp.json()["items"][0]
+        # The tally is documents.view data and is still answered.
+        assert row["document_count"] == 1
+        # The identity is not.
+        assert row["entity_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_role_with_fleet_view_still_gets_the_unit_number(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        """The other direction: the gate must not cost the name to a caller
+        who is entitled to it, or the rollup stops answering "which vehicle"."""
+        carrier = await self._carrier_with_documented_vehicle(db, "2100021")
+        token = await self._user_with_role(
+            db, carrier, "carrier_owner", "owner_counts@example.com"
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/documents/counts",
+            params={"entity_type": "vehicle"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["entity_name"] == "TRK-SECRET"

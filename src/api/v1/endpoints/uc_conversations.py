@@ -55,6 +55,7 @@ from src.services.unifiedchat_service.channel_permissions import (
 )
 from src.services.unifiedchat_service.contact_resolver import (
     find_contact_for_carrier,
+    find_driver_for_phone,
     normalize_email,
     normalize_phone,
 )
@@ -315,6 +316,25 @@ class ConversationStartResponse(BaseModel):
     created: bool
 
 
+async def _driver_id_for_phone(
+    db: AsyncSession,
+    carrier_id: int | None,
+    norm_phone: str | None,
+) -> int | None:
+    """Driver id for ``norm_phone`` under ``carrier_id``, when exactly one matches.
+
+    Starting a thread by typing a number should reach the same person as an
+    inbound message from it, so this mirrors the inbound builder's link step
+    for the case where the operator did not launch from a driver profile.
+    """
+    if carrier_id is None or not norm_phone:
+        return None
+    driver = await find_driver_for_phone(
+        db, carrier_id=carrier_id, phone_number=norm_phone
+    )
+    return driver.id if driver is not None else None
+
+
 async def _find_or_create_contact(
     db: AsyncSession,
     email: str | None,
@@ -360,8 +380,11 @@ async def _find_or_create_contact(
         if norm_name and not existing.name:
             existing.name = norm_name
             changed = True
-        if driver_id is not None and existing.driver_id is None:
-            existing.driver_id = driver_id
+        resolved_driver_id = driver_id
+        if resolved_driver_id is None and existing.driver_id is None:
+            resolved_driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
+        if resolved_driver_id is not None and existing.driver_id is None:
+            existing.driver_id = resolved_driver_id
             existing.is_guest = False
             changed = True
         if changed:
@@ -373,6 +396,9 @@ async def _find_or_create_contact(
                 driver_id=existing.driver_id,
             )
         return existing
+
+    if driver_id is None:
+        driver_id = await _driver_id_for_phone(db, carrier_id, norm_phone)
 
     contact = UcContact(
         name=norm_name,

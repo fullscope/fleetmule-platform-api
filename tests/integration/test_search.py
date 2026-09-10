@@ -5,6 +5,8 @@ Covers:
   GET /api/v1/search                       — global cross-carrier search
 """
 
+from datetime import date
+
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_role import CarrierRole
@@ -48,6 +50,7 @@ async def _make_driver(
     email: str | None = "john@test.com",
     phone: str | None = None,
     license_number: str | None = None,
+    date_of_birth: date | None = None,
     status: str = "active",
     lifecycle_stage: str = "active",
     archived: bool = False,
@@ -62,6 +65,7 @@ async def _make_driver(
         email=email,
         phone=phone,
         license_number=license_number,
+        date_of_birth=date_of_birth,
         status=status,
         lifecycle_stage=lifecycle_stage,
         archived_at=datetime.now(UTC) if archived else None,
@@ -299,6 +303,115 @@ class TestSearchBasic:
         data = response.json()
         driver_results = [r for r in data["results"] if r["entity_type"] == "driver"]
         assert len(driver_results) >= 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("term", ["02/01/1994", "1994-02-01", "02-01-1994"])
+    async def test_search_returns_matching_driver_by_date_of_birth(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        term: str,
+    ):
+        """A date term finds the person born that day, in any accepted format."""
+        carrier = await _make_carrier(db, usdot="9920101")
+        await _give_carrier_access(db, admin_user, carrier)
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+        )
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Joshara",
+            last_name="Harris",
+            email="joshara@test.com",
+            date_of_birth=date(1988, 7, 19),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": term},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        driver_results = [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ]
+        assert len(driver_results) == 1
+        assert "Ezekiel" in driver_results[0]["title"]
+
+    @pytest.mark.asyncio
+    async def test_search_by_unmatched_date_of_birth_returns_no_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Nobody born that day is a real empty, not an unsupported query."""
+        carrier = await _make_carrier(db, usdot="9920102")
+        await _give_carrier_access(db, admin_user, carrier)
+        await _make_driver(
+            db,
+            carrier,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/search/",
+            params={"q": "03/17/1970"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ] == []
+
+    @pytest.mark.asyncio
+    async def test_results_are_ordered_and_capped_deterministically(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The palette caps at ``limit``, so which matches survive the cap has
+        to be decided by the query and not by whatever order the table hands
+        back — otherwise two identical searches can show different people."""
+        carrier = await _make_carrier(db, usdot="9920103")
+        await _give_carrier_access(db, admin_user, carrier)
+        for last in ("Zulu", "Alpha", "Mike", "Bravo"):
+            await _make_driver(
+                db, carrier, first_name="Searchme", last_name=last, email=None
+            )
+
+        titles = []
+        for _ in range(2):
+            response = await client.get(
+                f"/api/v1/carriers/{carrier.id}/search/",
+                params={"q": "Searchme", "limit": 2},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert response.status_code == 200
+            titles.append(
+                [
+                    r["title"]
+                    for r in response.json()["results"]
+                    if r["entity_type"] == "driver"
+                ]
+            )
+
+        assert titles[0] == ["Searchme Alpha", "Searchme Bravo"]
+        assert titles[0] == titles[1]
 
     @pytest.mark.asyncio
     async def test_search_returns_matching_vehicle_by_unit_number(
@@ -1162,6 +1275,181 @@ class TestGlobalSearchCrossCarrier:
 def _action_by_id(actions: list, action_id: str):
     """Return the ActionItem in *actions* with the given id, or None."""
     return next((a for a in actions if a.id == action_id), None)
+
+
+class TestGlobalSearchByDateOfBirth:
+    """The cross-carrier path, which shares the predicate but not the scoping.
+
+    ``search_carrier`` covers the predicate itself; what is only reachable
+    here is a date term crossing the carrier boundary, where a scoping
+    regression is worst — it would return a person the caller may not see.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_date_term_finds_the_person_across_carriers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        user, token = await _make_user_with_role(db, email="globaldob@example.com")
+        carrier_a = await _make_carrier(db, usdot="9970301", name="Alpha DOB")
+        carrier_b = await _make_carrier(db, usdot="9970302", name="Beta DOB")
+        await _assign_carrier_role(db, user, carrier_a)
+        await _assign_carrier_role(db, user, carrier_b)
+
+        await _make_driver(
+            db,
+            carrier_b,
+            first_name="Ezekiel",
+            last_name="Nkezabera",
+            date_of_birth=date(1994, 2, 1),
+        )
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "02/01/1994"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        driver_results = [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ]
+        assert len(driver_results) == 1
+        assert driver_results[0]["carrier_id"] == carrier_b.id
+
+    @pytest.mark.asyncio
+    async def test_a_date_term_does_not_cross_into_an_inaccessible_carrier(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """The scoping regression this path exists to catch."""
+        user, token = await _make_user_with_role(db, email="globaldob2@example.com")
+        mine = await _make_carrier(db, usdot="9970303", name="Mine DOB")
+        theirs = await _make_carrier(db, usdot="9970304", name="Theirs DOB")
+        await _assign_carrier_role(db, user, mine)
+
+        await _make_driver(
+            db,
+            theirs,
+            first_name="Unreachable",
+            last_name="Person",
+            date_of_birth=date(1994, 2, 1),
+        )
+
+        response = await client.get(
+            "/api/v1/search/",
+            params={"q": "02/01/1994"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 200
+        assert [
+            r for r in response.json()["results"] if r["entity_type"] == "driver"
+        ] == []
+
+
+class TestTheSearchTermStaysOutOfTheLogs:
+    """A date of birth must not be written to a log sink.
+
+    This endpoint is what makes a date of birth a documented way to find a
+    person, so the steady state without this is ``name`` + ``date_of_birth``
+    pairs accumulating in one cross-tenant stream, readable by anyone with
+    log access and effectively impossible to unpublish.
+    """
+
+    def test_a_date_term_is_replaced(self):
+        from src.api.v1.endpoints.search import _loggable_query
+
+        for term in ("02/01/1994", "1994-02-01", "02-01-1994"):
+            assert _loggable_query(term) == "<date>"
+
+    def test_an_ordinary_term_is_kept(self):
+        """The term is also how an operator answers "why did this find
+        nothing" — only the date is dropped."""
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query("Nkezabera") == "Nkezabera"
+
+    def test_a_date_beside_a_name_is_replaced(self):
+        """The pairing is the shape the exposure actually arrives in.
+
+        Typing a name and a date together is how anyone separates two people
+        with the same name, and it is the one input where redaction matters
+        most — a lone date discloses far less than a date with a name next to
+        it. A whole-term test passes on this input while leaving it intact.
+        """
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query("Nkezabera 02/01/1994") == "Nkezabera <date>"
+        assert _loggable_query("02/01/1994 Nkezabera") == "<date> Nkezabera"
+
+    def test_a_date_carrying_punctuation_is_replaced(self):
+        """A term pasted out of a sentence brings the sentence's punctuation."""
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query("Ana (1994-02-01)") == "Ana <date>"
+        assert _loggable_query("dob: 02-01-1994,") == "dob: <date>"
+
+    @pytest.mark.parametrize(
+        "term",
+        ["1FUJGLDR7CSBF1234", "unit 4021", "100%", "(555) 123-4567", "02/01/94"],
+    )
+    def test_a_term_that_is_not_a_date_is_kept_whole(self, term: str):
+        """Redacting by digit would cost the operator VINs, units and plates.
+
+        The parser is the authority in both directions: what it will match is
+        what gets dropped, and a two-digit year it refuses is not a date the
+        search can find either, so keeping it discloses nothing the query did.
+        """
+        from src.api.v1.endpoints.search import _loggable_query
+
+        assert _loggable_query(term) == " ".join(term.split())
+
+    def test_the_response_still_echoes_what_the_caller_typed(self):
+        """Redaction belongs in the log sink, not the API contract: the
+        caller typed the term and gets it back to render."""
+        import inspect
+
+        from src.api.v1.endpoints import search as search_mod
+
+        source = inspect.getsource(search_mod)
+        assert "actions=actions, query=q, count=0" in source
+        assert source.count("        query=q,\n") == 2
+
+    def test_no_endpoint_logs_the_raw_search_term(self):
+        """Structural guard: a fourth logging call must not reopen this.
+
+        Sources of one value multiply while the sink stays put, and the next
+        one is written by someone who never read this PR.
+        """
+        import ast
+        import inspect
+
+        from src.api.v1.endpoints import search as search_mod
+
+        tree = ast.parse(inspect.getsource(search_mod))
+        offenders: list[int] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if not (
+                isinstance(func, ast.Attribute)
+                and func.attr in {"info", "warning", "error", "debug", "exception"}
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "logger"
+            ):
+                continue
+            for kw in node.keywords:
+                if isinstance(kw.value, ast.Name) and kw.value.id == "q":
+                    offenders.append(node.lineno)
+
+        assert not offenders, (
+            f"raw search term logged at search.py {offenders} — a date of "
+            "birth reaches the log sink; pass it through _loggable_query"
+        )
 
 
 class TestGetMatchingActionsMatching:

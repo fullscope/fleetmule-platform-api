@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from fleetmule_core.models.document import EntityType
@@ -15,7 +15,7 @@ from fleetmule_core.models.esign import (
     EsignStatus,
     RendererType,
 )
-from pydantic import ConfigDict, field_validator
+from pydantic import ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
 # ---------------------------------------------------------------------------
@@ -736,7 +736,7 @@ class OverlayAIDetectRequest(SQLModel):
 
 
 class OverlayAIDetectResponse(SQLModel):
-    """Response from AI overlay field detection."""
+    """Completed AI overlay field detection result."""
 
     overlay_config: dict
     detected_fields_count: int
@@ -744,6 +744,29 @@ class OverlayAIDetectResponse(SQLModel):
     field_summary: dict[str, int] | None = None
     page_dimensions: list[dict[str, float]] | None = None
     field_metadata: dict[str, dict[str, str]] | None = None
+    geometry_snap: dict | None = None
+
+
+class OverlayAIDetectPageProgress(SQLModel):
+    """Per-page progress for a running overlay AI detection job."""
+
+    page_index: int
+    status: str
+    field_count: int | None = None
+
+
+class OverlayAIDetectJobStatus(SQLModel):
+    """Queued/running/finished overlay AI detection job (polled by the editor)."""
+
+    job_id: str
+    status: str
+    page_count: int = 0
+    pages: list[OverlayAIDetectPageProgress] = []
+    stage: str | None = None
+    message: str | None = None
+    current_page_index: int | None = None
+    error: str | None = None
+    result: OverlayAIDetectResponse | None = None
 
 
 class OverlayAIConfigResponse(SQLModel):
@@ -751,3 +774,19 @@ class OverlayAIConfigResponse(SQLModel):
 
     max_ai_detect_pages: int
     ai_detect_pages_per_batch: int | None = None
+
+
+class TemplatePdfPagesRequest(SQLModel):
+    """Insert or delete a page in a template base PDF stored in S3."""
+
+    s3_key: str
+    action: Literal["insert", "delete"]
+    page_index: int = Field(ge=0)
+
+
+class TemplatePdfPagesResponse(SQLModel):
+    """Updated PDF location after a page insert/delete."""
+
+    s3_key: str
+    page_count: int
+    url: str

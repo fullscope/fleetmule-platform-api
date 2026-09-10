@@ -4,6 +4,26 @@ import os
 import re
 import unicodedata
 
+from fleetmule_core.utils.html_documents import (
+    HTML_CONTENT_TYPE,
+    has_html_extension,
+    is_inline_unsafe,
+    is_markup_content_type,
+    looks_like_html,
+    storage_headers,
+)
+
+__all__ = [
+    "HTML_CONTENT_TYPE",
+    "detect_content_type",
+    "is_inline_unsafe",
+    "is_markup_content_type",
+    "resolve_content_type",
+    "sanitize_filename",
+    "sanitize_s3_segment",
+    "storage_headers",
+]
+
 # Magic byte signatures for common MIME types
 _MAGIC_BYTES: list[tuple[bytes, int, str]] = [
     (b"%PDF", 0, "application/pdf"),
@@ -27,6 +47,12 @@ def detect_content_type(content: bytes) -> str | None:
     Note: DOCX/XLSX files are ZIP containers and will return
     ``application/zip`` — callers must handle that case if they need
     the more specific Office MIME type.
+
+    HTML has no magic bytes, so it is sniffed from the leading markup *after*
+    every binary signature has been ruled out.  Detecting it here rather than
+    trusting the browser's header means an ``.html`` upload is typed
+    ``text/html`` — and therefore kept out of inline rendering — even when it
+    arrives as ``application/octet-stream`` or claims to be an image.
     """
     for magic, offset, mime in _MAGIC_BYTES:
         end = offset + len(magic)
@@ -38,6 +64,8 @@ def detect_content_type(content: bytes) -> str | None:
                 # RIFF but not WEBP — skip
                 continue
             return mime
+    if looks_like_html(content):
+        return HTML_CONTENT_TYPE
     return None
 
 
@@ -50,15 +78,23 @@ _OFFICE_MIMES: set[str] = {
 }
 
 
-def resolve_content_type(content: bytes, header_content_type: str) -> str:
+def resolve_content_type(
+    content: bytes, header_content_type: str, filename: str | None = None
+) -> str:
     """Resolve actual content type using magic bytes, falling back to header.
 
     Handles the DOCX/XLSX edge case where ZIP magic bytes should trust the
     header when it claims an Office format.
+
+    When *filename* is supplied, an ``.html``/``.htm`` upload whose markup
+    starts with a fragment (``<table>`` rather than ``<html>``) is still typed
+    ``text/html`` instead of falling back to whatever the browser sent.
     """
     detected = detect_content_type(content)
     if detected == "application/zip" and header_content_type in _OFFICE_MIMES:
         return header_content_type
+    if detected is None and has_html_extension(filename):
+        return HTML_CONTENT_TYPE
     return detected or header_content_type
 
 

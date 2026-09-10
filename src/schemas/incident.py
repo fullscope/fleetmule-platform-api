@@ -16,6 +16,7 @@ from fleetmule_core.models.incident import (
     DriverCondition,
     EstimateKind,
     EstimateStatus,
+    IncidentActorKind,
     IncidentAttachmentScope,
     IncidentNoteCategory,
     IncidentSeverity,
@@ -29,7 +30,7 @@ from fleetmule_core.models.incident import (
     VehicleCondition,
 )
 from pydantic import ConfigDict
-from sqlmodel import SQLModel
+from sqlmodel import Field, SQLModel
 
 # ─────────────────────────────────────────────────────────────
 # Case matters (claims) & Coverage Limits
@@ -98,6 +99,10 @@ class ClaimPipelineUpdate(SQLModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    #: The matter's display title. Renaming is a plain field update — the
+    #: matter type it was opened under is not implied by the title and stays
+    #: put unless `matter_type` is sent too.
+    claim_type: str | None = Field(default=None, max_length=200)
     stage: ClaimStage | None = None
     matter_type: MatterType | None = None
     stage_plan: list[MatterStageStep] | None = None
@@ -401,6 +406,11 @@ class IncidentRead(SQLModel):
     claims: list[IncidentClaimRead] = []
 
     created_by_id: int | None = None
+    created_by_name: str | None = None
+    created_by_kind: IncidentActorKind = IncidentActorKind.user
+    updated_by_id: int | None = None
+    updated_by_name: str | None = None
+    updated_by_kind: IncidentActorKind | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
     resolved_at: datetime | None = None
@@ -589,3 +599,50 @@ class ClaimAnalysisRead(SQLModel):
     next_steps: list[ClaimNextStepRead] = []
     model_spec: str
     generated_at: datetime
+
+
+# ─────────────────────────────────────────────────────────────
+# Activity log
+# ─────────────────────────────────────────────────────────────
+
+
+class IncidentActivityRead(SQLModel):
+    """One entry on the incident's activity tab.
+
+    A normalized view over the two stores that each already record part of the
+    story — the audit trail (``audit_logs``) and the case-matter timeline
+    (``claim_events``) — so the tab reads as a single chronology instead of two
+    partial ones.
+    """
+
+    #: Stable within a response only; composed as ``"{source}:{row_id}"``
+    #: because the three sources have independent id sequences.
+    id: str
+    source: str
+    #: Dotted action string, e.g. ``"incident.updated"`` or
+    #: ``"claim.stage_advanced"``.
+    action: str
+    #: Human-readable one-liner: "Marked the incident resolved".
+    summary: str
+    occurred_at: datetime
+
+    actor_kind: IncidentActorKind
+    actor_id: int | None = None
+    actor_name: str | None = None
+
+    #: Set when the entry is about one case matter rather than the incident.
+    claim_id: int | None = None
+    claim_label: str | None = None
+
+    #: Field-level diff for update entries: ``{field: {"from": …, "to": …}}``.
+    changes: dict = {}
+    #: Free-form extra context from the underlying row.
+    metadata_: dict = {}
+
+
+class IncidentActivityPage(SQLModel):
+    items: list[IncidentActivityRead]
+    total: int
+    page: int
+    size: int
+    pages: int

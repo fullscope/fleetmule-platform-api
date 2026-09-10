@@ -480,14 +480,15 @@ class TestClientSettingsEndpoints:
 
         assert response.status_code == 200
         data = response.json()
-        assert data == {
-            "required_documents": None,
-            "telegram_bot": None,
-            "hiring_pipeline": None,
-            "hiring_requirements": None,
-            "insurance_notification": None,
-            "driver_score_weights": None,
-        }
+        # Blocks the carrier has never written come back null. Blocks that
+        # resolve a product default are asserted by their own tests — listing
+        # every key here is what let this assertion rot behind the schema.
+        assert data["required_documents"] is None
+        assert data["telegram_bot"] is None
+        assert data["hiring_pipeline"] is None
+        assert data["hiring_requirements"] is None
+        assert data["insurance_notification"] is None
+        assert data["driver_score_weights"] is None
 
     @pytest.mark.asyncio
     async def test_update_settings_add_driver_docs(
@@ -579,14 +580,12 @@ class TestClientSettingsEndpoints:
 
         assert clear_response.status_code == 200
         clear_data = clear_response.json()
-        assert clear_data == {
-            "required_documents": None,
-            "telegram_bot": None,
-            "hiring_pipeline": None,
-            "hiring_requirements": None,
-            "insurance_notification": None,
-            "driver_score_weights": None,
-        }
+        assert clear_data["required_documents"] is None
+        assert clear_data["telegram_bot"] is None
+        assert clear_data["hiring_pipeline"] is None
+        assert clear_data["hiring_requirements"] is None
+        assert clear_data["insurance_notification"] is None
+        assert clear_data["driver_score_weights"] is None
 
         # Confirm GET also returns null
         get_response = await client.get(
@@ -594,14 +593,13 @@ class TestClientSettingsEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json() == {
-            "required_documents": None,
-            "telegram_bot": None,
-            "hiring_pipeline": None,
-            "hiring_requirements": None,
-            "insurance_notification": None,
-            "driver_score_weights": None,
-        }
+        reset_data = get_response.json()
+        assert reset_data["required_documents"] is None
+        assert reset_data["telegram_bot"] is None
+        assert reset_data["hiring_pipeline"] is None
+        assert reset_data["hiring_requirements"] is None
+        assert reset_data["insurance_notification"] is None
+        assert reset_data["driver_score_weights"] is None
 
     @pytest.mark.asyncio
     async def test_reset_required_documents(
@@ -635,14 +633,13 @@ class TestClientSettingsEndpoints:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert get_response.status_code == 200
-        assert get_response.json() == {
-            "required_documents": None,
-            "telegram_bot": None,
-            "hiring_pipeline": None,
-            "hiring_requirements": None,
-            "insurance_notification": None,
-            "driver_score_weights": None,
-        }
+        reset_data = get_response.json()
+        assert reset_data["required_documents"] is None
+        assert reset_data["telegram_bot"] is None
+        assert reset_data["hiring_pipeline"] is None
+        assert reset_data["hiring_requirements"] is None
+        assert reset_data["insurance_notification"] is None
+        assert reset_data["driver_score_weights"] is None
 
     @pytest.mark.asyncio
     async def test_reset_required_documents_idempotent(
@@ -837,3 +834,164 @@ class TestClientTelegramBotSettings:
         # telegram_bot must be set
         assert data["telegram_bot"] is not None
         assert data["telegram_bot"]["read_all_messages"] is True
+
+
+class TestAssistantSettings:
+    """Test the carrier-wide assistant (Molly) settings block."""
+
+    async def _make_client(self, db: AsyncSession, user: User, *, usdot: str) -> Client:
+        test_client = Client(
+            name="Assistant Settings Client",
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+
+        await auto_assign_carrier_owner(db, user=user, carrier=test_client)
+        return test_client
+
+    @pytest.mark.asyncio
+    async def test_alert_nudge_defaults_to_enabled(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A carrier that never opened the settings page keeps the heads-up, so
+        the UI can render the switch without a null check."""
+        test_client = await self._make_client(db, admin_user, usdot="9300001")
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["assistant"] == {
+            "alert_nudge_enabled": True,
+            "proactive_followups_enabled": False,
+        }
+
+    @pytest.mark.asyncio
+    async def test_disable_alert_nudge_round_trips(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH the switch off, then GET returns it off — the value the agent
+        layer reads is the one the settings page wrote."""
+        test_client = await self._make_client(db, admin_user, usdot="9300002")
+
+        patch_response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assistant": {"alert_nudge_enabled": False}},
+        )
+
+        assert patch_response.status_code == 200
+        assert patch_response.json()["assistant"]["alert_nudge_enabled"] is False
+
+        get_response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert get_response.status_code == 200
+        assert get_response.json()["assistant"]["alert_nudge_enabled"] is False
+
+        await db.refresh(test_client)
+        assert test_client.settings["assistant"] == {"alert_nudge_enabled": False}
+
+    @pytest.mark.asyncio
+    async def test_assistant_does_not_clobber_other_blocks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Settings blocks are written by separate pages — one must not drop
+        another's values."""
+        test_client = await self._make_client(db, admin_user, usdot="9300003")
+
+        await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"telegram_bot": {"read_all_messages": True}},
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assistant": {"alert_nudge_enabled": False}},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["telegram_bot"]["read_all_messages"] is True
+        assert data["assistant"]["alert_nudge_enabled"] is False
+
+    @pytest.mark.asyncio
+    async def test_clearing_assistant_block_restores_the_default(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Sending null drops the stored block; the resolved response then
+        falls back to the default rather than reporting the switch as off."""
+        test_client = await self._make_client(db, admin_user, usdot="9300004")
+
+        await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assistant": {"alert_nudge_enabled": False}},
+        )
+
+        response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assistant": None},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["assistant"] == {
+            "alert_nudge_enabled": True,
+            "proactive_followups_enabled": False,
+        }
+
+        await db.refresh(test_client)
+        assert "assistant" not in (test_client.settings or {})
+
+    @pytest.mark.asyncio
+    async def test_update_requires_settings_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        test_user: User,
+        test_token: str,
+    ):
+        """The switch is carrier-wide, so it takes the same permission every
+        other carrier setting takes — a member without it gets 403."""
+        test_client = await self._make_client(db, admin_user, usdot="9300005")
+
+        response = await client.patch(
+            f"/api/v1/carriers/{test_client.id}/settings",
+            headers={"Authorization": f"Bearer {test_token}"},
+            json={"assistant": {"alert_nudge_enabled": False}},
+        )
+
+        assert response.status_code == 403

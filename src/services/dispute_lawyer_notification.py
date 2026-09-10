@@ -52,6 +52,10 @@ from src.events.types import UcEventType
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
+from src.services.unifiedchat_service.contact_resolver import (
+    normalize_phone,
+    phone_column_matches,
+)
 from src.services.unifiedchat_service.email.send import SendEmailService
 from src.services.unifiedchat_service.inbox_resolver import resolve_transport_inbox
 from src.services.unifiedchat_service.sms.send import SendSmsService
@@ -407,15 +411,19 @@ async def _find_or_upsert_lawyer_contact(
         found = result.first()
 
     if found is None and phone:
-        result = await db.exec(
-            select(UcContact)
-            .where(
-                UcContact.carrier_id == carrier_id,
-                UcContact.phone_number == phone,
+        # Digit comparison so a lawyer stored as "(212) 555-0100" is found by
+        # the E.164 number, and vice versa.
+        phone_condition = phone_column_matches(UcContact.phone_number, phone)
+        if phone_condition is not None:
+            result = await db.exec(
+                select(UcContact)
+                .where(
+                    UcContact.carrier_id == carrier_id,
+                    phone_condition,
+                )
+                .limit(1)
             )
-            .limit(1)
-        )
-        found = result.first()
+            found = result.first()
 
     if found is not None:
         dirty = False
@@ -446,7 +454,9 @@ async def _find_or_upsert_lawyer_contact(
     contact = UcContact(
         name=(lawyer.name or "").strip() or None,
         email=email or None,
-        phone_number=phone or None,
+        # Stored E.164 like every other UnifiedChat write path — a raw value
+        # here is a row the inbound resolver cannot find.
+        phone_number=normalize_phone(phone),
         is_guest=False,
         carrier_id=carrier_id,
     )

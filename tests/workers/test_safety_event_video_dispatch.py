@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
@@ -149,6 +150,40 @@ async def safety_event(
     return evt
 
 
+async def _connect_group(
+    db: AsyncSession, carrier: Client, telegram_group_id: str
+) -> BotAllowedGroup:
+    """Connect a Telegram group to *carrier*.
+
+    Delivery filters a rule's chat ids against the carrier's connected chats
+    (``services/telegram_destination_service``), so a rule alone sends
+    nowhere — the group has to exist as well.
+
+    Idempotent on ``(telegram_group_id, client_id)``, matching both the
+    unique constraint and ``admin_service.register_group``: two rules may
+    legitimately name the same chat.
+    """
+    existing = (
+        await db.exec(
+            select(BotAllowedGroup).where(
+                BotAllowedGroup.client_id == carrier.id,
+                BotAllowedGroup.telegram_group_id == telegram_group_id,
+            )
+        )
+    ).first()
+    if existing is not None:
+        return existing
+
+    group = BotAllowedGroup(
+        telegram_group_id=telegram_group_id,
+        telegram_group_title="Safety Group",
+        client_id=carrier.id,
+        is_active=True,
+    )
+    await group.save(db)
+    return group
+
+
 async def _make_rule(
     db: AsyncSession,
     carrier: Client,
@@ -156,7 +191,18 @@ async def _make_rule(
     telegram_chat_ids: list[str],
     active: bool = True,
     name: str = "Safety Video Group Rule",
+    connect_groups: bool = True,
 ) -> UcAutomationRule:
+    """Create a notify_channels rule and, by default, connect its chats.
+
+    Pass ``connect_groups=False`` to build the shape of a rule written before
+    the destination check existed — one naming a chat the carrier is not
+    connected to.
+    """
+    if connect_groups:
+        for chat_id in telegram_chat_ids:
+            await _connect_group(db, carrier, chat_id)
+
     rule = UcAutomationRule(
         carrier_id=carrier.id,
         name=name,
@@ -533,6 +579,101 @@ class TestResolveAutomationTelegramChatIds:
         )
 
         assert chat_ids == ["-1", "-2", "-3"]
+
+    async def test_drops_chat_ids_the_carrier_is_not_connected_to(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """This path ships dashcam footage, so a stored id naming a chat
+        outside the carrier is dropped rather than sent."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _resolve_automation_telegram_chat_ids,
+        )
+
+        await _make_rule(db, carrier, telegram_chat_ids=["-100connected"], name="R1")
+        await _make_rule(
+            db,
+            carrier,
+            telegram_chat_ids=["-100stranger"],
+            name="R2",
+            connect_groups=False,
+        )
+
+        chat_ids = await _resolve_automation_telegram_chat_ids(
+            db, carrier.id, "safety_event_created"
+        )
+
+        assert chat_ids == ["-100connected"]
+
+    async def test_drop_is_logged_naming_the_dropped_ids(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """A silently vanishing destination is the failure mode this fix must
+        not introduce — the drop names the ids in one line.
+
+        Asserted against the service's own logger rather than
+        ``capture_logs()``: structlog caches a bound logger on first use, so
+        once any earlier test in the session has logged through this module
+        the capture no longer intercepts it and the assertion passes or fails
+        on test order rather than on behaviour.
+        """
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _resolve_automation_telegram_chat_ids,
+        )
+
+        await _make_rule(
+            db,
+            carrier,
+            telegram_chat_ids=["-100stranger", "-100other"],
+            connect_groups=False,
+        )
+
+        with patch("src.services.telegram_destination_service.logger") as mock_logger:
+            chat_ids = await _resolve_automation_telegram_chat_ids(
+                db, carrier.id, "safety_event_created"
+            )
+
+        assert chat_ids == []
+        # One line per delivery, not one per id.
+        assert mock_logger.error.call_count == 1
+        event, kwargs = (
+            mock_logger.error.call_args.args[0],
+            mock_logger.error.call_args.kwargs,
+        )
+        assert event == "notification_automation_telegram_destination_dropped"
+        assert kwargs["dropped_chat_ids"] == ["-100stranger", "-100other"]
+        assert kwargs["carrier_id"] == carrier.id
+
+    async def test_group_disconnected_after_the_rule_was_written_is_dropped(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """Create-time validation cannot cover this: the group was connected
+        when the rule was written and was disconnected afterwards."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _resolve_automation_telegram_chat_ids,
+        )
+
+        await _make_rule(db, carrier, telegram_chat_ids=["-100was_connected"])
+        group = (
+            await db.exec(
+                select(BotAllowedGroup).where(
+                    BotAllowedGroup.telegram_group_id == "-100was_connected"
+                )
+            )
+        ).one()
+        group.is_active = False
+        await group.save(db)
+
+        chat_ids = await _resolve_automation_telegram_chat_ids(
+            db, carrier.id, "safety_event_created"
+        )
+
+        assert chat_ids == []
 
 
 # ---------------------------------------------------------------------------
@@ -1719,3 +1860,58 @@ class TestSendSafetyEventVideosRetryConfig:
 
         assert send_safety_event_videos.retry_backoff == 60
         assert send_safety_event_videos.max_retries == 3
+
+
+class TestSafetyVideoS3LinkRechecksGroupDestinations:
+    async def test_disconnected_group_does_not_receive_s3_link(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+    ):
+        """The S3-link fallback re-checks group destinations, as it already
+        re-checks each user's role and preference.
+
+        A durable dashcam URL must not go to a group disconnected from the
+        carrier after the first resolve.
+        """
+        from fleetmule_core.models.notification_preferences import (
+            NotificationEventType,
+        )
+
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _deliver_s3_video_links,
+        )
+
+        await _connect_group(db, carrier, "-100still_connected")
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_message = AsyncMock(return_value=True)
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+
+        with patch(
+            "fleetmule_core.services.telegram_share_service.TelegramShareService",
+            mock_tg_cls,
+        ):
+            delivered = await _deliver_s3_video_links(
+                db=db,
+                client_id=carrier.id,
+                event_id=99,
+                event_type=NotificationEventType.safety_event_created,
+                links=[("clip.mp4", "https://s3.example.com/clip.mp4")],
+                caption_plain="caption",
+                bot_token="token",
+                users_by_id={},
+                pending_user_ids=[],
+                pending_group_chat_ids=[
+                    "-100still_connected",
+                    "-100disconnected_since",
+                ],
+                reason="Telegram rate limit",
+            )
+
+        assert delivered is True
+        assert mock_tg_instance.send_message.await_count == 1
+        assert (
+            mock_tg_instance.send_message.call_args.kwargs["chat_id"]
+            == "-100still_connected"
+        )

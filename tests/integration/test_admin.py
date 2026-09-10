@@ -170,6 +170,9 @@ class TestAdminListUsers:
             "role",
             "is_active",
             "has_google_login",
+            "has_telegram",
+            "totp_enabled",
+            "google_picture",
         ):
             assert field in item, f"Field '{field}' missing from response"
 
@@ -291,14 +294,14 @@ class TestAdminCreateUser:
                 "email": "newuser_create@example.com",
                 "first_name": "New",
                 "last_name": "User",
-                "role": "manager",
+                "role": "user",
                 "password": "SecurePassword123!",
             },
         )
         assert response.status_code == 200
         data = response.json()
         assert data["email"] == "newuser_create@example.com"
-        assert data["role"] == "manager"
+        assert data["role"] == "user"
         assert data["has_google_login"] is False
 
     @pytest.mark.asyncio
@@ -319,7 +322,7 @@ class TestAdminCreateUser:
                 "email": "duplicate@example.com",
                 "first_name": "Dup",
                 "last_name": "User",
-                "role": "manager",
+                "role": "user",
                 "password": "SecurePassword123!",
             },
         )
@@ -327,13 +330,35 @@ class TestAdminCreateUser:
         assert "already exists" in response.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_create_user_admin_cannot_create_admin_role_returns_403(
+    async def test_create_user_admin_can_create_admin_role_returns_200(
         self,
         client: AsyncClient,
         admin_user: User,
         admin_token: str,
     ):
-        """Admin cannot create a user with the admin role."""
+        """Admin may create another admin; only super_admin is reserved."""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "peeradmin@example.com",
+                "first_name": "Peer",
+                "last_name": "Admin",
+                "role": "admin",
+                "password": "SecurePassword123!",
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["role"] == "admin"
+
+    @pytest.mark.asyncio
+    async def test_create_user_admin_cannot_create_super_admin_returns_403(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Admin cannot create a super_admin."""
         response = await client.post(
             "/api/v1/admin/users",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -341,7 +366,7 @@ class TestAdminCreateUser:
                 "email": "badrole@example.com",
                 "first_name": "Bad",
                 "last_name": "Role",
-                "role": "admin",
+                "role": "super_admin",
                 "password": "SecurePassword123!",
             },
         )
@@ -385,7 +410,7 @@ class TestAdminCreateUser:
                 "email": "noauth@example.com",
                 "first_name": "No",
                 "last_name": "Auth",
-                "role": "manager",
+                "role": "user",
                 "password": "SecurePassword123!",
             },
         )
@@ -411,6 +436,28 @@ class TestAdminCreateUser:
         )
         assert response.status_code == 200
         assert response.json()["email"] == "nopwd@example.com"
+
+    @pytest.mark.asyncio
+    async def test_create_user_with_manager_role_returns_400(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The retired 'manager' role can no longer be assigned via the API."""
+        response = await client.post(
+            "/api/v1/admin/users",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "email": "retired_manager@example.com",
+                "first_name": "Retired",
+                "last_name": "Manager",
+                "role": "manager",
+                "password": "SecurePassword123!",
+            },
+        )
+        assert response.status_code == 400
+        assert "retired" in response.json()["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -460,6 +507,46 @@ class TestAdminUpdateUser:
         assert response.json()["is_active"] is False
 
     @pytest.mark.asyncio
+    async def test_update_user_role_to_manager_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The retired 'manager' role can no longer be assigned via PATCH."""
+        target = await _make_user(db, "upd_to_manager@example.com", SystemRoleEnum.user)
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{target.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"role": "manager"},
+        )
+        assert response.status_code == 400
+        assert "retired" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_update_existing_manager_user_downgraded_to_user_returns_200(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A currently-'manager' user can still be downgraded to another role."""
+        target = await _make_user(
+            db, "existing_manager@example.com", SystemRoleEnum.manager
+        )
+
+        response = await client.patch(
+            f"/api/v1/admin/users/{target.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"role": "user"},
+        )
+        assert response.status_code == 200
+        assert response.json()["role"] == "user"
+
+    @pytest.mark.asyncio
     async def test_admin_cannot_change_own_role_returns_403(
         self,
         client: AsyncClient,
@@ -470,7 +557,7 @@ class TestAdminUpdateUser:
         response = await client.patch(
             f"/api/v1/admin/users/{admin_user.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"role": "manager"},
+            json={"role": "user"},
         )
         assert response.status_code == 403
         assert "own role" in response.json()["detail"]

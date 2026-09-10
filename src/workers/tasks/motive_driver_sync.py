@@ -1,15 +1,4 @@
-"""Celery tasks: keep Motive driver mappings fresh.
-
-This is the **only** scheduled Motive job. It is not event ingestion — safety
-events arrive by webhook. It exists because Motive webhooks carry only
-``driver_id`` with no name, so an event for an unmapped driver cannot be
-matched from the payload alone; the mapping table must be populated ahead of
-time and kept current as the carrier hires.
-
-Runs daily rather than every 30 minutes (as the Samsara poll does) because
-driver rosters change slowly, and each run also back-fills ``driver_id`` on
-events that arrived before their mapping existed.
-"""
+"""Daily Motive driver-mapping sync. Events arrive by webhook."""
 
 from __future__ import annotations
 
@@ -28,11 +17,13 @@ def poll_motive_driver_sync() -> None:
 
 
 async def _poll() -> None:
+    from fleetmule_core.db.encryption import get_encryption_service
     from fleetmule_core.models.carrier_integration import (
         CarrierIntegration,
         IntegrationStatus,
         TelematicsProvider,
     )
+    from fleetmule_core.services import motive_credential_service
     from sqlmodel import select
 
     async with get_async_db() as db:
@@ -43,9 +34,12 @@ async def _poll() -> None:
             )
         )
         integrations = list(result.all())
+        encryption_svc = get_encryption_service()
 
         dispatched = 0
         for integration in integrations:
+            if not motive_credential_service.get_api_key(integration, encryption_svc):
+                continue
             app.send_task(
                 "src.workers.tasks.motive_driver_sync.sync_motive_drivers_for_integration",
                 args=[integration.id],
@@ -87,10 +81,7 @@ async def _sync(integration_id: int) -> dict:
     from datetime import UTC, datetime
 
     from fleetmule_core.db.encryption import get_encryption_service
-    from fleetmule_core.integrations.motive.motive_service import (
-        MotiveAuthError,
-        get_motive_service,
-    )
+    from fleetmule_core.integrations.motive.motive_service import MotiveAuthError
     from fleetmule_core.models.carrier_integration import (
         CarrierIntegration,
         IntegrationStatus,
@@ -102,7 +93,7 @@ async def _sync(integration_id: int) -> dict:
     )
     from fleetmule_core.services.integration_sync_summary import format_sync_summary
 
-    from src.settings.settings import get_settings
+    from src.services.motive_compat import get_motive_service
 
     async with get_async_db() as db:
         integration = await CarrierIntegration.find(db, integration_id)
@@ -121,24 +112,21 @@ async def _sync(integration_id: int) -> dict:
             )
             return {"matched": 0, "unmatched": 0}
 
-        motive_cfg = get_settings().motive
         motive_svc = get_motive_service()
         encryption_svc = get_encryption_service()
 
         try:
-            access_token = await motive_credential_service.ensure_fresh_access_token(
-                db,
-                integration,
-                motive_svc,
-                encryption_svc,
-                redirect_uri=motive_cfg.redirect_uri,
+            access_token = motive_credential_service.get_api_key(
+                integration, encryption_svc
             )
+            if not access_token:
+                raise MotiveAuthError(
+                    "No Motive API key stored — the carrier must reconnect."
+                )
         except MotiveAuthError:
-            # Carrier revoked access. Surface it and stop — do NOT retry, a
-            # revoked grant will not recover on its own.
             integration.status = IntegrationStatus.error
             integration.last_sync_error = (
-                "Motive authorization was revoked — reconnect required."
+                "Motive API key is missing or invalid — reconnect required."
             )
             await integration.save(db)
             logger.warning(

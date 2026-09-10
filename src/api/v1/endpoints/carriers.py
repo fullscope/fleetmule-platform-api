@@ -24,6 +24,7 @@ from fastapi import (
 from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
@@ -54,6 +55,9 @@ from fleetmule_core.rbac.errors import (
     RoleNotFound,
 )
 from fleetmule_core.services.client_service import list_clients_for_user
+from fleetmule_core.services.compliance_service import (
+    system_automations_pausable,
+)
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
@@ -81,6 +85,7 @@ from src.schemas.carrier import (
     OwnerSummary,
 )
 from src.schemas.client import (
+    AssistantSettings,
     ClientSettingsRead,
     ClientSettingsUpdate,
     ClientUpdate,
@@ -91,6 +96,7 @@ from src.schemas.client import (
     RequiredDocumentsSettings,
     TelegramBotSettings,
 )
+from src.services.system_automations import seed_system_automations
 
 log = structlog.get_logger()
 
@@ -114,6 +120,8 @@ _OWNER_ROLE_ASSIGN_MESSAGE = (
 
 def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     """Parse carrier.settings JSON into the API response model."""
+    from fleetmule_core.services.assistant_settings import resolve_assistant_settings
+    from fleetmule_core.services.chains_season import resolve_chains_settings
     from fleetmule_core.services.provider_defaults import resolve_default_providers
 
     rd = (
@@ -144,6 +152,10 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
     # Always return effective defaults so the UI can render without null checks.
     resolved = resolve_default_providers(raw)
     dp = DefaultProvidersSettings.model_validate(resolved)
+    asst = AssistantSettings.model_validate(resolve_assistant_settings(raw))
+    # Winter chains resolves to a complete (disabled) config when unset, so the
+    # settings form renders the same shape whether or not the carrier opted in.
+    chains = resolve_chains_settings(raw)
     return ClientSettingsRead(
         required_documents=rd,
         telegram_bot=tb,
@@ -152,6 +164,8 @@ def _to_client_settings_read(raw: dict) -> ClientSettingsRead:
         insurance_notification=ins,
         driver_score_weights=dsw,
         default_providers=dp,
+        assistant=asst,
+        winter_chains=chains,
     )
 
 
@@ -196,6 +210,7 @@ async def _build_carrier_read(db: AsyncSessionDep, carrier: Client) -> CarrierRe
         active_driver_count=active_drivers,
         active_vehicle_count=active_vehicles,
         owner=owner_summary,
+        system_automations_pausable=system_automations_pausable(carrier),
     )
 
 
@@ -265,6 +280,7 @@ async def _build_carrier_read_bulk(
             active_driver_count=driver_counts.get(c.id, 0),
             active_vehicle_count=vehicle_counts.get(c.id, 0),
             owner=_owner_summary(c.owner_id),
+            system_automations_pausable=system_automations_pausable(c),
         )
         for c in carriers
     ]
@@ -429,15 +445,9 @@ async def create_carrier(
     db.add(membership)
 
     # Seed system automations for the new carrier (idempotent).
-    from fleetmule_core.services.compliance_service import (
-        ensure_compliance_scan_task,
-        ensure_document_ai_backfill_task,
-        ensure_fmcsa_auto_sync_task,
+    await seed_system_automations(
+        db, carrier.id, pausable=system_automations_pausable(carrier)
     )
-
-    await ensure_compliance_scan_task(db, carrier.id)
-    await ensure_fmcsa_auto_sync_task(db, carrier.id)
-    await ensure_document_ai_backfill_task(db, carrier.id)
 
     from src.services.permit_credential_service import ensure_permit_portal_credentials
 
@@ -454,6 +464,20 @@ async def create_carrier(
     # FastAPI's session teardown rolls back the transaction automatically.
     await db.commit()
     await db.refresh(carrier)
+
+    # Give the carrier its owner's default permit card. Deliberately after the
+    # commit: this writes (and commits) its own row, and it must not enlarge the
+    # atomic block above. A failure here is recoverable — the carrier simply has
+    # no assignment until the owner's next card add backfills it — so it never
+    # fails carrier creation.
+    try:
+        from fleetmule_core.services.billing import card_service
+
+        await card_service.ensure_carrier_permit_card(db, carrier.id)
+    except Exception:
+        log.warning(
+            "permit_card_default_assign_failed", client_id=carrier.id, exc_info=True
+        )
 
     return await _build_carrier_read(db, carrier)
 
@@ -502,15 +526,9 @@ async def update_carrier(
 
     await carrier.save(db)
 
-    from fleetmule_core.services.compliance_service import (
-        ensure_compliance_scan_task,
-        ensure_document_ai_backfill_task,
-        ensure_fmcsa_auto_sync_task,
+    await seed_system_automations(
+        db, carrier.id, pausable=system_automations_pausable(carrier)
     )
-
-    await ensure_compliance_scan_task(db, carrier.id)
-    await ensure_fmcsa_auto_sync_task(db, carrier.id)
-    await ensure_document_ai_backfill_task(db, carrier.id)
     await db.commit()
 
     return await _build_carrier_read(db, carrier)
@@ -544,12 +562,63 @@ async def delete_carrier(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Carrier not found"
         )
+
+    is_platform_staff = current_user.role in (
+        SystemRoleEnum.super_admin,
+        SystemRoleEnum.admin,
+    )
+    is_owner_by_id = carrier.owner_id == current_user.id
+    owner_role_result = await db.exec(
+        select(UserCarrierRole)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == current_user.id,
+            UserCarrierRole.carrier_id == carrier_id,
+            CarrierRole.name == "carrier_owner",
+        )
+        .limit(1)
+    )
+    is_owner_by_role = owner_role_result.first() is not None
+    if not (is_platform_staff or is_owner_by_id or is_owner_by_role):
+        log.warning(
+            "carrier_delete_denied", carrier_id=carrier_id, user_id=current_user.id
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the carrier owner can delete this carrier",
+        )
+
     owner_id = carrier.owner_id
     carrier.deleted_at = datetime.now(UTC)
+    await _disable_scheduled_tasks_on_delete(db, carrier_id=carrier_id)
     await carrier.save(db)
     log.info("carrier_deleted", carrier_id=carrier.id, user_id=current_user.id)
 
     await _teardown_billing_on_delete(db, carrier_id=carrier_id, owner_id=owner_id)
+
+
+async def _disable_scheduled_tasks_on_delete(
+    db: AsyncSessionDep, *, carrier_id: int
+) -> None:
+    """Disable every active scheduled automation for a carrier being soft-deleted.
+
+    Flushed (not committed) here — the caller's ``carrier.save(db)`` commits it
+    in the same transaction as the ``deleted_at`` write, so a carrier can never
+    end up soft-deleted with its automations still active (unlike billing
+    teardown below, which is intentionally best-effort/separate).
+    """
+    from fleetmule_core.models.scheduled_task import ScheduledTask, ScheduledTaskStatus
+    from sqlalchemy import update as sa_update
+
+    await db.execute(
+        sa_update(ScheduledTask)
+        .where(
+            ScheduledTask.client_id == carrier_id,
+            ScheduledTask.status == ScheduledTaskStatus.active,
+        )
+        .values(status=ScheduledTaskStatus.disabled)
+    )
+    await db.flush()
 
 
 async def _teardown_billing_on_delete(
@@ -755,6 +824,21 @@ async def update_carrier_settings(
         else:
             current_settings["driver_score_weights"] = dsw_update
 
+    if "winter_chains" in update_data:
+        if settings_in.winter_chains is None:
+            current_settings.pop("winter_chains", None)
+        else:
+            # ``enforcement`` and ``penalty`` are pydantic computed fields on
+            # ChainStateSeason, derived from core's CHAIN_LAWS table — a plain
+            # model_dump() would include them and we would persist a copy of
+            # the law into carrier.settings, stale the day a penalty changes.
+            # The season resolver ignores them on read; nothing should write
+            # them.
+            current_settings["winter_chains"] = settings_in.winter_chains.model_dump(
+                exclude_unset=True,
+                exclude={"states": {"__all__": {"enforcement", "penalty"}}},
+            )
+
     if "default_providers" in update_data:
         dp_update = update_data["default_providers"]
         if dp_update is None:
@@ -764,8 +848,32 @@ async def update_carrier_settings(
             existing_dp.update({k: v for k, v in dp_update.items() if v is not None})
             current_settings["default_providers"] = existing_dp
 
+    if "assistant" in update_data:
+        asst_update = update_data["assistant"]
+        if asst_update is None:
+            current_settings.pop("assistant", None)
+        else:
+            existing_asst = dict(current_settings.get("assistant") or {})
+            existing_asst.update(asst_update)
+            current_settings["assistant"] = existing_asst
+
     carrier.settings = current_settings if current_settings else None
     flag_modified(carrier, "settings")
+
+    if "assistant" in update_data:
+        from fleetmule_core.services.assistant_settings import (
+            is_proactive_followups_enabled,
+        )
+        from fleetmule_core.services.proactive_followup_service import (
+            sync_proactive_followup_task,
+        )
+
+        # Flushed into the same transaction as the settings write below, so
+        # the toggle and its automation cannot commit independently.
+        await sync_proactive_followup_task(
+            db, carrier.id, is_proactive_followups_enabled(carrier.settings)
+        )
+
     await carrier.save(db)
 
     return _to_client_settings_read(carrier.settings or {})
@@ -1147,7 +1255,12 @@ async def transfer_carrier_ownership(
     On success, every other ``carrier_owner`` on the carrier is demoted to
     ``carrier_admin`` and loses billing access. The outgoing owner's prepaid
     balance follows the carrier to the new owner (full signed amount, funds or
-    debt), so billing continuity is preserved.
+    debt), so billing continuity is preserved, and — when this was the outgoing
+    owner's last carrier — so do their platform subscription and negotiated
+    pricing, so the new owner isn't asked to choose a tier and pay for a plan
+    the carrier already has. The recurring Stripe charge stays on the outgoing
+    owner's card (Stripe can't move a subscription between customers) until the
+    new owner changes the plan themselves.
 
     Returns 400 if the target user is not a carrier member, 403 if the actor
     is not the sitting owner, and 409 if the outgoing owner's balance is

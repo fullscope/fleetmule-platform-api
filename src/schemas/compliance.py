@@ -7,6 +7,7 @@ from fleetmule_core.models.carrier import (
     AlertSeverity,
     AlertStatus,
 )
+from fleetmule_core.models.dispute import DisputeStatus
 from fleetmule_core.schemas.compliance import BasicScoreItem
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlmodel import SQLModel
@@ -263,6 +264,15 @@ class InspectionRead(SQLModel):
     # True if this inspection has an associated dispute, keyed off the
     # dispute's durable snapshot inspection_id (survives violation pruning).
     has_dispute: bool = False
+    # Primary dispute for list/detail display. When several disputes share an
+    # inspection, the active one (open / under_review / awaiting_response /
+    # escalated) wins; among that pool, newest ``opened_at`` wins.
+    dispute_id: int | None = None
+    dispute_status: DisputeStatus | None = None
+    dispute_opened_at: datetime | None = None
+    dispute_due_date: date | None = None
+    dispute_lawyer_name: str | None = None
+    dispute_count: int = 0
     # True if at least one document is attached to this inspection.
     has_documents: bool = False
     # Number of documents attached to this inspection.
@@ -648,3 +658,22 @@ class BasicsByVinResponse(BaseModel):
     snap_date: date
     window_months: int = 24
     vins: list[VinBasicImpactItem] = []
+
+
+class DocumentSlotCountsRead(SQLModel):
+    """OK / missing / expired required-document slots for one entity group."""
+
+    ok: int = 0
+    missing: int = 0
+    expired: int = 0
+    required_slots: int = 0
+    active_units: int = 0
+    ok_percent: int = 0
+
+
+class DocumentStatusSummary(SQLModel):
+    """Fleet-wide document-status dashboard (GET /compliance/documents/summary)."""
+
+    carrier_name: str
+    drivers: DocumentSlotCountsRead
+    vehicles: DocumentSlotCountsRead

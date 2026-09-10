@@ -50,6 +50,25 @@ async def add_bot_group(
     group_in: BotAllowedGroupCreate,
 ) -> Any:
     """Add a Telegram group to the whitelist for this client."""
+    # A row here is now load-bearing beyond bot access: notification
+    # automations may only name a chat this carrier has connected, and this
+    # is one of the two tables that answers "connected"
+    # (``services/telegram_destination_service``). Loosening what lands here
+    # widens where a carrier's safety-event text and dashcam video can be
+    # sent — the in-chat connect flow checks the bot is present and refuses a
+    # group another carrier holds, and this endpoint still checks neither.
+    #
+    # So the cross-tenant path is narrowed, not closed. The duplicate check
+    # below is scoped to ``client.id`` and the table's only uniqueness is
+    # ``uq_bot_group_client (telegram_group_id, client_id)`` — per carrier,
+    # not global — so a ``clients.edit`` holder can whitelist a group id
+    # another carrier already holds and then name it in a rule. That is the
+    # same destination the automations check refuses in one step, reached in
+    # two. Closing it means deciding what happens when two carriers legitimately
+    # share a group, which is why it is not settled here; until it is, treat a
+    # ``bot_allowed_groups`` row as "somebody with ``clients.edit`` asserted
+    # this", not as proof of entitlement.
+
     # Check for duplicates
     stmt = select(BotAllowedGroup).where(
         BotAllowedGroup.client_id == client.id,

@@ -187,6 +187,8 @@ async def _execute_automation_async(task_id: int, run_id: int):
         db.add(run)
         await db.commit()
 
+        skip_delivery = False
+        notification_dedup_key: str | None = None
         try:
             handler = AUTOMATION_HANDLERS.get(task.task_type)
             if not handler:
@@ -197,6 +199,13 @@ async def _execute_automation_async(task_id: int, run_id: int):
             run.status = RunStatus.success
             run.output_text = result.get("output_text", "")
             run.output_data = result.get("output_data")
+            # A handler that decided nothing should reach the user this run
+            # (e.g. no follow-up signal fired) still records its reasoning on
+            # the run, but the run's output must not be sent anywhere.
+            skip_delivery = bool(result.get("skip_delivery"))
+            # A handler whose output must not repeat within its period names
+            # the key here; the delivery layer applies it to the in-app row.
+            notification_dedup_key = result.get("notification_dedup_key")
 
         except SoftTimeLimitExceeded:
             # Let the Celery soft-timeout propagate to the sync wrapper
@@ -267,11 +276,18 @@ async def _execute_automation_async(task_id: int, run_id: int):
             raise
 
         # Deliver output if successful
-        if run.status == RunStatus.success:
+        if run.status == RunStatus.success and not skip_delivery:
             try:
                 from fleetmule_core.services.tasks_service import deliver_output
 
-                await deliver_output(db, task, run)
+                await deliver_output(
+                    db, task, run, notification_dedup_key=notification_dedup_key
+                )
+                # deliver_output only flushes, and the session close at the
+                # end of this task rolls back anything uncommitted — without
+                # this commit the delivery ledger (run.delivered_channels)
+                # and the in-app notification rows never persist.
+                await db.commit()
             except Exception:
                 logger.error(
                     "automation_delivery_error",
@@ -279,6 +295,7 @@ async def _execute_automation_async(task_id: int, run_id: int):
                     run_id=run_id,
                     exc_info=True,
                 )
+                await db.rollback()
 
 
 @app.task(
@@ -645,9 +662,24 @@ async def _compliance_scan_report(db, task, run):
 
 
 async def _handle_inactive_candidate_followup(db, task, _run):
-    """Find candidates with no recent activity and optionally auto-archive stale ones."""
+    """Find candidates with no recent activity and optionally auto-archive stale ones.
+
+    "Last seen" is the newest of every signal that means a human touched the
+    candidate: the carrier-wide ``Activity`` feed, the candidate's own
+    ``CandidateActivity`` timeline (stage changes, notes, emails — what the
+    recruiter actually sees on the driver page), and the moment they submitted
+    their application. Reading only the ``Activity`` feed archived candidates
+    who were plainly active: ``advance_stage`` writes a ``CandidateActivity``
+    row for every stage change but only writes an ``Activity`` row when the new
+    stage is ``active``/``inactive``, so a lead who finished their application
+    and auto-advanced to ``screening`` left no trace here at all and fell back
+    to ``created_at`` — their lead-creation date, usually already past the
+    archive threshold.
+    """
+    from fleetmule_core.models.candidate import CandidateActivity
     from fleetmule_core.models.carrier import Activity
     from fleetmule_core.models.driver import Driver, LifecycleStage
+    from fleetmule_core.models.driver_application import DriverApplication
     from sqlmodel import func, select
 
     config = task.config or {}
@@ -696,18 +728,50 @@ async def _handle_inactive_candidate_followup(db, task, _run):
         row.entity_id: row.last_activity for row in activity_result.all()
     }
 
+    # Fetch latest CandidateActivity.created_at per driver. This table has no
+    # client_id of its own; it is scoped by driver_id, and candidate_ids came
+    # from the client-scoped query above, so tenant isolation holds.
+    latest_candidate_activity_stmt = (
+        select(
+            CandidateActivity.driver_id,
+            func.max(CandidateActivity.created_at).label("last_activity"),
+        )
+        .where(CandidateActivity.driver_id.in_(candidate_ids))
+        .group_by(CandidateActivity.driver_id)
+    )
+    candidate_activity_result = await db.exec(latest_candidate_activity_stmt)
+    candidate_activity_map: dict[int, datetime] = {
+        row.driver_id: row.last_activity for row in candidate_activity_result.all()
+    }
+
+    # Submitting an application is itself proof of life, and it is recorded even
+    # when the carrier has auto-advance turned off (so no stage-change row is
+    # written at all).
+    submitted_stmt = select(
+        DriverApplication.driver_id, DriverApplication.submitted_at
+    ).where(
+        DriverApplication.driver_id.in_(candidate_ids),
+        DriverApplication.submitted_at.is_not(None),
+    )
+    submitted_result = await db.exec(submitted_stmt)
+    submitted_map: dict[int, datetime] = {
+        row.driver_id: row.submitted_at for row in submitted_result.all()
+    }
+
     inactive_list = []
     archived_list = []
 
     for driver in candidates:
-        last_activity = activity_map.get(driver.id)
-
-        # Determine "last seen" — use Activity timestamp if present, else driver created_at
-        last_seen = last_activity if last_activity is not None else driver.created_at
-
-        # Ensure both datetimes are timezone-aware for comparison
-        if last_seen is not None and last_seen.tzinfo is None:
-            last_seen = last_seen.replace(tzinfo=UTC)
+        # "Last seen" is the newest signal of any kind; created_at is only the
+        # floor for a candidate who has no recorded activity whatsoever.
+        signals = [
+            activity_map.get(driver.id),
+            candidate_activity_map.get(driver.id),
+            submitted_map.get(driver.id),
+            driver.created_at,
+        ]
+        known = [_ensure_utc(s) for s in signals if s is not None]
+        last_seen = max(known) if known else None
 
         if last_seen is None or last_seen > inactive_cutoff:
             # Still active — skip
@@ -720,6 +784,25 @@ async def _handle_inactive_candidate_followup(db, task, _run):
             driver.archived_at = now
             driver.archived_reason = f"Auto-archived: no activity for {hours_inactive}h"
             db.add(driver)
+            # Log it on the candidate's own timeline. Without this the driver
+            # page shows an archived candidate with no explanation, which is
+            # what made this look like an unattributed recruiter action.
+            db.add(
+                CandidateActivity(
+                    driver_id=driver.id,
+                    type="auto_archived",
+                    description=(
+                        "Auto-archived by the <b>Inactive Candidate Follow-up</b> "
+                        f"automation — no activity for {hours_inactive}h"
+                    ),
+                    metadata_={
+                        "auto": True,
+                        "scheduled_task_id": task.id,
+                        "hours_inactive": hours_inactive,
+                        "archive_after_hours": archive_after_hours,
+                    },
+                )
+            )
             archived_list.append(
                 {
                     "driver_id": driver.id,
@@ -874,11 +957,18 @@ async def _handle_weekly_kpi_report(db, task, _run):
 async def _handle_fmcsa_auto_sync(db, task, _run):
     """System task: sync FMCSA data for the client."""
     from fleetmule_core.integrations.fmcsa import get_socrata_service
-    from fleetmule_core.models.carrier import Carrier as Client
-    from fleetmule_core.services import fleet_service
+    from fleetmule_core.services import client_service, fleet_service
 
-    client_obj = await Client.find(db, task.client_id)
-    if not client_obj or not client_obj.usdot_number:
+    # client_service.find_by_id filters deleted_at — a soft-deleted carrier
+    # must never be synced or notified (the raw Active-Record Client.find
+    # would still return it).
+    client_obj = await client_service.find_by_id(db, task.client_id)
+    if client_obj is None:
+        return {
+            "output_text": "Skipped: client not found or has been deleted.",
+            "output_data": {"status": "skipped", "reason": "client_deleted_or_missing"},
+        }
+    if not client_obj.usdot_number:
         return {
             "output_text": "Skipped: client has no USDOT number configured.",
             "output_data": {"status": "skipped", "reason": "no_usdot"},
@@ -912,7 +1002,10 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     if errors:
         output_text += f" Errors in: {', '.join(errors)}."
 
-    await _notify_new_fmcsa_inspections(task.client_id, insp_new_count, db)
+    insp_created_ids = result.get("inspections", {}).get("created_ids", [])
+    await _notify_new_fmcsa_inspections(
+        task.client_id, insp_new_count, insp_created_ids, db
+    )
 
     return {
         "output_text": output_text,
@@ -920,7 +1013,9 @@ async def _handle_fmcsa_auto_sync(db, task, _run):
     }
 
 
-async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> None:
+async def _notify_new_fmcsa_inspections(
+    client_id: int, new_count: int, inspection_ids: list[int], db
+) -> None:
     """Fire the "N new FMCSA inspections" notification, if any were found.
 
     Shared by the scheduled auto-sync task and the manual "Sync" button on the
@@ -938,7 +1033,10 @@ async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> N
 
     try:
         await notify_fmcsa_inspections_synced(
-            client_id=client_id, new_count=new_count, db=db
+            client_id=client_id,
+            new_count=new_count,
+            db=db,
+            inspection_ids=inspection_ids,
         )
     except Exception as exc:
         logger.error(
@@ -952,6 +1050,22 @@ async def _notify_new_fmcsa_inspections(client_id: int, new_count: int, db) -> N
 # Cap per run so a single automation execution can't exceed the Celery soft
 # time limit on a carrier with a large document backlog.
 BACKFILL_BATCH_LIMIT = 50
+
+# Repair-pass candidate window — matches the extraction plausibility bound
+# (``_is_plausible_expiry``'s ``max_past_days``) so any ``expiry_date`` this
+# far in the past on a document that already has extracted_data is treated
+# as a suspect bad extraction worth re-running now that the extractor has
+# grounding/validation. Marker key persisted on ``extracted_data`` prevents a
+# still-implausible result from being retried every day.
+REPAIR_EXPIRY_THRESHOLD_DAYS = 730
+REPAIR_ATTEMPTED_MARKER = "_expiry_repair_attempted"
+# Max keyset-pagination pages the repair pass will scan per run while looking
+# for eligible candidates (each page is up to repair_budget * 3 rows).
+_REPAIR_MAX_PAGES = 10
+_REPAIR_EXPIRY_ONLY_FIELDS = frozenset({"test_date", "inspection_date"})
+_REPAIR_TRUE_EXPIRY_FIELDS = frozenset(
+    {"expiration_date", "registration_expiry", "license_expiration"}
+)
 
 
 async def _persist_backfill_extraction_error(
@@ -978,7 +1092,12 @@ async def _persist_backfill_extraction_error(
         doc = await EntityDocument.find(db, document_id)
         if doc is None:
             return
-        doc.extracted_data = {"error": error_message}
+        # Merge rather than replace — for repair-pass documents (which by
+        # definition already have extracted_data), a transient failure here
+        # must not destroy the previously extracted fields. This is also
+        # safe for the primary pass, where extracted_data is always None
+        # going in.
+        doc.extracted_data = {**(doc.extracted_data or {}), "error": error_message}
         await doc.save(db)
     except SoftTimeLimitExceeded:
         raise
@@ -995,17 +1114,169 @@ async def _persist_backfill_extraction_error(
         await db.rollback()
 
 
-async def _handle_document_ai_backfill(db, task, _run):
-    """System task: run AI extraction on documents that have never been processed.
+async def _process_backfill_document(db, document_id: int, client_id: int) -> dict:
+    """Run AI extraction on one document; shared by the primary (never-
+    extracted) batch and the repair pass in :func:`_handle_document_ai_backfill`.
 
-    Selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument`` rows per run —
-    oldest first — where ``extracted_data IS NULL``, excluding rejected
-    documents and documents with no attached files. A failed extraction
-    writes an ``{"error": ...}`` blob to ``extracted_data`` (see
-    ``_persist_backfill_extraction_error`` below), so broken documents are
-    not re-attempted on every subsequent daily run. A single failing
-    document cannot abort the rest of the batch. Stops early once the
-    carrier's monthly Document AI credit limit is exhausted.
+    Records Document AI usage regardless of success/failure (partial usage
+    still counts toward the carrier's credit limit) and, on failure, persists
+    an ``{"error": ...}`` blob via :func:`_persist_backfill_extraction_error`
+    (which also rolls back the session). ``SoftTimeLimitExceeded`` is never
+    swallowed here — it always propagates.
+
+    Returns a dict with ``status`` one of:
+    - ``"missing"`` — the document was deleted mid-run; nothing to do.
+    - ``"failed"`` — extraction raised; ``error`` holds the message.
+    - ``"success"`` — extraction completed; ``expiry_before``/``expiry_after``
+      hold the document's ``expiry_date`` immediately before and after.
+    """
+    from fleetmule_core.models.document import EntityDocument
+    from fleetmule_core.services.docs.documents import extract_document_data
+    from fleetmule_core.services.usage.constants import (
+        CATEGORY_DOCUMENT_AI,
+        SOURCE_DOC_EXTRACTION,
+    )
+    from fleetmule_core.services.usage.usage_service import record_usage
+
+    doc = await EntityDocument.find(db, document_id)
+    if doc is None:
+        # Deleted mid-run — nothing to extract or persist an error onto.
+        logger.warning(
+            "document_ai_backfill_document_missing",
+            client_id=client_id,
+            document_id=document_id,
+        )
+        return {"status": "missing"}
+
+    expiry_before = doc.expiry_date
+    usage_out: list[tuple[int, int]] = []
+    try:
+        await extract_document_data(db, doc.id, usage_out=usage_out)
+    except SoftTimeLimitExceeded:
+        # Never swallow a Celery soft-timeout here — let it propagate so the
+        # outer run is marked as timed-out (automation_runner_run_timed_out /
+        # _mark_run_timeout) instead of silently continuing to burn through
+        # the rest of the batch past the hard limit.
+        raise
+    except Exception as exc:
+        error_message = str(exc)
+        logger.warning(
+            "document_ai_backfill_extraction_failed",
+            client_id=client_id,
+            document_id=document_id,
+            error=error_message,
+        )
+        await _persist_backfill_extraction_error(
+            db, document_id, error_message, client_id
+        )
+        result = {"status": "failed", "error": error_message}
+    else:
+        # ENG-444: a document the backfill just extracted may be an MVR/PSP
+        # screening report — link it onto its driver and dispatch the AI
+        # screening review, same as the interactive upload path. Running this
+        # here (in the shared helper) covers both the primary batch and the
+        # repair pass, so a repaired report is re-linked/re-reviewed too.
+        from src.services.screening_document_link_service import (
+            link_and_dispatch_screening_review,
+        )
+
+        await link_and_dispatch_screening_review(db, doc)
+        result = {
+            "status": "success",
+            "expiry_before": expiry_before,
+            "expiry_after": doc.expiry_date,
+        }
+
+    # Record Document AI usage for the tokens consumed processing this
+    # document — success or failure (partial usage still counts) — so the
+    # caller's next check_credit_limit call reflects consumption so far.
+    if usage_out:
+        total_input = sum(t[0] for t in usage_out)
+        total_output = sum(t[1] for t in usage_out)
+        if total_input or total_output:
+            try:
+                await record_usage(
+                    db=db,
+                    carrier_id=client_id,
+                    user_id=None,
+                    category=CATEGORY_DOCUMENT_AI,
+                    source=SOURCE_DOC_EXTRACTION,
+                    input_tokens=total_input,
+                    output_tokens=total_output,
+                    metadata={
+                        "document_id": document_id,
+                        "trigger": "document_ai_backfill",
+                    },
+                )
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception:
+                logger.warning(
+                    "document_ai_backfill_usage_record_failed",
+                    client_id=client_id,
+                    document_id=document_id,
+                    exc_info=True,
+                )
+
+    return result
+
+
+def _repair_eligible(extracted_data) -> bool:
+    """True if a document with far-past ``expiry_date`` is worth re-extracting.
+
+    Excludes: non-dict/missing extracted_data, previously persisted error
+    blobs, documents already marked with :data:`REPAIR_ATTEMPTED_MARKER`, and
+    documents whose expiry plausibly came only from ``test_date``/
+    ``inspection_date`` (Drug Test/DVIR effective dates, which are legitimately
+    always in the past — see D5 in the automation-policy plan).
+    """
+    if not isinstance(extracted_data, dict):
+        return False
+    if "error" in extracted_data:
+        return False
+    if REPAIR_ATTEMPTED_MARKER in extracted_data:
+        return False
+    # Check truthiness, not just key presence — a field explicitly set to
+    # None (e.g. {"test_date": "...", "expiration_date": None}) must not
+    # count as "has a true expiry field", or Drug Test/DVIR docs lose their
+    # exemption.
+    has_expiry_only_field = any(
+        extracted_data.get(f) for f in _REPAIR_EXPIRY_ONLY_FIELDS
+    )
+    has_true_expiry_field = any(
+        extracted_data.get(f) for f in _REPAIR_TRUE_EXPIRY_FIELDS
+    )
+    if has_expiry_only_field and not has_true_expiry_field:
+        return False
+    return True
+
+
+async def _handle_document_ai_backfill(db, task, _run):
+    """System task: run AI extraction on never-extracted documents, then
+    (budget permitting) repair a batch of already-extracted documents whose
+    stored ``expiry_date`` looks like a bogus far-past extraction.
+
+    Primary pass: selects up to ``BACKFILL_BATCH_LIMIT`` ``EntityDocument``
+    rows — oldest first — where ``extracted_data IS NULL``, excluding
+    rejected documents and documents with no attached files. A failed
+    extraction writes an ``{"error": ...}`` blob to ``extracted_data`` (see
+    ``_persist_backfill_extraction_error``), so broken documents are not
+    re-attempted on every subsequent daily run.
+
+    Repair pass: with whatever batch budget the primary pass didn't use,
+    re-runs extraction on documents that already have ``extracted_data`` but
+    whose ``expiry_date`` is more than ``REPAIR_EXPIRY_THRESHOLD_DAYS`` in the
+    past — a signal (pre-dating the extractor's date-grounding/plausibility
+    fix) that the stored date is bogus rather than a genuinely expired
+    document. Each attempted document is marked with
+    ``REPAIR_ATTEMPTED_MARKER`` (success or failure) so a still-implausible
+    result is not retried every day; see ``_repair_eligible`` for the full
+    exclusion list.
+
+    Both passes share ``_process_backfill_document`` for the actual
+    extraction/error-isolation/usage-recording logic. A single failing
+    document cannot abort the rest of either batch. Both passes stop early
+    once the carrier's monthly Document AI credit limit is exhausted.
     """
     import sqlalchemy as sa
     from fleetmule_core.models.document import (
@@ -1013,15 +1284,8 @@ async def _handle_document_ai_backfill(db, task, _run):
         EntityDocument,
         EntityDocumentFile,
     )
-    from fleetmule_core.services.docs.documents import extract_document_data
-    from fleetmule_core.services.usage.constants import (
-        CATEGORY_DOCUMENT_AI,
-        SOURCE_DOC_EXTRACTION,
-    )
-    from fleetmule_core.services.usage.usage_service import (
-        check_credit_limit,
-        record_usage,
-    )
+    from fleetmule_core.services.usage.constants import CATEGORY_DOCUMENT_AI
+    from fleetmule_core.services.usage.usage_service import check_credit_limit
     from sqlmodel import select
 
     # Capture as a plain int up front. `task` is an ORM object; a rollback
@@ -1073,6 +1337,8 @@ async def _handle_document_ai_backfill(db, task, _run):
     expiry_captured = 0
     failed = 0
     credit_blocked = 0
+    repaired = 0
+    repair_failed = 0
     # True once any per-document rollback happens (see
     # _persist_backfill_extraction_error). A rollback expires every in-session
     # ORM object, including `task` and `_run` — both owned by the caller
@@ -1098,80 +1364,144 @@ async def _handle_document_ai_backfill(db, task, _run):
             )
             break
 
-        doc = await EntityDocument.find(db, doc_id)
-        if doc is None:
-            # Deleted mid-run — nothing to extract or persist an error onto.
-            logger.warning(
-                "document_ai_backfill_document_missing",
-                client_id=client_id,
-                document_id=doc_id,
-            )
+        doc_result = await _process_backfill_document(db, doc_id, client_id)
+        if doc_result["status"] == "missing":
             continue
-
-        expiry_before = doc.expiry_date
-        usage_out: list[tuple[int, int]] = []
-        try:
-            await extract_document_data(db, doc.id, usage_out=usage_out)
-        except SoftTimeLimitExceeded:
-            # Never swallow a Celery soft-timeout here — let it propagate so
-            # the outer run is marked as timed-out (automation_runner_run_
-            # timed_out / _mark_run_timeout) instead of silently continuing
-            # to burn through the rest of the batch past the hard limit.
-            raise
-        except Exception as exc:
+        if doc_result["status"] == "failed":
             failed += 1
-            error_message = str(exc)
-            logger.warning(
-                "document_ai_backfill_extraction_failed",
-                client_id=client_id,
-                document_id=doc_id,
-                error=error_message,
-            )
-            await _persist_backfill_extraction_error(
-                db, doc_id, error_message, client_id
-            )
             any_rollback = True
         else:
             extracted += 1
-            if expiry_before is None and doc.expiry_date is not None:
+            if (
+                doc_result["expiry_before"] is None
+                and doc_result["expiry_after"] is not None
+            ):
                 expiry_captured += 1
 
-            from src.services.screening_document_link_service import (
-                link_and_dispatch_screening_review,
+    # Repair pass — consumes whatever batch budget the primary pass above
+    # didn't use. Skipped entirely if the primary pass already used the full
+    # BACKFILL_BATCH_LIMIT, or if the primary pass already hit the credit
+    # limit (the first check_credit_limit in the repair loop would break
+    # immediately anyway — don't waste the candidate queries).
+    repair_budget = BACKFILL_BATCH_LIMIT - scanned
+    if repair_budget > 0 and not credit_blocked:
+        repair_threshold = datetime.now(UTC) - timedelta(
+            days=REPAIR_EXPIRY_THRESHOLD_DAYS
+        )
+        # Docs the primary pass just extracted in this same run: if such a doc
+        # already carried a far-past expiry_date that extraction didn't
+        # overwrite, it now matches every repair predicate — skip it so one
+        # run can't extract (and bill) the same document twice.
+        primary_doc_id_set = set(doc_ids)
+        # Keyset-paginate the candidate scan until `repair_budget` eligible
+        # docs are collected or candidates run out. Pagination — not a single
+        # generous LIMIT — is what prevents permanent starvation: some
+        # ineligible classes cannot be excluded in SQL (docs whose far-past
+        # expiry legitimately comes only from test_date/inspection_date, or
+        # docs with an explicit-null true-expiry field alongside one), keep a
+        # far-past expiry_date forever, and sort first under expiry_date ASC.
+        # With a single LIMIT they consume the whole window once enough of
+        # them accumulate; with pagination we simply walk past them.
+        # _REPAIR_MAX_PAGES caps the walk so a pathological carrier cannot
+        # turn this into an unbounded table scan. The marker/error SQL
+        # exclusions below keep the walk short in the common case. Note: the
+        # '%"error"%' LIKE could false-positive on a legitimately extracted
+        # field value containing the substring "error" — acceptable, since
+        # that just means the doc is skipped rather than repaired
+        # (defense-in-depth _repair_eligible below is the same trade-off).
+        chunk_size = max(repair_budget * 3, 1)
+        cursor: tuple[datetime, int] | None = None
+        repair_doc_ids: list[int] = []
+        for _page in range(_REPAIR_MAX_PAGES):
+            page_stmt = (
+                select(
+                    EntityDocument.id,
+                    EntityDocument.expiry_date,
+                    EntityDocument.extracted_data,
+                )
+                .where(
+                    EntityDocument.client_id == client_id,
+                    EntityDocument.expiry_date.is_not(None),
+                    EntityDocument.expiry_date < repair_threshold,
+                    EntityDocument.extracted_data.is_not(None),
+                    sa.cast(EntityDocument.extracted_data, sa.Text) != "null",
+                    EntityDocument.status != DocumentStatus.rejected,
+                    has_file_exists,
+                    sa.not_(
+                        sa.cast(EntityDocument.extracted_data, sa.Text).like(
+                            f'%"{REPAIR_ATTEMPTED_MARKER}"%'
+                        )
+                    ),
+                    sa.not_(
+                        sa.cast(EntityDocument.extracted_data, sa.Text).like(
+                            '%"error"%'
+                        )
+                    ),
+                )
+                .order_by(EntityDocument.expiry_date.asc(), EntityDocument.id.asc())
+                .limit(chunk_size)
             )
-
-            await link_and_dispatch_screening_review(db, doc)
-
-        # Record Document AI usage for the tokens consumed processing this
-        # document — success or failure (partial usage still counts) — so
-        # check_credit_limit above actually reflects backfill consumption.
-        if usage_out:
-            total_input = sum(t[0] for t in usage_out)
-            total_output = sum(t[1] for t in usage_out)
-            if total_input or total_output:
-                try:
-                    await record_usage(
-                        db=db,
-                        carrier_id=client_id,
-                        user_id=None,
-                        category=CATEGORY_DOCUMENT_AI,
-                        source=SOURCE_DOC_EXTRACTION,
-                        input_tokens=total_input,
-                        output_tokens=total_output,
-                        metadata={
-                            "document_id": doc_id,
-                            "trigger": "document_ai_backfill",
-                        },
+            if cursor is not None:
+                page_stmt = page_stmt.where(
+                    sa.or_(
+                        EntityDocument.expiry_date > cursor[0],
+                        sa.and_(
+                            EntityDocument.expiry_date == cursor[0],
+                            EntityDocument.id > cursor[1],
+                        ),
                     )
-                except SoftTimeLimitExceeded:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "document_ai_backfill_usage_record_failed",
-                        client_id=client_id,
-                        document_id=doc_id,
-                        exc_info=True,
-                    )
+                )
+            page_rows = list((await db.exec(page_stmt)).all())
+            if not page_rows:
+                break
+            for row_id, _row_expiry, row_extracted in page_rows:
+                if row_id in primary_doc_id_set:
+                    continue
+                if _repair_eligible(row_extracted):
+                    repair_doc_ids.append(row_id)
+                    if len(repair_doc_ids) >= repair_budget:
+                        break
+            if len(repair_doc_ids) >= repair_budget or len(page_rows) < chunk_size:
+                break
+            cursor = (page_rows[-1][1], page_rows[-1][0])
+
+        for i, doc_id in enumerate(repair_doc_ids):
+            allowed, used, limit = await check_credit_limit(
+                db, client_id, CATEGORY_DOCUMENT_AI
+            )
+            if not allowed:
+                # Fold into the same credit_blocked field the primary pass
+                # reports through, so output_data doesn't under-report how
+                # many documents were skipped due to credit exhaustion.
+                credit_blocked += len(repair_doc_ids) - i
+                logger.info(
+                    "document_ai_repair_credit_exhausted",
+                    client_id=client_id,
+                    used=used,
+                    limit=limit,
+                    remaining=len(repair_doc_ids) - i,
+                )
+                break
+
+            doc_result = await _process_backfill_document(db, doc_id, client_id)
+            if doc_result["status"] == "missing":
+                continue
+            if doc_result["status"] == "failed":
+                repair_failed += 1
+                any_rollback = True
+            else:
+                repaired += 1
+
+            # Mark attempted regardless of outcome — success or failure — so
+            # a still-implausible result isn't retried on every subsequent
+            # daily run. Re-fetch a fresh copy: `_process_backfill_document`
+            # may have rolled back the session on failure.
+            marked_doc = await EntityDocument.find(db, doc_id)
+            if marked_doc is not None:
+                merged = dict(marked_doc.extracted_data or {})
+                merged[REPAIR_ATTEMPTED_MARKER] = datetime.now(UTC).isoformat()
+                marked_doc.extracted_data = merged
+                await marked_doc.save(db)
 
     if any_rollback:
         # Restore `task` (and `_run`, if given) to a fully-loaded state
@@ -1196,11 +1526,14 @@ async def _handle_document_ai_backfill(db, task, _run):
         "expiry_captured": expiry_captured,
         "failed": failed,
         "credit_blocked": credit_blocked,
+        "repaired": repaired,
+        "repair_failed": repair_failed,
     }
     output_text = (
         f"Document analysis complete. Scanned: {scanned}, "
         f"Extracted: {extracted}, Expiry captured: {expiry_captured}, "
-        f"Failed: {failed}, Credit blocked: {credit_blocked}."
+        f"Failed: {failed}, Credit blocked: {credit_blocked}, "
+        f"Repaired: {repaired}, Repair failed: {repair_failed}."
     )
 
     return {
@@ -1209,11 +1542,510 @@ async def _handle_document_ai_backfill(db, task, _run):
     }
 
 
+# --- Proactive follow-up nudges -------------------------------------------
+
+# Evaluation order is also the priority order: a fresh inspection with
+# violations is the most compelling reason to reach out, a generic quiet
+# spell the least. At most one nudge is sent per run.
+#
+# Every nudge must name the exact words that act on its offer. These
+# messages are delivered straight to Telegram, so they never enter the
+# assistant's own conversation history: a bare "yes please" arrives with
+# nothing attached to it, while "check my permits" carries its own meaning.
+_NUDGE_INSPECTIONS = "inspections"
+_NUDGE_RECRUITING = "recruiting"
+_NUDGE_QUIET = "quiet_carrier"
+
+_NUDGE_DEFAULTS = {
+    "inspection_lookback_days": 30,
+    "inspection_cooldown_days": 30,
+    "recruiting_lookback_days": 14,
+    "recruiting_cooldown_days": 14,
+    "quiet_after_days": 14,
+    "quiet_cooldown_days": 14,
+    "min_days_between_nudges": 7,
+}
+
+# Ceiling for every day-valued config knob. The cooldown ledger is derived
+# from run history, so the largest configurable window must always fit in
+# one bounded fetch of the task's ~daily runs.
+_NUDGE_MAX_DAYS = 365
+
+
+def _skip(reason: str, text: str) -> dict:
+    return {
+        "output_text": text,
+        "output_data": {"nudge_type": None, "reason": reason},
+        "skip_delivery": True,
+    }
+
+
+def _nudge_config(raw: dict | None) -> dict:
+    """Overlay task.config onto the defaults, ignoring malformed values.
+
+    The config JSON is hand-editable; a wrong-typed value must degrade to
+    the default rather than fail the run daily and silence the feature,
+    and an oversized value is clamped rather than allowed to outgrow the
+    ledger window.
+    """
+    config = dict(_NUDGE_DEFAULTS)
+    for key in _NUDGE_DEFAULTS:
+        value = (raw or {}).get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            config[key] = min(value, _NUDGE_MAX_DAYS)
+    return config
+
+
+async def _nudge_history(db, task, now: datetime, window_days: int) -> list:
+    """Successful runs of this task inside the cooldown window, newest first.
+
+    The task is scheduled daily, so the window holds about one run per day;
+    toggling the feature off and on adds the odd extra run. With every
+    day-valued knob clamped to ``_NUDGE_MAX_DAYS``, a limit of the window
+    plus that headroom always covers the window in one bounded fetch.
+    """
+    from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun
+    from sqlmodel import select
+
+    cutoff = now - timedelta(days=window_days)
+    stmt = (
+        select(ScheduledTaskRun)
+        .where(
+            ScheduledTaskRun.scheduled_task_id == task.id,
+            ScheduledTaskRun.status == RunStatus.success,
+            ScheduledTaskRun.created_at >= cutoff,
+        )
+        .order_by(ScheduledTaskRun.created_at.desc())
+        .limit(window_days + 60)
+    )
+    result = await db.exec(stmt)
+    return list(result.all())
+
+
+def _carrier_older_than(client, now: datetime, days: int) -> bool:
+    """Whether the carrier has existed for the whole lookback window.
+
+    A younger carrier has no meaningful "nothing happened for N days" to
+    talk about yet, so absence-based signals must not fire for it.
+    """
+    if client.created_at is None:
+        return False
+    return now - _ensure_utc(client.created_at) >= timedelta(days=days)
+
+
+async def _eval_inspection_nudge(db, client, config: dict, now: datetime):
+    """Recent roadside inspections with violations → offer ELD tracking."""
+    from fleetmule_core.models.fmcsa import FmcsaInspection, FmcsaViolation
+    from sqlmodel import func, select
+
+    lookback = config["inspection_lookback_days"]
+    date_cutoff = (now - timedelta(days=lookback)).date()
+    insp_where = (
+        FmcsaInspection.client_id == client.id,
+        FmcsaInspection.inspection_date >= date_cutoff,
+    )
+    with_violations = (
+        await db.exec(
+            select(func.count()).where(
+                *insp_where, FmcsaInspection.total_violations_count > 0
+            )
+        )
+    ).one()
+    if with_violations == 0:
+        return None
+
+    total = (await db.exec(select(func.count()).where(*insp_where))).one()
+    top_category = (
+        await db.exec(
+            select(FmcsaViolation.basic_category)
+            .join(FmcsaInspection, FmcsaInspection.id == FmcsaViolation.inspection_id)
+            .where(*insp_where, FmcsaViolation.basic_category.isnot(None))
+            .group_by(FmcsaViolation.basic_category)
+            .order_by(func.count().desc())
+            .limit(1)
+        )
+    ).first()
+    category_hint = f" (mostly {top_category})" if top_category else ""
+    plural = "s" if total != 1 else ""
+    return {
+        "nudge_type": _NUDGE_INSPECTIONS,
+        "message": (
+            f"🔔 Heads up — your carrier had {total} roadside "
+            f"inspection{plural} in the last {lookback} days, "
+            f"{with_violations} with violations{category_hint}. Connecting "
+            "your ELD lets me track these and warn you ahead of time. "
+            'Reply "connect my ELD" and I\'ll walk you through it.'
+        ),
+        "metrics": {"inspections": total, "with_violations": with_violations},
+    }
+
+
+async def _eval_recruiting_nudge(db, client, config: dict, now: datetime):
+    """No drivers added in the window → offer the application link for ads."""
+    from fleetmule_core.models.driver import Driver
+    from sqlmodel import select
+
+    lookback = config["recruiting_lookback_days"]
+    if not _carrier_older_than(client, now, lookback):
+        return None
+
+    # Existence probe, not a count — only "was anyone added" matters, and
+    # LIMIT 1 stops at the first matching row.
+    recently_added = (
+        await db.exec(
+            select(Driver.id)
+            .where(
+                Driver.client_id == client.id,
+                Driver.created_at >= now - timedelta(days=lookback),
+            )
+            .limit(1)
+        )
+    ).first()
+    if recently_added is not None:
+        return None
+
+    return {
+        "nudge_type": _NUDGE_RECRUITING,
+        "message": (
+            f"👋 I noticed no new drivers were added in the last "
+            f"{lookback} days. A Fleetmule application link in your ads "
+            "puts applicants straight into your pipeline and shows which "
+            "ads actually bring drivers. "
+            'Reply "send my application link" and it\'s yours.'
+        ),
+        "metrics": {"lookback_days": lookback},
+    }
+
+
+async def _eval_quiet_carrier_nudge(db, client, config: dict, now: datetime):
+    """Quiet activity feed → offer a permit check across the fleet.
+
+    Only offered when the carrier has active vehicles — the offer is a
+    unit-by-unit permit check, which is meaningless for an empty fleet.
+    """
+    from fleetmule_core.models.carrier import Activity
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
+    from sqlmodel import select
+
+    quiet_days = config["quiet_after_days"]
+    if not _carrier_older_than(client, now, quiet_days):
+        return None
+
+    recent_activity = (
+        await db.exec(
+            select(Activity.id)
+            .where(
+                Activity.client_id == client.id,
+                Activity.created_at >= now - timedelta(days=quiet_days),
+            )
+            .limit(1)
+        )
+    ).first()
+    if recent_activity is not None:
+        return None
+
+    has_vehicles = (
+        await db.exec(
+            select(Vehicle.id)
+            .where(
+                Vehicle.client_id == client.id,
+                Vehicle.archived_at.is_(None),
+                Vehicle.status == VehicleStatus.active,
+            )
+            .limit(1)
+        )
+    ).first()
+    if has_vehicles is None:
+        return None
+
+    return {
+        "nudge_type": _NUDGE_QUIET,
+        "message": (
+            f"👋 Your carrier profile has been quiet for about "
+            f"{quiet_days} days. I can go through your units and find who "
+            "is missing permits in which state. "
+            'Reply "check my permits" and I\'ll start.'
+        ),
+        "metrics": {"quiet_days": quiet_days},
+    }
+
+
+async def _handle_proactive_followup(db, task, _run):
+    """Send at most one proactive Molly follow-up when a retention signal fires.
+
+    Cooldowns are derived from run history rather than stored state: a nudge
+    counts as sent only if its run recorded a non-empty ``delivered_channels``,
+    so a run whose delivery failed entirely does not consume the cooldown and
+    the nudge is retried on the next daily run.
+    """
+    from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.services.assistant_settings import (
+        is_proactive_followups_enabled,
+    )
+    from sqlmodel import select
+
+    now = datetime.now(UTC)
+    config = _nudge_config(task.config)
+
+    client = await db.get(Client, task.client_id)
+    if client is None:
+        return _skip("carrier_missing", "Carrier no longer exists.")
+
+    # The settings toggle is re-checked at run time so a carrier that opted
+    # out stays silent even if this task was left active by a stale write.
+    if not is_proactive_followups_enabled(client.settings):
+        return _skip(
+            "disabled_for_carrier",
+            "Proactive follow-ups are turned off for this carrier.",
+        )
+
+    # The ledger must look back far enough for every rule that reads it —
+    # the min gap included, or a config with short cooldowns could re-send
+    # inside the gap because the earlier send fell outside the window.
+    max_window = max(
+        config["inspection_cooldown_days"],
+        config["recruiting_cooldown_days"],
+        config["quiet_cooldown_days"],
+        config["min_days_between_nudges"],
+    )
+    history = await _nudge_history(db, task, now, max_window + 1)
+
+    last_sent: dict[str, datetime] = {}
+    for past in history:
+        past_type = (past.output_data or {}).get("nudge_type")
+        if not past_type or not past.delivered_channels:
+            continue
+        if past_type not in last_sent:
+            last_sent[past_type] = _ensure_utc(past.started_at or past.created_at)
+
+    if last_sent:
+        gap = timedelta(days=config["min_days_between_nudges"])
+        if now - max(last_sent.values()) < gap:
+            return _skip(
+                "min_gap",
+                "A follow-up went out recently — holding off to avoid spam.",
+            )
+
+    def _under_cooldown(nudge_type: str, cooldown_days: int) -> bool:
+        sent_at = last_sent.get(nudge_type)
+        return sent_at is not None and now - sent_at < timedelta(days=cooldown_days)
+
+    evaluators = (
+        (_NUDGE_INSPECTIONS, "inspection_cooldown_days", _eval_inspection_nudge),
+        (_NUDGE_RECRUITING, "recruiting_cooldown_days", _eval_recruiting_nudge),
+        (_NUDGE_QUIET, "quiet_cooldown_days", _eval_quiet_carrier_nudge),
+    )
+    nudge = None
+    for nudge_type, cooldown_key, evaluate in evaluators:
+        if _under_cooldown(nudge_type, config[cooldown_key]):
+            continue
+        nudge = await evaluate(db, client, config, now)
+        if nudge is not None:
+            break
+
+    if nudge is None:
+        return _skip("no_signal", "No follow-up needed today — nothing to flag.")
+
+    # Delivery targets track the carrier's currently allow-listed Telegram
+    # groups: the stored list is refreshed on every send so groups linked
+    # after the toggle was flipped still receive nudges.
+    group_ids = (
+        await db.exec(
+            select(BotAllowedGroup.telegram_group_id).where(
+                BotAllowedGroup.client_id == task.client_id,
+                BotAllowedGroup.is_active.is_(True),
+            )
+        )
+    ).all()
+    task.telegram_chat_ids = list(group_ids) or None
+    db.add(task)
+
+    logger.info(
+        "proactive_followup_nudge_selected",
+        task_id=task.id,
+        client_id=task.client_id,
+        nudge_type=nudge["nudge_type"],
+        telegram_targets=len(group_ids),
+    )
+
+    return {
+        "output_text": nudge["message"],
+        "output_data": {"nudge_type": nudge["nudge_type"], **nudge["metrics"]},
+    }
+
+
 # Handler registry — maps ScheduledTaskType to async handler functions
+async def _handle_daily_brief(db, task, _run):
+    """One deterministic morning summary per carrier, or nothing at all.
+
+    Nothing is the common case and the important one: a recurring message that
+    arrives whether or not it has anything to say is one people stop opening,
+    and the first morning it matters it has already become background.
+
+    "Once per day" is structural rather than arithmetic. The schedule is
+    ``daily`` at a wall-clock time, so the scheduler produces one run per day;
+    the in-app row additionally carries ``brief:{client_id}:{date}``, so a
+    redelivered Celery message or a re-queued run adds no second notification.
+
+    Unlike the proactive-followup handler, this re-checks no settings flag at
+    run time, and deliberately: the brief's on/off *is* the row's status, the
+    one route that sets it is off the agent surface, and every write route that
+    is on the agent surface refuses this task type. A flag in
+    ``carrier.settings`` would be worse than redundant — the assistant can
+    reach that block through its own tools, so the gate would be one the thing
+    it gates could open.
+    """
+    from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
+    from fleetmule_core.models.carrier import Carrier as Client
+    from fleetmule_core.services import daily_brief_service
+    from sqlmodel import select
+
+    client = await db.get(Client, task.client_id)
+    if client is None:
+        return _brief_skip("carrier_missing", "Carrier no longer exists.")
+
+    # The last brief that actually reached somebody bounds the "new since"
+    # sections, so a result is reported the morning after it lands rather than
+    # every morning after — and a brief that failed to send does not take its
+    # contents with it.
+    since = await _last_delivered_run_at(db, task)
+    brief = await daily_brief_service.build_daily_brief(db, carrier=client, since=since)
+
+    if brief.is_empty:
+        return _brief_skip(
+            "nothing_outstanding",
+            "Nothing outstanding for this carrier — no brief sent.",
+        )
+
+    # Refreshed from the live allow-list rather than trusted from the row: a
+    # group disconnected since the last run must not still receive this, and a
+    # group connected since must.
+    group_ids = (
+        await db.exec(
+            select(BotAllowedGroup.telegram_group_id).where(
+                BotAllowedGroup.client_id == task.client_id,
+                BotAllowedGroup.is_active.is_(True),
+            )
+        )
+    ).all()
+    task.telegram_chat_ids = list(group_ids) or None
+    db.add(task)
+
+    brief_date = brief.brief_date.isoformat()
+    return {
+        "output_text": brief.render_text(),
+        "output_data": {
+            "brief_date": brief_date,
+            "sections": {s.key: s.total for s in brief.sections},
+        },
+        # The #150 contract: carrier-scoped, so one user who works for two
+        # carriers still gets both briefs.
+        "notification_dedup_key": f"brief:{task.client_id}:{brief_date}",
+    }
+
+
+def _brief_skip(reason: str, text: str) -> dict:
+    """A brief that decided not to send, and why.
+
+    Not ``_skip``: that one stamps ``nudge_type: None``, which the
+    proactive-followup handler reads back off past runs to compute its
+    cooldowns. Borrowing it would put a foreign key on every brief run and
+    invite somebody to read it as meaningful.
+    """
+    return {
+        "output_text": text,
+        "output_data": {"reason": reason},
+        "skip_delivery": True,
+    }
+
+
+#: How many runs back the delivery ledger is read. The task is scheduled daily,
+#: so this is about a month.
+#:
+#: Exhausting it is unlikely rather than impossible, which is why the function
+#: below does not fall back to the caller's one-day window when it happens. A
+#: run is usually undelivered because its brief was empty — nothing
+#: outstanding, no screening back — and a month of those is a month with
+#: nothing in it to have missed. But a run whose *delivery failed* records an
+#: empty ledger too, and that is precisely the case this ledger exists to
+#: protect: a delivery outage lasting longer than the bound would otherwise
+#: collapse the window to one day and drop the intervening screening results
+#: for good, which is the failure the design is built to prevent, just past the
+#: edge of the window.
+_BRIEF_LEDGER_LOOKBACK_RUNS = 30
+
+
+async def _last_delivered_run_at(db, task):
+    """When this automation last actually reached somebody.
+
+    Keyed on the delivery ledger, not on run status, and that distinction is
+    the whole point: a run that skipped delivery and a run whose delivery
+    *failed* are both recorded ``success``. Advancing the window on either one
+    would drop the content of a brief nobody received — the screenings it
+    would have reported fall between two runs and are never mentioned again.
+    The proactive-followup handler keys its cooldown on the same ledger for the
+    same reason.
+
+    ``None`` only when this task has never run, which the caller reads as "look
+    back a day" rather than "look back forever" — the right window for a first
+    brief.
+
+    When there are runs but none of them delivered, the **oldest run in view**
+    is returned instead. That is the difference between reporting a month of
+    screenings after a month-long delivery outage and silently reporting one
+    day of them: falling back to the caller's default here would drop exactly
+    the content the ledger exists to preserve. The window it produces is
+    conservative — it may re-report something already delivered — and that is
+    the correct direction to err for a summary nobody has received.
+
+    ``started_at`` rather than ``finished_at``: the window reaches back to when
+    that brief began looking, or anything that landed while it ran falls
+    between the two and is never reported.
+    """
+    from fleetmule_core.models.scheduled_task import ScheduledTaskRun
+    from sqlmodel import col, select
+
+    # Ordered by ``created_at`` because ``started_at`` is null on a run that
+    # has not begun, and a nullable sort key orders those differently on the
+    # two dialects. ``created_at`` is stamped on insert and is also the
+    # fallback below, so both agree on which run is newest.
+    result = await db.exec(
+        select(
+            ScheduledTaskRun.started_at,
+            ScheduledTaskRun.created_at,
+            ScheduledTaskRun.delivered_channels,
+        )
+        .where(ScheduledTaskRun.scheduled_task_id == task.id)
+        .order_by(col(ScheduledTaskRun.created_at).desc())
+        .limit(_BRIEF_LEDGER_LOOKBACK_RUNS)
+    )
+    rows = list(result.all())
+    for started_at, created_at, delivered in rows:
+        if not delivered:
+            continue
+        # Normalised before it leaves: SQLite hands back a naive datetime where
+        # PostgreSQL hands back an aware one, and this value becomes a window
+        # boundary compared in Python, where the two raise rather than merely
+        # disagree.
+        return _ensure_utc(started_at or created_at)
+
+    if not rows:
+        return None
+
+    # Nothing in view was delivered. The rows are newest-first, so the last one
+    # is the oldest run this lookback can see — the furthest back the window
+    # can honestly reach. See the constant above.
+    oldest_started_at, oldest_created_at, _ = rows[-1]
+    return _ensure_utc(oldest_started_at or oldest_created_at)
+
+
 AUTOMATION_HANDLERS = {
     ScheduledTaskType.compliance_scan: _handle_compliance_scan,
     ScheduledTaskType.fmcsa_auto_sync: _handle_fmcsa_auto_sync,
     ScheduledTaskType.inactive_candidate_followup: _handle_inactive_candidate_followup,
     ScheduledTaskType.weekly_kpi_report: _handle_weekly_kpi_report,
     ScheduledTaskType.document_ai_backfill: _handle_document_ai_backfill,
+    ScheduledTaskType.proactive_followup: _handle_proactive_followup,
+    ScheduledTaskType.daily_brief: _handle_daily_brief,
 }

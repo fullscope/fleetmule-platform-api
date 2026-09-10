@@ -115,7 +115,14 @@ async def create_permit(
     client: ClientDep,
     permit_in: VehiclePermitCreate,
 ) -> Any:
-    """Create a new permit for a specific vehicle."""
+    """Create a new permit for a specific vehicle.
+
+    For a portal permit this also starts the acquisition, which enrols the
+    vehicle with the state and charges the carrier's portal fee. Nothing
+    de-duplicates it: calling this twice for one vehicle enrols and charges
+    twice. Read ``list_permit_runs`` first, and prefer ``get_permit_document``
+    when the vehicle is already on the portal — that one refuses a duplicate.
+    """
     data = permit_in.model_dump()
     data["client_id"] = client.id
     # vehicle_id from path takes precedence
@@ -186,7 +193,12 @@ async def delete_permit(
     current_user: CurrentUser,
     permit: PermitDep,
 ) -> None:
-    """Delete a permit record.
+    """Delete our record of a permit. Does NOT cancel it on the state portal.
+
+    Removes the bookkeeping row only — the state still holds the registration
+    and the carrier still owes any tax on it. To actually end a permit with
+    the state, use ``remove_vehicle_from_portal`` instead; reach for this one
+    only to clean up a record that was created in error.
 
     The permit must belong to the requesting carrier — tenant isolation is
     enforced by PermitDep (raises 404 if not found or belongs to another
@@ -243,7 +255,13 @@ async def retry_permit(
     current_user: CurrentUser,
     permit: PermitDep,
 ) -> Any:
-    """Manually retry a failed permit by re-dispatching the automation task."""
+    """Manually retry a failed permit by requesting it again.
+
+    Re-runs the acquisition, which can enrol the vehicle with the state and
+    charge the portal fee again. Nothing de-duplicates it, and a permit marked
+    failed may still have reached the portal before it died — check
+    ``list_permit_runs`` and the permit's own state before retrying.
+    """
     if permit.status != PermitStatus.failed:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -317,7 +335,7 @@ async def renew_permit(
     """Manually trigger renewal for a permit.
 
     The source permit must have status completed or expired.  Creates a new
-    permit record with status=triggered and dispatches the automation task.
+    permit record with status=triggered and starts the acquisition again.
     Returns HTTP 202 with the new permit record.
     """
     if permit.status not in (PermitStatus.completed, PermitStatus.expired):
@@ -374,6 +392,8 @@ async def get_permits_summary(
         completed=counts.get(PermitStatus.completed, 0),
         failed=counts.get(PermitStatus.failed, 0),
         expired=counts.get(PermitStatus.expired, 0),
+        synced=counts.get(PermitStatus.synced, 0),
+        cancelled=counts.get(PermitStatus.cancelled, 0),
     )
 
 
@@ -469,10 +489,9 @@ async def trigger_irp_extraction(
 ) -> Any:
     """Trigger re-extraction of IRP data from an existing document.
 
-    Dispatches a Celery task that loads the document, calls the AI
+    Starts a background job that loads the document, calls the AI
     extraction service, and persists the result.  Returns the current
-    IRP data record (or a stub if none exists yet) while the task runs
-    asynchronously.
+    IRP data record (or a stub if none exists yet) while that job runs.
     """
     # Retrieve or create the IRP data record
     stmt = (

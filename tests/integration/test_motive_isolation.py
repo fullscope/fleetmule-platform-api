@@ -9,16 +9,6 @@ import pytest
 from tests.integration.test_motive_e2e import SECRET, _make_motive, _payload
 
 
-@pytest.fixture(autouse=True)
-def _enabled():
-    from unittest.mock import patch
-
-    from src.settings.settings import get_settings
-
-    with patch.object(get_settings().motive, "enabled", True):
-        yield
-
-
 class TestMotiveTenantIsolation:
     async def test_webhook_token_routes_only_to_owning_carrier(
         self, client, db, test_user

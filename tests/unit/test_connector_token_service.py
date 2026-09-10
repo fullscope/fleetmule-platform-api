@@ -5,6 +5,7 @@ shared conftest session; each test clears the module's in-process token
 cache so cache state can never leak between tests.
 """
 
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
 import jwt as pyjwt
@@ -71,7 +72,16 @@ async def _user_with_connection(db) -> User:
 
 async def test_state_token_round_trip():
     token = connector_token_service.create_state_token(42)
-    assert connector_token_service.decode_state_token(token) == 42
+    decoded = connector_token_service.decode_state_token(token)
+    assert decoded.user_id == 42
+    assert decoded.return_to == "settings"
+
+
+async def test_state_token_round_trip_carries_return_to():
+    token = connector_token_service.create_state_token(42, return_to="onboarding")
+    decoded = connector_token_service.decode_state_token(token)
+    assert decoded.user_id == 42
+    assert decoded.return_to == "onboarding"
 
 
 async def test_state_token_rejects_other_token_types():
@@ -79,6 +89,49 @@ async def test_state_token_rejects_other_token_types():
 
     with pytest.raises(pyjwt.InvalidTokenError):
         connector_token_service.decode_state_token(create_access_token(subject=42))
+
+
+async def test_state_token_missing_return_to_claim_falls_back_to_settings():
+    """State tokens minted before the return_to claim existed (in-flight
+    OAuth round-trips at deploy time) must keep working."""
+    from src.settings import get_settings
+
+    settings = get_settings()
+    secret = settings.SECRET_KEY
+    if hasattr(secret, "get_secret_value"):
+        secret = secret.get_secret_value()
+    legacy_payload = {
+        "exp": datetime.now(UTC) + timedelta(seconds=600),
+        "sub": "42",
+        "type": "connector_oauth_state",
+    }
+    legacy_token = pyjwt.encode(legacy_payload, secret, algorithm=settings.ALGORITHM)
+
+    decoded = connector_token_service.decode_state_token(legacy_token)
+    assert decoded.user_id == 42
+    assert decoded.return_to == "settings"
+
+
+async def test_state_token_malicious_return_to_claim_falls_back_to_settings():
+    """A forged/unknown return_to claim (e.g. an absolute URL) must never
+    reach the redirect builder — it collapses to the safe default."""
+    from src.settings import get_settings
+
+    settings = get_settings()
+    secret = settings.SECRET_KEY
+    if hasattr(secret, "get_secret_value"):
+        secret = secret.get_secret_value()
+    forged_payload = {
+        "exp": datetime.now(UTC) + timedelta(seconds=600),
+        "sub": "42",
+        "type": "connector_oauth_state",
+        "return_to": "https://evil.example.com/phish",
+    }
+    forged_token = pyjwt.encode(forged_payload, secret, algorithm=settings.ALGORITHM)
+
+    decoded = connector_token_service.decode_state_token(forged_token)
+    assert decoded.user_id == 42
+    assert decoded.return_to == "settings"
 
 
 # ── authorize url ────────────────────────────────────────────────────────────

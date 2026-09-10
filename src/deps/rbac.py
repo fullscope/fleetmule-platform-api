@@ -14,9 +14,11 @@ here because the service functions already consult/populate the cache.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Annotated
 
 import structlog
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, Query, Request, status
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import User
@@ -193,9 +195,159 @@ async def resolve_carrier_billing_owner(
     return None
 
 
+@dataclass(frozen=True)
+class BillingAccount:
+    """One billing account a user may act on, with the carriers it covers.
+
+    ``owner`` is the :class:`User` whose prepaid balance / subscription /
+    permit-card pool the caller may manage; ``carriers`` are the non-deleted
+    carriers that give the caller that authority (for the caller's own account,
+    every carrier they fund).  ``is_self`` distinguishes the caller's own
+    account from one they manage on someone else's behalf.
+    """
+
+    owner: User
+    carriers: list[Client]
+    is_self: bool
+
+
+async def list_billing_accounts(
+    db: AsyncSessionDep,
+    user: User,
+) -> list[BillingAccount]:
+    """Every billing account *user* may act on, in the UI's display order.
+
+    A member who holds ``carrier_admin`` + ``billing_manager`` under two
+    different owners manages two *separate* balances/subscriptions/card pools,
+    and the settings UI must let them choose which one it is showing — hence
+    this listing.  Order matches :func:`_resolve_billing_actor_owner`'s implicit
+    default: the caller's own account first (when they own a carrier), then
+    delegated accounts by their lowest qualifying carrier id, so
+    ``accounts[0]`` is the account the API picks when no ``owner_id`` is sent.
+    """
+    accounts: list[BillingAccount] = []
+
+    # 1. The caller's own account — gated exactly like `require_carrier_owner`
+    #    (a `carrier_owner` role on a non-deleted carrier), listed with the
+    #    carriers they actually fund (`carriers.owner_id`), which is what the
+    #    balance and permit-card surfaces are keyed on.
+    owner_role_stmt = (
+        select(UserCarrierRole.id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .join(Client, Client.id == UserCarrierRole.carrier_id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            CarrierRole.name == CARRIER_OWNER_ROLE,
+            Client.deleted_at.is_(None),
+        )
+        .limit(1)
+    )
+    if (await db.exec(owner_role_stmt)).first() is not None:
+        own_stmt = (
+            select(Client)
+            .where(Client.owner_id == user.id, Client.deleted_at.is_(None))
+            .order_by(Client.id)
+        )
+        accounts.append(
+            BillingAccount(
+                owner=user,
+                carriers=list((await db.exec(own_stmt)).all()),
+                is_self=True,
+            )
+        )
+
+    # 2. Delegated accounts — Admin + Billing Manager held together on the same
+    #    non-deleted carrier, grouped by that carrier's billing owner.  Several
+    #    carriers can share one owner, so they collapse into a single account.
+    combo_stmt = (
+        select(Client)
+        .join(UserCarrierRole, UserCarrierRole.carrier_id == Client.id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            CarrierRole.name.in_([CARRIER_ADMIN_ROLE, BILLING_MANAGER_ROLE]),
+            Client.deleted_at.is_(None),
+            Client.owner_id.is_not(None),
+            Client.owner_id != user.id,
+        )
+        .group_by(Client.id)
+        .having(func.count(func.distinct(CarrierRole.name)) == 2)
+        .order_by(Client.id)
+    )
+    by_owner: dict[int, list[Client]] = {}
+    for carrier in (await db.exec(combo_stmt)).all():
+        by_owner.setdefault(carrier.owner_id, []).append(carrier)
+
+    # Lowest qualifying carrier id first — the old single-owner fallback order.
+    for owner_id in sorted(by_owner, key=lambda oid: by_owner[oid][0].id):
+        owner = await User.find(db, owner_id)
+        if owner is None:
+            continue
+        accounts.append(
+            BillingAccount(owner=owner, carriers=by_owner[owner_id], is_self=False)
+        )
+    return accounts
+
+
+async def _resolve_selected_billing_owner(
+    db: AsyncSessionDep,
+    user: User,
+    owner_id: int,
+) -> User | None:
+    """Resolve an explicitly requested billing account, or ``None`` if denied.
+
+    Carrier-scoped counterpart to :func:`_resolve_billing_actor_owner` for the
+    case where the caller names the account: same two authority paths, but
+    checked against *that* owner instead of picking one.  Kept as a single
+    targeted query so naming an account costs no more than defaulting to one.
+    """
+    if owner_id == user.id:
+        own_stmt = (
+            select(UserCarrierRole.id)
+            .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+            .join(Client, Client.id == UserCarrierRole.carrier_id)
+            .where(
+                UserCarrierRole.user_id == user.id,
+                CarrierRole.name == CARRIER_OWNER_ROLE,
+                Client.deleted_at.is_(None),
+            )
+            .limit(1)
+        )
+        return user if (await db.exec(own_stmt)).first() is not None else None
+
+    combo_stmt = (
+        select(Client.id)
+        .join(UserCarrierRole, UserCarrierRole.carrier_id == Client.id)
+        .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+        .where(
+            UserCarrierRole.user_id == user.id,
+            CarrierRole.name.in_([CARRIER_ADMIN_ROLE, BILLING_MANAGER_ROLE]),
+            Client.owner_id == owner_id,
+            Client.deleted_at.is_(None),
+        )
+        .group_by(Client.id)
+        .having(func.count(func.distinct(CarrierRole.name)) == 2)
+        .limit(1)
+    )
+    if (await db.exec(combo_stmt)).first() is None:
+        return None
+    return await User.find(db, owner_id)
+
+
 async def require_billing_manager(
     current_user: CurrentUser,
     db: AsyncSessionDep,
+    owner_id: Annotated[
+        int | None,
+        Query(
+            description=(
+                "Billing account to act on, when the caller manages more than "
+                "one (see GET /users/me/billing/accounts). Defaults to the "
+                "caller's own account, else their lowest-carrier-id delegated "
+                "account."
+            ),
+        ),
+    ] = None,
 ) -> User:
     """Dependency: gate the global billing surface (top-up + subscribe).
 
@@ -204,14 +356,28 @@ async def require_billing_manager(
     (many large owners delegate day-to-day payments).  Everyone else gets 403 —
     the surface is hidden from them in the UI too.
 
+    A delegate can hold that role pair under **several** owners, each with its
+    own balance, subscription and permit-card pool.  ``owner_id`` selects which
+    of those accounts the request acts on; omitting it keeps the historical
+    behaviour of resolving one implicitly, so existing callers are unaffected.
+    An ``owner_id`` the caller has no authority over is a 403, not a silent
+    fallback — falling back would show them another account's money.
+
     Returns the resolved billing-account **owner** ``User`` (which may differ
     from ``current_user`` for a delegated manager), so handlers keep declaring
     ``owner: BillingManagerDep`` and operate on the owner's account.  Handlers
     that need to record *who* acted should also read ``current_user``.
     """
-    owner = await _resolve_billing_actor_owner(db, current_user)
+    if owner_id is None:
+        owner = await _resolve_billing_actor_owner(db, current_user)
+    else:
+        owner = await _resolve_selected_billing_owner(db, current_user, owner_id)
     if owner is None:
-        log.warning("billing.not_billing_manager", user_id=current_user.id)
+        log.warning(
+            "billing.not_billing_manager",
+            user_id=current_user.id,
+            requested_owner_id=owner_id,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(

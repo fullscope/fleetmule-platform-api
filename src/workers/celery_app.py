@@ -39,6 +39,20 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.scheduler.poll_due_tasks",
         "schedule": 60.0,
     },
+    "relay-domain-events": {
+        # Drain the domain-event outbox: fleetmule-core writes a row inside the
+        # transaction that made something happen, and this is what carries it
+        # onward. 15s because the latency here is the latency of every
+        # event-driven reaction the platform has — it sits in front of the
+        # agent runs, not beside them.
+        #
+        # A float rather than a crontab is right at this interval: beat keeps
+        # its clock in an ephemeral schedule file, so a deploy restarts the
+        # countdown and costs one cycle. At 15 seconds that is nothing; the
+        # rule about wall clocks applies to the daily jobs further down.
+        "task": "src.workers.tasks.domain_event_relay.relay_domain_events",
+        "schedule": 15.0,
+    },
     "reap-zombie-automation-runs": {
         # Reset runs stuck in `running` longer than the hard time_limit.
         # Handles the case where a worker was SIGKILL'd before it could write
@@ -50,6 +64,25 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.pev_retry.process_pev_retries",
         "schedule": 300.0,  # every 5 minutes
     },
+    "sweep-agent-work": {
+        # Reconcile agent-created work with the reasons behind it. The
+        # post-save path keeps it current minute to minute; this is the safety
+        # net that closes work whose reason cleared through a path that did not
+        # say so, and that drains what a first enable capped. Daily is enough
+        # for both — it is not how the work gets created in the first place.
+        #
+        # ``crontab`` rather than a raw 86400.0, and the distinction only bites
+        # at this interval. Beat keeps ``last_run_at`` in ``celerybeat-schedule``
+        # in the container CWD (see Dockerfile), which is ephemeral per ECS
+        # task — so every deploy restarts the countdown, and a service that
+        # deploys more than once a day would never reach a 24h interval at all.
+        # The other float entries here are all ≤6h, where losing the clock costs
+        # one cycle; here it costs every cycle. It matters more than usual
+        # because this is the safety net: silently never running is the failure
+        # that hides the failures it exists to catch.
+        "task": "src.workers.tasks.agent_work_sweep.sweep_agent_work",
+        "schedule": crontab(hour=7, minute=30),
+    },
     "scan-permit-renewals-daily": {
         "task": "src.workers.tasks.permit_renewal.scan_and_process_renewals",
         "schedule": crontab(hour=6, minute=0),  # Run daily at 6 AM UTC
@@ -57,6 +90,13 @@ app.conf.beat_schedule = {
     "poll-permit-sync": {
         "task": "src.workers.tasks.permit_poll.poll_permit_sync",
         "schedule": 3600.0,  # every 60 minutes
+    },
+    "process-permit-retries": {
+        # Dispatch permit requests operators asked us to retry after the state
+        # portal failed on them. 2 min so a retry fires close to the "in 30
+        # minutes" the failure modal promised, rather than up to 5 late.
+        "task": "src.workers.tasks.permit_retry.process_permit_retries",
+        "schedule": 120.0,
     },
     "sweep-stale-hut-requests": {
         # Fail NY OSCAR fetches still waiting for the vehicle-list CSV email past
@@ -72,6 +112,15 @@ app.conf.beat_schedule = {
         # portal. 5 min matches the zombie-run reaper above.
         "task": "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches",
         "schedule": 300.0,  # every 5 minutes
+    },
+    "sweep-stale-permit-runs": {
+        # Close permit-acquisition runs no worker is executing any more. Every
+        # reader already applies the same freshness cutoffs, so this is about
+        # the stored record being true rather than about unblocking anything —
+        # which is why the interval is not tied to either cutoff and can stay
+        # short enough that a row is rarely stale for long.
+        "task": "src.workers.tasks.permit_sync.sweep_stale_permit_runs",
+        "schedule": 600.0,  # every 10 minutes
     },
     "poll-safety-event-sync": {
         # Skips integrations with a registered Samsara webhook — those get
@@ -113,9 +162,6 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.quickmanage_poll.poll_quickmanage_sync",
         "schedule": 1800.0,  # every 30 minutes
     },
-    # Motive is webhook-driven — there is deliberately NO event-polling entry
-    # here. This job only refreshes driver mappings, which Motive safety
-    # events depend on (webhooks carry driver_id with no name).
     "poll-motive-driver-sync": {
         "task": "src.workers.tasks.motive_driver_sync.poll_motive_driver_sync",
         "schedule": crontab(hour=3, minute=30),  # Run daily at 3:30 AM UTC
@@ -143,13 +189,29 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.subscription_chase.scan_subscription_chase",
         "schedule": crontab(hour=10, minute=0),
     },
-    "sync-quest-sites-incremental": {
-        "task": "src.workers.tasks.quest_sites.sync_quest_sites_incremental",
-        "schedule": crontab(hour=5, minute=15),  # Daily ~off-hours UTC
+    "sync-quest-sites-daily": {
+        # US off-hours (05:15 UTC ≈ late evening / early morning US). Quest
+        # FullRetrieve must not run in US business hours — do not "fix" this
+        # into daytime UTC. Empty cache → FullRetrieve, else UpdateRetrieve.
+        # Logs: quest_sites_daily_sync_succeeded / _failed / _skipped_*.
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_daily",
+        "schedule": crontab(hour=5, minute=15),
     },
-    "sync-quest-sites-full-weekly": {
-        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full",
-        "schedule": crontab(hour=4, minute=0, day_of_week="sun"),
+    "sync-quest-sites-full-monthly": {
+        # Monthly FullRetrieve on the 1st at 04:00 UTC (US off-hours) for
+        # catalog drift. Shares a Redis lock with the daily task.
+        "task": "src.workers.tasks.quest_sites.sync_quest_sites_full_monthly",
+        "schedule": crontab(hour=4, minute=0, day_of_month=1),
+    },
+    "scan-chains-chase-daily": {
+        # Winter-chain reminders. 15:00 UTC = 7:00 AM PST / 9:00 AM CST during
+        # chain season (Nov-Mar), so the driver SMS lands in the working day
+        # rather than overnight — and an hour later on either side of DST. Beat
+        # runs on UTC (see `timezone` above) — the per-carrier "weekly on
+        # Monday" choice is evaluated against this UTC weekday.
+        # No-op unless a carrier enabled Winter Chains in its settings.
+        "task": "src.workers.tasks.chains_chase.scan_chains_chase",
+        "schedule": crontab(hour=15, minute=0),
     },
     "prompt-evolution-daily-pass": {
         # Analyses Molly turn telemetry, files bug candidates, and drafts
@@ -157,6 +219,14 @@ app.conf.beat_schedule = {
         # are configured (APP_PROMPT_EVOLUTION__*).
         "task": "src.workers.tasks.prompt_evolution_pass.run_prompt_evolution_pass",
         "schedule": crontab(hour=9, minute=15),  # after the nightly batch jobs
+    },
+    # Molly Autopilot: catch claims drifting toward their response deadline.
+    # Hourly rather than daily because the escalation window is measured in
+    # hours — a daily pass would let a claim sit for most of its final day.
+    # The per-carrier repeat interval keeps it from re-alerting every hour.
+    "sweep-claim-deadlines-hourly": {
+        "task": "src.workers.tasks.autopilot.sweep_claim_deadlines",
+        "schedule": 3600.0,
     },
 }
 
@@ -170,11 +240,26 @@ if settings.CLEARINGHOUSE_CONSENT_POLL_ENABLED:
         "schedule": 480.0,  # every 8 minutes
     }
 
+# Permit portal synthetic health checks (R2) — exercises each live state
+# permit portal read-only using a real verified carrier credential. Gated
+# off by default so shipping this is a no-op: no beat entry, no checks, no
+# alerts. See `PERMIT_HEALTH_CHECK_ENABLED` in src/settings/third_party.py.
+if settings.PERMIT_HEALTH_CHECK_ENABLED:
+    app.conf.beat_schedule["run-permit-health-checks"] = {
+        "task": "src.workers.tasks.permit_health.run_permit_health_checks",
+        # Deliberately offset from the top-of-hour poll-permit-sync job.
+        "schedule": crontab(minute=20, hour="*/6"),
+    }
+
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
+    # Domain-event outbox relay (DB-only; deliberately on the default queue —
+    # it is what wakes the agent workers, so it must not queue behind them)
+    "src.workers.tasks.domain_event_relay",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
     "src.workers.tasks.clearinghouse_browser",
@@ -183,6 +268,8 @@ app.conf.include = [
     "src.workers.tasks.permit_renewal",
     "src.workers.tasks.permit_sync",
     "src.workers.tasks.permit_poll",
+    "src.workers.tasks.permit_retry",
+    "src.workers.tasks.permit_health",
     # UnifiedChat async task handlers
     "src.workers.tasks.uc_calls",
     "src.workers.tasks.uc_conversations",
@@ -191,9 +278,12 @@ app.conf.include = [
     "src.workers.tasks.uc_ringcentral_subscriptions",
     "src.workers.tasks.uc_sms",
     "src.workers.tasks.uc_telegram",
+    #
+    "src.workers.tasks.autopilot",
     # Notification dispatch (email, Telegram, automation rules)
     "src.workers.tasks.notification_dispatch",
     # Deferred post-save work triggered by driver updates
+    "src.workers.tasks.agent_work_sweep",
     "src.workers.tasks.driver_post_save",
     # AI screening review (CDL, MVR, PSP, Clearinghouse)
     "src.workers.tasks.screening_ai_review",
@@ -207,8 +297,6 @@ app.conf.include = [
     "src.workers.tasks.samsara_maintenance_sync",
     # Safety event video delivery (separate task — slow network-bound downloads)
     "src.workers.tasks.safety_event_video_dispatch",
-    # Motive telematics — webhook-driven safety events (no polling), plus
-    # driver-mapping sync and webhook-ledger retention.
     "src.workers.tasks.motive_safety_event",
     "src.workers.tasks.motive_driver_sync",
     "src.workers.tasks.motive_retention",
@@ -229,18 +317,48 @@ app.conf.include = [
     # Billing — daily chase of owners using the platform without a subscription
     "src.workers.tasks.subscription_chase",
     "src.workers.tasks.quest_sites",
+    # Fleet — daily seasonal winter-chain chase (team summary + driver nudge)
+    "src.workers.tasks.chains_chase",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
 ]
 
+# Task-name globs whose work runs the agent stack. Kept as a named tuple rather
+# than inline entries so the set is enumerable: the guard that matters here is
+# what must stay *out* of it (see the automation_runner note below), and that is
+# only testable if the membership is something a test can read.
+AGENT_TASK_GLOBS = (
+    "src.workers.tasks.agent_runner.*",
+    "src.workers.tasks.background_agent.*",
+    "src.workers.tasks.autopilot.*",
+)
+
+# Exact task names inside those globs that must NOT follow them, routed back to
+# the default queue.
+#
+# This beats the glob structurally, not positionally: Celery's ``MapRoute`` keeps
+# keys containing ``*`` in a separate ordered mapping and looks the plain name up
+# first, so an exception works wherever it sits in the dict. (Order does decide
+# between two *globs* that both match — the permit entries below rely on that.)
+#
+# sweep_claim_deadlines is DB-only (SQL plus notifications, no classifier) and
+# beat-scheduled hourly against claim response deadlines. Behind a queue busy
+# with multi-minute triage runs it is the pass that silently arrives late, and
+# what it protects is measured in hours. Same shape as the permit sweepers and
+# the permit-health orchestrator below.
+AGENT_QUEUE_EXCEPTIONS = ("src.workers.tasks.autopilot.sweep_claim_deadlines",)
+
 app.conf.task_routes = {
-    # The two permit sweepers are DB-only and exist to clean up after a browser
+    # The permit sweepers are DB-only and exist to clean up after a browser
     # worker that is wedged, dead, or an hour deep in a single fetch — exactly
     # when the `permits` queue (served by one `--pool=solo` worker shared with
     # `clearinghouse`) is not draining. Keep them on the default queue so they
-    # still run then. Exact task names take precedence over the glob below.
+    # still run then — a sweep routed onto `permits` cannot run in precisely
+    # the scenario it exists for. Exact task names take precedence over the
+    # glob below.
     "src.workers.tasks.permit_sync.sweep_stale_inventory_fetches": {"queue": "celery"},
     "src.workers.tasks.permit_sync.sweep_stale_hut_requests": {"queue": "celery"},
+    "src.workers.tasks.permit_sync.sweep_stale_permit_runs": {"queue": "celery"},
     "src.workers.tasks.clearinghouse_browser.*": {"queue": "clearinghouse"},
     "src.workers.tasks.clearinghouse_consent_poll.*": {"queue": "clearinghouse"},
     "src.workers.tasks.permit_automation.*": {"queue": "permits"},
@@ -248,6 +366,33 @@ app.conf.task_routes = {
     "src.workers.tasks.permit_renewal.*": {"queue": "permits"},
     "src.workers.tasks.permit_sync.*": {"queue": "permits"},
     "src.workers.tasks.permit_poll.*": {"queue": "permits"},
+    # The health-check orchestrator is DB-only (it enqueues per-portal work,
+    # it never touches a portal itself) and must still run when the
+    # `permits` queue's solo-pool browser worker is wedged or dead — same
+    # reasoning as the two sweepers above. Exact name wins over the glob.
+    "src.workers.tasks.permit_health.run_permit_health_checks": {"queue": "celery"},
+    "src.workers.tasks.permit_health.*": {"queue": "permits"},
+    # Agent work goes to its own queue. A cron_agent run may hold a worker for
+    # 1800s (see execute_cron_agent's time_limit); the default queue runs at
+    # concurrency=2 and also carries poll_due_tasks every 60s, so two agent
+    # runs are enough to stop every timed job on the platform until they
+    # finish. AGENT_QUEUE_NAME defaults to the default queue so this is inert
+    # until a worker consuming "agents" exists — see the setting's comment.
+    #
+    # autopilot.* is listed before the module exists (it arrives with the
+    # Autopilot executors PR). A glob matching nothing is inert, and having it
+    # here means Autopilot cannot silently land on the default queue if that
+    # PR is rebased without its own routing line — which is the failure this
+    # queue exists to prevent, arriving through the back door.
+    #
+    # automation_runner.* is deliberately NOT here. It carries reap_zombie_runs,
+    # a DB-only beat job that resets runs whose worker was SIGKILLed — including
+    # agent runs, which share scheduled_task_runs (execute_cron_agent's docstring
+    # relies on exactly this). A reaper routed onto the queue whose workers it
+    # cleans up after cannot run when it is most needed. Same reasoning as the
+    # permit sweepers above.
+    **{name: {"queue": "celery"} for name in AGENT_QUEUE_EXCEPTIONS},
+    **{glob: {"queue": settings.AGENT_QUEUE_NAME} for glob in AGENT_TASK_GLOBS},
 }
 
 

@@ -5,7 +5,10 @@ Covers:
 - After soft-delete: GET single carrier returns 404.
 - After soft-delete: carriers list and admin list omit the deleted carrier.
 - A second DELETE on an already-deleted carrier returns 404.
-- Permission: 403 for a role without system.carriers.delete.
+- Permission: `system.carriers.delete` alone is not enough — only the carrier
+  owner (by `carrier.owner_id` or the `carrier_owner` carrier role) or
+  platform staff (`super_admin`/`admin`) may delete a carrier; any other
+  member or non-member gets 403.
 """
 
 from datetime import timedelta
@@ -17,7 +20,10 @@ from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.carrier_permit_card import CarrierPermitCard
 from fleetmule_core.models.subscription import CarrierSubscription, SubscriptionStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from fleetmule_core.services.billing import subscription_service
 from httpx import AsyncClient
 from sqlmodel import select
@@ -262,6 +268,162 @@ class TestCarrierSoftDeletePermissions:
         )
         assert response.status_code == 204
 
+    @pytest.mark.asyncio
+    async def test_delete_as_non_member_user_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A `user`-role account with no membership/role on the carrier is 403'd
+        even though `system.carriers.delete` is granted to every `user`."""
+        carrier = await _make_carrier(db, name="NonMemberUser Carrier")
+        outsider = await _make_user(
+            db, email="outsider-user@example.com", role=SystemRoleEnum.user
+        )
+        carrier_id = carrier.id
+        await db.commit()
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {_token_for(outsider)}"},
+        )
+        assert response.status_code == 403
+
+        db.expire_all()
+        row = (
+            await db.execute(select(Client).where(Client.id == carrier_id))
+        ).scalar_one()
+        assert row.deleted_at is None
+
+    @pytest.mark.asyncio
+    async def test_delete_as_non_member_manager_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A `manager`-role account with no membership/role on the carrier is
+        403'd too — `system.carriers.delete` alone is not ownership."""
+        carrier = await _make_carrier(db, name="NonMemberManager Carrier")
+        outsider = await _make_user(
+            db, email="outsider-manager@example.com", role=SystemRoleEnum.manager
+        )
+        carrier_id = carrier.id
+        await db.commit()
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {_token_for(outsider)}"},
+        )
+        assert response.status_code == 403
+
+        db.expire_all()
+        row = (
+            await db.execute(select(Client).where(Client.id == carrier_id))
+        ).scalar_one()
+        assert row.deleted_at is None
+
+    @pytest.mark.asyncio
+    async def test_delete_as_carrier_admin_member_returns_403(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+    ):
+        """A `carrier_admin` member (not the owner) cannot delete the carrier."""
+        carrier = await _make_carrier(db, name="CarrierAdminMember Carrier")
+        member = await _make_user(
+            db, email="carrier-admin-member@example.com", role=SystemRoleEnum.user
+        )
+        await auto_assign_carrier_owner(db, user=super_admin_user, carrier=carrier)
+        await assign_carrier_role(
+            db,
+            user=member,
+            carrier_id=carrier.id,
+            role_name="carrier_admin",
+            actor=super_admin_user,
+        )
+        carrier_id = carrier.id
+        await db.commit()
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {_token_for(member)}"},
+        )
+        assert response.status_code == 403
+
+        db.expire_all()
+        row = (
+            await db.execute(select(Client).where(Client.id == carrier_id))
+        ).scalar_one()
+        assert row.deleted_at is None
+
+    @pytest.mark.asyncio
+    async def test_delete_as_owner_user_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A `user`-role account that owns the carrier (both `owner_id` and the
+        `carrier_owner` role) can delete it."""
+        carrier = await _make_carrier(db, name="OwnerUser Carrier")
+        owner = await _make_user(
+            db, email="owner-user@example.com", role=SystemRoleEnum.user
+        )
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        carrier.owner_id = owner.id
+        await carrier.save(db)
+        carrier_id = carrier.id
+        await db.commit()
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {_token_for(owner)}"},
+        )
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_delete_as_owner_via_role_only_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Owner via the `carrier_owner` role row alone (legacy carrier with
+        `owner_id` left NULL) can still delete it."""
+        carrier = await _make_carrier(db, name="OwnerViaRoleOnly Carrier")
+        owner = await _make_user(
+            db, email="owner-role-only@example.com", role=SystemRoleEnum.user
+        )
+        await auto_assign_carrier_owner(db, user=owner, carrier=carrier)
+        assert carrier.owner_id is None
+        carrier_id = carrier.id
+        await db.commit()
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {_token_for(owner)}"},
+        )
+        assert response.status_code == 204
+
+    @pytest.mark.asyncio
+    async def test_delete_as_admin_non_member_returns_204(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """Platform staff (`admin`) may delete any carrier without membership."""
+        carrier = await _make_carrier(db, name="AdminNonMember Carrier")
+        admin = await _make_user(
+            db, email="admin-non-member@example.com", role=SystemRoleEnum.admin
+        )
+        carrier_id = carrier.id
+        await db.commit()
+
+        response = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {_token_for(admin)}"},
+        )
+        assert response.status_code == 204
+
 
 class TestCarrierSoftDeleteDataRetention:
     """Verify that soft-delete retains linked data."""
@@ -295,6 +457,74 @@ class TestCarrierSoftDeleteDataRetention:
         assert row is not None
         assert row.deleted_at is not None
         assert row.name == "Retain Carrier"
+
+
+class TestCarrierSoftDeleteDisablesScheduledTasks:
+    """DELETE /carriers/{id} disables the carrier's scheduled automations too.
+
+    Regression for ENG-497: soft-deleted carriers kept running scheduled
+    automations (and emailing former members) forever.
+    """
+
+    @pytest.mark.asyncio
+    async def test_delete_disables_all_active_scheduled_tasks(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_user: User,
+        super_admin_token: str,
+    ):
+        from fleetmule_core.models.scheduled_task import (
+            ScheduledTask,
+            ScheduledTaskStatus,
+            ScheduledTaskType,
+        )
+
+        carrier = await _make_carrier(db, name="ScheduledTaskTeardown Carrier")
+        await auto_assign_carrier_owner(db, user=super_admin_user, carrier=carrier)
+        await _give_membership(db, super_admin_user, carrier)
+
+        active_task = ScheduledTask(
+            client_id=carrier.id,
+            name="FMCSA Auto-Sync",
+            task_type=ScheduledTaskType.fmcsa_auto_sync,
+            interval_minutes=1440,
+            status=ScheduledTaskStatus.active,
+            delivery_channels=[],
+            is_system=True,
+        )
+        await active_task.save(db)
+        already_disabled_task = ScheduledTask(
+            client_id=carrier.id,
+            name="Document Analysis",
+            task_type=ScheduledTaskType.document_ai_backfill,
+            interval_minutes=1440,
+            status=ScheduledTaskStatus.disabled,
+            delivery_channels=[],
+            is_system=True,
+        )
+        await already_disabled_task.save(db)
+        carrier_id = carrier.id
+        active_task_id = active_task.id
+        await db.commit()
+
+        resp = await client.delete(
+            f"/api/v1/carriers/{carrier_id}",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert resp.status_code == 204
+
+        db.expire_all()
+        result = await db.execute(
+            select(ScheduledTask).where(ScheduledTask.client_id == carrier_id)
+        )
+        tasks = result.scalars().all()
+        assert len(tasks) == 2
+        assert all(t.status == ScheduledTaskStatus.disabled for t in tasks)
+
+        # The previously-active task in particular flipped to disabled.
+        flipped = next(t for t in tasks if t.id == active_task_id)
+        assert flipped.status == ScheduledTaskStatus.disabled
 
 
 class _FakeStripe:

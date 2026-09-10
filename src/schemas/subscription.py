@@ -175,6 +175,13 @@ class ClientCustomPriceRead(BaseModel):
     custom_annual_price_cents: int | None = None
     updated_by: int | None = None
     updated_at: datetime | None = None
+    # What the PUT did to the client's live subscription (all false/0 on a GET,
+    # and when the client has no live subscription).  Same contract as
+    # ``ClientConfigRead`` — see the field notes there.
+    canceled_subscription: bool = False
+    refunded_cents: int = 0
+    repriced_subscription: bool = False
+    switched_to_custom: bool = False
 
 
 class ClientCustomPriceUpdate(BaseModel):
@@ -182,8 +189,13 @@ class ClientCustomPriceUpdate(BaseModel):
 
     # Absolute custom monthly / annual price in cents.  ``null`` or 0 clears that
     # interval's offer.
-    custom_price_cents: int | None = Field(default=None, ge=0)
-    custom_annual_price_cents: int | None = Field(default=None, ge=0)
+    #
+    # Both are **required** — this is a full replace, and clearing the interval a
+    # client is billed on now cancels + refunds their subscription, so an omitted
+    # key must not read as "clear".  A caller that means to clear one sends it
+    # explicitly as ``null``.
+    custom_price_cents: int | None = Field(..., ge=0)
+    custom_annual_price_cents: int | None = Field(..., ge=0)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +211,11 @@ class AdminClientSubscriptionRead(BaseModel):
     # True when the current subscription is billed on the negotiated custom price
     # (drives the "clearing custom price cancels the sub" admin confirm).
     is_custom_price: bool = False
+    # True when the subscription is backed by a Stripe subscription we can change
+    # in place.  With an active/past_due ``status`` this is the client-side
+    # mirror of ``_is_live_sub``, so the drawer only confirms billing changes for
+    # a save that will actually reach Stripe.
+    has_stripe_subscription: bool = False
     truck_count: int = 0
     # ``discount_cents`` is the configured amount; ``discount_active`` reflects
     # whether it is currently within its effective window.
@@ -211,6 +228,9 @@ class AdminClientSubscriptionRead(BaseModel):
     custom_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
     has_custom_price: bool = False
+    # Negotiated prepaid-balance floor (cents, negative).  Null = this client
+    # follows the global delinquency flow's balance thresholds.
+    min_balance_cents: int | None = None
     # Total-billing columns: lifetime collected (all paid payments) + current MRR
     # (effective recurring amount normalized to monthly; 0 when not active).
     total_collected_cents: int = 0
@@ -260,6 +280,8 @@ class ClientConfigRead(BaseModel):
     custom_annual_price_cents: int | None = None
     free_use_start_at: datetime | None = None
     free_use_end_at: datetime | None = None
+    # Negotiated prepaid-balance floor (cents, ≤ 0); null = global flow.
+    min_balance_cents: int | None = None
     note: str | None = None
     updated_by: int | None = None
     updated_at: datetime | None = None
@@ -267,9 +289,14 @@ class ClientConfigRead(BaseModel):
     # active custom subscription (immediate cancel + prorated card refund).
     canceled_subscription: bool = False
     refunded_cents: int = 0
-    # Set on the PUT response when a non-zero custom-price change was applied to
-    # the client's active custom subscription in place (prorated on next invoice).
+    # Set on the PUT response when a non-zero custom price was pushed to the
+    # client's live subscription — it bills that amount from the next billing
+    # date, with the already-paid period untouched (no proration).
     repriced_subscription: bool = False
+    # True when that push also moved them off a standard tier onto the custom
+    # price (which drops any pending truck-count auto-upgrade).  Always implies
+    # ``repriced_subscription``.
+    switched_to_custom: bool = False
 
 
 class ClientConfigUpdate(BaseModel):
@@ -284,6 +311,23 @@ class ClientConfigUpdate(BaseModel):
     # Both null clears the free-use grant.
     free_use_start_at: datetime | None = None
     free_use_end_at: datetime | None = None
+    # How far below $0 this client's prepaid balance may run before their
+    # screenings are blocked.  ``null``/0 clears the limit (global flow applies).
+    min_balance_cents: int | None = Field(
+        default=None,
+        le=0,
+        description=(
+            "Credit limit: how far below $0 this client's prepaid balance may "
+            "run before screenings are blocked, in negative cents (e.g. -50000 "
+            "for $500). Send null or 0 to clear it and put the client back on "
+            "the global delinquency thresholds. This is a SOFT limit — it moves "
+            "where the charge block sits, it does not reject the charge that "
+            "breaches it: the block reads the account's stored delinquency step, "
+            "which only refreshes after a debit or on the daily sweep, so the "
+            "breaching screening always completes and concurrent screenings can "
+            "overshoot the floor together."
+        ),
+    )
     note: str | None = Field(default=None, max_length=512)
 
 

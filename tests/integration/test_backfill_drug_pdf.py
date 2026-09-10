@@ -29,9 +29,10 @@ _PROFILE_ID = "60703"
 
 
 def _patch_resolved_accusource_client(mock_as):
-    """Mock platform AccuSource client construction."""
+    """Mock per-carrier AccuSource client construction."""
     return patch(
         "fleetmule_core.integrations.accusource.build_accusource_client",
+        new_callable=AsyncMock,
         return_value=mock_as,
     )
 

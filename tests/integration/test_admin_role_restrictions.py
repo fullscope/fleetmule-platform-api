@@ -56,6 +56,88 @@ class TestAdminListUsersRoleFilter:
         assert "admin" in returned_roles
 
     @pytest.mark.asyncio
+    async def test_list_users_role_param_filters_to_given_roles(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+        admin_user: User,
+        test_user: User,
+    ):
+        """``?role=`` is repeatable and restricts results to those roles."""
+        response = await client.get(
+            "/api/v1/admin/users",
+            params=[("role", "admin"), ("role", "super_admin")],
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+
+        assert response.status_code == 200
+        returned_roles = {u["role"] for u in response.json()["items"]}
+        assert returned_roles == {"admin", "super_admin"}
+
+        # ``test_user`` fixture is a legacy ``manager``; the UI groups it with
+        # ``user`` on the non-admin tab.
+        response = await client.get(
+            "/api/v1/admin/users",
+            params=[("role", "user"), ("role", "manager")],
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert response.status_code == 200
+        returned_roles = {u["role"] for u in response.json()["items"]}
+        assert returned_roles == {"manager"}
+
+    @pytest.mark.asyncio
+    async def test_list_users_sortable_by_role_and_is_active(
+        self,
+        client: AsyncClient,
+        super_admin_user: User,
+        super_admin_token: str,
+        admin_user: User,
+        test_user: User,
+    ):
+        """``role`` and ``is_active`` are accepted sort columns."""
+        for sort_by in ("role", "is_active"):
+            for sort_order in ("asc", "desc"):
+                response = await client.get(
+                    "/api/v1/admin/users",
+                    params={"sort_by": sort_by, "sort_order": sort_order},
+                    headers={"Authorization": f"Bearer {super_admin_token}"},
+                )
+                assert response.status_code == 200, (sort_by, sort_order)
+                assert len(response.json()["items"]) >= 3
+
+        # Ordering is actually applied: asc and desc disagree on the first row.
+        asc = await client.get(
+            "/api/v1/admin/users",
+            params={"sort_by": "role", "sort_order": "asc"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        desc = await client.get(
+            "/api/v1/admin/users",
+            params={"sort_by": "role", "sort_order": "desc"},
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+        )
+        assert asc.json()["items"][0]["role"] != desc.json()["items"][0]["role"]
+
+    @pytest.mark.asyncio
+    async def test_list_users_role_param_does_not_leak_super_admins_to_admin(
+        self,
+        client: AsyncClient,
+        admin_user: User,
+        admin_token: str,
+        super_admin_user: User,
+    ):
+        """An admin asking for role=super_admin still gets none back."""
+        response = await client.get(
+            "/api/v1/admin/users",
+            params={"role": "super_admin"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["items"] == []
+
+    @pytest.mark.asyncio
     async def test_list_users_as_admin_includes_manager_users(
         self,
         client: AsyncClient,
@@ -112,13 +194,13 @@ class TestAdminCreateUserRoleRestrictions:
         assert "super_admin" in response.json()["detail"]
 
     @pytest.mark.asyncio
-    async def test_admin_cannot_create_admin_user(
+    async def test_admin_can_create_admin_user(
         self,
         client: AsyncClient,
         admin_user: User,
         admin_token: str,
     ):
-        """Admin cannot create a user with admin role"""
+        """Admin may invite another admin (only super_admin is off-limits)."""
         response = await client.post(
             "/api/v1/admin/users",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -131,11 +213,11 @@ class TestAdminCreateUserRoleRestrictions:
             },
         )
 
-        assert response.status_code == 403
-        assert "super_admin" in response.json()["detail"]
+        assert response.status_code == 200
+        assert response.json()["role"] == "admin"
 
     @pytest.mark.asyncio
-    async def test_admin_can_create_manager_user(
+    async def test_admin_can_create_non_admin_role_user(
         self,
         client: AsyncClient,
         admin_user: User,
@@ -149,7 +231,7 @@ class TestAdminCreateUserRoleRestrictions:
                 "email": "newmanager@example.com",
                 "first_name": "New",
                 "last_name": "Manager",
-                "role": "manager",
+                "role": "user",
                 "password": "SecurePassword123!",
             },
         )
@@ -157,7 +239,7 @@ class TestAdminCreateUserRoleRestrictions:
         assert response.status_code == 200
         data = response.json()
         assert data["email"] == "newmanager@example.com"
-        assert data["role"] == "manager"
+        assert data["role"] == "user"
 
     @pytest.mark.asyncio
     async def test_super_admin_can_create_admin_user(

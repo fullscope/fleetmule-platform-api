@@ -141,20 +141,40 @@ class TestTelegramExtractContent:
         content, ct, attrs = await svc._extract_content({"audio": {"file_id": "x"}})
         assert content == "Audio"
         assert ct == ContentType.audio
-        assert attrs is None
+        # The file reference is the only handle anything downstream has on the
+        # bytes — the attachment proxy and every pipeline that pulls a
+        # message's files onto a task or a claim look the message up by it.
+        assert attrs["telegram_file_id"] == "x"
 
     async def test_video(self):
         svc = _service()
-        content, ct, attrs = await svc._extract_content({"video": {"file_id": "x"}})
+        content, ct, attrs = await svc._extract_content(
+            {"video": {"file_id": "x", "mime_type": "video/mp4", "width": 1920}}
+        )
         assert content == "Video"
         assert ct == ContentType.video
-        assert attrs is None
+        # A driver's dashcam clip of the collision is the most valuable
+        # evidence a claim can carry, and it used to arrive as the word
+        # "Video" with no way to reach the file.
+        assert attrs["telegram_file_id"] == "x"
+        assert attrs["mime_type"] == "video/mp4"
+        assert attrs["image_width"] == 1920
+
+    async def test_video_note(self):
+        svc = _service()
+        content, ct, attrs = await svc._extract_content(
+            {"video_note": {"file_id": "n"}}
+        )
+        assert content == "Video message"
+        assert ct == ContentType.video
+        assert attrs["telegram_file_id"] == "n"
 
     async def test_voice(self):
         svc = _service()
-        content, ct, _ = await svc._extract_content({"voice": {"file_id": "x"}})
+        content, ct, attrs = await svc._extract_content({"voice": {"file_id": "x"}})
         assert content == "Voice message"
         assert ct == ContentType.audio
+        assert attrs["telegram_file_id"] == "x"
 
     async def test_sticker(self):
         svc = _service()

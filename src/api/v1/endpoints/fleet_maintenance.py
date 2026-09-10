@@ -1,5 +1,6 @@
 """Fleet maintenance endpoints — thin wrappers delegating to fleet_service (P2.6)."""
 
+import re
 from datetime import UTC, datetime
 
 import httpx
@@ -79,6 +80,12 @@ vin_router = APIRouter()
 # In-memory VIN decode cache: {vin: (result, cached_at)}
 _vin_cache: dict[str, tuple[VINDecodeResult, datetime]] = {}
 _VIN_CACHE_TTL_SECONDS = 86400  # 24 hours
+# Nothing else evicts: a hit reads, it never deletes.
+_VIN_CACHE_MAX_ENTRIES = 5000
+
+# The VIN is interpolated into the vPIC request path, so the character set is
+# what matters here; the length bounds stay wide enough for a pre-1981 VIN.
+_VIN_PATTERN = re.compile(r"^[A-Z0-9]{3,17}$")
 
 # Default DVIR checklist template
 DEFAULT_DVIR_CHECKLIST = [
@@ -1249,17 +1256,56 @@ async def list_vehicle_dvir_defects(
 # ══════════════════════════════════════════════
 
 
+def _evict_expired_vins(now: datetime) -> None:
+    """Drop expired entries, and clear outright if that leaves it still full.
+
+    Clearing is safe: this is a latency cache over a public API, so a lost
+    entry costs one refetch.
+    """
+    for key, (_, cached_at) in list(_vin_cache.items()):
+        if (now - cached_at).total_seconds() >= _VIN_CACHE_TTL_SECONDS:
+            _vin_cache.pop(key, None)
+    if len(_vin_cache) >= _VIN_CACHE_MAX_ENTRIES:
+        _vin_cache.clear()
+
+
+# Served at two paths, both real, and neither may be removed.
+#
+# ``vin_router`` is mounted under prefix ``/vehicles`` and the route below
+# repeats the segment, so the historical spelling is the doubled
+# ``/api/v1/vehicles/vehicles/vin-decode``. The committed agent tool manifest
+# carries that one and fleetmule-agents consumes the manifest by pin, so it
+# keeps answering — and stays the only one in the OpenAPI schema, or the
+# manifest would grow a second tool for a single call.
+#
+# ``/vin-decode`` is what anyone writing the URL by hand reaches for. It did
+# not exist until ENG-643, by which time fleetmule-platform-web had already
+# been moved onto it, so every VIN decode from the browser 404'd in between.
+#
+# When fleetmule-agents is next re-released off a regenerated manifest, the
+# doubled path can become the alias and this one the documented route.
 @vin_router.get(
     "/vehicles/vin-decode",
     response_model=VINDecodeResult,
     operation_id="vin_decode",
+)
+@vin_router.get(
+    "/vin-decode",
+    response_model=VINDecodeResult,
+    operation_id="vin_decode_alias",
+    include_in_schema=False,
 )
 async def vin_decode(
     current_user: CurrentUser,
     vin: str,
 ):
     """Decode a VIN using the NHTSA vPIC API. Results are cached for 24 h."""
-    vin = vin.upper().strip()
+    vin = "".join(vin.split()).upper()  # cards space VINs into groups
+    if not _VIN_PATTERN.match(vin):
+        raise HTTPException(
+            status_code=400,
+            detail="A VIN is up to 17 letters and digits, with no other characters",
+        )
 
     # Check cache
     now = datetime.now(UTC)
@@ -1283,36 +1329,61 @@ async def vin_decode(
             detail="VIN decode service returned an error",
         ) from None
     except (httpx.RequestError, ValueError) as exc:
-        logger.warning("vin_decode_request_failed", vin=vin, error=str(exc))
+        # A connect timeout's str() is empty, so the type has to carry it.
+        logger.warning(
+            "vin_decode_request_failed",
+            vin=vin,
+            error_type=type(exc).__name__,
+            error=str(exc) or None,
+        )
         raise HTTPException(
             status_code=502,
             detail="VIN decode service is unavailable",
         ) from None
 
-    results = payload.get("Results", [{}])[0]
-    error_code = results.get("ErrorCode", "")
-    if error_code not in ("0", "6"):
+    rows = payload.get("Results") if isinstance(payload, dict) else None
+    if not rows or not isinstance(rows[0], dict):
+        logger.warning("vin_decode_unexpected_payload", vin=vin)
+        raise HTTPException(
+            status_code=502,
+            detail="VIN decode service returned an unexpected response",
+        )
+
+    results = rows[0]
+    # vPIC sends the year as text, and sends "Not Applicable" as readily as "".
+    raw_year = (results.get("ModelYear") or "").strip()
+    year = (int(raw_year) if raw_year.isdigit() else 0) or None
+    make = results.get("Make") or None
+    model = results.get("Model") or None
+
+    # Codes arrive comma-separated ("1,4,14") and most of them accompany a full
+    # decode — "1", a check digit that does not calculate, is what a VIN read off
+    # a cab card trips routinely. An empty decode is the failure, not a code.
+    if not (year or make or model):
+        # The upstream text names the data source, and this route is an agent
+        # tool whose errors reach customers through Molly. Log it, do not send it.
+        logger.info(
+            "vin_decode_no_match",
+            vin=vin,
+            error_code=results.get("ErrorCode") or None,
+            error_text=results.get("ErrorText") or None,
+        )
         raise HTTPException(
             status_code=400,
-            detail=f"VIN decode failed: {results.get('ErrorText', 'Unknown error')}",
+            detail="That VIN could not be decoded — check it against the vehicle",
         )
 
     result = VINDecodeResult(
         vin=vin,
-        make=results.get("Make") or None,
-        model=results.get("Model") or None,
-        model_year=results.get("ModelYear") or None,
-        vehicle_type=results.get("VehicleType") or None,
+        year=year,
+        make=make,
+        model=model,
         body_class=results.get("BodyClass") or None,
-        fuel_type=results.get("FuelTypePrimary") or None,
         gvwr=results.get("GVWR") or None,
-        engine_cylinders=results.get("EngineCylinders") or None,
-        engine_displacement=results.get("DisplacementL") or None,
-        transmission=results.get("TransmissionStyle") or None,
-        plant_country=results.get("PlantCountry") or None,
-        error_code=error_code or None,
-        error_text=results.get("ErrorText") or None,
+        fuel_type=results.get("FuelTypePrimary") or None,
     )
 
+    if len(_vin_cache) >= _VIN_CACHE_MAX_ENTRIES:
+        _evict_expired_vins(now)
     _vin_cache[vin] = (result, now)
     return result

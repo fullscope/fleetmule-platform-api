@@ -66,8 +66,8 @@ class SecuritySettings(BaseSettings):
     # False both endpoints return 404 so the feature appears absent, mirroring
     # ``require_unifiedchat_enabled`` / ``require_chat_enabled``.
     #
-    # TODO: flip to True later on.
-    PASSWORD_RESET_ENABLED: bool = False
+    # Enabled by default; set APP_PASSWORD_RESET_ENABLED=false to hide the flow.
+    PASSWORD_RESET_ENABLED: bool = True
 
     # Lifetime of the signed reset token emailed to the user.  Kept short to
     # limit exposure if the reset email is intercepted.
@@ -117,6 +117,19 @@ class SecuritySettings(BaseSettings):
     # Override via env var:
     #   APP_PUBLIC_RATE_LIMIT_CARRIER_SEARCH=20/minute
     PUBLIC_RATE_LIMIT_CARRIER_SEARCH: str = "20/minute"
+
+    # Per-IP limit for the public truck-binder inspector page (index, per-doc
+    # view, merged PDF). Sized for how the page is actually used: one officer,
+    # on one phone, paging through a dozen documents at a roadside stop — a
+    # burst of a few dozen requests over a couple of minutes is normal.
+    #
+    # It is not the primary defence against token guessing (a 256-bit token is),
+    # but it does cap how fast a scripted caller can work through a token space
+    # or re-pull a carrier's whole document set from one address.
+    #
+    # Override via env var:
+    #   APP_PUBLIC_RATE_LIMIT_BINDER=60/minute
+    PUBLIC_RATE_LIMIT_BINDER: str = "60/minute"
 
     # When True, the legacy ``bot:<id>:<hmac>`` token format and the
     # ``X-Telegram-User-Id`` header are still accepted.  All callers
@@ -175,6 +188,10 @@ class SecuritySettings(BaseSettings):
     # ── Session → client_id binding (P5.5) ───────────────────────────────────
     # Binds each MCP session to the carrier/client authenticated at session
     # creation and rejects requests that cross tenant boundaries.
+    #
+    # No mode of this currently rejects anything on the MCP surface — read the
+    # "Scope" section of the ``src.mcp.session_binding`` module docstring before
+    # relying on it. Tenant separation there comes from RBAC.
     #
     # Modes: off | log_only (default) | enforce
     MCP_SESSION_CLIENT_BINDING: Literal["off", "log_only", "enforce"] = "log_only"

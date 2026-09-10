@@ -206,6 +206,54 @@ class TestDisputeLifecycle:
         assert body["opened_by_user_id"] == admin_user.id
 
     @pytest.mark.asyncio
+    async def test_list_disputes_filters_by_inspection_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _carrier(db)
+        await _grant_owner(db, admin_user, carrier)
+        v1 = await _violation(db, carrier)
+
+        insp2 = FmcsaInspection(
+            client_id=carrier.id,
+            carrier_usdot=carrier.usdot_number,
+            report_number=f"RPT-{carrier.id}-B",
+            inspection_date=date(2025, 2, 1),
+        )
+        await insp2.save(db)
+        v2 = FmcsaViolation(
+            inspection_id=insp2.id,
+            violation_code="392.2S",
+            violation_type=ViolationType.vehicle,
+        )
+        await v2.save(db)
+
+        await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{v1.id}/disputes",
+            json={"summary": "first"},
+            headers=_auth(admin_token),
+        )
+        await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/violations/{v2.id}/disputes",
+            json={"summary": "second"},
+            headers=_auth(admin_token),
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/compliance/disputes",
+            params={"inspection_id": v1.inspection_id},
+            headers=_auth(admin_token),
+        )
+        assert resp.status_code == 200, resp.text
+        items = resp.json()["items"]
+        assert len(items) == 1
+        assert items[0]["violation_id"] == v1.id
+        assert items[0]["inspection_id"] == v1.inspection_id
+
+    @pytest.mark.asyncio
     async def test_open_dispute_rejects_cross_tenant_violation(
         self,
         client: AsyncClient,

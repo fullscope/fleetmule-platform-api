@@ -188,6 +188,45 @@ class TestAdminBotDmCheckEndpoint:
         assert data["client_id"] is None
 
     @pytest.mark.asyncio
+    async def test_dm_check_two_carriers_returns_no_client_id(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+    ):
+        """Allow-listed for two carriers → allowed, but no carrier named.
+
+        ``bot_allowed_dms`` is unique on (telegram_user_id, client_id), so a
+        user who connected Telegram from two workspaces holds two rows and the
+        allowlist genuinely does not say which carrier the DM is about.
+        Answering with either one pins the conversation to whichever row came
+        back first.
+        """
+        first = await _make_client_with_membership(db, admin_user, usdot="9001010")
+        second = await _make_client_with_membership(
+            db, admin_user, name="Second Fleet Co", usdot="9001011"
+        )
+        for fleet_client in (first, second):
+            await _make_bot_dm(
+                db,
+                client_id=fleet_client.id,
+                user_id=admin_user.id,
+                telegram_user_id="two_carrier_tg_user",
+            )
+        token = _make_valid_jwt(surface="tgbot")
+
+        response = await client.get(
+            "/api/v1/admin/bot/dm/check",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"telegram_user_id": "two_carrier_tg_user"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["allowed"] is True
+        assert data["client_id"] is None
+
+    @pytest.mark.asyncio
     async def test_dm_check_unknown_user_returns_not_allowed(
         self,
         client: AsyncClient,

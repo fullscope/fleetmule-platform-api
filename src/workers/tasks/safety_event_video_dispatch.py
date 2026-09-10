@@ -17,6 +17,7 @@ import uuid
 import structlog
 from fleetmule_core.services.telegram_share_service import TelegramRateLimitError
 
+from src.services.telegram_destination_service import drop_unconnected_chat_ids
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 from src.workers.tasks.safety_event_sync import (
@@ -388,18 +389,30 @@ async def _refetch_media_urls(evt, integration_id: int, db) -> list[str]:
     """
     from datetime import timedelta
 
-    from fleetmule_core.db.encryption import get_encryption_service
+    from fleetmule_core.db.encryption import EncryptionError, get_encryption_service
     from fleetmule_core.integrations.samsara.samsara_service import (
         get_samsara_service,
     )
     from fleetmule_core.models.carrier_integration import CarrierIntegration
+
+    from src.workers.tasks._integration_health import (
+        mark_integration_credentials_unreadable,
+    )
 
     integration = await db.get(CarrierIntegration, integration_id)
     if not integration:
         return []
 
     encryption_svc = get_encryption_service()
-    token = encryption_svc.decrypt(integration.api_token_encrypted)
+    try:
+        token = encryption_svc.decrypt(integration.api_token_encrypted)
+    except EncryptionError:
+        # Not transient — do not let this bubble into the task's
+        # autoretry_for=(Exception,). Flip status once so the poller stops
+        # re-dispatching this integration; treat this refetch as "no fresh
+        # URLs available" for the caller.
+        await mark_integration_credentials_unreadable(db, integration)
+        return []
     region = integration.region.value
     samsara_svc = get_samsara_service()
 
@@ -444,6 +457,13 @@ async def _resolve_automation_telegram_chat_ids(
     ``type == "notify_channels"`` with a non-empty ``telegram_chat_ids`` list
     contribute chat ids; chat ids are de-duplicated across rules.
 
+    Resolved ids are then checked against the chats *client_id* has connected
+    (``services/telegram_destination_service``) — this path ships dashcam
+    footage, so an id naming a chat outside the carrier is dropped and logged
+    rather than sent. The S3-link fallback re-runs the check on
+    ``pending_group_chat_ids`` so a group disconnected after the first
+    resolve is dropped there too.
+
     ``conditions`` are intentionally not evaluated here: the notification
     automations API never exposes a way to set ``conditions`` on a rule (it
     is always persisted as ``{}`` — see
@@ -469,7 +489,14 @@ async def _resolve_automation_telegram_chat_ids(
             if chat_id and chat_id not in seen:
                 seen.add(chat_id)
                 chat_ids.append(chat_id)
-    return chat_ids
+
+    return await drop_unconnected_chat_ids(
+        db,
+        client_id,
+        chat_ids,
+        event_type=event_type_value,
+        delivery="safety_event_video",
+    )
 
 
 async def _user_is_telegram_eligible(db, user, client_id: int, event_type) -> bool:
@@ -768,9 +795,19 @@ async def _deliver_s3_video_links(
 ) -> bool:
     """Send precomputed S3 download links to pending Telegram targets.
 
-    Re-checks role and telegram preference before DMing a user. Returns True
-    only when every attempted send succeeds (or nothing was eligible).
+    Re-checks role and telegram preference before DMing a user, and re-checks
+    that group destinations are still connected, so a durable dashcam link
+    is not sent to a chat that left the carrier after the first resolve.
+    Returns True only when every attempted send succeeds (or nothing was
+    eligible).
     """
+    pending_group_chat_ids = await drop_unconnected_chat_ids(
+        db,
+        client_id,
+        pending_group_chat_ids,
+        event_id=event_id,
+        delivery="safety_event_video_s3_link",
+    )
     if not pending_user_ids and not pending_group_chat_ids:
         return True
 

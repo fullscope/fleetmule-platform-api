@@ -2,6 +2,7 @@
 Unit tests for src/services/overlay_ai_service.py.
 """
 
+import asyncio
 import os
 from io import BytesIO
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -21,10 +22,12 @@ from src.services.overlay_ai_service import (
     DetectedTextFieldPixel,
     OverlayAiPageLimitExceeded,
     PageRender,
+    _anchor_bbox_to_underline_row,
     _get_agent,
     anthropic_vision_image_size,
     build_field_metadata_from_detected,
     detect_overlay_fields,
+    draw_y_ruler_on_page_image,
     enrich_overlay_from_field_defs,
     expand_bbox_height_upward,
     extract_pdf_page_dimensions,
@@ -240,6 +243,107 @@ class TestRenderPdfPagesToPng:
             )[1]
         )
 
+    def test_nonzero_mediabox_origin_is_not_an_extra_crop(self) -> None:
+        """Lease-style pages have MediaBox == CropBox with bottom ≈ 8pt, not 0.
+
+        pypdfium2 already rasterizes that CropBox. Treating crop.bottom as a
+        render margin would shift every overlay by a constant ~8pt.
+        """
+        from pypdf import PdfReader, PdfWriter
+        from pypdf.generic import RectangleObject
+
+        pdf = _make_blank_pdf(1)
+        reader = PdfReader(BytesIO(pdf))
+        writer = PdfWriter()
+        page = reader.pages[0]
+        page.mediabox = RectangleObject([0, 7.92, 612, 799.92])
+        page.cropbox = RectangleObject([0, 7.92, 612, 799.92])
+        writer.add_page(page)
+        buf = BytesIO()
+        writer.write(buf)
+        shifted_pdf = buf.getvalue()
+
+        geoms = extract_pdf_page_geometries(shifted_pdf)
+        assert geoms[0]["width"] == pytest.approx(612.0)
+        assert geoms[0]["height"] == pytest.approx(792.0, abs=0.02)
+        assert geoms[0]["origin_x"] == pytest.approx(0.0)
+        assert geoms[0]["origin_y"] == pytest.approx(0.0, abs=0.02)
+
+        render = render_pdf_pages_to_png(shifted_pdf, dpi=OVERLAY_AI_RENDER_DPI)[0]
+        assert render.height_pt == pytest.approx(792.0, abs=0.02)
+        assert render.origin_y_pt == pytest.approx(0.0, abs=0.02)
+        assert render.native_height_px == round(
+            render.height_pt * OVERLAY_AI_RENDER_DPI / 72
+        )
+
+
+class TestYRulerOnAiImage:
+    def test_paints_red_ticks_without_changing_size(self) -> None:
+        from PIL import Image
+
+        image = Image.new("RGB", (200, 400), "white")
+        marked = draw_y_ruler_on_page_image(image)
+        assert marked.size == (200, 400)
+        left = marked.getpixel((2, 100))
+        right = marked.getpixel((197, 100))
+        assert left[0] > 180 and left[1] < 80
+        assert right[0] > 180 and right[1] < 80
+        assert image.getpixel((2, 100)) == (255, 255, 255)
+
+    def test_ai_png_has_ruler_native_png_does_not(self) -> None:
+        from PIL import Image
+
+        pdf = _make_blank_pdf(1)
+        render = render_pdf_pages_to_png(pdf, dpi=OVERLAY_AI_RENDER_DPI)[0]
+        ai = Image.open(BytesIO(render.image_png)).convert("RGB")
+        native = Image.open(BytesIO(render.native_png)).convert("RGB")
+        assert ai.size == (render.width_px, render.height_px)
+        tick_y = 100 if render.height_px > 120 else 50
+        ai_px = ai.getpixel((2, tick_y))
+        native_px = native.getpixel((2, round(tick_y * native.size[1] / ai.size[1])))
+        assert ai_px[0] > 180 and ai_px[1] < 80
+        assert native_px[0] > 200 and native_px[1] > 200
+
+
+class TestAnchorBBoxToUnderlineRow:
+    def test_underline_y_sets_box_bottom(self) -> None:
+        cfg = _anchor_bbox_to_underline_row(
+            {"x": 10, "y": 20, "width": 80, "height": 16, "underline_y": 400},
+            1232,
+        )
+        assert cfg["y"] == 384
+        assert cfg["height"] == 16
+
+    def test_y_ratio_used_when_underline_y_missing(self) -> None:
+        cfg = _anchor_bbox_to_underline_row(
+            {"x": 10, "y": 20, "width": 80, "height": 20, "y_ratio": 0.5},
+            1000,
+        )
+        assert cfg["y"] == pytest.approx(480.0)
+
+    def test_normalize_uses_underline_y_not_guessed_y(self) -> None:
+        renders = _letter_page_renders(1)
+        render = renders[0]
+        detected = DetectedOverlayConfig(
+            page_count=1,
+            fields={
+                "name": DetectedTextFieldPixel(
+                    page=0,
+                    x=80,
+                    y=50,
+                    width=200,
+                    height=20,
+                    underline_y=400,
+                ),
+            },
+        )
+        overlay, _meta = normalize_detected_overlay(detected, renders)
+        field = overlay["fields"]["name"]
+        scale_y = render.height_pt / render.height_px
+        # Box bottom must sit on underline_y=400, not the guessed y=50.
+        expected_pdf_y = render.height_pt - (400 * scale_y)
+        assert field["y"] == pytest.approx(round(expected_pdf_y, 2), abs=0.05)
+
 
 class TestAnthropicVisionImageSize:
     def test_letter_150dpi_is_resized_for_claude_limits(self) -> None:
@@ -395,6 +499,24 @@ class TestNormalizePageIndex:
         assert normalize_page_index(None, 2) == 0
 
 
+class TestClampPdfRect:
+    def test_finite_values_are_clamped_to_page(self) -> None:
+        x, y, w, h = svc_module._clamp_pdf_rect(700, -10, 80, 20, 612.0, 792.0)
+        assert x == 532.0
+        assert y == 0.0
+        assert w == 80.0
+        assert h == 20.0
+
+    def test_non_finite_values_fall_back(self) -> None:
+        x, y, w, h = svc_module._clamp_pdf_rect(
+            float("nan"), float("inf"), float("-inf"), float("nan"), 612.0, 792.0
+        )
+        assert x == 0.0
+        assert y == 0.0
+        assert w == 1.0
+        assert h == 1.0
+
+
 class TestNormalizeDetectedOverlay:
     def test_converts_pixel_bbox_to_pdf_overlay_config(self) -> None:
         renders = _letter_page_renders(1)
@@ -436,6 +558,7 @@ class TestNormalizeDetectedOverlay:
         )
 
         overlay, meta = normalize_detected_overlay(detected, renders)
+        assert overlay["geometry_version"] == 2
 
         expected_pdf_x, expected_pdf_y, width_pt, height_pt = (
             pixel_bbox_to_pdf_bottom_left(
@@ -826,6 +949,193 @@ class TestDetectOverlayFieldsIntegration:
         assert meta["pages_per_batch"] == 10
         assert overlay["page_count"] == 25
         assert len(overlay["fields"]) == 3
+
+    @pytest.mark.asyncio
+    async def test_detects_two_pages_per_batch_and_emits_progress(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 50
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 2
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(5)
+        events: list[dict] = []
+
+        async def _on_progress(event: dict) -> None:
+            events.append(event)
+
+        async def _run(parts: list) -> MagicMock:
+            pages = [
+                int(part.split()[2])
+                for part in parts
+                if isinstance(part, str) and part.startswith("--- Page ")
+            ]
+            result = MagicMock()
+            result.output = DetectedOverlayConfig(
+                page_count=5,
+                fields={
+                    f"field_{page}": DetectedTextFieldPixel(
+                        page=page,
+                        x=10,
+                        y=20,
+                        width=100,
+                        height=20,
+                    )
+                    for page in pages
+                },
+            )
+            result.usage = MagicMock(
+                return_value=MagicMock(input_tokens=10, output_tokens=5)
+            )
+            return result
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(side_effect=_run)
+
+        pdf = _make_blank_pdf(5)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+        ):
+            overlay, _in, _out, meta = await detect_overlay_fields(
+                pdf_bytes=pdf,
+                on_progress=_on_progress,
+            )
+
+        assert mock_agent.run.await_count == 3
+        assert meta["pages_per_batch"] == 2
+        assert meta["batch_count"] == 3
+        assert overlay["page_count"] == 5
+        detecting = [e for e in events if e.get("page_status") == "detecting"]
+        done = [e for e in events if e.get("page_status") == "done"]
+        assert [e["page_indexes"] for e in detecting] == [[0, 1], [2, 3], [4]]
+        assert done[-1]["field_counts"][4] == 1
+        assert any(e.get("stage") == "done" for e in events)
+
+    @pytest.mark.asyncio
+    async def test_batch_timeout_fails_those_pages_and_continues(self) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 50
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 1
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(2)
+        events: list[dict] = []
+
+        async def _on_progress(event: dict) -> None:
+            events.append(event)
+
+        call_count = {"n": 0}
+
+        async def _run(_parts: list) -> MagicMock:
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                await asyncio.sleep(1)
+            result = MagicMock()
+            result.output = DetectedOverlayConfig(
+                page_count=2,
+                fields={
+                    "kept": DetectedTextFieldPixel(
+                        page=1, x=10, y=20, width=100, height=20
+                    ),
+                },
+            )
+            result.usage = MagicMock(
+                return_value=MagicMock(input_tokens=10, output_tokens=5)
+            )
+            return result
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock(side_effect=_run)
+
+        pdf = _make_blank_pdf(2)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+            patch.object(svc_module, "AI_DETECT_BATCH_TIMEOUT_SECONDS", 0.05),
+            patch.object(svc_module, "AI_DETECT_DEADLINE_SECONDS", 30.0),
+        ):
+            overlay, in_tok, out_tok, meta = await detect_overlay_fields(
+                pdf_bytes=pdf,
+                on_progress=_on_progress,
+            )
+
+        assert meta["timed_out_pages"] == [0]
+        assert "kept" in overlay["fields"]
+        assert overlay["fields"]["kept"]["page"] == 1
+        assert in_tok == 10
+        assert out_tok == 5
+        failed = [e for e in events if e.get("page_status") == "failed"]
+        assert failed
+        assert failed[0]["page_indexes"] == [0]
+
+    @pytest.mark.asyncio
+    async def test_deadline_skips_remaining_pages_instead_of_killing_job(
+        self,
+    ) -> None:
+        mock_settings = MagicMock()
+        secret_mock = MagicMock()
+        secret_mock.get_secret_value.return_value = "test-key"
+        mock_settings.ANTHROPIC_API_KEY = secret_mock
+        mock_settings.AGENTS_CONFIG = None
+        mock_settings.MAX_AI_DETECT_PAGES = 15
+        mock_settings.AI_DETECT_PAGES_PER_BATCH = 1
+        mock_settings.AI_DETECT_MAX_OUTPUT_TOKENS = 16384
+
+        renders = _letter_page_renders(3)
+        events: list[dict] = []
+
+        async def _on_progress(event: dict) -> None:
+            events.append(event)
+
+        mock_agent = AsyncMock()
+        mock_agent.run = AsyncMock()
+
+        pdf = _make_blank_pdf(3)
+        with (
+            patch("src.settings.get_settings", return_value=mock_settings),
+            patch(
+                "src.services.overlay_ai_service._get_agent", return_value=mock_agent
+            ),
+            patch(
+                "src.services.overlay_ai_service.render_pdf_pages_to_png",
+                return_value=renders,
+            ),
+            patch.object(svc_module, "AI_DETECT_DEADLINE_SECONDS", 0.0),
+        ):
+            overlay, in_tok, out_tok, meta = await detect_overlay_fields(
+                pdf_bytes=pdf,
+                on_progress=_on_progress,
+            )
+
+        mock_agent.run.assert_not_awaited()
+        assert meta["skipped_pages"] == [0, 1, 2]
+        assert meta["timed_out_pages"] == []
+        assert overlay["fields"] == {}
+        assert in_tok == 0
+        assert out_tok == 0
+        failed = [e for e in events if e.get("page_status") == "failed"]
+        assert failed
+        assert failed[0]["page_indexes"] == [0, 1, 2]
 
     @pytest.mark.asyncio
     async def test_detect_overlay_fields_returns_metadata(self) -> None:

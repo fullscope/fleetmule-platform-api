@@ -3,10 +3,15 @@ Coverage gap tests for settings and schema modules.
 
 Targets:
 - src/settings/settings.py  line 45  (prod env path in get_settings)
-- src/settings/infra.py     line 28  (MySQL pool options in RDBSettings)
-- src/settings/infra.py     line 98  (PROXY_TRUSTED_HOSTS blank rejection)
+- src/settings/infra.py     RDBSettings MySQL pool options
+- src/settings/infra.py     PROXY_TRUSTED_HOSTS blank rejection
+- src/settings/infra.py     AGENT_QUEUE_NAME blank / padded rejection
 - src/schemas/client.py     lines 100-111 (HiringPipelineSettings.validate_steps)
 - src/schemas/esign.py      lines 341-349 (EsignSignatureCreate.validate_signature_data)
+
+The infra.py entries name symbols rather than lines: adding AGENT_QUEUE_NAME
+shifted the two below it, and a line number that moves whenever the file grows
+points somewhere else by the time anyone reads it.
 """
 
 import os
@@ -310,3 +315,32 @@ class TestEsignSignatureCreateValidateSignatureData:
         payload = "A" * (500_000 - len(prefix) + 1)
         with pytest.raises(ValidationError, match="exceeds maximum allowed size"):
             _make_esign(signature_data=prefix + payload)
+
+
+# ---------------------------------------------------------------------------
+# settings/infra.py — AGENT_QUEUE_NAME must be a usable routing target
+# ---------------------------------------------------------------------------
+
+
+class TestInfraSettingsAgentQueueNameValidator:
+    """A blank or padded agent queue name loses every agent task silently.
+
+    The value is used verbatim as a Celery routing target, so "agents " routes
+    to a queue nothing is subscribed to. Celery accepts the task, no worker ever
+    takes it, and nothing raises — the one failure this setting exists to stop.
+    """
+
+    def test_blank_is_rejected(self):
+        with pytest.raises(ValidationError, match="AGENT_QUEUE_NAME must not be blank"):
+            InfraSettings(AGENT_QUEUE_NAME="   ")
+
+    def test_empty_is_rejected(self):
+        with pytest.raises(ValidationError, match="AGENT_QUEUE_NAME must not be blank"):
+            InfraSettings(AGENT_QUEUE_NAME="")
+
+    def test_surrounding_whitespace_is_stripped(self):
+        """A trailing space in an env var must not mint a second queue."""
+        assert InfraSettings(AGENT_QUEUE_NAME="  agents\t").AGENT_QUEUE_NAME == "agents"
+
+    def test_an_ordinary_name_is_untouched(self):
+        assert InfraSettings(AGENT_QUEUE_NAME="agents").AGENT_QUEUE_NAME == "agents"

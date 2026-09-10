@@ -54,49 +54,16 @@ class AgentMailConfig(BaseModel):
 
 
 class MotiveConfig(BaseModel):
-    """Motive telematics integration — deployment-level URLs only.
+    """Public base URL Motive posts to.
 
-    Motive OAuth **app credentials are per-carrier**, not platform-level: each
-    carrier registers their own OAuth application in the Motive developer
-    portal and enters its client_id/client_secret under
-    Settings → Integrations → Credentials. They are stored encrypted on that
-    carrier's integration row, so rotating one carrier's secret cannot affect
-    any other carrier.
-
-    Only the two URLs live here, because they describe *this deployment*
-    rather than any one carrier:
-
-    Env vars:
-        APP_MOTIVE__ENABLED         Master switch (default False). Leave off to
-                                    deploy the code dark.
-        APP_MOTIVE__REDIRECT_URI    OAuth callback for this deployment. Each
-                                    carrier must register this exact URL
-                                    against their own Motive app, or Motive
-                                    rejects the authorize request.
-        APP_MOTIVE__WEBHOOK_BASE_URL
-                                    Public base URL Motive posts to. The
-                                    per-carrier routing token is appended:
-                                    ``{base}/api/v1/webhooks/motive/{token}``.
-                                    Falls back to ``APP_API_BASE_URL``.
+    ``APP_MOTIVE__WEBHOOK_BASE_URL`` + ``/api/v1/webhooks/motive/{token}``.
+    Falls back to ``APP_API_BASE_URL``. Extra env keys (e.g. leftover
+    ``REDIRECT_URI``) are ignored.
     """
 
-    #: Dark-launch switch. When False the connect/registration endpoints
-    #: return 503 and the inbound webhook acks-and-drops, so the code can ship
-    #: (including migrations) before Motive is offered to anyone. Ingestion is
-    #: disabled too, so a webhook registered during testing cannot quietly
-    #: write events after the flag is turned off.
-    enabled: bool = False
-    redirect_uri: str = ""
+    model_config = ConfigDict(extra="ignore")
+
     webhook_base_url: str = ""
-
-    @property
-    def configured(self) -> bool:
-        """Whether this deployment can host the Motive OAuth flow at all.
-
-        Per-carrier client credentials are checked separately, at connect
-        time — this only reports the deployment-level prerequisites.
-        """
-        return bool(self.enabled and self.redirect_uri)
 
 
 # ------------------------------------------------------------------
@@ -253,6 +220,44 @@ class AccuSourceConfig(BaseModel):
 
 # QuestEspConfig is defined once in fleetmule_core.settings and reused here.
 
+# i3screen Ordering + Scheduling API credentials. Mirrored from
+# fleetmule_core.settings so this process can boot against a core pin that does
+# not yet export I3ScreenConfig. Field names match APP_I3SCREEN__* env vars.
+# The Scheduling API reuses this login and adds no env vars of its own; only
+# the host differs, and that is resolved in core.
+
+
+class I3ScreenConfig(BaseModel):
+    """i3screen Ordering + Scheduling API credentials (platform-wide).
+
+    Env vars (APP_ prefix + __ nested delimiter):
+        APP_I3SCREEN__ENVIRONMENT     — ``dev`` (default) or ``prod``
+        APP_I3SCREEN__USERNAME
+        APP_I3SCREEN__PASSWORD
+        APP_I3SCREEN__ORG_ID
+        APP_I3SCREEN__LOCATION_CODE
+        APP_I3SCREEN__PACKAGE_CODE
+        APP_I3SCREEN__WEBHOOK_USERNAME
+        APP_I3SCREEN__WEBHOOK_PASSWORD
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    environment: str = ""
+    username: str = ""
+    password: SecretStr = SecretStr("")
+    org_id: str = ""
+    location_code: str = ""
+    package_code: str = ""
+    webhook_username: str = ""
+    webhook_password: SecretStr = SecretStr("")
+
+    def has_webhook_auth(self) -> bool:
+        """True when inbound webhook Basic Auth is configured."""
+        return bool(
+            self.webhook_username.strip() and self.webhook_password.get_secret_value()
+        )
+
 
 # ------------------------------------------------------------------
 # Clearinghouse config (nested model)
@@ -287,7 +292,7 @@ class FmcsaPspConfig(BaseModel):
 
 
 class SearchMuleConfig(BaseModel):
-    """SearchMule API credentials (SMS BASIC percentiles).
+    """SearchMule API credentials (SMS BASIC percentiles + carrier name search).
 
     Env vars (APP_ prefix + __ nested delimiter):
         APP_SEARCHMULE__API_BASE_URL — e.g. https://searchmule.io
@@ -443,7 +448,7 @@ class ThirdPartySettings(BaseSettings):
     resend: ResendConfig = Field(default_factory=ResendConfig)
     agentmail: AgentMailConfig = Field(default_factory=AgentMailConfig)
 
-    # Telematics — Motive (OAuth app credentials; see MotiveConfig docstring)
+    # Telematics — Motive (API-key connect; see MotiveConfig docstring)
     motive: MotiveConfig = Field(default_factory=MotiveConfig)
 
     # Permit portals (NY OSCAR HUT vehicle-list email routing + timeout)
@@ -487,6 +492,7 @@ class ThirdPartySettings(BaseSettings):
     tazworks: TazWorksConfig = Field(default_factory=TazWorksConfig)
     accusource: AccuSourceConfig = Field(default_factory=AccuSourceConfig)
     quest_esp: QuestEspConfig = Field(default_factory=QuestEspConfig)
+    i3screen: I3ScreenConfig = Field(default_factory=I3ScreenConfig)
 
     # PSP screening — FMCSA Pre-Employment Screening Program
     psp_default_provider: Literal["fmcsa"] = "fmcsa"
@@ -533,6 +539,45 @@ class ThirdPartySettings(BaseSettings):
     # UnifiedChat — feature flag (APP_UNIFIEDCHAT_ENABLED) + grouped credentials
     UNIFIEDCHAT_ENABLED: bool = False
     unifiedchat: UnifiedChatConfig = Field(default_factory=UnifiedChatConfig)
+
+    # Permit dev-alert fan-out — files/bumps a Linear issue for every
+    # production permit failure, then pings developers in Slack + the infra
+    # Telegram group. Master flag ships dark (default False): when off,
+    # `permit_dev_alert_service.report_permit_failure` still files the
+    # Linear issue (that path is independently gated by the existing
+    # `LINEAR_PERMIT_FAILURE_ISSUES` flag and must keep working unmodified),
+    # but skips the Slack/Telegram sends entirely — no network calls to
+    # either channel. Flip on only after the webhook/bot secrets below are
+    # populated.
+    PERMIT_DEV_ALERTS_ENABLED: bool = False
+    # Incoming webhook URL for the #fleetmule-infra Slack channel. Empty ⇒
+    # the Slack sender is a silent no-op (not an error).
+    SLACK_INFRA_WEBHOOK_URL: SecretStr | None = None
+    # Bot token for the existing infra Telegram group (mirrors SSM
+    # /fleetmule-platform-notifications/TELEGRAM_BOT_TOKEN — a *different*
+    # bot from TELEGRAM_BOT_TOKEN above, which is the driver-facing bot).
+    # Empty ⇒ the Telegram sender is a silent no-op.
+    DEV_ALERT_TELEGRAM_BOT_TOKEN: SecretStr | None = None
+    # Chat id for the infra Telegram group (mirrors SSM
+    # /fleetmule-platform-notifications/TELEGRAM_CHAT_ID). Empty ⇒ no-op.
+    DEV_ALERT_TELEGRAM_CHAT_ID: str | None = None
+
+    # Permit portal synthetic health checks (R2) — every 6h, exercise each
+    # live state permit portal with read-only reachability + login (+ an
+    # optional deep list_vehicles check) using a real verified carrier
+    # credential, to catch selector/DOM churn before a customer does. Master
+    # flag ships dark (default False): no beat entry is registered and no
+    # alerts are sent while off — see `PERMIT_HEALTH_CHECK_ENABLED` gate
+    # around the beat schedule in `workers/celery_app.py`.
+    PERMIT_HEALTH_CHECK_ENABLED: bool = False
+    # CSV allowlist of portal keys (e.g. "kentucky,oregon") for gradual
+    # rollout. Empty (default) means all live portals (every `PORTAL_REGISTRY`
+    # entry whose capabilities include AUTHENTICATE).
+    PERMIT_HEALTH_CHECK_PORTALS: str = ""
+    # Enables the deep `list_vehicles` phase. In v1 this only ever runs for
+    # Kentucky (the only HTTP-only portal) — a browser-driven vehicle list on
+    # the other four costs minutes of solo-pool time plus CAPTCHA spend.
+    PERMIT_HEALTH_CHECK_DEEP: bool = False
 
     # Carrier-owner monthly platform subscription — feature flag
     # (APP_SUBSCRIPTION_ENABLED). When off, the subscription/usage endpoints,

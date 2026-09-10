@@ -1,10 +1,14 @@
+import asyncio
 import copy
+import threading
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import uuid4
 
 import structlog
 from fastapi import (
     APIRouter,
+    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -91,19 +95,58 @@ from src.schemas.esign import (
     MyPackageAgreementRead,
     MyPackageRead,
     OverlayAIConfigResponse,
+    OverlayAIDetectJobStatus,
     OverlayAIDetectRequest,
-    OverlayAIDetectResponse,
+    TemplatePdfPagesRequest,
+    TemplatePdfPagesResponse,
 )
 from src.settings import settings
 from src.utils.filenames import detect_content_type, sanitize_filename
 
+# Content types an e-sign attachment may actually be, checked against the
+# bytes rather than the client-supplied header.
+_ESIGN_ATTACHMENT_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "application/pdf",
+        "image/png",
+        "image/jpeg",
+        "application/msword",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }
+)
+
 logger = structlog.get_logger()
 
 global_router = APIRouter()
+# Designer page insert/delete stays off the agent:* surface: overlay page
+# remapping lives in the browser, and a model that called this then saved
+# the new s3_key would silently shift every later placement.
+pages_router = APIRouter()
 
 # "Notify Again" reminder emails are rate-limited to once per this window,
 # tracked via `last_notified_at` on EsignAgreement / EsignPackage.
 NOTIFY_RATE_LIMIT = timedelta(minutes=15)
+_PDF_PAGE_MUTATE_TIMEOUT_SECONDS = 45.0
+_MAX_MUTATE_PDF_BYTES = 50 * 1024 * 1024
+
+
+def _pdf_page_count(pdf_bytes: bytes) -> int:
+    from io import BytesIO
+
+    from pypdf import PdfReader
+
+    return len(PdfReader(BytesIO(pdf_bytes)).pages)
+
+
+def _overlay_ai_http_error(exc: Exception) -> HTTPException:
+    from src.services.overlay_ai_jobs import OverlayAiJobError
+    from src.services.overlay_ai_service import OverlayAiPageLimitExceeded
+
+    if isinstance(exc, OverlayAiJobError):
+        return HTTPException(status_code=exc.status_code, detail=exc.detail)
+    if isinstance(exc, OverlayAiPageLimitExceeded):
+        return HTTPException(status_code=413, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
 
 
 def _enforce_notify_rate_limit(last_notified_at: datetime | None) -> None:
@@ -131,6 +174,160 @@ def _enforce_notify_rate_limit(last_notified_at: datetime | None) -> None:
                 "notifying again."
             ),
         )
+
+
+async def _mutate_template_pdf_pages(
+    request: TemplatePdfPagesRequest,
+    *,
+    new_s3_prefix: str,
+    tenant_prefixes: tuple[str, ...] | None,
+) -> TemplatePdfPagesResponse:
+    """Download a template PDF, insert or delete a page, and upload the result.
+
+    All S3 I/O and pypdf work run in a worker thread (``asyncio.to_thread``)
+    so this request cannot stall the FastAPI event loop. The loop only
+    awaits that one future, bounded by ``_PDF_PAGE_MUTATE_TIMEOUT_SECONDS``.
+    """
+    from src.services.overlay_ai_jobs import OverlayAiJobError, validate_s3_key
+
+    try:
+        validate_s3_key(request.s3_key, tenant_prefixes=tenant_prefixes)
+    except OverlayAiJobError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    cancel = threading.Event()
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(
+                _mutate_template_pdf_sync,
+                request.s3_key,
+                request.action,
+                request.page_index,
+                new_s3_prefix,
+                cancel,
+            ),
+            timeout=_PDF_PAGE_MUTATE_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        cancel.set()
+        logger.warning(
+            "esign_pdf_pages_timeout",
+            action=request.action,
+            page_index=request.page_index,
+            timeout_seconds=_PDF_PAGE_MUTATE_TIMEOUT_SECONDS,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Updating the PDF took too long. Try again with a smaller file.",
+        ) from None
+
+
+def _mutate_template_pdf_sync(
+    s3_key: str,
+    action: str,
+    page_index: int,
+    new_s3_prefix: str,
+    cancel: threading.Event,
+) -> TemplatePdfPagesResponse:
+    """Blocking S3 + pypdf rewrite. Call only from ``asyncio.to_thread``."""
+    from botocore.exceptions import ClientError
+    from fleetmule_core.integrations.s3 import get_s3_service
+    from fleetmule_core.services.docs.pdf.pdf_pages import (
+        PdfPageEditError,
+        delete_pdf_page,
+        insert_blank_pdf_page,
+    )
+
+    s3_service = get_s3_service()
+    try:
+        pdf_bytes = s3_service.download_file(s3_key)
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="download", s3_key=s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if cancel.is_set():
+        logger.warning(
+            "esign_pdf_pages_abandoned", stage="after_download", s3_key=s3_key
+        )
+        raise TimeoutError
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="PDF not found in storage",
+        )
+    if len(pdf_bytes) > _MAX_MUTATE_PDF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "PDF is too large to edit pages in the designer "
+                f"(max {_MAX_MUTATE_PDF_BYTES // (1024 * 1024)}MB)."
+            ),
+        )
+
+    try:
+        if action == "insert":
+            mutated = insert_blank_pdf_page(pdf_bytes, page_index)
+        else:
+            mutated = delete_pdf_page(pdf_bytes, page_index)
+    except PdfPageEditError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    if cancel.is_set():
+        logger.warning(
+            "esign_pdf_pages_abandoned", stage="before_upload", s3_key=s3_key
+        )
+        raise TimeoutError
+
+    original_name = sanitize_filename(s3_key.rsplit("/", 1)[-1] or "template.pdf")
+    new_s3_key = f"{new_s3_prefix.rstrip('/')}/{uuid4()}/{original_name}"
+    try:
+        uploaded = s3_service.upload_file(
+            file_content=mutated,
+            object_name=new_s3_key,
+            content_type="application/pdf",
+        )
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="upload", s3_key=new_s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if not uploaded:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to save updated PDF",
+        )
+
+    try:
+        url = s3_service.get_presigned_download_url(
+            object_name=new_s3_key,
+            expiration=3600,
+            filename=original_name,
+            disposition="inline",
+            content_type="application/pdf",
+        )
+    except ClientError as exc:
+        logger.exception("esign_pdf_pages_s3_error", stage="presign", s3_key=new_s3_key)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Storage error while updating the PDF",
+        ) from exc
+    if not url:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not generate download URL for updated PDF",
+        )
+
+    return TemplatePdfPagesResponse(
+        s3_key=new_s3_key,
+        page_count=_pdf_page_count(mutated),
+        url=url,
+    )
 
 
 class EsignTemplatePreviewRequest(SQLModel):
@@ -471,8 +668,32 @@ async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
 
 
 @global_router.post(
+    "/global-templates/pdf-pages",
+    response_model=TemplatePdfPagesResponse,
+    operation_id="mutate_global_esign_template_pdf_pages",
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+)
+async def mutate_global_template_pdf_pages(
+    request: TemplatePdfPagesRequest,
+    current_user: CurrentUser,
+) -> TemplatePdfPagesResponse:
+    """Insert a blank page after ``page_index`` or delete that page (global templates)."""
+    logger.info(
+        "global_template_pdf_pages",
+        admin_user_id=current_user.id,
+        action=request.action,
+        page_index=request.page_index,
+    )
+    return await _mutate_template_pdf_pages(
+        request,
+        new_s3_prefix="esign/templates/global",
+        tenant_prefixes=("esign/templates/global/",),
+    )
+
+
+@global_router.post(
     "/ai-detect-overlay",
-    response_model=OverlayAIDetectResponse,
+    response_model=OverlayAIDetectJobStatus,
     operation_id="global_ai_detect_esign_overlay",
     dependencies=[Depends(require_system_permission("system.audit.view"))],
     tags=["agent:esign"],
@@ -480,88 +701,64 @@ async def global_get_overlay_ai_config() -> OverlayAIConfigResponse:
 async def global_ai_detect_overlay_fields(
     request: OverlayAIDetectRequest,
     current_user: CurrentUser,
+    background_tasks: BackgroundTasks,
 ) -> Any:
-    """Use AI to detect form fields in a PDF (global/admin route).
+    """Queue AI overlay field detection for a PDF (global/admin route).
 
-    Same as the carrier-scoped version but for admin users managing
-    global templates (clientId=0 sentinel). Requires system.audit.view.
+    Returns a job immediately. Poll ``GET /ai-detect-overlay/{job_id}``
+    for per-page progress and the finished overlay_config.
     """
-    import asyncio
-
-    from fleetmule_core.integrations.s3 import get_s3_service
-
-    from src.services.overlay_ai_service import (
-        MAX_AI_DETECT_PDF_BYTES,
-        OverlayAiPageLimitExceeded,
-        detect_overlay_fields,
+    from src.services.overlay_ai_jobs import (
+        OverlayAiJobError,
+        public_job,
+        submit_overlay_ai_detect_job,
     )
-
-    _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
-    if (
-        not request.s3_key
-        or ".." in request.s3_key
-        or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
-    ):
-        raise HTTPException(status_code=400, detail="Invalid PDF reference.")
 
     logger.info(
         "global_ai_detect_overlay_access",
         admin_user_id=current_user.id,
         s3_key=request.s3_key,
     )
-
-    s3_service = get_s3_service()
-
-    pdf_bytes = await asyncio.get_running_loop().run_in_executor(
-        None, s3_service.download_file, request.s3_key
-    )
-    if not pdf_bytes:
-        raise HTTPException(status_code=404, detail="PDF file not found in storage")
-
-    if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
+    try:
+        job = await submit_overlay_ai_detect_job(
+            s3_key=request.s3_key,
+            fields_definition=request.fields_definition,
+            user_id=current_user.id,
+            client_id=0,
+            background_tasks=background_tasks,
         )
+    except OverlayAiJobError as exc:
+        raise _overlay_ai_http_error(exc) from exc
+    return OverlayAIDetectJobStatus.model_validate(public_job(job))
+
+
+@global_router.get(
+    "/ai-detect-overlay/{job_id}",
+    response_model=OverlayAIDetectJobStatus,
+    operation_id="global_get_esign_overlay_ai_job",
+    dependencies=[Depends(require_system_permission("system.audit.view"))],
+    tags=["agent:esign"],
+)
+async def global_get_ai_detect_overlay_job(
+    job_id: str,
+    current_user: CurrentUser,
+) -> Any:
+    """Poll a global overlay AI detection job started by the current admin."""
+    from src.services.overlay_ai_jobs import (
+        OverlayAiJobError,
+        get_overlay_ai_job,
+        public_job,
+    )
 
     try:
-        (
-            overlay_config,
-            _input_tokens,
-            _output_tokens,
-            detect_meta,
-        ) = await detect_overlay_fields(
-            pdf_bytes=pdf_bytes,
-            fields_definition=request.fields_definition,
+        job = await get_overlay_ai_job(
+            job_id=job_id,
+            user_id=current_user.id,
+            client_id=0,
         )
-    except OverlayAiPageLimitExceeded as exc:
-        logger.warning(
-            "ai_overlay_page_limit_exceeded",
-            page_count=exc.page_count,
-            max_pages=exc.max_pages,
-        )
-        raise HTTPException(status_code=413, detail=str(exc)) from exc
-    except Exception as exc:
-        logger.error("ai_overlay_detection_failed", error=str(exc))
-        raise HTTPException(
-            status_code=503,
-            detail="AI overlay detection is temporarily unavailable",
-        ) from exc
-
-    fields_count = (
-        len(overlay_config.get("fields", {}))
-        + len(overlay_config.get("checkboxes", {}))
-        + len(overlay_config.get("signatures", {}))
-    )
-
-    return OverlayAIDetectResponse(
-        overlay_config=overlay_config,
-        detected_fields_count=fields_count,
-        pages_analyzed=overlay_config.get("page_count", 0),
-        field_summary=detect_meta.get("field_summary"),
-        page_dimensions=detect_meta.get("page_dimensions"),
-        field_metadata=detect_meta.get("field_metadata"),
-    )
+    except OverlayAiJobError as exc:
+        raise _overlay_ai_http_error(exc) from exc
+    return OverlayAIDetectJobStatus.model_validate(public_job(job))
 
 
 @global_router.post(
@@ -843,7 +1040,10 @@ async def upload_esign_attachment(
                 header_content_type  # trust header for zip-based office formats
             )
 
-        if detected_type is None:
+        # Check membership, not merely "was something detected": the sniffer
+        # recognizes types this endpoint does not accept (HTML, for one), and
+        # `is not None` would wave those through.
+        if detected_type not in _ESIGN_ATTACHMENT_CONTENT_TYPES:
             raise HTTPException(
                 status_code=400,
                 detail="File content does not match any allowed file type. Allowed: PDF, PNG, JPEG, DOC, DOCX.",
@@ -1012,6 +1212,35 @@ async def get_overlay_ai_config_endpoint() -> OverlayAIConfigResponse:
     from src.services.overlay_ai_service import get_overlay_ai_config
 
     return OverlayAIConfigResponse(**get_overlay_ai_config())
+
+
+@pages_router.post(
+    "/templates/pdf-pages",
+    response_model=TemplatePdfPagesResponse,
+    operation_id="mutate_esign_template_pdf_pages",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+)
+async def mutate_template_pdf_pages(
+    request: TemplatePdfPagesRequest,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> TemplatePdfPagesResponse:
+    """Insert a blank page after ``page_index`` or delete that page."""
+    logger.info(
+        "template_pdf_pages",
+        user_id=current_user.id,
+        client_id=client.id,
+        action=request.action,
+        page_index=request.page_index,
+    )
+    return await _mutate_template_pdf_pages(
+        request,
+        new_s3_prefix=f"esign/attachments/{client.id}",
+        tenant_prefixes=(
+            f"esign/attachments/{client.id}/",
+            f"esign/{client.id}/",
+        ),
+    )
 
 
 @router.get(
@@ -4156,7 +4385,7 @@ async def restore_package(
 
 @router.post(
     "/templates/ai-detect-overlay",
-    response_model=OverlayAIDetectResponse,
+    response_model=OverlayAIDetectJobStatus,
     operation_id="ai_detect_esign_overlay_fields",
     dependencies=[Depends(require_carrier_permission("esign.manage"))],
     tags=["agent:esign"],
@@ -4166,173 +4395,77 @@ async def ai_detect_overlay_fields(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
+    background_tasks: BackgroundTasks,
 ) -> Any:
-    """Use AI to detect form fields in a PDF and generate an overlay config.
+    """Queue AI overlay field detection for a PDF template.
 
-    Downloads the PDF from S3 using the provided s3_key, sends it to Claude
-    via pydantic-ai, and returns a structured overlay_config with detected
-    text fields, checkboxes, and signature areas in PDF coordinate space.
-
-    Optionally accepts a fields_definition dict as a semantic hint so the AI
-    can map detected areas to known field IDs.
+    Validates the PDF and returns a job immediately. Poll
+    ``GET /templates/ai-detect-overlay/{job_id}`` for per-page progress
+    and the finished overlay_config. Detection runs two pages per Claude
+    vision batch in the background so the editor is not blocked by the
+    model round-trip.
     """
+    from src.services.overlay_ai_jobs import (
+        OverlayAiJobError,
+        public_job,
+        submit_overlay_ai_detect_job,
+        tenant_prefixes_for_client,
+    )
+
     try:
-        import asyncio
-
-        from fleetmule_core.integrations.s3 import get_s3_service
-
-        from src.services.overlay_ai_service import (
-            MAX_AI_DETECT_PDF_BYTES,
-            OVERLAY_AI_MODEL_SPEC,
-            OverlayAiPageLimitExceeded,
-            detect_overlay_fields,
+        job = await submit_overlay_ai_detect_job(
+            s3_key=request.s3_key,
+            fields_definition=request.fields_definition,
+            user_id=current_user.id,
+            client_id=client.id,
+            background_tasks=background_tasks,
+            tenant_prefixes=tenant_prefixes_for_client(client.id),
+            db=db,
+            check_usage=True,
         )
-
-        # Usage service imports — guarded because the module lands with the
-        # feat/usage-limits core branch; before that branch is merged the
-        # enforcement and recording are silently skipped.
-        try:
-            from fleetmule_core.services.usage.constants import (  # noqa: PLC0415
-                CATEGORY_DOCUMENT_AI,
-                SOURCE_DOC_EXTRACTION,
-            )
-            from fleetmule_core.services.usage.usage_service import (  # noqa: PLC0415
-                check_count_limit,
-                check_credit_limit,
-                record_usage,
-            )
-
-            _usage_available = True
-        except ImportError:
-            _usage_available = False
-
-        # Validate S3 key to prevent path traversal and cross-tenant access
-        _ALLOWED_S3_PREFIXES = ("esign/", "clients/")
-        if (
-            not request.s3_key
-            or ".." in request.s3_key
-            or not request.s3_key.startswith(_ALLOWED_S3_PREFIXES)
-        ):
-            raise HTTPException(status_code=400, detail="Invalid PDF reference.")
-
-        # Enforce per-tenant S3 key ownership — the key must belong to this carrier.
-        # Template PDFs are uploaded via /attachments/upload → esign/attachments/{id}/...
-        _TENANT_PREFIXES = (
-            f"clients/{client.id}/",
-            f"esign/{client.id}/",
-            f"esign/attachments/{client.id}/",
-        )
-        if not any(request.s3_key.startswith(p) for p in _TENANT_PREFIXES):
-            raise HTTPException(
-                status_code=403,
-                detail="Access denied: S3 key does not belong to this carrier.",
-            )
-
-        # Enforce usage limits before running the AI extraction.
-        if _usage_available:
-            _credit_allowed, _, _ = await check_credit_limit(
-                db, client.id, CATEGORY_DOCUMENT_AI
-            )
-            if not _credit_allowed:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Monthly Document AI credit limit reached.",
-                )
-
-            _count_allowed, _, _ = await check_count_limit(
-                db, client.id, SOURCE_DOC_EXTRACTION
-            )
-            if not _count_allowed:
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail="Monthly document extraction limit reached.",
-                )
-
-        s3_service = get_s3_service()
-
-        # Run blocking S3 download off the event loop
-        pdf_bytes = await asyncio.get_running_loop().run_in_executor(
-            None, s3_service.download_file, request.s3_key
-        )
-        if not pdf_bytes:
-            raise HTTPException(status_code=404, detail="PDF file not found in storage")
-
-        if len(pdf_bytes) > MAX_AI_DETECT_PDF_BYTES:
-            raise HTTPException(
-                status_code=413,
-                detail=f"PDF exceeds maximum allowed size of {MAX_AI_DETECT_PDF_BYTES // (1024 * 1024)} MB for AI detection.",
-            )
-
-        try:
-            (
-                overlay_config,
-                input_tokens,
-                output_tokens,
-                detect_meta,
-            ) = await detect_overlay_fields(
-                pdf_bytes=pdf_bytes,
-                fields_definition=request.fields_definition,
-            )
-        except OverlayAiPageLimitExceeded as exc:
-            logger.warning(
-                "ai_overlay_page_limit_exceeded",
-                page_count=exc.page_count,
-                max_pages=exc.max_pages,
-                carrier_id=client.id,
-            )
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        except Exception as exc:
-            logger.error("ai_overlay_detection_failed", error=str(exc))
-            raise HTTPException(
-                status_code=503,
-                detail="AI overlay detection is temporarily unavailable",
-            ) from exc
-
-        # Record usage after a successful extraction (best-effort).
-        if _usage_available:
-            try:
-                await record_usage(
-                    db=db,
-                    carrier_id=client.id,
-                    user_id=current_user.id,
-                    category=CATEGORY_DOCUMENT_AI,
-                    source=SOURCE_DOC_EXTRACTION,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    model_spec=OVERLAY_AI_MODEL_SPEC,
-                )
-                await db.commit()
-            except Exception:
-                logger.warning(
-                    "esign_overlay_usage_record_failed",
-                    carrier_id=client.id,
-                    exc_info=True,
-                )
-
-        fields_count = (
-            len(overlay_config.get("fields", {}))
-            + len(overlay_config.get("checkboxes", {}))
-            + len(overlay_config.get("signatures", {}))
-        )
-
-        return OverlayAIDetectResponse(
-            overlay_config=overlay_config,
-            detected_fields_count=fields_count,
-            pages_analyzed=overlay_config.get("page_count", 0),
-            field_summary=detect_meta.get("field_summary"),
-            page_dimensions=detect_meta.get("page_dimensions"),
-            field_metadata=detect_meta.get("field_metadata"),
-        )
-    except HTTPException:
-        raise
+    except OverlayAiJobError as exc:
+        raise _overlay_ai_http_error(exc) from exc
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("ai_detect_overlay_failed", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to detect overlay fields: {exc}",
         ) from exc
+    return OverlayAIDetectJobStatus.model_validate(public_job(job))
+
+
+@router.get(
+    "/templates/ai-detect-overlay/{job_id}",
+    response_model=OverlayAIDetectJobStatus,
+    operation_id="get_esign_overlay_ai_job",
+    dependencies=[Depends(require_carrier_permission("esign.manage"))],
+    tags=["agent:esign"],
+)
+async def get_ai_detect_overlay_job(
+    job_id: str,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Poll an overlay AI detection job started by the current user."""
+    from src.services.overlay_ai_jobs import (
+        OverlayAiJobError,
+        get_overlay_ai_job,
+        public_job,
+    )
+
+    try:
+        job = await get_overlay_ai_job(
+            job_id=job_id,
+            user_id=current_user.id,
+            client_id=client.id,
+        )
+    except OverlayAiJobError as exc:
+        raise _overlay_ai_http_error(exc) from exc
+    return OverlayAIDetectJobStatus.model_validate(public_job(job))
 
 
 # ---------------------------------------------------------------------------

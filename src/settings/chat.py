@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import Any
+import json
+from typing import Annotated, Any
 
-from pydantic import Field, SecretStr
-from pydantic_settings import BaseSettings
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode
 
 
 class ChatSettings(BaseSettings):
@@ -17,6 +18,82 @@ class ChatSettings(BaseSettings):
 
     # ── Feature flag ─────────────────────────────────────────────────────
     CHAT_ENABLED: bool = False
+
+    # ── Molly Autopilot (inbound-message triage) ─────────────────────────
+    # Platform master switch, separate from the per-carrier ``enabled`` and
+    # ``claim_autopilot_enabled`` columns. Those two govern what Molly is
+    # allowed to *do*; this one governs whether she reads at all.
+    #
+    # Needed because reading is not free. Classification is a Gemini call and a
+    # metered ``uc_autopilot_triage`` usage row per inbound message, on every
+    # carrier, from the moment the code deploys — while the per-carrier
+    # switches only gate the actions further downstream. Without this flag a
+    # deploy silently bills every carrier for a feature none of them enabled.
+    #
+    # Defaults False so it fails closed: an environment that never sets
+    # ``APP_AUTOPILOT_ENABLED`` runs no classification and spends nothing.
+    # Turning it on means adding the var to the ECS task's env — the Pydantic
+    # default is what runs otherwise.
+    AUTOPILOT_ENABLED: bool = False
+
+    # Which carriers Molly may read at all, on top of the platform switch above
+    # and the carrier's own ``CarrierAutopilotConfig.enabled``. All three must
+    # say yes; ``services/autopilot/pilot.py`` owns the question and the reason
+    # each switch exists.
+    #
+    # Empty means **no carrier**, which is what makes it fail closed: an
+    # environment that never sets it spends nothing however many carriers flip
+    # their own switch. Accepts a JSON array or a comma-separated string, since
+    # what an ECS task definition carries is usually the latter.
+    AUTOPILOT_CARRIER_ALLOWLIST: Annotated[set[int], NoDecode] = Field(
+        default_factory=set
+    )
+
+    # Which allowlisted carriers Molly may *act* on. Everyone else in the
+    # allowlist is in shadow mode: classify, record the classification, record
+    # an ``AutopilotActionEvent(status="suggested")`` saying what she would have
+    # done, and stop — whatever the ladder says.
+    #
+    # Empty means **no carrier acts**, in the same direction as the allowlist
+    # and for the same reason: being named once buys a read, acting has to be
+    # asked for separately, so a carrier added to the pilot and forgotten here
+    # stays in shadow. Naming a carrier here without allowlisting it does
+    # nothing — this widens what follows a read, it never authorises one.
+    AUTOPILOT_LIVE_CARRIERS: Annotated[set[int], NoDecode] = Field(default_factory=set)
+
+    @field_validator(
+        "AUTOPILOT_CARRIER_ALLOWLIST", "AUTOPILOT_LIVE_CARRIERS", mode="before"
+    )
+    @classmethod
+    def _parse_carrier_ids(cls, value: Any) -> Any:
+        """Accept ``62,17`` as well as ``[62, 17]``.
+
+        Pydantic parses a ``set[int]`` from JSON only, and an operator setting
+        an ECS environment variable writes the comma form. Without this, the
+        deploy that turns the pilot on refuses to boot over a value that reads
+        as perfectly ordinary — at exactly the moment somebody is enabling a
+        carrier for the first time.
+
+        ``NoDecode`` on the annotation is the half that makes this reachable:
+        the env source decodes JSON for a complex type *before* any validator
+        runs, so without it a comma-separated value raises ``SettingsError``
+        out of the source and this function never sees the string.
+
+        An entry that is not an integer fails the boot rather than being
+        dropped. Skipping it would quietly shrink the allowlist — a carrier out
+        of the pilot, with a log line as the only evidence — and a refusal at
+        startup is read by the person who just typed the value.
+        """
+        if not isinstance(value, str):
+            return value
+        text = value.strip()
+        if not text:
+            return set()
+        if text.startswith("["):
+            # ``NoDecode`` turned the source's JSON handling off for this
+            # field, so the bracket form is this function's job too.
+            return json.loads(text)
+        return {part.strip() for part in text.split(",") if part.strip()}
 
     # ── UI model picker ──────────────────────────────────────────────────
     CHAT_ALLOWED_MODELS: list[str] = Field(

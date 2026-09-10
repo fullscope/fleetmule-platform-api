@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import Literal, NamedTuple
 from urllib.parse import urlencode
 
 import httpx
@@ -111,6 +112,20 @@ def provider_slug(provider: ConnectorProvider) -> str:
 _STATE_TOKEN_EXPIRE_SECONDS = 600
 _STATE_TOKEN_TYPE = "connector_oauth_state"
 
+ReturnTo = Literal["settings", "onboarding"]
+_DEFAULT_RETURN_TO: ReturnTo = "settings"
+_VALID_RETURN_TO: frozenset[str] = frozenset({"settings", "onboarding"})
+
+
+class StateTokenPayload(NamedTuple):
+    """Decoded consent-flow state token: who granted consent, and where the
+    callback should send them back to (Settings page vs. the "Meet Molly"
+    onboarding wizard)."""
+
+    user_id: int
+    return_to: ReturnTo
+
+
 # Refresh a cached access token this many seconds before Google's expiry so
 # a token handed to an agent turn cannot die mid-turn.
 _EXPIRY_SLACK_SECONDS = 300
@@ -145,8 +160,13 @@ def redirect_uri(provider: ConnectorProvider) -> str:
     return f"{base}/api/v1/connections/{provider_slug(provider)}/callback"
 
 
-def create_state_token(user_id: int) -> str:
-    """Mint the ``state`` JWT that survives the round-trip through Google."""
+def create_state_token(user_id: int, return_to: ReturnTo = _DEFAULT_RETURN_TO) -> str:
+    """Mint the ``state`` JWT that survives the round-trip through Google.
+
+    ``return_to`` tells the callback where to send the browser once the
+    connection is stored — back to Settings (default) or back to the "Meet
+    Molly" onboarding wizard.
+    """
     from datetime import UTC, datetime, timedelta  # noqa: PLC0415
 
     settings = get_settings()
@@ -154,24 +174,35 @@ def create_state_token(user_id: int) -> str:
         "exp": datetime.now(UTC) + timedelta(seconds=_STATE_TOKEN_EXPIRE_SECONDS),
         "sub": str(user_id),
         "type": _STATE_TOKEN_TYPE,
+        "return_to": return_to,
     }
     return jwt.encode(payload, _jwt_secret(), algorithm=settings.ALGORITHM)
 
 
-def decode_state_token(token: str) -> int:
-    """Validate a consent-flow state token and return the user id.
+def decode_state_token(token: str) -> StateTokenPayload:
+    """Validate a consent-flow state token and return the user id + return_to.
 
     Raises ``jwt.InvalidTokenError`` if expired, malformed, or of a
-    different token type (an access token must not pass as state).
+    different token type (an access token must not pass as state). A
+    missing or unrecognized ``return_to`` claim falls back to ``"settings"``
+    so state tokens minted before this claim existed (in-flight OAuth
+    round-trips at deploy time) keep working.
     """
     settings = get_settings()
     payload = jwt.decode(token, _jwt_secret(), algorithms=[settings.ALGORITHM])
     if payload.get("type") != _STATE_TOKEN_TYPE:
         raise jwt.InvalidTokenError("Not a connector OAuth state token")
-    return int(payload["sub"])
+    return_to = payload.get("return_to")
+    if return_to not in _VALID_RETURN_TO:
+        return_to = _DEFAULT_RETURN_TO
+    return StateTokenPayload(user_id=int(payload["sub"]), return_to=return_to)
 
 
-def build_authorize_url(user_id: int, provider: ConnectorProvider) -> str:
+def build_authorize_url(
+    user_id: int,
+    provider: ConnectorProvider,
+    return_to: ReturnTo = _DEFAULT_RETURN_TO,
+) -> str:
     """Build Google's consent URL for *provider*.
 
     ``access_type=offline`` + ``prompt=consent`` force a refresh token to be
@@ -187,7 +218,7 @@ def build_authorize_url(user_id: int, provider: ConnectorProvider) -> str:
         "scope": " ".join(provider_scopes(provider)),
         "access_type": "offline",
         "prompt": "consent",
-        "state": create_state_token(user_id),
+        "state": create_state_token(user_id, return_to=return_to),
     }
     return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 

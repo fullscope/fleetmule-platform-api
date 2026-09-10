@@ -14,6 +14,7 @@ import re
 from datetime import UTC, datetime
 
 import structlog
+from fleetmule_core.integrations.permits.failure_capture import capture_permit_run
 from fleetmule_core.integrations.permits.http_base import (
     PermitFailureSummary,
     PermitOperationError,
@@ -27,27 +28,154 @@ from src.workers.celery_app import app
 logger = structlog.get_logger(__name__)
 
 
+def _sync_preserves_status(status) -> bool:
+    """Whether an inventory sync must leave this permit's status alone.
+
+    An inventory listing answers "is this vehicle registered with the portal",
+    which is not the same question as "what is this permit's status". The two
+    only look equivalent while every status is something the portal decides.
+    ``cancelled`` is not: it records a carrier's own irreversible instruction,
+    and several states keep listing a cancelled vehicle until its term runs
+    out, so the listing goes on saying "present" long after the answer stopped
+    meaning "active".
+
+    Without this the sync and ``_mark_permits_cancelled`` become two writers
+    of one field that disagree — the cancel flips ``synced`` to ``cancelled``,
+    the next sync flips it back, and each side is reachable from the other's
+    output, so the row alternates for as long as the portal lists the vehicle.
+    The permit reads as live again on the vehicle's permit tab and to the
+    renewal sweep, which is how a deliberately cancelled permit gets re-ordered.
+
+    A status is listed here when the portal's inventory cannot speak to it.
+    ``expired`` is the next candidate — nothing writes it today, so adding it
+    now would be an untested guard for a state that cannot occur.
+    """
+    from fleetmule_core.models.permit import PermitStatus  # noqa: PLC0415
+
+    return status in {PermitStatus.cancelled}
+
+
 def _failure_result(exc: PermitOperationError) -> dict:
     """Convert a structured PermitOperationError into a task result dict.
 
-    Returns a dict the frontend can render in a failure modal: ``failure`` is
-    the full structured summary, while ``error``/``message`` stay populated for
-    the existing toast/branching fallbacks.
+    Returns a dict the frontend (and the AI agent) can render in a failure
+    modal: ``failure`` is the PUBLIC view (see ``_summary_result``'s
+    docstring), while ``error``/``message`` stay populated for the existing
+    toast/branching fallbacks.
     """
     return _summary_result(exc.summary)
 
 
 def _summary_result(summary: PermitFailureSummary) -> dict:
-    """Task result dict carrying a structured failure summary."""
+    """Task result dict carrying a structured failure summary.
+
+    Both ``failure`` and the top-level ``message`` are sanitized before this
+    function returns — PERM-LEAK-02. ``failure`` is built from
+    :func:`public_failure_view`, never ``summary.to_dict()`` directly, and
+    ``message`` (``summary.headline()``/``summary.detail``, both free text a
+    portal client wrote) is passed through :func:`scrub_message`. Every call
+    site in this module calls this only after ``report(summary)`` (the
+    dev-alert/Linear reporter) has already run and mutated ``summary.evidence``
+    in place with a presigned S3 screenshot URL and a Linear issue reference;
+    those channels already have the full object by the time this function
+    builds the Celery result, so none of ``evidence``, the raw ``detail``, or
+    unscrubbed free text may be carried into it. This dict is what is stored
+    in the Celery/Redis result backend and read verbatim by
+    ``get_permit_task_status`` — sanitizing here, not just on the way out of
+    the API, means none of it is ever written to the result backend at all.
+    """
+    from src.services.permit_failure_public import public_failure_view, scrub_message
+
+    # A portal-side outage leads with "the portal is having issues, try
+    # later" — its step-level detail only reads like a fault of ours.
+    # Anything else keeps the specifics, which is what the operator acts on.
+    message = summary.headline() if summary.portal_issue else summary.detail
     return {
         "success": False,
         "error": summary.category,
-        # A portal-side outage leads with "the portal is having issues, try
-        # later" — its step-level detail only reads like a fault of ours.
-        # Anything else keeps the specifics, which is what the operator acts on.
-        "message": summary.headline() if summary.portal_issue else summary.detail,
-        "failure": summary.to_dict(),
+        "message": scrub_message(message, category=summary.category),
+        "failure": public_failure_view(summary.to_dict()),
     }
+
+
+def _op_result_payload(op_result) -> dict:
+    """Task result dict for a completed portal operation, success or not.
+
+    ``failure`` is the PUBLIC view and ``message`` is passed through
+    :func:`scrub_message` — see ``_summary_result``'s docstring for why this
+    is safe to build after the caller's ``report(op_result.failure, ...)``
+    has already run (every call site in this module reports before building
+    this payload).
+    """
+    from src.services.permit_failure_public import public_failure_view, scrub_message
+
+    error_code = op_result.error if isinstance(op_result.error, str) else None
+    return {
+        "success": op_result.success,
+        "message": scrub_message(op_result.message, category=error_code),
+        "error": op_result.error,
+        "failure": (
+            public_failure_view(op_result.failure.to_dict())
+            if op_result.failure
+            else None
+        ),
+    }
+
+
+def _failure_reporter(
+    *,
+    source: str,
+    operation: str,
+    permit_type: str,
+    carrier_id: int,
+    vehicle_id: int | None = None,
+    vin: str | None = None,
+    user_id: int | None = None,
+):
+    """Bind one action's context, and return a coroutine to call on failure.
+
+    The per-vehicle portal actions — add, remove, list, sync — each have three
+    or four places a portal failure can leave the function, and every one of
+    them needs the same six arguments passed to the same reporter. Binding
+    them once at the top of the action means a new failure branch is one
+    ``await report(summary)`` rather than six arguments a future edit can get
+    subtly wrong (the carrier id of the wrong carrier, an operation label that
+    silently merges this action's tickets with another's).
+
+    ``operation`` is part of the Linear de-duplication fingerprint, so giving
+    each action its own label is what keeps a failed *removal* from being
+    recorded as another occurrence of a failed *get permit* on the same
+    vehicle — two genuinely different bugs that would otherwise share a
+    ticket.
+
+    Setup problems (no config, no credential, no client for this portal) do
+    **not** go through here. They are the carrier's own configuration to fix,
+    and paging engineering for them is the noise this reporting exists to
+    avoid — the same policy ``_looks_like_operator_error`` applies to wrong
+    passwords.
+    """
+
+    async def report(summary, message: str = "") -> None:
+        try:
+            from src.services.permit_dev_alert_service import report_permit_failure
+
+            detail = message or (getattr(summary, "detail", None) if summary else "")
+            await report_permit_failure(
+                None,
+                source=source,
+                operation=operation,
+                portal=permit_type,
+                carrier_id=carrier_id,
+                vehicle_id=vehicle_id,
+                vin=vin,
+                user_id=user_id,
+                error_message=detail or "",
+                summary=summary,
+            )
+        except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+            logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
+    return report
 
 
 # ── Inventory-fetch failure summaries ─────────────────────────────────────────
@@ -164,23 +292,28 @@ def sync_permit_inventory(
     client, lists vehicles, then upserts VehiclePermit records for any vehicle
     that already exists locally (matched by VIN).
     """
-    try:
-        return run_async(_sync_inventory(carrier_id, permit_type, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_sync_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            run_async(
-                _update_config_sync_status(carrier_id, permit_type, "failed", str(exc))
+            return run_async(_sync_inventory(carrier_id, permit_type, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_sync_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
             )
-            raise
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                run_async(
+                    _update_config_sync_status(
+                        carrier_id, permit_type, "failed", str(exc)
+                    )
+                )
+                raise
 
 
 async def _sync_inventory(
@@ -192,6 +325,7 @@ async def _sync_inventory(
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from fleetmule_core.models.driver import Vehicle
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
+    from sqlalchemy import func
     from sqlmodel import select
 
     from src.services.permit_credential_service import resolve_permit_credential
@@ -232,6 +366,13 @@ async def _sync_inventory(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="sync_inventory",
+            operation="Sync permit inventory",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+        )
+
         # 4. Establish session (use Redis cookie cache when available)
         cache = await _get_cookie_cache()
         await _release_db(db)
@@ -251,6 +392,7 @@ async def _sync_inventory(
             await _update_config_sync_status(
                 carrier_id, permit_type, "failed", exc.summary.headline()
             )
+            await report(exc.summary)
             return _failure_result(exc)
         finally:
             if cache:
@@ -270,19 +412,31 @@ async def _sync_inventory(
             await _update_config_sync_status(
                 carrier_id, permit_type, "failed", exc.summary.headline()
             )
+            await report(exc.summary)
             return _failure_result(exc)
 
         # 6. Batch-load local vehicles and existing permits (avoids N+1 queries)
-        portal_vins = [pv.get("VIN", "") for pv in portal_vehicles]
+        #
+        # Matched on the normalized VIN on both sides, the way
+        # _persist_portal_inventory already does: nothing validates
+        # ``vehicles.vin`` on write, so an exact match drops a vehicle stored
+        # with padding or in lower case and the sync then treats it as one we
+        # do not have — no permit row, and nothing for a later cancellation to
+        # mark cancelled.
+        portal_vins = [(pv.get("VIN") or "").strip().upper() for pv in portal_vehicles]
         portal_vins = [v for v in portal_vins if v]  # strip empty
 
         # Batch: all carrier vehicles whose VIN is in the portal list
         v_stmt = select(Vehicle).where(
             Vehicle.client_id == carrier_id,
-            Vehicle.vin.in_(portal_vins),
+            func.upper(func.trim(Vehicle.vin)).in_(portal_vins),
         )
         v_result = await db.execute(v_stmt)
-        local_vehicles = {v.vin: v for v in v_result.scalars().all()}
+        local_vehicles = {
+            v.vin.strip().upper(): v
+            for v in v_result.scalars().all()
+            if v.vin and v.vin.strip()
+        }
 
         # Batch: all existing permits for this carrier + permit_type
         p_stmt = select(VehiclePermit).where(
@@ -296,7 +450,7 @@ async def _sync_inventory(
         synced_count = 0
         now = datetime.now(UTC)
         for pv in portal_vehicles:
-            vin = pv.get("VIN", "")
+            vin = (pv.get("VIN") or "").strip().upper()
             if not vin:
                 continue
 
@@ -306,7 +460,11 @@ async def _sync_inventory(
 
             permit = existing_permits.get(vehicle.id)
             if permit:
-                permit.status = PermitStatus.synced
+                # The observational fields still refresh: the portal really
+                # did list this vehicle, and that is worth recording even on
+                # a permit whose status the listing has no say over.
+                if not _sync_preserves_status(permit.status):
+                    permit.status = PermitStatus.synced
                 permit.portal_vehicle_guid = pv.get("Guid")
                 permit.last_synced_at = now
                 permit.portal_data = pv
@@ -373,22 +531,28 @@ def fetch_full_inventory(
     updates the job's status/progress. Cancellation is cooperative — the loop
     polls ``PermitInventoryFetch.cancel_requested`` between units.
     """
-    try:
-        return run_async(
-            _fetch_full_inventory(fetch_id, carrier_id, permit_type, user_id)
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_fetch_full_inventory_failed",
-            fetch_id=fetch_id,
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
-        # No retries: mark the job failed so the UI stops showing "in progress".
-        run_async(_mark_fetch_failed(fetch_id, carrier_id, permit_type, exc))
-        raise
+    # Opened in the synchronous task body so both `run_async` calls below share
+    # one evidence object — the failure is reported from the second, and the
+    # screenshot/log that explain it were collected in the first. See
+    # `capture_permit_run`.
+    with capture_permit_run():
+        try:
+            return run_async(
+                _fetch_full_inventory(fetch_id, carrier_id, permit_type, user_id)
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_fetch_full_inventory_failed",
+                fetch_id=fetch_id,
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
+            )
+            # No retries: mark the job failed so the UI stops showing
+            # "in progress".
+            run_async(_mark_fetch_failed(fetch_id, carrier_id, permit_type, exc))
+            raise
 
 
 async def _fetch_full_inventory(
@@ -658,7 +822,8 @@ async def _persist_portal_inventory(
             now = datetime.now(UTC)
             permit = existing_permits.get(vehicle.id)
             if permit:
-                permit.status = PermitStatus.synced
+                if not _sync_preserves_status(permit.status):
+                    permit.status = PermitStatus.synced
                 permit.portal_vehicle_guid = norm["portal_guid"]
                 permit.last_synced_at = now
                 permit.portal_data = raw
@@ -774,18 +939,21 @@ def request_hut_vehicle_list(
     (:func:`ingest_hut_vehicle_list`) completes the job when the CSV arrives, or
     the beat sweeper fails it after the timeout.
     """
-    try:
-        return run_async(_request_hut_vehicle_list(fetch_id, carrier_id))
-    except Exception as exc:
-        logger.error(
-            "permit_hut_request_failed",
-            fetch_id=fetch_id,
-            carrier_id=carrier_id,
-            error=str(exc),
-            exc_info=True,
-        )
-        run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", exc))
-        raise
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
+        try:
+            return run_async(_request_hut_vehicle_list(fetch_id, carrier_id))
+        except Exception as exc:
+            logger.error(
+                "permit_hut_request_failed",
+                fetch_id=fetch_id,
+                carrier_id=carrier_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            run_async(_mark_fetch_failed(fetch_id, carrier_id, "new_york", exc))
+            raise
 
 
 async def _request_hut_vehicle_list(fetch_id: int, carrier_id: int) -> dict:
@@ -1240,6 +1408,37 @@ async def _sweep_stale_inventory_fetches() -> dict:
     return {"swept": swept}
 
 
+@app.task(
+    name="src.workers.tasks.permit_sync.sweep_stale_permit_runs",
+    soft_time_limit=120,
+    time_limit=180,
+)
+def sweep_stale_permit_runs() -> dict:
+    """Beat task: close permit-acquisition runs that no worker is executing.
+
+    A run only leaves ``queued``/``running`` when the task that owns it writes
+    the outcome, so a task that never ran (worker down, message lost on a
+    restart) or that died mid-run leaves the row claiming to be live forever.
+
+    Readers already apply the same freshness cutoff, so this is not what keeps
+    the permit page honest or what stops an abandoned run blocking the next
+    request — both hold without it. What it fixes is the record: without this,
+    a run's stored status is a claim nobody ever retracts, and every later
+    count of how permit requests turned out is wrong by however many workers
+    have died.
+    """
+    return run_async(_sweep_stale_permit_runs())
+
+
+async def _sweep_stale_permit_runs() -> dict:
+    from src.services.permit_run_service import expire_stale_permit_runs
+
+    async with get_async_db() as db:
+        expired = await expire_stale_permit_runs(db)
+
+    return {"expired": expired}
+
+
 # ── list_vehicles_browser ─────────────────────────────────────────────────────
 
 
@@ -1263,20 +1462,23 @@ def list_vehicles_browser(
     Runs in the browser-worker where Playwright + Chromium are installed.
     Returns ``{"success": True, "vehicles": [...]}`` on success.
     """
-    try:
-        return run_async(_list_vehicles_browser(carrier_id, permit_type, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_list_vehicles_browser_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(_list_vehicles_browser(carrier_id, permit_type, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_list_vehicles_browser_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
 
 
 async def _list_vehicles_browser(
@@ -1318,6 +1520,14 @@ async def _list_vehicles_browser(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="list_vehicles",
+            operation="List portal vehicles",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+            user_id=user_id,
+        )
+
         # Kentucky (and any future HTTP-based portal) requires an explicit
         # session login before data operations — the httpx client reads
         # cookies from self._cookies which is empty until ensure_session()
@@ -1344,6 +1554,7 @@ async def _list_vehicles_browser(
                     permit_type=permit_type,
                     category=exc.summary.category,
                 )
+                await report(exc.summary)
                 return _failure_result(exc)
             except Exception as login_exc:
                 logger.warning(
@@ -1352,6 +1563,10 @@ async def _list_vehicles_browser(
                     permit_type=permit_type,
                     error=str(login_exc),
                 )
+                # Unclassified, so `_looks_like_operator_error` cannot suppress
+                # it — which is what we want: an unexpected login crash is
+                # exactly the case engineering has to see.
+                await report(None, f"Portal login failed: {str(login_exc)[:200]}")
                 return {
                     "success": False,
                     "error": "login_failed",
@@ -1371,6 +1586,7 @@ async def _list_vehicles_browser(
                 permit_type=permit_type,
                 category=exc.summary.category,
             )
+            await report(exc.summary)
             return _failure_result(exc)
 
         # Normalise to snake_case so the frontend PortalVehicleRead type
@@ -1423,23 +1639,28 @@ def add_vehicle_to_portal(
     overrides: dict | None = None,
 ) -> dict:
     """Add a vehicle to the portal inventory."""
-    try:
-        return run_async(
-            _add_vehicle(carrier_id, permit_type, vehicle_id, user_id, overrides or {})
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_add_vehicle_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vehicle_id=vehicle_id,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(
+                _add_vehicle(
+                    carrier_id, permit_type, vehicle_id, user_id, overrides or {}
+                )
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_add_vehicle_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vehicle_id=vehicle_id,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
 
 
 async def _add_vehicle(
@@ -1490,6 +1711,16 @@ async def _add_vehicle(
         if not portal_client:
             return {"success": False, "error": f"No client for {permit_type}"}
 
+        report = _failure_reporter(
+            source="add_vehicle",
+            operation="Add vehicle to portal",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+            vehicle_id=vehicle_id,
+            vin=vehicle.vin,
+            user_id=user_id,
+        )
+
         cache = await _get_cookie_cache()
         await _release_db(db)
         try:
@@ -1506,6 +1737,7 @@ async def _add_vehicle(
                 vehicle_id=vehicle_id,
                 category=exc.summary.category,
             )
+            await report(exc.summary)
             return _failure_result(exc)
         finally:
             if cache:
@@ -1537,23 +1769,97 @@ async def _add_vehicle(
             success=op_result.success,
             message=op_result.message,
         )
-        return {
-            "success": op_result.success,
-            "message": op_result.message,
-            "error": op_result.error,
-            "failure": op_result.failure.to_dict() if op_result.failure else None,
-        }
+        if not op_result.success:
+            await report(op_result.failure, op_result.message)
+        return _op_result_payload(op_result)
 
 
 # ── remove_vehicle_from_portal ─────────────────────────────────────────────────
+
+
+def _unknown_cancellation_outcome(*, portal_call_attempted: bool) -> dict:
+    """Result for a cancellation that died without classifying itself.
+
+    Two different facts, and the difference is the whole point. A failure
+    before anything was sent to the portal leaves the registration untouched,
+    so saying "try again" is safe and true. A failure once the portal call was
+    under way leaves the outcome genuinely unknown — the cancellation may have
+    landed — and telling the operator to try again there is how a re-bought
+    permit gets cancelled a second time.
+
+    Both branches are read by the web UI and by Molly, and both act on what
+    this says. So the ambiguous case asserts nothing it cannot back: it names
+    the uncertainty and sends the reader to the portal, which is the only
+    place that holds the answer.
+    """
+    if portal_call_attempted:
+        return {
+            "success": False,
+            "error": "automation_error",
+            "message": (
+                "The cancellation stopped partway through and its outcome is "
+                "unknown. Check the portal before trying again."
+            ),
+            "failure": {
+                "title": "This cancellation did not finish",
+                "detail": (
+                    "The request reached the state portal but stopped before "
+                    "confirming. The permit may or may not have been "
+                    "cancelled, and our records were not updated either way."
+                ),
+                "category": "automation_error",
+                "suggested_action": (
+                    "Check the vehicle in the state portal before doing "
+                    "anything else. Do not run the cancellation again until "
+                    "you know whether the first one went through — a second "
+                    "run can cancel a permit that was bought again."
+                ),
+                "portal_issue": None,
+                "portal_name": None,
+                "retry_eligible": False,
+                "evidence": {},
+            },
+        }
+    return {
+        "success": False,
+        "error": "automation_error",
+        "message": (
+            "The cancellation could not be started. Nothing was sent to the "
+            "portal, so the permit is unchanged."
+        ),
+        "failure": {
+            "title": "This cancellation could not be started",
+            "detail": (
+                "The request stopped before anything was sent to the state "
+                "portal. The permit is untouched and nothing was cancelled."
+            ),
+            "category": "automation_error",
+            "suggested_action": "Try again in a few minutes.",
+            "portal_issue": None,
+            "portal_name": None,
+            "retry_eligible": False,
+            "evidence": {},
+        },
+    }
 
 
 @app.task(
     name="src.workers.tasks.permit_sync.remove_vehicle_from_portal",
     bind=True,
     queue="permits",
-    max_retries=3,
-    retry_backoff=True,
+    # Deliberately no retries. Every other permit task can be re-run at worst
+    # for the cost of a wasted portal session; this one ends a registration
+    # with the state, irreversibly and with no refund on most portals. An
+    # automatic retry cannot tell a failure that never reached the portal from
+    # one that reached it and then lost the connection, so it would ask the
+    # state to cancel a vehicle that may already be cancelled — or one the
+    # carrier has since re-registered.
+    #
+    # Pricing the two misfires decides the direction: without retries a
+    # transient blip before the portal call surfaces as a failure the operator
+    # re-runs by hand — cheap, loud, and their choice. With them, the misfire
+    # is a second real cancellation — expensive, silent, and irreversible.
+    max_retries=0,
     soft_time_limit=420,
     time_limit=480,
 )
@@ -1566,23 +1872,43 @@ def remove_vehicle_from_portal(
     user_id: int | None = None,
 ) -> dict:
     """Remove a vehicle from the portal inventory."""
-    try:
-        return run_async(
-            _remove_vehicle(carrier_id, permit_type, vin, portal_vehicle_guid, user_id)
-        )
-    except Exception as exc:
-        logger.error(
-            "permit_remove_vehicle_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            vin=vin,
-            error=str(exc),
-            exc_info=True,
-        )
+    # Opened in the synchronous task body so every `run_async` call below
+    # shares one evidence object — see `capture_permit_run`.
+    with capture_permit_run():
+        # The one fact the handler below cannot recover on its own: an
+        # exception can arrive at any point (a soft time limit is raised into
+        # whatever frame is running), and what the operator must be told
+        # depends entirely on whether the portal was reached before it did.
+        progress = {"portal_call_attempted": False}
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(
+                _remove_vehicle(
+                    carrier_id,
+                    permit_type,
+                    vin,
+                    portal_vehicle_guid,
+                    user_id,
+                    progress=progress,
+                )
+            )
+        except Exception as exc:
+            logger.error(
+                "permit_remove_vehicle_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vin,
+                error=str(exc),
+                exc_info=True,
+            )
+            # Returned rather than raised so the surface gets a result it can
+            # read. A raised exception reaches the poller as an unclassified
+            # death, and the only honest thing it can say then is "we do not
+            # know" — which is a worse answer than the one available here,
+            # where the coroutine has already recorded whether the portal was
+            # reached.
+            return _unknown_cancellation_outcome(
+                portal_call_attempted=progress["portal_call_attempted"]
+            )
 
 
 async def _remove_vehicle(
@@ -1591,8 +1917,19 @@ async def _remove_vehicle(
     vin: str,
     portal_vehicle_guid: str,
     user_id: int | None,
+    *,
+    progress: dict[str, bool] | None = None,
 ) -> dict:
-    """Load credentials, call remove_vehicle on the portal client."""
+    """Load credentials, call remove_vehicle on the portal client.
+
+    *progress* is an out-channel, not an input: the flag is flipped the
+    instant the portal call is entered, so a caller holding the dict can tell
+    a failure that never reached the state from one that may already have
+    cancelled. It only matters when this coroutine does not get to return —
+    a soft time limit, a killed connection — which is exactly when the
+    difference is worth the most. Callers that never see such a failure (the
+    tests) can leave it off.
+    """
     from fleetmule_core.integrations.permits.http_base import BaseHTTPPermitClient
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from sqlmodel import select
@@ -1624,12 +1961,29 @@ async def _remove_vehicle(
             }
 
         # New Mexico cancels through its browser automation (see
-        # _get_new_mexico_automation); every other portal uses its HTTP client.
-        portal_client = _get_new_mexico_automation(
-            permit_type, credential, config
-        ) or _get_portal_client(permit_type, credential, config)
-        if not portal_client:
+        # _get_new_mexico_automation), most portals through their HTTP client,
+        # and New York through the browser automation that owns the OSCAR
+        # cancel wizard — it has no HTTP client to fall back on.
+        portal_client = (
+            _get_new_mexico_automation(permit_type, credential, config)
+            or _get_portal_client(permit_type, credential, config)
+            or _get_browser_automation(permit_type, credential, config)
+        )
+        # Not every automation implements cancellation — the browser fallback
+        # in particular serves credential verification for portals that have no
+        # cancel flow. Checking here turns that into a clean failure instead of
+        # an AttributeError the task would retry.
+        if portal_client is None or not hasattr(portal_client, "remove_vehicle"):
             return {"success": False, "error": f"No client for {permit_type}"}
+
+        report = _failure_reporter(
+            source="remove_vehicle",
+            operation="Remove vehicle from portal",
+            permit_type=permit_type,
+            carrier_id=carrier_id,
+            vin=vin,
+            user_id=user_id,
+        )
 
         # Browser automations open and log into their own browser per operation
         # and have no cookie-backed session to establish.
@@ -1650,6 +2004,7 @@ async def _remove_vehicle(
                     vin=vin,
                     category=exc.summary.category,
                 )
+                await report(exc.summary)
                 return _failure_result(exc)
             finally:
                 if cache:
@@ -1658,6 +2013,10 @@ async def _remove_vehicle(
         # The snapshot row is deleted below, after a removal that runs a browser
         # for minutes on some portals — don't hold the connection through it.
         await _release_db(db)
+        if progress is not None:
+            # Set before the await, not after: everything past this line is
+            # ambiguous, including the await never returning.
+            progress["portal_call_attempted"] = True
         try:
             op_result = await portal_client.remove_vehicle(vin, portal_vehicle_guid)
         except PermitOperationError as exc:
@@ -1671,7 +2030,24 @@ async def _remove_vehicle(
                 vin=vin,
                 category=exc.summary.category,
             )
+            await report(exc.summary)
             return _failure_result(exc)
+        except Exception as exc:
+            # Anything the automation did not classify — a browser timeout, a
+            # dropped connection. Converted here rather than allowed to escape
+            # because escaping makes it an unclassified task death, and the
+            # only thing the poller can say about one of those is "we do not
+            # know" for every task alike. Here the portal call is known to
+            # have been under way, so the operator gets the specific warning.
+            logger.error(
+                "permit_remove_vehicle_unclassified_error",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                vin=vin,
+                error=str(exc),
+                exc_info=True,
+            )
+            return _unknown_cancellation_outcome(portal_call_attempted=True)
 
         logger.info(
             "permit_remove_vehicle_result",
@@ -1682,37 +2058,158 @@ async def _remove_vehicle(
             message=op_result.message,
         )
 
+        # "Our records agree with the portal." True on the failure paths too:
+        # nothing changed on either side, so there is nothing to reconcile.
+        records_updated = True
         if op_result.success:
-            # The unit is gone from the real portal — also drop it from the
-            # persisted snapshot so the settings UI's "fetched results" table
-            # reflects the removal without requiring a fresh full fetch.
+            # The unit is gone from the real portal — bring our own records in
+            # line: drop it from the persisted snapshot so the settings UI's
+            # "fetched results" table reflects the removal without a fresh full
+            # fetch, and retire the permit so it stops reading as active.
+            #
+            # Both writes commit together, and any failure is swallowed on
+            # purpose. The portal has already cancelled, irreversibly; letting
+            # a database error escape would hand the task to Celery's retry,
+            # which would ask the portal to cancel a second time. The caller is
+            # told the cancellation succeeded — because it did — with
+            # ``records_updated`` false so the surface can flag the stale row.
             from fleetmule_core.models.permit import PermitPortalVehicle
             from sqlalchemy import delete
 
-            # Identify the row by the VIN that was actually removed. Only
-            # Kentucky exposes a real per-vehicle GUID; VIN-keyed portals
-            # (Oregon, New Mexico) send back a unit number, and rows
-            # snapshotted before that was captured have no portal_guid at all,
-            # so a GUID-only match would leave the removed unit in the table.
+            from src.services.permit_vin_match import vin_matches
+
+            try:
+                # Identify the row by the VIN that was actually removed. Only
+                # Kentucky exposes a real per-vehicle GUID; VIN-keyed portals
+                # (Oregon, New Mexico) send back a unit number, and rows
+                # snapshotted before that was captured have no portal_guid at
+                # all, so a GUID-only match would leave the unit in the table.
+                await db.execute(
+                    delete(PermitPortalVehicle).where(
+                        PermitPortalVehicle.client_id == carrier_id,
+                        PermitPortalVehicle.permit_type == permit_type,
+                        (
+                            vin_matches(PermitPortalVehicle.vin, vin)
+                            if vin
+                            else PermitPortalVehicle.portal_guid == portal_vehicle_guid
+                        ),
+                    )
+                )
+                await _mark_permits_cancelled(db, carrier_id, permit_type, vin)
+                await db.commit()
+            except Exception as exc:
+                records_updated = False
+                # The rollback is part of the swallowing, so it has to be
+                # swallowed too. What sends us here is usually a connection
+                # that did not survive the browser call, and rolling back a
+                # dead connection raises again — out of this handler, past
+                # the guard, into Celery's retry, which would ask the portal
+                # to cancel a vehicle it has already irreversibly cancelled.
+                # The bookkeeping is already lost at this point; a failed
+                # rollback only decides whether that stays a bookkeeping
+                # problem or becomes a second real-world cancellation.
+                try:
+                    await db.rollback()
+                except Exception:
+                    logger.warning(
+                        "permit_cancel_rollback_failed",
+                        carrier_id=carrier_id,
+                        permit_type=permit_type,
+                        exc_info=True,
+                    )
+                logger.error(
+                    "permit_cancel_bookkeeping_failed",
+                    carrier_id=carrier_id,
+                    permit_type=permit_type,
+                    vin=vin,
+                    error=str(exc),
+                    exc_info=True,
+                )
+
+        if not op_result.success:
+            await report(op_result.failure, op_result.message)
+        return {**_op_result_payload(op_result), "records_updated": records_updated}
+
+
+async def _mark_permits_cancelled(
+    db,
+    carrier_id: int,
+    permit_type: str,
+    vin: str,
+) -> None:
+    """Flip the carrier's live permit records for *vin* to ``cancelled``.
+
+    Without this the portal registration is gone but the permit still reads as
+    active everywhere the user looks — the vehicle's permit tab, the carrier
+    summary, and the renewal sweep, which would go on to re-order a permit the
+    carrier deliberately cancelled.
+
+    Only ``completed`` and ``synced`` rows are touched: those are the two that
+    represent a permit the portal is actually holding. ``failed`` and
+    ``expired`` are already terminal and rewriting them would erase why they
+    ended, and an in-flight acquisition (``pending`` / ``triggered`` /
+    ``in_progress``) is a different job whose own completion path owns its
+    status — stamping it here would race that writer.
+
+    Runs inside the caller's transaction so the permit status and the snapshot
+    deletion commit together; a partial commit would leave exactly the
+    inconsistency this fixes.
+    """
+    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.permit import PermitStatus, VehiclePermit
+    from sqlalchemy import update
+    from sqlmodel import select
+
+    from src.services.permit_vin_match import vin_matches
+
+    if not vin:
+        return
+
+    # The portals answer in VINs; permits are keyed by vehicle. Scope the
+    # lookup to the carrier so a VIN shared across tenants cannot cross over.
+    #
+    # ``vehicles.vin`` carries no index, but ``client_id`` does and leads the
+    # predicate, so this reads one carrier's vehicles and filters — bounded by
+    # fleet size, not table size. A dedicated vin index would buy little here
+    # and cost every vehicle write, and this path runs once per cancellation.
+    vehicle_ids = (
+        (
             await db.execute(
-                delete(PermitPortalVehicle).where(
-                    PermitPortalVehicle.client_id == carrier_id,
-                    PermitPortalVehicle.permit_type == permit_type,
-                    (
-                        PermitPortalVehicle.vin == vin
-                        if vin
-                        else PermitPortalVehicle.portal_guid == portal_vehicle_guid
-                    ),
+                select(Vehicle.id).where(
+                    Vehicle.client_id == carrier_id,
+                    vin_matches(Vehicle.vin, vin),
                 )
             )
-            await db.commit()
+        )
+        .scalars()
+        .all()
+    )
+    if not vehicle_ids:
+        logger.info(
+            "permit_cancel_no_matching_vehicle",
+            carrier_id=carrier_id,
+            permit_type=permit_type,
+            vin=vin,
+        )
+        return
 
-        return {
-            "success": op_result.success,
-            "message": op_result.message,
-            "error": op_result.error,
-            "failure": op_result.failure.to_dict() if op_result.failure else None,
-        }
+    result = await db.execute(
+        update(VehiclePermit)
+        .where(
+            VehiclePermit.client_id == carrier_id,
+            VehiclePermit.permit_type == permit_type,
+            VehiclePermit.vehicle_id.in_(vehicle_ids),
+            VehiclePermit.status.in_([PermitStatus.completed, PermitStatus.synced]),
+        )
+        .values(status=PermitStatus.cancelled)
+    )
+    logger.info(
+        "permit_records_marked_cancelled",
+        carrier_id=carrier_id,
+        permit_type=permit_type,
+        vin=vin,
+        updated=result.rowcount or 0,
+    )
 
 
 # ── verify_portal_credentials ──────────────────────────────────────────────────
@@ -1733,28 +2230,77 @@ def verify_portal_credentials(
     user_id: int | None = None,
 ) -> dict:
     """Verify portal credentials by attempting a login session."""
-    try:
-        return run_async(_verify_credentials(carrier_id, permit_type, user_id))
-    except Exception as exc:
-        logger.error(
-            "permit_credential_verify_failed",
-            carrier_id=carrier_id,
-            permit_type=permit_type,
-            error=str(exc),
-            exc_info=True,
-        )
+    with capture_permit_run():
         try:
-            self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            raise
+            return run_async(_verify_credentials(carrier_id, permit_type, user_id))
+        except Exception as exc:
+            logger.error(
+                "permit_credential_verify_failed",
+                carrier_id=carrier_id,
+                permit_type=permit_type,
+                error=str(exc),
+                exc_info=True,
+            )
+            try:
+                self.retry(exc=exc)
+            except self.MaxRetriesExceededError:
+                raise
+
+
+async def _alert_credential_verify_failure(
+    db,
+    carrier_id: int,
+    permit_type: str,
+    *,
+    error_message: str,
+    summary: PermitFailureSummary | None = None,
+    suppress: bool = False,
+) -> None:
+    """File/bump a Linear issue and ping developers for a failed credential
+    check, without ever letting an alerting problem surface to the operator
+    verifying their login.
+
+    ``suppress=True`` skips this entirely — used by the R2 health check
+    (``permit_health.py``), which runs its own ``is_health_check=True`` alert
+    under its own policy (2-consecutive-transient-failures, its own
+    ``health:``-prefixed Linear fingerprint) immediately after this coroutine
+    returns. Without this, a health-check login failure would *also* fire
+    this ordinary, non-health-check alert — on a byte-identical fingerprint
+    to a real operator's failed "Verify Credentials" click — which could
+    dedupe onto (and bump) a real customer's open Linear issue, and would
+    bypass the health check's own alert policy entirely (e.g. paging on
+    every transient blip instead of only the 2nd consecutive one).
+    """
+    if suppress:
+        return
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        await report_permit_failure(
+            db,
+            source="credential_verify",
+            portal=permit_type,
+            carrier_id=carrier_id,
+            error_message=error_message,
+            summary=summary,
+        )
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
 
 
 async def _verify_credentials(
     carrier_id: int,
     permit_type: str,
     user_id: int | None,
+    *,
+    suppress_dev_alert: bool = False,
 ) -> dict:
-    """Attempt to establish a portal session to verify credentials."""
+    """Attempt to establish a portal session to verify credentials.
+
+    ``suppress_dev_alert`` is threaded through to every
+    ``_alert_credential_verify_failure`` call below — see that function's
+    docstring for why the R2 health check (``permit_health.py``) needs it.
+    """
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
     from sqlmodel import select
 
@@ -1825,7 +2371,15 @@ async def _verify_credentials(
                 permit_type=permit_type,
                 error=result.error,
             )
-            return {"success": False, "error": result.error or result.message}
+            error_message = result.error or result.message
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=error_message,
+                suppress=suppress_dev_alert,
+            )
+            return {"success": False, "error": error_message}
 
         portal_client = _get_portal_client(permit_type, credential, config)
         if not portal_client:
@@ -1854,6 +2408,14 @@ async def _verify_credentials(
                     permit_type=permit_type,
                     category=exc.summary.category,
                 )
+                await _alert_credential_verify_failure(
+                    db,
+                    carrier_id,
+                    permit_type,
+                    error_message=exc.summary.headline(),
+                    summary=exc.summary,
+                    suppress=suppress_dev_alert,
+                )
                 return _failure_result(exc)
             except Exception as exc:
                 logger.warning(
@@ -1861,6 +2423,23 @@ async def _verify_credentials(
                     carrier_id=carrier_id,
                     permit_type=permit_type,
                     error=str(exc),
+                )
+                # Scrub through the same classifier every other unhandled
+                # portal exception goes through before any of it can reach
+                # Slack/Telegram/Linear — a raw Playwright dump must never
+                # leave this process.
+                alert_summary = failure_summary_from_exception(
+                    exc,
+                    title=f"{permit_type} credential verification failed",
+                    category="unexpected_error",
+                )
+                await _alert_credential_verify_failure(
+                    db,
+                    carrier_id,
+                    permit_type,
+                    error_message=alert_summary.headline(),
+                    summary=alert_summary,
+                    suppress=suppress_dev_alert,
                 )
                 return {"success": False, "error": str(exc)}
 
@@ -1886,6 +2465,14 @@ async def _verify_credentials(
                 permit_type=permit_type,
                 category=exc.summary.category,
             )
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=exc.summary.headline(),
+                summary=exc.summary,
+                suppress=suppress_dev_alert,
+            )
             return _failure_result(exc)
         except Exception as exc:
             logger.warning(
@@ -1893,6 +2480,19 @@ async def _verify_credentials(
                 carrier_id=carrier_id,
                 permit_type=permit_type,
                 error=str(exc),
+            )
+            alert_summary = failure_summary_from_exception(
+                exc,
+                title=f"{permit_type} credential verification failed",
+                category="unexpected_error",
+            )
+            await _alert_credential_verify_failure(
+                db,
+                carrier_id,
+                permit_type,
+                error_message=alert_summary.headline(),
+                summary=alert_summary,
+                suppress=suppress_dev_alert,
             )
             return {"success": False, "error": str(exc)}
         finally:
@@ -2287,6 +2887,16 @@ async def _finalize_failed(
     if closed_status == PermitFetchStatus.cancelled:
         return await _finalize_cancelled(db, fetch, portal_label)
 
+    # Terminal status FIRST, alerting SECOND. `report_permit_failure` can run
+    # up to ~25s of network I/O (Linear + Slack + Telegram), and this
+    # function's caller holds a NullPool connection open the whole time it
+    # runs. Doing the network call before the write risked: a dropped
+    # connection during that wait leaving the fetch stuck showing "running"
+    # forever (see `_release_db`'s docstring for the exact hazard this
+    # module already guards against elsewhere); a user cancel landing in
+    # that window being clobbered by this write when it finally lands; and
+    # the operator's terminal status being delayed behind alerting that has
+    # nothing to do with what they see.
     headline = failure.headline()
     fetch.status = PermitFetchStatus.failed
     fetch.error_message = headline[:2000]
@@ -2297,6 +2907,28 @@ async def _finalize_failed(
         fetch.client_id, str(fetch.permit_type), "failed", headline
     )
     await _maybe_notify(fetch, portal_label)
+
+    try:
+        from src.services.permit_dev_alert_service import report_permit_failure
+
+        await report_permit_failure(
+            db,
+            source="inventory_fetch",
+            portal=str(fetch.permit_type),
+            carrier_id=fetch.client_id,
+            error_message=headline,
+            summary=failure,
+            fetch_id=fetch.id,
+        )
+        # `report_permit_failure` mutated `failure.evidence` in place with
+        # the Linear issue id/url after the row above was already saved —
+        # persist that follow-up so the failure modal can link straight to
+        # the ticket. Best effort: the fetch is already terminal either way.
+        fetch.failure_summary = failure.to_dict()
+        await _save_fetch(db, fetch)
+    except Exception as exc:  # noqa: BLE001 — reporting must not mask the failure
+        logger.warning("permit_failure_dev_alert_skipped", error=str(exc))
+
     return _summary_result(failure)
 
 
@@ -2352,12 +2984,35 @@ async def _mark_fetch_failed(
             PermitFetchStatus.failed,
         ):
             return
+        # Terminal status FIRST, alerting SECOND — see `_finalize_failed` for
+        # why the ordering matters (dropped-connection / cancel-clobber
+        # hazard while up to ~25s of network I/O runs on this same session).
+        headline = failure.headline()
         fetch.status = PermitFetchStatus.failed
-        fetch.error_message = failure.headline()[:2000]
+        fetch.error_message = headline[:2000]
         fetch.failure_summary = failure.to_dict()
         fetch.completed_at = datetime.now(UTC)
         await _save_fetch(db, fetch)
         await _maybe_notify(fetch, portal_label)
+
+        try:
+            from src.services.permit_dev_alert_service import report_permit_failure
+
+            await report_permit_failure(
+                db,
+                source="inventory_fetch",
+                portal=permit_type,
+                carrier_id=carrier_id,
+                error_message=headline,
+                summary=failure,
+                fetch_id=fetch_id,
+            )
+            # Best-effort follow-up write of the Linear issue id/url onto the
+            # already-terminal row (see `_finalize_failed`).
+            fetch.failure_summary = failure.to_dict()
+            await _save_fetch(db, fetch)
+        except Exception as alert_exc:  # noqa: BLE001 — must not mask the failure
+            logger.warning("permit_failure_dev_alert_skipped", error=str(alert_exc))
     await _update_config_sync_status(
         carrier_id, permit_type, "failed", failure.headline()
     )
@@ -2479,7 +3134,14 @@ def _get_browser_automation(permit_type: str, credential, config):
 
         # NY OSCAR login: USDOT (username), NYS Tax ID (secondary_identifier,
         # falling back to legacy notes), and password — passed via carrier_info
-        # the same way the acquisition flow builds it. Runs headed for now.
+        # the same way the acquisition flow builds it.
+        #
+        # Headed, matching the acquisition path. Chromium cannot start headed
+        # without a display, and the browser-worker image ships none, so every
+        # New York operation — verify, acquire, and now cancel — depends on
+        # that being resolved before it runs outside a desktop session. Flip
+        # all three together, or none: a mix would make New York behave
+        # differently depending on which operation the user picked.
         return NewYorkPermitAutomation(
             portal_url="",
             username=credential.username,

@@ -100,113 +100,55 @@ def _set_quickmanage_client_id(
 async def _motive_access_token(
     db: AsyncSessionDep, integration: CarrierIntegration, encryption_svc
 ) -> str:
-    """Return a fresh Motive access token, refreshing it if near expiry."""
-    from fleetmule_core.integrations.motive.motive_service import get_motive_service
+    """Return the stored Motive API key."""
+    from fleetmule_core.integrations.motive.motive_service import MotiveAuthError
     from fleetmule_core.services import motive_credential_service
 
-    # Client credentials are read from the carrier's own integration row —
-    # Motive OAuth apps are per-carrier, not platform-wide.
-    return await motive_credential_service.ensure_fresh_access_token(
-        db,
-        integration,
-        get_motive_service(),
-        encryption_svc,
-        redirect_uri=get_settings().motive.redirect_uri,
-    )
-
-
-_MOTIVE_SCOPE_NAMES: dict[str, str] = {
-    "drivers": "Read Users / Drivers",
-    "vehicles": "Read Vehicles",
-    "company": "Read Company",
-}
+    _ = db
+    api_key = motive_credential_service.get_api_key(integration, encryption_svc)
+    if not api_key:
+        raise MotiveAuthError("No Motive API key stored — the carrier must reconnect.")
+    return api_key
 
 
 async def _validate_motive(
     db: AsyncSessionDep, integration: CarrierIntegration, encryption_svc
 ) -> ValidateResult:
-    """Validate a Motive connection: OAuth scopes AND webhook registration.
-
-    Both halves matter. An integration with valid OAuth but no registered
-    webhook is silently inert — it can read drivers but will never receive a
-    safety event — so that case reports invalid with actionable copy rather
-    than a misleading "connection OK".
-
-    Also detects drift (R18): a webhook disabled or edited in the Motive
-    console would otherwise cause silent event loss with no error anywhere.
-    """
+    """Confirm the API key works and the webhook is still enabled."""
     from fleetmule_core.integrations.motive.constants import MOTIVE_SAFETY_ACTIONS
     from fleetmule_core.integrations.motive.motive_service import (
         MotiveApiError,
         MotiveAuthError,
-        get_motive_service,
     )
-    from fleetmule_core.services import motive_credential_service
+
+    from src.services.motive_compat import get_motive_service
 
     motive_svc = get_motive_service()
 
     try:
-        access_token = await _motive_access_token(db, integration, encryption_svc)
+        api_key = await _motive_access_token(db, integration, encryption_svc)
     except MotiveAuthError:
-        # Refresh rejected — typically the carrier revoked access. Mark the
-        # integration so the UI shows it, but never delete it.
         integration.status = IntegrationStatus.error
         integration.last_sync_error = (
-            "Motive authorization was revoked — reconnect required."
+            "Motive API key is missing or invalid — reconnect required."
         )
         await integration.save(db)
         return ValidateResult(
             valid=False,
-            error=(
-                "Motive authorization has expired or was revoked — "
-                "reconnect the integration."
-            ),
+            error="Motive API key is missing or invalid — reconnect the integration.",
         )
     except Exception as exc:  # noqa: BLE001
         return ValidateResult(valid=False, error=str(exc))
 
-    scope_results = await motive_svc.check_scopes(access_token)
-    missing_scopes = [
-        _MOTIVE_SCOPE_NAMES.get(key, key)
-        for key, ok in scope_results.items()
-        if ok is False
-    ]
-    indeterminate = any(ok is None for ok in scope_results.values())
-    scopes_ok = all(ok is True for ok in scope_results.values())
+    from src.services.motive_compat import is_webhook_registered as _motive_hook_on
 
-    if missing_scopes:
-        error = (
-            "Motive rejected these permissions: "
-            f"{', '.join(missing_scopes)}. Reconnect and approve all scopes."
-        )
-        return ValidateResult(
-            valid=False,
-            error=error,
-            scopes=scope_results,
-            missing_scopes=missing_scopes,
-        )
-    if indeterminate:
+    if not _motive_hook_on(integration):
         return ValidateResult(
             valid=False,
             error=(
-                "Could not fully verify the connection — Motive returned a "
-                "temporary error. Please try again in a few minutes."
+                "Motive has an API key, but the webhook is not enabled. "
+                "Retry Connect once this deployment is reachable over HTTPS."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
-        )
-
-    # OAuth is healthy; now confirm the webhook actually exists and matches.
-    api_key = motive_credential_service.get_api_key(integration, encryption_svc)
-    if not api_key or not motive_credential_service.is_webhook_registered(integration):
-        return ValidateResult(
-            valid=False,
-            error=(
-                "Motive is connected, but not yet receiving events — add your "
-                "Motive API key to enable real-time safety events."
-            ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
 
     expected_url = _webhook_url_for(integration)
@@ -219,8 +161,6 @@ async def _validate_motive(
                 "Could not reach Motive to verify the webhook. The API key "
                 "may have been rotated."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
 
     mine = next((h for h in hooks if h.get("url") == expected_url), None)
@@ -231,8 +171,6 @@ async def _validate_motive(
                 "The Motive webhook is missing — it may have been deleted in "
                 "the Motive console. Re-register to resume receiving events."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
     if not mine.get("enabled") or set(mine.get("actions") or []) != set(
         MOTIVE_SAFETY_ACTIONS
@@ -243,16 +181,14 @@ async def _validate_motive(
                 "The Motive webhook was disabled or modified — re-register to "
                 "restore real-time safety events."
             ),
-            scopes=scope_results,
-            missing_scopes=[],
         )
 
-    if scopes_ok and integration.status != IntegrationStatus.active:
+    if integration.status != IntegrationStatus.active:
         integration.status = IntegrationStatus.active
         integration.last_sync_error = None
         await integration.save(db)
 
-    return ValidateResult(valid=True, scopes=scope_results, missing_scopes=[])
+    return ValidateResult(valid=True)
 
 
 def _webhook_url_for(integration: CarrierIntegration) -> str:
@@ -265,9 +201,10 @@ async def _sync_motive_drivers(
     db: AsyncSessionDep, integration: CarrierIntegration, encryption_svc
 ) -> dict:
     """Refresh Motive driver mappings and back-fill unmatched safety events."""
-    from fleetmule_core.integrations.motive.motive_service import get_motive_service
     from fleetmule_core.services import motive_driver_sync_service
     from fleetmule_core.services.integration_sync_summary import format_sync_summary
+
+    from src.services.motive_compat import get_motive_service
 
     access_token = await _motive_access_token(db, integration, encryption_svc)
 
@@ -312,24 +249,19 @@ async def list_integrations(
     )
     rows = list(result.all())
 
-    # Motive OAuth app credentials live in the credential vault, not on the
-    # integration row, so `credentials_saved` needs a separate lookup. One
-    # query, and only when a Motive integration is actually present.
-    if any(r.provider == TelematicsProvider.motive for r in rows):
-        from fleetmule_core.integrations.motive.credentials import (
-            motive_credentials_configured,
-        )
+    from fleetmule_core.services import motive_credential_service
 
-        has_creds = await motive_credentials_configured(db, client.id)
-        payload = []
-        for row in rows:
-            item = CarrierIntegrationRead.model_validate(row)
-            if row.provider == TelematicsProvider.motive:
-                item.credentials_saved = has_creds
-            payload.append(item)
-        return payload
-
-    return rows
+    payload = []
+    for row in rows:
+        item = CarrierIntegrationRead.model_validate(row)
+        if row.provider == TelematicsProvider.motive:
+            api_key_saved = bool(
+                motive_credential_service.get_api_key(row, get_encryption_service())
+            )
+            item.credentials_saved = api_key_saved
+            item.oauth_connected = api_key_saved
+        payload.append(item)
+    return payload
 
 
 @router.post(
@@ -347,10 +279,9 @@ async def create_integration(
 ) -> Any:
     """Create a new carrier integration. The API token is encrypted at rest."""
     if integration_in.provider == TelematicsProvider.motive:
-        # Motive is OAuth-based: the row is created by the OAuth callback (or
-        # by saving the API key), and carries tokens this generic endpoint
-        # cannot produce. Allowing it here would create an inert row that
-        # silently blocks the real connect flow via uq_carrier_provider.
+        # Motive rows are created by the Motive connect endpoint when the
+        # API key is saved. Allowing a generic create here would block the
+        # real connect flow via uq_carrier_provider.
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=(
@@ -430,6 +361,12 @@ async def update_integration(
         update_data["api_token_encrypted"] = encryption_svc.encrypt(
             update_data.pop("api_token")
         )
+        # Reconnecting with a fresh token is how a carrier recovers from a
+        # prior credential failure (e.g. an unreadable/corrupted stored
+        # token that flipped status -> error) — clear that state unless the
+        # caller explicitly set status/last_sync_error in this same request.
+        update_data.setdefault("status", IntegrationStatus.active)
+        update_data.setdefault("last_sync_error", None)
 
     if "company_name" in update_data:
         _set_company_name(integration, update_data.pop("company_name"))
@@ -494,15 +431,11 @@ async def delete_integration(
                 exc_info=True,
             )
 
-    # Best-effort remote teardown so Motive stops delivering to a URL we no
-    # longer serve. A Motive outage must not block the local disconnect —
-    # any orphaned delivery is ack-and-dropped by the receiver.
     if integration.provider == TelematicsProvider.motive:
         try:
-            from fleetmule_core.integrations.motive.motive_service import (
-                get_motive_service,
-            )
             from fleetmule_core.services import motive_credential_service
+
+            from src.services.motive_compat import get_motive_service
 
             encryption_svc = get_encryption_service()
             webhook_id = motive_credential_service.get_webhook_id(integration)

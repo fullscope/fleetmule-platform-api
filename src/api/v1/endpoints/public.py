@@ -19,8 +19,8 @@ from fastapi import (
     UploadFile,
     status,
 )
-from fleetmule_core.integrations.fmcsa.fmcsa_service import get_fmcsa_service
 from fleetmule_core.integrations.s3 import get_s3_service
+from fleetmule_core.integrations.searchmule import search_employer_carriers
 from fleetmule_core.models.application import ApplicationSignature
 from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Activity, AlertSeverity, Carrier
@@ -42,13 +42,17 @@ from fleetmule_core.models.esign import (
     EsignAgreementStatus,
     EsignArtifact,
     EsignArtifactType,
-    EsignCategory,
     EsignEvent,
     EsignEventType,
     EsignSigner,
     EsignSignerStatus,
     EsignTemplate,
     RendererType,
+)
+from fleetmule_core.services import referral_service
+from fleetmule_core.services.docs.esign import (
+    apply_signed_dates,
+    is_signature_date_field,
 )
 from fleetmule_core.services.docs.esign import (
     expand_repeat_blocks as _expand_repeat_blocks,
@@ -299,6 +303,15 @@ async def start_universal_application(
         application_link_last_sent_via="universal_link",
         notes="\n".join(notes_lines) if notes_lines else None,
     )
+
+    # Where they came from, as the link said. Stamped before the first save so
+    # it lands in the same row rather than as a follow-up write, and so the
+    # coarse ``source`` bucket above is corrected from `universal_link` to
+    # `job_board`/`referral` where the tags say so.
+    attribution = await referral_service.resolve_attribution(
+        db, body.attribution_params()
+    )
+    referral_service.stamp(driver, attribution)
 
     # Handle IntegrityError on the unique application_token defensively:
     # regenerate and retry once.
@@ -1047,38 +1060,21 @@ async def search_carriers_for_application(
     db: AsyncSessionDep,
     token: str,
     q: str = Query(
-        ..., min_length=3, max_length=100, description="Carrier name to search"
+        ..., min_length=3, max_length=120, description="Carrier name to search"
     ),
 ) -> list[CarrierSuggestion]:
-    """Search FMCSA carriers by name for employment history auto-fill."""
+    """Search carriers by name for employment history auto-fill.
+
+    SearchMule is primary; FMCSA QCMobile is the fallback when SearchMule
+    is unconfigured, errors, or returns no matches.
+    """
     await _get_driver_by_token(db, token)
     try:
-        results = await get_fmcsa_service().get_carriers_by_name(q)
-    except Exception as exc:
-        log_kwargs: dict[str, Any] = {
-            "query": q,
-            "error": str(exc),
-            "error_type": type(exc).__name__,
-        }
-        if isinstance(exc, httpx.HTTPStatusError):
-            log_kwargs["status_code"] = exc.response.status_code
-        logger.warning("fmcsa_carrier_search_failed", **log_kwargs)
+        results = await search_employer_carriers(q)
+    except Exception:
+        logger.warning("employer_lookup_unhandled", query=q, exc_info=True)
         return []
-    return [
-        CarrierSuggestion(
-            legal_name=c.legal_name,
-            dba_name=c.dba_name,
-            dot_number=c.dot_number,
-            mc_number=c.mc_number,
-            phone=c.phone,
-            email=c.email,
-            address=c.address,
-            city=c.city,
-            state=c.state,
-            zip=c.zip,
-        )
-        for c in results
-    ]
+    return [CarrierSuggestion.model_validate(c.model_dump()) for c in results]
 
 
 # --- Employment History CRUD ---
@@ -1154,7 +1150,9 @@ async def update_employment(
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    data = body.model_dump(exclude_none=True)
+    # exclude_unset so explicit JSON nulls (e.g. clearing USDOT on manual
+    # employer name entry) are applied; omitted fields are left alone.
+    data = body.model_dump(exclude_unset=True)
     for field, value in data.items():
         setattr(entry, field, value)
 
@@ -2154,6 +2152,7 @@ def _inject_signature_field_values(
     field_values: dict,
     signers: list["EsignSigner"],
     fields_definition: dict | None,
+    fallback_dates: dict[str, str] | None = None,
 ) -> None:
     """Inject signer signature images as inline <img> HTML into field_values.
 
@@ -2161,6 +2160,9 @@ def _inject_signature_field_values(
     within the HTML rather than as a separate signatures section.  This mutates
     *field_values* in-place, adding entries like ``field_values["signature"] =
     '<img src="data:image/png;base64,..." />'``.
+
+    When *fallback_dates* maps a signature field id to ``MM/DD/YYYY`` (no Date
+    Signed field on the template), the date is appended under the image.
     """
     if not signers or not fields_definition:
         return
@@ -2178,9 +2180,10 @@ def _inject_signature_field_values(
     if not first_sig:
         return
 
+    dates = fallback_dates or {}
     for section in fields_definition.get("sections", []):
         for field in section.get("fields", []):
-            if field.get("type") != "signature":
+            if field.get("type") not in ("signature", "initials"):
                 continue
             fid = field.get("id", "")
             if not fid or fid in field_values:
@@ -2195,10 +2198,17 @@ def _inject_signature_field_values(
                 if not sig_data.startswith("data:image/"):
                     continue
                 safe_sig_data = html_module.escape(sig_data, quote=True)
-                field_values[fid] = (
+                img_html = (
                     f'<img src="{safe_sig_data}" '
                     f'style="max-height: 50px; max-width: 200px;" />'
                 )
+                date_str = dates.get(fid)
+                if date_str and field.get("type") != "initials":
+                    img_html += (
+                        f'<div style="font-size: 9pt; margin-top: 2px;">'
+                        f"{html_module.escape(date_str)}</div>"
+                    )
+                field_values[fid] = img_html
 
 
 # W-9 tax classification select → checkbox mapping
@@ -2319,6 +2329,58 @@ def _inject_overlay_signature_values(
             field_values[target] = sig_data
 
 
+def _strip_client_signature_dates(
+    field_values: dict,
+    fields_definition: dict | None,
+    overlay_config: dict | None,
+) -> None:
+    """Remove signature-date keys from a client payload before stamping.
+
+    ``apply_signed_dates`` skips non-empty values, so a POSTed ``date_signed``
+    would otherwise beat ``signed_at`` — including overwriting another
+    signer's already-stamped date. The web client hides these fields; nothing
+    legitimate sends them.
+    """
+    defs_by_id: dict[str, dict] = {}
+
+    def _walk(fields: list) -> None:
+        for field in fields or []:
+            if not isinstance(field, dict):
+                continue
+            if field.get("type") == "repeatable_group":
+                _walk(field.get("fields") or [])
+                continue
+            fid = field.get("id")
+            if fid:
+                defs_by_id[str(fid)] = field
+
+    for section in (fields_definition or {}).get("sections", []) or []:
+        if isinstance(section, dict):
+            _walk(section.get("fields") or [])
+
+    drop: set[str] = set()
+    for key in list(field_values):
+        if is_signature_date_field(defs_by_id.get(key), key):
+            drop.add(key)
+
+    overlay_fields = (overlay_config or {}).get("fields") or {}
+    if isinstance(overlay_fields, dict):
+        for fid, cfg in overlay_fields.items():
+            fid_str = str(fid)
+            target = str(
+                (cfg.get("value_key") if isinstance(cfg, dict) else None) or fid_str
+            )
+            field_for_match = defs_by_id.get(target) or defs_by_id.get(fid_str)
+            if is_signature_date_field(
+                field_for_match, target
+            ) or is_signature_date_field(defs_by_id.get(fid_str), fid_str):
+                drop.add(fid_str)
+                drop.add(target)
+
+    for key in drop:
+        field_values.pop(key, None)
+
+
 async def _generate_signed_document_pdf(
     template: "EsignTemplate",
     agreement: "EsignAgreement",
@@ -2332,6 +2394,12 @@ async def _generate_signed_document_pdf(
     from pypdf import PdfReader, PdfWriter
 
     field_values = dict(agreement.field_values or {})
+    fallback_dates = apply_signed_dates(
+        field_values,
+        signers,
+        template.fields_definition,
+        template.overlay_config,
+    )
 
     if template.renderer_type == RendererType.pdf_overlay:
         if not template.overlay_config:
@@ -2344,10 +2412,6 @@ async def _generate_signed_document_pdf(
             template.overlay_config,
             fields_definition=template.fields_definition,
         )
-
-        # Auto-fill sign_date with today's date if not already set
-        if not field_values.get("sign_date"):
-            field_values["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
 
         preprocessed = _preprocess_overlay_field_values(
             field_values, template.overlay_config
@@ -2373,6 +2437,7 @@ async def _generate_signed_document_pdf(
                 template.overlay_config,
                 preprocessed,
                 base_pdf_bytes,
+                fallback_dates,
             )
         except (ValueError, FileNotFoundError):
             raise HTTPException(
@@ -2405,7 +2470,10 @@ async def _generate_signed_document_pdf(
         # Inject signature images as <img> tags into field_values so they
         # get compiled into the HTML inline (WeasyPrint handles the layout).
         _inject_signature_field_values(
-            field_values, signers, template.fields_definition
+            field_values,
+            signers,
+            template.fields_definition,
+            fallback_dates=fallback_dates,
         )
         compiled_html = _compile_esign_html_public(
             template.content_html or "",
@@ -2771,15 +2839,29 @@ async def preview_esign_pdf(
             }
         )
 
+    from types import SimpleNamespace
+
+    now = datetime.now(UTC)
+    preview_signers = [
+        SimpleNamespace(
+            order=s.order,
+            signed_at=s.signed_at or (now if s.id == signer.id else None),
+        )
+        for s in all_signers
+    ]
+    fallback_dates = apply_signed_dates(
+        merged,
+        preview_signers,
+        template.fields_definition,
+        template.overlay_config,
+    )
+
     if template.renderer_type == RendererType.pdf_overlay:
         if not template.overlay_config:
             raise HTTPException(
                 status_code=400,
                 detail="Template missing overlay configuration",
             )
-        # Auto-fill sign_date for overlay templates
-        if not merged.get("sign_date"):
-            merged["sign_date"] = datetime.now(UTC).strftime("%m/%d/%Y")
 
         preprocessed = _preprocess_overlay_field_values(merged, template.overlay_config)
 
@@ -2802,6 +2884,7 @@ async def preview_esign_pdf(
                 template.overlay_config,
                 preprocessed,
                 base_pdf_bytes,
+                fallback_dates,
             )
         except (ValueError, FileNotFoundError):
             raise HTTPException(
@@ -3036,20 +3119,37 @@ async def sign_esign_document(
             raise HTTPException(status_code=400, detail="Not your turn to sign")
 
     # 2b. Process field values (for form-based templates)
+    form_template = await EsignTemplate.find(db, agreement.template_id)
+    if signature_in.field_values is None:
+        signature_in.field_values = {}
+
+    signed_at = datetime.now(UTC)
+    # This signer's submitted keys only. Merging agreement.field_values into
+    # the payload would attribute prior signers' values (and skip required
+    # checks) on this signer's filled_fields record.
+    own = dict(signature_in.field_values)
+    if form_template is not None:
+        from types import SimpleNamespace
+
+        _strip_client_signature_dates(
+            own,
+            form_template.fields_definition,
+            form_template.overlay_config,
+        )
+        existing = dict(agreement.field_values or {})
+        merged = {**existing, **own}
+        apply_signed_dates(
+            merged,
+            [SimpleNamespace(order=signer.order, signed_at=signed_at)],
+            form_template.fields_definition,
+            form_template.overlay_config,
+        )
+        stamped = {
+            k: v for k, v in merged.items() if k not in own and k not in existing
+        }
+        signature_in.field_values = {**own, **stamped}
+
     if signature_in.field_values:
-        form_template = await EsignTemplate.find(db, agreement.template_id)
-
-        # Auto-fill date_signed only for PEV templates.  Other template
-        # categories receive exactly the values the signer provided.
-        if (
-            "date_signed" not in signature_in.field_values
-            and form_template is not None
-            and form_template.category == EsignCategory.pev
-        ):
-            signature_in.field_values["date_signed"] = datetime.now(UTC).strftime(
-                "%m/%d/%Y"
-            )
-
         # Validate required fields for this signer's role
         if form_template and form_template.fields_definition:
             signer_role = _get_signer_role(signer, form_template.fields_definition)
@@ -3063,7 +3163,7 @@ async def sign_esign_document(
                     if field_def.get("type") == "repeatable_group":
                         group_id = field_def["id"]
                         count_key = f"{group_id}__count"
-                        field_values = signature_in.field_values or {}
+                        field_values = own
                         count_str = field_values.get(count_key, "0")
                         try:
                             count = int(count_str) if count_str else 0
@@ -3105,11 +3205,11 @@ async def sign_esign_document(
                         continue  # Skip fields for other signers
                     if field_def.get("filled_by") == "sender":
                         continue  # Sender fields validated at creation time
-                    if field_def.get("type") == "signature":
-                        continue  # Signature validated via signature_data, not field_values
-                    if field_def.get("required") and not (
-                        signature_in.field_values or {}
-                    ).get(field_def["id"]):
+                    if field_def.get("type") in ("signature", "initials"):
+                        continue  # Signature/initials validated via signature_data, not field_values
+                    if is_signature_date_field(field_def):
+                        continue  # Stamped from signed_at; signer does not type it
+                    if field_def.get("required") and not own.get(field_def["id"]):
                         raise HTTPException(
                             status_code=400,
                             detail=f"Required field '{field_def.get('label', field_def['id'])}' is missing",
@@ -3131,7 +3231,7 @@ async def sign_esign_document(
 
     # 3. Process Signature
     signer.status = EsignSignerStatus.signed
-    signer.signed_at = datetime.now(UTC)
+    signer.signed_at = signed_at
     signer.ip_address = request.client.host if request.client else None
     if signature_in.signature_data:
         # Normalize (trim/downscale/re-encode as grayscale PNG) to prevent
@@ -4339,11 +4439,19 @@ async def _store_application_document(
         f"/{safe_doc_type}/{uuid4().hex}/{safe_filename}"
     )
 
+    # Markup is stored as inert text carrying an attachment disposition, so an
+    # applicant cannot get a URL that renders their own HTML in a reviewer's
+    # browser (see ``storage_headers``).
+    from src.utils.filenames import storage_headers
+
+    storage_type, storage_disposition = storage_headers(content_type)
+
     s3 = get_s3_service()
     if not s3.upload_file(
         file_content=file_content,
         object_name=s3_key,
-        content_type=content_type,
+        content_type=storage_type,
+        content_disposition=storage_disposition,
     ):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -4396,7 +4504,7 @@ async def upload_application_document(
     from src.utils.filenames import resolve_content_type
 
     content_type = resolve_content_type(
-        file_content, file.content_type or "application/octet-stream"
+        file_content, file.content_type or "application/octet-stream", file.filename
     )
 
     doc = await _store_application_document(
@@ -4498,6 +4606,7 @@ async def scan_application_document(
         )
 
     from fleetmule_core.services.docs.documents import (
+        coerce_html_to_pdf,
         detect_document_type,
         extract_cdl_data,
         extract_medical_card_data,
@@ -4516,10 +4625,15 @@ async def scan_application_document(
             detail="File too large (max 10 MB)",
         )
     content_type = resolve_content_type(
-        front_bytes, file.content_type or "application/octet-stream"
+        front_bytes, file.content_type or "application/octet-stream", file.filename
     )
 
-    processed_front = preprocess_image(front_bytes)
+    # Vision extraction reads PDFs and images only, so an HTML upload (a state
+    # portal print-out saved as ``.html``) is sanitized and rendered to PDF
+    # first — otherwise ``preprocess_image`` raises and the request 500s.
+    processed_front = preprocess_image(
+        await coerce_html_to_pdf(front_bytes, content_type)
+    )
     doc_validation = await detect_document_type(processed_front)
     quality_issues = list(doc_validation.quality_issues)
 
@@ -4542,9 +4656,13 @@ async def scan_application_document(
             if raw_back:
                 back_bytes = raw_back
                 back_content_type = resolve_content_type(
-                    raw_back, back.content_type or "application/octet-stream"
+                    raw_back,
+                    back.content_type or "application/octet-stream",
+                    back.filename,
                 )
-                processed_back = preprocess_image(raw_back)
+                processed_back = preprocess_image(
+                    await coerce_html_to_pdf(raw_back, back_content_type)
+                )
                 back_validation = await detect_document_type(processed_back)
                 quality_issues.extend(back_validation.quality_issues)
                 try:

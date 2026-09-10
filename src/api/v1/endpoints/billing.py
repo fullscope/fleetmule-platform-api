@@ -4,32 +4,41 @@ Mounted globally at ``/api/v1/users/me/billing`` (not nested under a carrier):
 the balance belongs to the carrier-owner *user*, and any MVR/PSP run in any of
 their carriers debits it.  Access is gated by :func:`require_billing_manager`
 (the owner, or a member holding both the Admin and Billing Manager roles).
+
+The two history endpoints (``/topups``, ``/ledger``) take an optional
+``start``/``end`` period and each has a matching ``/export`` that downloads the
+**whole** filtered period as CSV, XLSX, or a branded PDF statement.
 """
 
 from __future__ import annotations
 
 import asyncio
-from typing import Annotated, Any
+import re
+from datetime import UTC, date, datetime, time
+from typing import Annotated, Any, Literal, NamedTuple
 
 import stripe
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import StripeNotConfigured, get_stripe_service
 from fleetmule_core.models.billing import LedgerEntry, Topup, TopupStatus
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.user import User
 from fleetmule_core.services.billing import balance_service
+from sqlalchemy import case, func
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.billing_constants import MIN_TOPUP_CENTS
-from src.deps.rbac import require_billing_manager
+from src.deps.rbac import list_billing_accounts, require_billing_manager
 from src.schemas.billing import (
     AutoTopupRead,
     AutoTopupUpdate,
     BalanceRead,
+    BillingAccountCarrierRead,
+    BillingAccountRead,
     BillingDetailsRead,
     BillingDetailsUpdate,
     LedgerEntryRead,
@@ -38,7 +47,8 @@ from src.schemas.billing import (
     TopupCreate,
     TopupRead,
 )
-from src.services import billing_service
+from src.services import billing_export, billing_service
+from src.utils.filenames import sanitize_filename
 
 logger = structlog.get_logger()
 
@@ -81,6 +91,42 @@ async def _fail_save(db: AsyncSessionDep, topup: Topup, reason: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Accounts (which billing account is this surface showing?)
+# ---------------------------------------------------------------------------
+@router.get("/accounts", response_model=list[BillingAccountRead])
+async def list_accounts(
+    current_user: CurrentUser, db: AsyncSessionDep
+) -> list[BillingAccountRead]:
+    """List the billing accounts the caller may act on.
+
+    Not gated by :func:`require_billing_manager`: a caller with no billing
+    authority gets an empty list rather than a 403, so the UI can ask this
+    question without having to guess the answer first.  Every other endpoint
+    here takes the chosen ``owner_id`` from this list as a query param; the
+    first entry is the one they resolve to when it is omitted.
+    """
+    accounts = await list_billing_accounts(db, current_user)
+    return [
+        BillingAccountRead(
+            owner_id=a.owner.id,
+            owner_name=(
+                " ".join(
+                    part for part in (a.owner.first_name, a.owner.last_name) if part
+                ).strip()
+                or a.owner.email
+            ),
+            owner_email=a.owner.email,
+            is_self=a.is_self,
+            carriers=[
+                BillingAccountCarrierRead(carrier_id=c.id, carrier_name=c.name)
+                for c in a.carriers
+            ],
+        )
+        for a in accounts
+    ]
+
+
+# ---------------------------------------------------------------------------
 # Balance
 # ---------------------------------------------------------------------------
 @router.get("/balance", response_model=BalanceRead)
@@ -98,9 +144,14 @@ async def get_balance(owner: BillingManagerDep, db: AsyncSessionDep) -> BalanceR
 # ---------------------------------------------------------------------------
 # Billing details (the receipt "Bill to" block)
 # ---------------------------------------------------------------------------
-def _billing_details_read(account: Any, owner: User) -> BillingDetailsRead:
-    """Serialize saved billing details, or a profile-based prefill when unsaved."""
-    if account.billing_details_saved_at:
+def _billing_details_read(account: Any | None, owner: User) -> BillingDetailsRead:
+    """Serialize saved billing details, or a profile-based prefill when unsaved.
+
+    *account* may be ``None``: a read-only caller (a statement download) looks the
+    account up without creating one, and an owner who has never topped up has no
+    row yet.  That is the same "unsaved" case as a row with no details on it.
+    """
+    if account is not None and account.billing_details_saved_at:
         return BillingDetailsRead(
             is_saved=True,
             name=account.billing_name,
@@ -138,8 +189,6 @@ async def save_billing_details(
     details: BillingDetailsUpdate, owner: BillingManagerDep, db: AsyncSessionDep
 ) -> BillingDetailsRead:
     """Save/replace the owner's billing details, reused on every receipt."""
-    from datetime import UTC, datetime  # noqa: PLC0415
-
     account = await balance_service.get_or_create_account(db, owner)
     account.billing_name = details.name
     account.billing_email = details.email
@@ -389,15 +438,116 @@ async def create_topup(
 
 
 # ---------------------------------------------------------------------------
-# History (paginated)
+# History (paginated + period filter + exports)
 # ---------------------------------------------------------------------------
+# Period bounds shared by the list + export endpoints.  Both are optional dates
+# (omit one for an open-ended range, both for all time) and both are inclusive:
+# the end date resolves to the *end* of that day, so a "Jun 1 – Jun 30" period
+# keeps Jun 30's entries instead of cutting them off at midnight.
+
+
+class Period(NamedTuple):
+    """A resolved history window as UTC instants; either side may be None."""
+
+    start: datetime | None
+    end: datetime | None
+
+
+def period_params(
+    start: Annotated[
+        date | None,
+        Query(description="Only include entries created on/after this date (UTC)."),
+    ] = None,
+    end: Annotated[
+        date | None,
+        Query(description="Only include entries created on/before this date (UTC)."),
+    ] = None,
+) -> Period:
+    """Resolve the period query params, rejecting an inverted range."""
+    if start and end and start > end:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="start must be on or before end",
+        )
+    return Period(
+        datetime.combine(start, time.min, UTC) if start else None,
+        datetime.combine(end, time.max, UTC) if end else None,
+    )
+
+
+PeriodDep = Annotated[Period, Depends(period_params)]
+
+# A spreadsheet export streams the whole period, so it needs a ceiling to stop
+# one request materializing an unbounded result set in memory.  Unlike the PDF
+# — a document, which truncates with a visible note on the page — a spreadsheet
+# has nowhere to say "there was more", and a short financial export that looks
+# complete is worse than none: over this many rows the download is refused (413)
+# and the owner narrows the period.
+_EXPORT_MAX_ROWS = 50_000
+
+
+def _apply_period(stmt: Any, column: Any, period: Period):
+    """Constrain *stmt* to the period window on *column* (both ends inclusive)."""
+    if period.start is not None:
+        stmt = stmt.where(column >= period.start)
+    if period.end is not None:
+        stmt = stmt.where(column <= period.end)
+    return stmt
+
+
+def _too_many_rows(cap: int) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+        detail=(
+            f"This period has more than {cap:,} entries, which is too many for a "
+            "single spreadsheet. Narrow the period and export again."
+        ),
+    )
+
+
+def _export_response(
+    payload: bytes, export_format: str, stem: str, period: str
+) -> Response:
+    """Wrap rendered export bytes in an attachment response."""
+    slug = re.sub(r"[^a-z0-9]+", "-", period.lower()).strip("-")
+    filename = sanitize_filename(f"{stem}_{slug}.{export_format}")
+    return Response(
+        content=payload,
+        media_type=billing_export.MEDIA_TYPES[export_format],
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _account_lines(owner: User, account: Any | None) -> list[str]:
+    """The "Account" block of a statement PDF (saved billing details, or profile)."""
+    details = _billing_details_read(account, owner)
+    city_line = ", ".join(p for p in [details.city, details.state] if p)
+    if details.postal_code:
+        city_line = f"{city_line} {details.postal_code}".strip()
+    return [
+        line
+        for line in (
+            details.name,
+            details.address_line1,
+            details.address_line2,
+            city_line,
+            details.country,
+            details.email,
+        )
+        if line
+    ]
+
+
 @router.get("/topups", response_model=FleetPage[TopupRead])
 async def list_topups(
     owner: BillingManagerDep,
     db: AsyncSessionDep,
+    period: PeriodDep,
     sort: SortParams = Depends(),
 ) -> Any:
-    stmt = select(Topup).where(Topup.user_id == owner.id)
+    stmt = _apply_period(
+        select(Topup).where(Topup.user_id == owner.id), Topup.created_at, period
+    )
     stmt = apply_sorting(
         stmt,
         sort,
@@ -419,15 +569,18 @@ async def list_topups(
 async def list_ledger(
     owner: BillingManagerDep,
     db: AsyncSessionDep,
+    period: PeriodDep,
     sort: SortParams = Depends(),
 ) -> Any:
     # Outer-join the carrier so its name comes back in the same query (no N+1)
     # and can be used as a sort key. carrier_name is NULL for direct topups /
     # carrier-less entries.
-    stmt = (
+    stmt = _apply_period(
         select(LedgerEntry, Carrier.name)
         .outerjoin(Carrier, Carrier.id == LedgerEntry.carrier_id)
-        .where(LedgerEntry.user_id == owner.id)
+        .where(LedgerEntry.user_id == owner.id),
+        LedgerEntry.created_at,
+        period,
     )
     stmt = apply_sorting(
         stmt,
@@ -451,6 +604,299 @@ async def list_ledger(
         db,
         stmt,
         transformer=lambda rows: [_to_read(entry, name) for entry, name in rows],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Exports (CSV / XLSX / PDF over the same period filter)
+# ---------------------------------------------------------------------------
+_TOPUP_COLUMNS = [
+    billing_export.ExportColumn("created_at", "Date", "datetime"),
+    billing_export.ExportColumn("amount_cents", "Amount", "money"),
+    billing_export.ExportColumn("status", "Status"),
+    billing_export.ExportColumn("source", "Source"),
+    billing_export.ExportColumn("card", "Card"),
+    billing_export.ExportColumn("receipt_number", "Receipt #"),
+]
+
+# The three text columns are very unevenly sized on this table — a Type is one
+# short label, a Description carries a screening kind plus a full driver name —
+# so they declare PDF widths rather than splitting the row evenly.  Weights are
+# relative; the values below leave Type wide enough for "Clearinghouse" and
+# Carrier wide enough for a typical company name on one line.
+_LEDGER_COLUMNS = [
+    billing_export.ExportColumn("created_at", "Date", "datetime"),
+    billing_export.ExportColumn("entry_type", "Type", width=1.3),
+    billing_export.ExportColumn("carrier_name", "Carrier", width=2.6),
+    billing_export.ExportColumn("description", "Description", width=3.6),
+    billing_export.ExportColumn("amount_cents", "Amount", "money"),
+    billing_export.ExportColumn("balance_after_cents", "Balance", "money"),
+]
+
+_LEDGER_TYPE_LABELS = {
+    "topup": "Top-up",
+    "mvr": "MVR",
+    "psp": "PSP",
+    "clearinghouse": "Clearinghouse",
+    "adjustment": "Adjustment",
+    "refund": "Refund",
+}
+
+
+async def _render_export(
+    *,
+    export_format: str,
+    columns: list[billing_export.ExportColumn],
+    rows: list[dict[str, Any]],
+    truncated: bool,
+    title: str,
+    stem: str,
+    owner: User,
+    account: Any | None,
+    period: Period,
+    extra_meta: list[tuple[str, str]],
+) -> Response:
+    """Render *rows* in the requested format and wrap them in a download."""
+    label = billing_export.period_label(period.start, period.end)
+    if export_format == "csv":
+        payload = billing_export.build_csv(columns, rows)
+    elif export_format == "xlsx":
+        payload = billing_export.build_xlsx(columns, rows, sheet_name=title)
+    else:
+        payload = await billing_export.build_pdf(
+            columns,
+            rows,
+            title=title,
+            account_lines=_account_lines(owner, account),
+            meta=[("Period", label), *extra_meta],
+            truncated=truncated,
+        )
+    logger.info(
+        "billing_export_downloaded",
+        user_id=owner.id,
+        export=stem,
+        format=export_format,
+        rows=len(rows),
+        truncated=truncated,
+    )
+    return _export_response(payload, export_format, stem, label)
+
+
+@router.get("/topups/export")
+async def export_topups(
+    owner: BillingManagerDep,
+    db: AsyncSessionDep,
+    period: PeriodDep,
+    export_format: Literal["csv", "xlsx", "pdf"] = Query(default="csv", alias="format"),
+) -> Response:
+    """Download the owner's top-up history for a period as CSV, XLSX, or PDF.
+
+    Covers the whole period, not just the page shown in the table.  The PDF is a
+    statement and truncates at ``billing_export.PDF_MAX_ROWS`` with a note saying
+    so; a spreadsheet over ``_EXPORT_MAX_ROWS`` is refused with a 413 rather than
+    silently handing back a short file.
+    """
+    cap = billing_export.PDF_MAX_ROWS if export_format == "pdf" else _EXPORT_MAX_ROWS
+    stmt = _apply_period(
+        select(Topup).where(Topup.user_id == owner.id), Topup.created_at, period
+    ).order_by(Topup.created_at.desc(), Topup.id.desc())
+    topups = (await db.exec(stmt.limit(cap + 1))).all()
+    truncated = len(topups) > cap
+    if truncated and export_format != "pdf":
+        raise _too_many_rows(cap)
+    topups = topups[:cap]
+
+    rows = [
+        {
+            "created_at": topup.created_at,
+            "amount_cents": topup.amount_cents,
+            # e.g. requires_action -> "Requires Action", not "Requires_Action".
+            "status": str(topup.status).replace("_", " ").title(),
+            "source": "Auto top-up" if topup.is_auto else "Manual",
+            "card": (
+                f"{(topup.card_brand or 'Card').title()} ****{topup.card_last4}"
+                if topup.card_last4
+                else ""
+            ),
+            "receipt_number": topup.receipt_number,
+        }
+        for topup in topups
+    ]
+
+    account = None
+    extra_meta: list[tuple[str, str]] = []
+    if export_format == "pdf":
+        # The statement's figures describe the *period*, so they are aggregated in
+        # SQL over the whole window — summing the Python list would under-report a
+        # truncated statement's own totals.
+        entries, succeeded = (
+            await db.exec(
+                _apply_period(
+                    select(
+                        func.count(Topup.id),
+                        func.coalesce(
+                            func.sum(
+                                case(
+                                    (
+                                        Topup.status == TopupStatus.succeeded,
+                                        Topup.amount_cents,
+                                    ),
+                                    else_=0,
+                                )
+                            ),
+                            0,
+                        ),
+                    ).where(Topup.user_id == owner.id),
+                    Topup.created_at,
+                    period,
+                )
+            )
+        ).one()
+        # Read-only: a download must never create billing state (nor call Stripe).
+        account = await balance_service.get_account(db, owner.id)
+        extra_meta = [
+            ("Entries", f"{entries:,}"),
+            ("Total topped up", f"${succeeded / 100:,.2f}"),
+        ]
+
+    return await _render_export(
+        export_format=export_format,
+        columns=_TOPUP_COLUMNS,
+        rows=rows,
+        truncated=truncated,
+        title="Top-up history",
+        stem="fleetmule_topups",
+        owner=owner,
+        account=account,
+        period=period,
+        extra_meta=extra_meta,
+    )
+
+
+async def _closing_balance_cents(
+    db: AsyncSessionDep, user_id: int, end: datetime | None
+) -> int:
+    """The balance at the *end of the period* — not the balance right now.
+
+    A statement headed "Jun 1 – Jun 30" has to close on Jun 30's balance.  The
+    ledger is append-only and each row carries the balance it produced, so the
+    closing figure is ``balance_after_cents`` on the last entry at/before the
+    period end (0 for an owner with no entries by then).  Deliberately ignores
+    the period *start*: a window's closing balance is a running total, not the
+    sum of the window.
+    """
+    stmt = (
+        select(LedgerEntry.balance_after_cents)
+        .where(LedgerEntry.user_id == user_id)
+        .order_by(LedgerEntry.created_at.desc(), LedgerEntry.id.desc())
+        .limit(1)
+    )
+    if end is not None:
+        stmt = stmt.where(LedgerEntry.created_at <= end)
+    return (await db.exec(stmt)).first() or 0
+
+
+@router.get("/ledger/export")
+async def export_ledger(
+    owner: BillingManagerDep,
+    db: AsyncSessionDep,
+    period: PeriodDep,
+    export_format: Literal["csv", "xlsx", "pdf"] = Query(default="csv", alias="format"),
+) -> Response:
+    """Download the owner's balance ledger for a period as CSV, XLSX, or PDF.
+
+    Same contract as :func:`export_topups`: the PDF statement truncates with a
+    note, a spreadsheet over ``_EXPORT_MAX_ROWS`` is refused with a 413.
+    """
+    cap = billing_export.PDF_MAX_ROWS if export_format == "pdf" else _EXPORT_MAX_ROWS
+    stmt = _apply_period(
+        select(LedgerEntry, Carrier.name)
+        .outerjoin(Carrier, Carrier.id == LedgerEntry.carrier_id)
+        .where(LedgerEntry.user_id == owner.id),
+        LedgerEntry.created_at,
+        period,
+    ).order_by(LedgerEntry.created_at.desc(), LedgerEntry.id.desc())
+    entries = (await db.exec(stmt.limit(cap + 1))).all()
+    truncated = len(entries) > cap
+    if truncated and export_format != "pdf":
+        raise _too_many_rows(cap)
+    entries = entries[:cap]
+
+    rows = [
+        {
+            "created_at": entry.created_at,
+            "entry_type": _LEDGER_TYPE_LABELS.get(
+                str(entry.entry_type), str(entry.entry_type)
+            ),
+            "carrier_name": carrier_name or "",
+            "description": entry.description,
+            "amount_cents": entry.amount_cents,
+            "balance_after_cents": entry.balance_after_cents,
+        }
+        for entry, carrier_name in entries
+    ]
+
+    account = None
+    extra_meta: list[tuple[str, str]] = []
+    if export_format == "pdf":
+        # Aggregated over the whole period in SQL, not over `entries` — a
+        # truncated statement must not under-report its own totals.
+        count, charged, credited = (
+            await db.exec(
+                _apply_period(
+                    select(
+                        func.count(LedgerEntry.id),
+                        func.coalesce(
+                            func.sum(
+                                case(
+                                    (
+                                        LedgerEntry.amount_cents < 0,
+                                        -LedgerEntry.amount_cents,
+                                    ),
+                                    else_=0,
+                                )
+                            ),
+                            0,
+                        ),
+                        func.coalesce(
+                            func.sum(
+                                case(
+                                    (
+                                        LedgerEntry.amount_cents > 0,
+                                        LedgerEntry.amount_cents,
+                                    ),
+                                    else_=0,
+                                )
+                            ),
+                            0,
+                        ),
+                    ).where(LedgerEntry.user_id == owner.id),
+                    LedgerEntry.created_at,
+                    period,
+                )
+            )
+        ).one()
+        closing = await _closing_balance_cents(db, owner.id, period.end)
+        # Read-only: a download must never create billing state (nor call Stripe).
+        account = await balance_service.get_account(db, owner.id)
+        extra_meta = [
+            ("Entries", f"{count:,}"),
+            ("Charges", f"${charged / 100:,.2f}"),
+            ("Credits", f"${credited / 100:,.2f}"),
+            ("Closing balance", f"${closing / 100:,.2f}"),
+        ]
+
+    return await _render_export(
+        export_format=export_format,
+        columns=_LEDGER_COLUMNS,
+        rows=rows,
+        truncated=truncated,
+        title="Balance ledger",
+        stem="fleetmule_ledger",
+        owner=owner,
+        account=account,
+        period=period,
+        extra_meta=extra_meta,
     )
 
 

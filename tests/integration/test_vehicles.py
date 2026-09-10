@@ -2,10 +2,13 @@
 Integration tests for Vehicle CRUD endpoints under carriers.
 
 Covers: list, create, get detail, update, archive, restore, assign driver,
-unassign driver — all routed under /api/v1/carriers/{client_id}/vehicles.
+unassign driver, registration/cab card scan — all routed under
+/api/v1/carriers/{client_id}/vehicles.
 """
 
-from datetime import UTC, datetime
+import asyncio
+import threading
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -13,6 +16,7 @@ from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.driver import (
+    VEHICLE_UNIT_NUMBER_MAX_LENGTH,
     AssignmentRole,
     AssignmentStatus,
     Driver,
@@ -1252,3 +1256,512 @@ class TestUpdateVehicleErrorHardening:
         data = response.json()
         assert "detail" in data
         assert "unexpected DB error" in data["detail"]
+
+
+# ---------------------------------------------------------------------------
+# TestScanRegistration
+# ---------------------------------------------------------------------------
+
+
+async def _add_viewer_role(db: AsyncSession, user: User, client: Client) -> None:
+    """Give the user the carrier's read-only role and nothing else.
+
+    Only the ``user_carrier_roles`` row is written: under RBAC v2 that alone
+    grants carrier access, and a denial test that also handed out the legacy
+    membership row would be proving less than it appears to.
+    """
+    from fleetmule_core.models.carrier_role import CarrierRole
+    from fleetmule_core.models.user_carrier_role import UserCarrierRole
+    from sqlmodel import select
+
+    result = await db.exec(select(CarrierRole).where(CarrierRole.name == "viewer"))
+    role = result.one()
+    db.add(
+        UserCarrierRole(user_id=user.id, carrier_id=client.id, carrier_role_id=role.id)
+    )
+    await db.commit()
+
+
+def _patch_extractor(**kwargs):
+    """Patch the extractor where the endpoint imports it from.
+
+    The handler imports it inside the function body, so the patch has to land
+    on the ``fleetmule_core`` module rather than on a name bound in ``src``.
+    """
+    return patch(
+        "fleetmule_core.services.docs.documents.extract_vehicle_registration_data",
+        **kwargs,
+    )
+
+
+def _extracted_registration(**overrides):
+    """Build the extractor's own output type, the way the extractor builds it."""
+    from fleetmule_core.services.docs.documents import (
+        ExtractedVehicleRegistrationData,
+    )
+
+    fields = {
+        "vin": "3akj hhdr 8nls u9999",
+        "make": "  FREIGHTLINER ",
+        "model": "Cascadia",
+        "year": 2022,
+        "unit_number": " TRK-129 ",
+        "license_plate": " XYZ-7788 ",
+        "license_plate_state": "Illinois",
+        "vehicle_type": "tractor",
+        "gross_vehicle_weight": "80,000 lb",
+        # Read off the card but deliberately not returned — the form has
+        # nowhere to show them, and the response asserts they are absent.
+        "registration_expiry": date(2027, 3, 31),
+        "registered_owner": "Ruzimboy Trucking LLC",
+        "registered_address": "1 Fleet Way, Chicago IL",
+        "color": "White",
+        "confidence_score": 0.93,
+    }
+    fields.update(overrides)
+    return ExtractedVehicleRegistrationData(**fields)
+
+
+class TestScanRegistration:
+    """POST /api/v1/carriers/{client_id}/vehicles/scan-registration"""
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_returns_prefill_fields(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A cab card scan comes back as form fields, normalised, with no writes."""
+        tc = await _make_client(db, "SR111111", "Scan Registration Happy")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(new=AsyncMock(return_value=_extracted_registration())):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["vin"] == "3AKJHHDR8NLSU9999"
+        assert data["make"] == "FREIGHTLINER"
+        assert data["model"] == "Cascadia"
+        assert data["year"] == 2022
+        assert data["license_plate"] == "XYZ-7788"
+        assert data["license_plate_state"] == "IL"
+        assert data["gvwr"] == "80,000 lb"
+        assert data["unit_number"] == "TRK-129"
+        assert data["confidence_score"] == 0.93
+        # The extractor returned these too; the form has nowhere to show them,
+        # so nothing unreviewable travels toward a create call.
+        assert "registration_expiry" not in data
+        assert "registered_owner" not in data
+        assert "registered_address" not in data
+        assert "color" not in data
+
+        # Nothing is persisted — the user reviews the fields first.
+        from sqlmodel import select
+
+        rows = await db.exec(select(Vehicle).where(Vehicle.client_id == tc.id))
+        assert rows.all() == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("dot", "read", "expected"),
+        [
+            ("SR222221", None, None),
+            ("SR222222", "   ", None),
+            ("SR222223", "X" * (VEHICLE_UNIT_NUMBER_MAX_LENGTH + 1), None),
+            (
+                "SR222224",
+                "X" * VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+                "X" * VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+            ),
+            ("SR222225", " TRK-129 ", "TRK-129"),
+        ],
+        ids=["absent", "blank", "wider-than-the-column", "at-the-limit", "padded"],
+    )
+    async def test_unit_number_normalisation(
+        self,
+        dot: str,
+        read: str | None,
+        expected: str | None,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """What the endpoint does with each shape of unit number it can read.
+
+        Absence has one spelling on the way out: the response type promises
+        ``string | null``, and a blank read returned as ``""`` would be a
+        second one, which a consumer testing ``!== null`` reads as a value.
+
+        A read wider than the column is dropped rather than truncated, the
+        same rule the year and the plate state already follow — the form
+        prefills what comes back, the user has no reason to doubt it, and
+        this is the field they cannot submit without.
+        """
+        tc = await _make_client(db, dot, f"Scan Unit {dot}")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(unit_number=read))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.jpg",
+                        b"\xff\xd8\xff-not-a-real-jpeg",
+                        "image/jpeg",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["unit_number"] == expected
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_accepts_a_pdf_cab_card(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Cab cards arrive as PDFs as often as photographs, and the reported
+        one was a PDF. The resize step must hand those straight back.
+        """
+        tc = await _make_client(db, "SR999999", "Scan Registration PDF")
+        await _add_membership(db, admin_user, tc)
+
+        extractor = AsyncMock(return_value=_extracted_registration())
+        with _patch_extractor(new=extractor):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": ("f2504.pdf", b"%PDF-1.7\n1 0 obj\n", "application/pdf")
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["make"] == "FREIGHTLINER"
+        sent = extractor.await_args.args[0]
+        assert sent.startswith(b"%PDF"), "a PDF must reach the extractor as a PDF"
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_drops_unresolvable_plate_state(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A state that will not reduce to a code comes back null; the column
+        is max_length=5, so passing one through would fail at creation.
+        """
+        tc = await _make_client(db, "SR222222", "Scan Registration State")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(
+                return_value=_extracted_registration(
+                    license_plate_state="Baja California"
+                )
+            )
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["license_plate_state"] is None
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_drops_an_impossible_year(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A year no vehicle can hold comes back null rather than on the form."""
+        tc = await _make_client(db, "SR121212", "Scan Registration Year")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(return_value=_extracted_registration(year=223))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["year"] is None
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_rejects_unreadable_media_type(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A file the vision model cannot read is refused before it is sent.
+
+        Typed from the bytes, so renaming a document to .jpg does not get it in.
+        """
+        tc = await _make_client(db, "SR666666", "Scan Registration Media")
+        await _add_membership(db, admin_user, tc)
+
+        extractor = AsyncMock(return_value=_extracted_registration())
+        with _patch_extractor(new=extractor):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard.docx",
+                        b"PK-not-a-document",
+                        "application/vnd.openxmlformats-officedocument"
+                        ".wordprocessingml.document",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+        extractor.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_accepts_an_untyped_upload(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A phone often sends a photo as application/octet-stream.
+
+        The bytes say JPEG, and that is what the check goes on.
+        """
+        tc = await _make_client(db, "SR141414", "Scan Registration Untyped")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(new=AsyncMock(return_value=_extracted_registration())):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={
+                    "file": (
+                        "cabcard",
+                        b"\xff\xd8\xff\xe0 not really a jpeg body",
+                        "application/octet-stream",
+                    )
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert response.json()["make"] == "FREIGHTLINER"
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_empty_file_returns_400(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """An empty upload is rejected before the vision call."""
+        tc = await _make_client(db, "SR333333", "Scan Registration Empty")
+        await _add_membership(db, admin_user, tc)
+
+        extractor = AsyncMock(return_value=_extracted_registration())
+        with _patch_extractor(new=extractor):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("empty.jpg", b"", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 400
+        extractor.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_oversized_file_returns_413(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Too large is refused, and refused before the vision call."""
+        tc = await _make_client(db, "SR888888", "Scan Registration Oversize")
+        await _add_membership(db, admin_user, tc)
+
+        extractor = AsyncMock(return_value=_extracted_registration())
+        with (
+            patch("src.api.v1.endpoints.vehicles.MAX_REGISTRATION_FILE_SIZE", 8),
+            _patch_extractor(new=extractor),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"far too many bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 413
+        extractor.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_extraction_failure_returns_502(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A vision failure answers 502 with a message the user can act on.
+
+        The deadline case is covered separately; this one carries a message.
+        """
+        tc = await _make_client(db, "SR444444", "Scan Registration Failure")
+        await _add_membership(db, admin_user, tc)
+
+        with _patch_extractor(
+            new=AsyncMock(side_effect=RuntimeError("vision provider rejected request"))
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 502
+        assert "by hand" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_resizes_off_the_event_loop(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The resize is CPU-bound, so it must not run on the loop thread.
+
+        Asserted by identity rather than by wall clock: a timing test of this
+        would be one more flaky one.
+        """
+        tc = await _make_client(db, "SR131313", "Scan Registration Thread")
+        await _add_membership(db, admin_user, tc)
+
+        ran_on = {}
+
+        def _record_thread(content: bytes) -> bytes:
+            ran_on["thread"] = threading.get_ident()
+            return content
+
+        with (
+            patch(
+                "fleetmule_core.services.docs.documents.preprocess_image",
+                new=_record_thread,
+            ),
+            _patch_extractor(new=AsyncMock(return_value=_extracted_registration())),
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 200
+        assert ran_on["thread"] != threading.get_ident()
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_times_out_rather_than_hanging(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The vision agent has no deadline of its own, so this one bounds it.
+
+        A call cancelled this way carries no message, which is why the handler
+        logs the exception type as its own field.
+        """
+        tc = await _make_client(db, "SR777777", "Scan Registration Timeout")
+        await _add_membership(db, admin_user, tc)
+
+        async def _never_answers(*_args, **_kwargs):
+            await asyncio.Event().wait()
+
+        with (
+            patch(
+                "src.api.v1.endpoints.vehicles.REGISTRATION_SCAN_TIMEOUT_SECONDS",
+                0.05,
+            ),
+            _patch_extractor(new=_never_answers),
+        ):
+            # Bounded so a regression fails here in seconds rather than sitting
+            # on the suite's 120s budget.
+            response = await asyncio.wait_for(
+                client.post(
+                    f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                    files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                ),
+                timeout=5,
+            )
+
+        assert response.status_code == 502
+        assert "by hand" in response.json()["detail"]
+
+    @pytest.mark.asyncio
+    async def test_scan_registration_requires_fleet_manage(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+    ):
+        """A viewer on this carrier is refused the scan.
+
+        The read-only call is the control: without it a 403 could just as well
+        mean the caller cannot reach the carrier at all.
+        """
+        tc = await _make_client(db, "SR555555", "Scan Registration Viewer")
+        await _add_viewer_role(db, test_user, tc)
+
+        readable = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+        assert readable.status_code == 200
+
+        extractor = AsyncMock(return_value=_extracted_registration())
+        with _patch_extractor(new=extractor):
+            response = await client.post(
+                f"/api/v1/carriers/{tc.id}/vehicles/scan-registration",
+                files={"file": ("cabcard.jpg", b"bytes", "image/jpeg")},
+                headers={"Authorization": f"Bearer {test_token}"},
+            )
+
+        assert response.status_code == 403
+        extractor.assert_not_awaited()

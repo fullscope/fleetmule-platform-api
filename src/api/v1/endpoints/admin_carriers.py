@@ -25,13 +25,24 @@ from fleetmule_core.models.driver import (
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import list_carrier_members
+from fleetmule_core.services import audit_service
+from fleetmule_core.services.compliance_service import (
+    system_automations_pausable,
+)
 from sqlalchemy import distinct, func
+from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 
-from src.api.deps import AsyncSessionDep, SuperAdminUser
+from src.api.deps import AsyncSessionDep, CurrentUser, SuperAdminUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.schemas.admin import PlatformStatistics
+from src.deps.rbac import require_system_permission
+from src.schemas.admin import (
+    CarrierAutomationPolicyRead,
+    CarrierAutomationPolicyUpdate,
+    PlatformStatistics,
+)
 from src.schemas.carrier import AdminCarrierRead, CarrierMemberRead
+from src.services.system_automations import seed_system_automations
 
 log = structlog.get_logger()
 
@@ -99,6 +110,7 @@ async def _build_admin_carrier_read_bulk(
             active_driver_count=driver_counts.get(c.id, 0),
             active_vehicle_count=vehicle_counts.get(c.id, 0),
             member_count=member_counts.get(c.id, 0),
+            system_automations_pausable=system_automations_pausable(c),
         )
         for c in carriers
     ]
@@ -244,4 +256,72 @@ async def get_platform_statistics(
         total_users=total_users,
         total_active_drivers=total_active_drivers,
         total_active_vehicles=total_active_vehicles,
+    )
+
+
+@router.patch(
+    "/carriers/{carrier_id}/automation-policy",
+    response_model=CarrierAutomationPolicyRead,
+    dependencies=[
+        Depends(require_system_permission("system.carriers.manage_automation_policy"))
+    ],
+)
+async def update_carrier_automation_policy(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    data: CarrierAutomationPolicyUpdate,
+    carrier_id: int = Path(...),
+) -> Any:
+    """Set whether a carrier is exempt from mandatory system automations.
+
+    When ``system_automations_pausable`` is ``True``, the carrier's FMCSA
+    Auto-Sync and Document Analysis system automations may be paused by its
+    users (the compliance scan is never pausable, regardless of this flag).
+    When set back to ``False``, any paused system automations for the
+    carrier are immediately force-resumed.
+    """
+    carrier = await _get_carrier_or_404(db, carrier_id)
+    if carrier.deleted_at is not None:
+        # A soft-deleted carrier must not be force-activated back into
+        # having live system automations by this endpoint.
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Carrier not found",
+        )
+
+    settings = dict(carrier.settings or {})
+    settings["system_automations_pausable"] = data.system_automations_pausable
+    carrier.settings = settings
+    flag_modified(carrier, "settings")
+    db.add(carrier)
+
+    await seed_system_automations(
+        db, carrier.id, pausable=data.system_automations_pausable
+    )
+
+    # audit_service.record() commits internally — this is the single commit
+    # point that atomically persists the settings change, the
+    # seed_system_automations row changes, and the audit entry together
+    # (previously carrier.save(db) committed the settings change on its own,
+    # ahead of the automation-row changes and the final db.commit()).
+    await audit_service.record(
+        db,
+        actor=current_user,
+        action="admin.carrier.automation_policy_updated",
+        target_type="carrier",
+        target_id=carrier.id,
+        metadata={"system_automations_pausable": data.system_automations_pausable},
+        client_id=carrier.id,
+    )
+
+    log.info(
+        "admin_carrier_automation_policy_updated",
+        carrier_id=carrier.id,
+        user_id=current_user.id,
+        system_automations_pausable=data.system_automations_pausable,
+    )
+
+    return CarrierAutomationPolicyRead(
+        carrier_id=carrier.id,
+        system_automations_pausable=data.system_automations_pausable,
     )

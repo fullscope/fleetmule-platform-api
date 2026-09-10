@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
@@ -20,12 +21,14 @@ from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
+    DriverDetailRead,
     DriverListItem,
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
 )
 from src.schemas.vehicle import VehicleAssignmentRead
+from src.services import attribution_read
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
@@ -41,7 +44,9 @@ async def list_drivers(
     current_user: CurrentUser,
     client: ClientDep,
     sort: SortParams = Depends(),
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
+    ),
     lifecycle_stage: str | None = None,
     driver_status: str | None = None,
     include_archived: bool = False,
@@ -123,7 +128,7 @@ async def create_driver(
     )
 
 
-@router.get("/{driver_id}", response_model=DriverRead, operation_id="get_driver")
+@router.get("/{driver_id}", response_model=DriverDetailRead, operation_id="get_driver")
 async def get_driver(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -137,7 +142,13 @@ async def get_driver(
     response_data["current_vehicle_id"] = vehicle_id
     response_data["current_vehicle_unit_number"] = unit_number
     response_data["current_vehicle_role"] = role
-    return DriverRead.model_validate(response_data)
+    detail = DriverDetailRead.model_validate(response_data)
+    # Where they came from and what they answered to the carrier's own
+    # questions — the same two blocks the candidate profile shows, because a
+    # candidate becomes a driver without either changing.
+    detail.question_answers = await attribution_read.load_question_answers(db, driver)
+    detail.referral = await attribution_read.build_referral_read(db, driver)
+    return detail
 
 
 @router.get(
@@ -176,6 +187,7 @@ async def update_driver(
         driver_contact_fields_changed,
         sync_driver_to_contact,
     )
+    from src.workers.tasks.agent_work_sweep import sync_carrier_agent_work
     from src.workers.tasks.driver_post_save import (
         relink_fmcsa_inspections,
         run_compliance_scan,
@@ -214,6 +226,17 @@ async def update_driver(
             run_compliance_scan.delay(driver.client_id)
         if cdl_changed:
             relink_fmcsa_inspections.delay(driver.client_id)
+        # Any edit can clear or create a blockage — a licence number filled in
+        # unblocks the MVR, a consent withdrawn blocks it again — so this is
+        # not gated on the compliance/CDL field sets above. It is a no-op for
+        # carriers that have not switched agent tasks on, and the daily sweep
+        # is the backstop when this dispatch fails.
+        #
+        # Scoped to the driver that was edited. Without the id this reconciles
+        # every candidate on the carrier, on every PATCH — so a bulk import
+        # queues one full-carrier pass per updated row, each under a 120s
+        # limit, for an edit that can only have changed one person's blockage.
+        sync_carrier_agent_work.delay(driver.client_id, driver_id=driver.id)
     except Exception:
         logger.warning(
             "driver_post_save_dispatch_failed",

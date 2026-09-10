@@ -16,7 +16,7 @@ from fleetmule_core.schemas.document import (  # noqa: F401
 from pydantic import AnyUrl, field_validator
 from sqlmodel import Field, SQLModel
 
-from src.utils.filenames import sanitize_filename
+from src.utils.filenames import HTML_CONTENT_TYPE, sanitize_filename
 
 _ALLOWED_CONTENT_TYPES = frozenset(
     {
@@ -44,6 +44,14 @@ _ALLOWED_CONTENT_TYPES = frozenset(
     }
 )
 
+# Entity documents additionally accept HTML — compliance paperwork frequently
+# arrives as a portal print-out saved as ``.html`` (MVR results, Clearinghouse
+# queries).  It stays out of ``_ALLOWED_CONTENT_TYPES`` so task and dispute
+# attachments are unaffected, and it is only safe here because
+# ``download_document_file`` refuses to hand HTML out with an inline
+# disposition (see ``is_inline_unsafe``).
+_ALLOWED_DOCUMENT_CONTENT_TYPES = _ALLOWED_CONTENT_TYPES | {HTML_CONTENT_TYPE}
+
 
 class PresignedUrlRequest(SQLModel):
     filename: str
@@ -56,7 +64,7 @@ class PresignedUrlRequest(SQLModel):
     @classmethod
     def validate_content_type(cls, v: str) -> str:
         """Restrict to a safe MIME type allowlist to prevent stored XSS."""
-        if v not in _ALLOWED_CONTENT_TYPES:
+        if v not in _ALLOWED_DOCUMENT_CONTENT_TYPES:
             raise ValueError("Unsupported content type")
         return v
 
@@ -79,3 +87,21 @@ class PresignedUrlResponse(SQLModel):
     upload_url: AnyUrl
     fields: dict
     key: str
+
+
+class EntityDocumentCountRead(SQLModel):
+    """One entity's document tally, for the counts rollup.
+
+    Deliberately four small fields. This exists to answer "which drivers have
+    documents" — a question that otherwise costs one ``list_documents`` call
+    per driver, each returning whole document rows — so anything that made a
+    row expensive would give the calling agent a reason to go back to the
+    per-record sweep. The name is included for the same reason: without it
+    the answer is a page of ids, and resolving those means paging the drivers
+    list as well.
+    """
+
+    entity_id: int
+    entity_name: str | None = None
+    document_count: int
+    file_count: int

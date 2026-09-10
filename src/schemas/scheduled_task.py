@@ -1,7 +1,11 @@
 from datetime import datetime
 
-from fleetmule_core.models.scheduled_task import ScheduledTaskType, ScheduleType
-from pydantic import ConfigDict, computed_field, model_validator
+from fleetmule_core.models.scheduled_task import (
+    ScheduledTaskStatus,
+    ScheduledTaskType,
+    ScheduleType,
+)
+from pydantic import ConfigDict, computed_field, field_validator, model_validator
 from sqlmodel import Field, SQLModel
 
 from src.services.schedule_service import describe_schedule
@@ -177,7 +181,7 @@ class ScheduledTaskUpdate(SQLModel):
     run_once_at: datetime | None = Field(
         default=None, description=_RUN_ONCE_AT_DESCRIPTION
     )
-    status: str | None = Field(
+    status: ScheduledTaskStatus | None = Field(
         default=None,
         description=(
             "Lifecycle status. Valid values: active, paused, disabled, "
@@ -189,6 +193,22 @@ class ScheduledTaskUpdate(SQLModel):
             "updated — all other fields are rejected with a 403."
         ),
     )
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _reject_explicit_null_status(cls, v):
+        """Reject an explicit ``{"status": null}`` with a 422 instead of
+        letting it fall through as an unset-looking None that reaches
+        ``setattr`` and dies on the DB's NOT NULL/enum constraint.
+
+        Omitting the field entirely still works — pydantic does not
+        validate unset fields against their default, so this validator only
+        runs when the client actually sent a value for ``status``.
+        """
+        if v is None:
+            raise ValueError("status cannot be null")
+        return v
+
     delivery_channels: list[str] | None = Field(
         default=None, description=_DELIVERY_CHANNELS_DESCRIPTION
     )

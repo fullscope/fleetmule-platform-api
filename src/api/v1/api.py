@@ -9,13 +9,17 @@ from src.api.v1.endpoints import (
     admin_carriers,
     admin_delinquency,
     admin_mcp_usage,
+    admin_permit_health,
     admin_stats,
     admin_subscription_tiers,
     admin_subscriptions,
     admin_usage,
     announcements,
+    application_questions,
     auth,
+    autopilot,
     billing,
+    binder,
     bot_dms,
     bot_groups,
     candidates,
@@ -36,6 +40,7 @@ from src.api.v1.endpoints import (
     incidents,
     insurance_contacts,
     integrations,
+    integrations_hub,
     mcp_connectors,
     molly_memories,
     motive_oauth,
@@ -48,6 +53,7 @@ from src.api.v1.endpoints import (
     permits,
     pev,
     public,
+    public_binder,
     research,
     safety_events,
     scheduled_tasks,
@@ -72,12 +78,14 @@ from src.api.v1.endpoints import (
     uc_ws,
     usage,
     user_connections,
+    user_onboarding,
     users,
     vehicles,
     webhook_motive,
     webhooks,
 )
 from src.api.v1.endpoints.esign import global_router as esign_global_router
+from src.api.v1.endpoints.esign import pages_router as esign_pages_router
 from src.api.v1.endpoints.search import global_router as search_global_router
 from src.deps.feature_flags import (
     require_subscription_enabled,
@@ -208,6 +216,13 @@ api_router.include_router(
     prefix="/admin",
     tags=["admin"],
 )
+# Permit portal health-check results (R2 synthetic monitoring). Ops/eng
+# surface only — no agent:* tag, so it stays off the MCP tool list.
+api_router.include_router(
+    admin_permit_health.router,
+    prefix="/admin",
+    tags=["admin"],
+)
 # Admin stats — users↔carriers hierarchy + carrier-activity. Surfaces
 # billing-sensitive balance data, so it's kept off the agent:* surface
 # (precedent: admin_delinquency).
@@ -241,11 +256,39 @@ api_router.include_router(
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
 )
-# candidates internal: application form CRUD + PDF exports — exposed to agent:hiring
+# candidates internal: application form CRUD — exposed to agent:hiring
 api_router.include_router(
     candidates.internal_router,
     prefix="/carriers/{client_id}/candidates",
     tags=["candidates", "agent:hiring"],
+)
+# candidate PDF exports: same prefix, deliberately NO ``agent:*`` tag.
+#
+# The tag has two consumers — the Tier-2 manifest and the MCP tag filter —
+# and both read it as "this is a tool a model may call". These routes answer
+# with a PDF, which a model cannot pass on or read, so offering them produces
+# a call that spends a context window and cannot succeed. The web app keeps
+# downloading them from the same paths.
+api_router.include_router(
+    candidates.export_router,
+    prefix="/carriers/{client_id}/candidates",
+    tags=["candidates"],
+)
+# application questions: the carrier's own questions appended to the driver
+# application. Edited in Settings → Hiring Pipeline, answered in the driver
+# portal.
+#
+# Deliberately carries NO ``agent:*`` tag, so the whole set is invisible to the
+# tgbot sub-agents. Authoring the wording of what every applicant is asked is a
+# recruiter's editorial decision, not a step in any hiring workflow a model
+# drives — and ``delete_application_question`` hard-deletes the question along
+# with every answer already given to it. The answers themselves stay readable
+# to agents on the candidate/driver detail endpoints, which is the only part of
+# this feature an agent has a reason to see.
+api_router.include_router(
+    application_questions.router,
+    prefix="/carriers/{client_id}/application-questions",
+    tags=["candidates"],
 )
 # pev: candidate-scoped concern, owned by hiring
 api_router.include_router(
@@ -273,8 +316,21 @@ api_router.include_router(
     tags=["documents"],
 )
 api_router.include_router(
+    document_templates.carrier_template_router,
+    prefix="/carriers/{client_id}/document-templates",
+    tags=["document-templates"],
+)
+api_router.include_router(
     esign_global_router,
     prefix="/esign",
+    tags=["esign"],
+)
+# Designer PDF page insert/delete: same prefix as esign.router but no agent:*
+# tag. Overlay remapping is browser-only; exposing this as a Molly tool would
+# let a model rewrite s3_key and silently shift every later placement.
+api_router.include_router(
+    esign_pages_router,
+    prefix="/carriers/{client_id}/esign",
     tags=["esign"],
 )
 # esign: the e-sign 9-step workflow, owned by docs_esign
@@ -283,11 +339,40 @@ api_router.include_router(
     prefix="/carriers/{client_id}/esign",
     tags=["esign", "agent:docs_esign"],
 )
+# vehicles scan: untagged on purpose (see vehicles.scan_router), and mounted
+# ahead of vehicles.router so a POST /{vehicle_id} added there later cannot
+# swallow /scan-registration as a vehicle id.
+api_router.include_router(
+    vehicles.scan_router,
+    prefix="/carriers/{client_id}/vehicles",
+    tags=["vehicles"],
+)
 # vehicles: fleet owns the fleet; driver_ops handles assignments
 api_router.include_router(
     vehicles.router,
     prefix="/carriers/{client_id}/vehicles",
     tags=["vehicles", "agent:fleet", "agent:driver_ops"],
+)
+# truck binder: the per-truck digital permit book.
+#
+# ``agent:fleet`` ONLY, deliberately. A binder is composed for a vehicle, so
+# fleet is its natural home — and every extra domain tag is a second sub-agent
+# prompt that has to teach the same workflow and a second one that goes stale.
+# The orchestrator reaches it the way it reaches every other vehicle capability:
+# delegate_to_fleet.
+api_router.include_router(
+    binder.router,
+    prefix="/carriers/{client_id}/binder",
+    tags=["binder", "agent:fleet"],
+)
+# Binder writes that stay off the agent tool surface: revoking a share link an
+# inspector may be holding, and rewriting the carrier's binder policy. Both are
+# permission-gated too, but carrying no `agent:*` tag is what keeps them out of
+# a model's tool list in the first place.
+api_router.include_router(
+    binder.internal_router,
+    prefix="/carriers/{client_id}/binder",
+    tags=["binder"],
 )
 # tasks: self-evident
 api_router.include_router(
@@ -342,6 +427,23 @@ api_router.include_router(
     prefix="/carriers/{client_id}/memories",
     tags=["molly"],
 )
+# autopilot: Molly's inbox triage — learned rules, activity log, triage queue.
+# Two routers on one prefix, and the tag is the difference. Only the read half
+# carries agent:compliance, so the compliance sub-agent can read the triage
+# queue and the rule ladder as tools. The write half is untagged and therefore
+# invisible to TagFilter: accepting a rule, reverting one, undoing an action and
+# editing the threshold policy are the controls *over* Molly, and an agent that
+# holds them can approve its own rules and loosen its own limits.
+api_router.include_router(
+    autopilot.read_router,
+    prefix="/carriers/{client_id}/autopilot",
+    tags=["molly", "autopilot", "agent:compliance"],
+)
+api_router.include_router(
+    autopilot.write_router,
+    prefix="/carriers/{client_id}/autopilot",
+    tags=["molly", "autopilot"],
+)
 # permits: fleet manages vehicle permits
 api_router.include_router(
     permits.router,
@@ -349,10 +451,27 @@ api_router.include_router(
     tags=["permits", "agent:fleet"],
 )
 # permit_portal: portal interaction endpoints (portal metadata, config, sync)
+# NOTE: no router-level "agent:fleet" tag here (unlike permits.router above).
+# schedule_permit_retry can enroll a vehicle and drive a decrypted-card
+# checkout, so it must never be an agent/MCP tool (see B2 in
+# docs/tickets/permit-monitoring-2-api-pr503-fixes.md). Every other endpoint
+# in this router opts in individually via its own `tags=["agent:fleet"]`
+# (the same per-endpoint opt-in pattern used by carriers.router /
+# client_users.router), so this mount intentionally omits it.
 api_router.include_router(
     permit_portal.router,
     prefix="/carriers/{client_id}/permits",
-    tags=["permits", "agent:fleet"],
+    tags=["permits"],
+)
+# Integrations hub — MUST be included before integrations.router below.
+# integrations.router mounts GET /{integration_id} on this same prefix, which
+# would otherwise swallow GET /hub-status (FastAPI tries to parse
+# "hub-status" as the int path param and returns 422) — route matching
+# follows include_router() order, not path specificity.
+api_router.include_router(
+    integrations_hub.router,
+    prefix="/carriers/{client_id}/integrations",
+    tags=["integrations"],
 )
 # Telematics integrations (Samsara)
 api_router.include_router(
@@ -372,7 +491,6 @@ api_router.include_router(
     prefix="/carriers/{client_id}/integrations/{integration_id}/driver-mappings",
     tags=["driver-mappings", "agent:safety"],
 )
-# Motive OAuth connect + webhook registration (carrier-scoped)
 api_router.include_router(
     motive_oauth.router,
     prefix="/carriers/{client_id}/integrations/motive",
@@ -404,6 +522,19 @@ api_router.include_router(
     scheduled_tasks.router,
     prefix="/carriers/{client_id}/scheduled-tasks",
     tags=["scheduled-tasks", "agent:tasks"],
+)
+# Daily-brief enablement: same prefix, deliberately NO ``agent:*`` tag.
+#
+# The brief is seeded paused because starting a recurring outbound message is a
+# decision a human makes. The tagged router above can toggle a system row's
+# status, and the agent acts as the signed-in user — so no permission check
+# could tell them apart. Leaving the tag off is the mechanism: an untagged
+# route is not a tool. The tagged update route refuses ``daily_brief`` rows so
+# this stays the only door.
+api_router.include_router(
+    scheduled_tasks.brief_router,
+    prefix="/carriers/{client_id}/scheduled-tasks",
+    tags=["scheduled-tasks"],
 )
 # notification_automations: carrier-configured "notify_channels" automation
 # rules (Notification Automations Phase 2, fleetmule-core#150)
@@ -486,20 +617,31 @@ api_router.include_router(
 )
 
 # Notification preferences (user-scoped, personal settings)
+# agent:user_prefs — a dedicated domain, deliberately not agent:settings.
+# These are one person's settings, and SettingsAgent is carrier-scoped and
+# usable in group chats; the orchestrator's delegate_to_user_prefs refuses in
+# a group conversation, which is the gate that keeps them one-to-one.
+#
+# An agent:* tag also publishes these as MCP tools (main.py filters the MCP
+# surface on that prefix), where the orchestrator's gate does not apply.
+# Checked and intended: an MCP session authenticates as one user and carries
+# that identity into /users/me/*, so a caller reaches only their own settings
+# and there is no audience to leak them to. The group gate answers a question
+# that surface does not have.
 api_router.include_router(
     notification_preferences.catalog_router,
     prefix="/notification-events",
-    tags=["notifications"],
+    tags=["notifications", "agent:user_prefs"],
 )
 api_router.include_router(
     notification_preferences.preferences_router,
     prefix="/users/me/notification-preferences",
-    tags=["notifications"],
+    tags=["notifications", "agent:user_prefs"],
 )
 api_router.include_router(
     notification_preferences.inbox_channels_router,
     prefix="/users/me/inbox-channel-notifications",
-    tags=["notifications"],
+    tags=["notifications", "agent:user_prefs"],
 )
 
 # Molly memories (user-scoped, personal AI preferences)
@@ -509,22 +651,30 @@ api_router.include_router(
     tags=["molly"],
 )
 
+# User onboarding ("Meet Molly" setup wizard state) — user-scoped, no
+# carrier context. No agent:* tag → excluded from the MCP tool surface,
+# matching the other /users/me routers.
+api_router.include_router(
+    user_onboarding.router,
+    prefix="/users/me/onboarding",
+    tags=["users"],
+)
+
 # Public & Webhooks
 api_router.include_router(public.router, prefix="/public", tags=["public"])
+# Public truck-binder inspector page. Unauthenticated by design — the share
+# token IS the credential, and it expires. No `agent:*` tag: these are the
+# anonymous read surfaces, and there is nothing here an agent should reach
+# that the carrier-scoped binder router does not already expose.
+api_router.include_router(
+    public_binder.router, prefix="/public/binder", tags=["public"]
+)
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
-# Motive safety-event webhooks. Unauthenticated by design — each request is
-# routed by an opaque per-carrier token and authenticated by HMAC-SHA1.
-# Deliberately carries no `agent:*` tag so it stays off the MCP tool surface.
+# Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(
     webhook_motive.router,
     prefix="/webhooks/motive",
     tags=["webhooks"],
-)
-# Motive OAuth callback — unauthenticated; trust comes from the signed state.
-api_router.include_router(
-    motive_oauth.callback_router,
-    prefix="/integrations/motive",
-    tags=["integrations"],
 )
 api_router.include_router(research.router, prefix="/research", tags=["research"])
 

@@ -25,14 +25,17 @@ import hashlib
 import hmac
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
+from fleetmule_core.models.candidate import CandidateActivity
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver, LifecycleStage
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # ---------------------------------------------------------------------------
 # URL constants
@@ -100,6 +103,83 @@ def _make_tw_session_factory(db):
         yield db
 
     return _factory
+
+
+_SCREENING_AUTO_ADVANCE_SETTINGS = {
+    "hiring_pipeline": {
+        "steps": [{"id": "mvr", "enabled": True, "position": 0}],
+        "enforce_order": False,
+        "auto_advance": {"enabled": True},
+    }
+}
+
+
+async def _enable_mvr_auto_advance(db: AsyncSession, carrier: Client) -> None:
+    carrier.settings = dict(_SCREENING_AUTO_ADVANCE_SETTINGS)
+    await carrier.save(db)
+
+
+async def _post_tw_order_completed(
+    client: AsyncClient,
+    db: AsyncSession,
+    *,
+    timestamp: int | None = None,
+) -> None:
+    """POST order.completed and run the background task against *db*."""
+    mock_mvr = MagicMock()
+    mock_mvr.get_order_status = AsyncMock(
+        return_value={
+            "orderDetail": {
+                "status": "complete",
+                "reportUrl": "https://tazworks.example/report/ord",
+            }
+        }
+    )
+    mock_mvr.get_order_report_pdf = AsyncMock(return_value=_FAKE_PDF)
+    mock_s3 = MagicMock()
+    mock_s3.upload_file = MagicMock(return_value=True)
+
+    payload = _tw_payload("order.completed", _TW_ORDER_GUID)
+    if timestamp is not None:
+        payload = _tw_payload("order.completed", _TW_ORDER_GUID, timestamp=timestamp)
+
+    with (
+        patch(
+            "fleetmule_core.db.session.async_session_factory",
+            _make_tw_session_factory(db),
+        ),
+        patch(
+            "fleetmule_core.services.mvr_service.get_mvr_service",
+            return_value=mock_mvr,
+        ),
+        patch(
+            "fleetmule_core.integrations.s3.get_s3_service",
+            return_value=mock_s3,
+        ),
+        patch(
+            "fleetmule_core.services.notification_service.notify_screening_complete",
+            new_callable=AsyncMock,
+        ),
+    ):
+        resp = await client.post(_TAZWORKS_URL, json=payload)
+    assert resp.status_code == 200
+
+
+async def _mvr_auto_advance_activities(
+    db: AsyncSession, driver_id: int
+) -> list[CandidateActivity]:
+    result = await db.execute(
+        select(CandidateActivity).where(
+            CandidateActivity.driver_id == driver_id,
+            CandidateActivity.type == "stage_change",
+        )
+    )
+    return [
+        a
+        for a in result.scalars().all()
+        if (a.metadata_ or {}).get("auto") is True
+        and (a.metadata_ or {}).get("trigger_step") == "mvr"
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -825,6 +905,106 @@ class TestTazworksWebhook:
         assert resp.status_code == 200
         # get_order_status must NOT have been called (event was skipped)
         mock_mvr.get_order_status.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_order_completed_auto_advances_fresh_pending_mvr(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        test_driver: Driver,
+    ):
+        """First completion of an in-flight MVR still auto-advances Screening."""
+        await _enable_mvr_auto_advance(db, test_carrier)
+        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.mvr_status = "pending"
+        test_driver.mvr_ordered_at = datetime.now(UTC) - timedelta(hours=2)
+        test_driver.mvr_completed_at = None
+        await test_driver.save(db)
+
+        await _post_tw_order_completed(client, db)
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.lifecycle_stage == LifecycleStage.background_check
+        assert await _mvr_auto_advance_activities(db, test_driver.id)
+
+    @pytest.mark.asyncio
+    async def test_order_completed_does_not_auto_advance_after_manual_completion(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        test_driver: Driver,
+    ):
+        """The Samba case: MVR resolved by hand, then a delayed callback lands.
+
+        The report must still be ingested; only the stage move is suppressed.
+        """
+        await _enable_mvr_auto_advance(db, test_carrier)
+        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.mvr_status = "pending"
+        test_driver.mvr_ordered_at = datetime(2026, 6, 11, 18, 37, tzinfo=UTC)
+        test_driver.mvr_completed_at = None
+        await test_driver.save(db)
+
+        await CandidateActivity(
+            driver_id=test_driver.id,
+            type="step_manually_completed",
+            description="Step <b>mvr</b> manually marked as complete",
+            metadata_={"step": "mvr", "notes": "Ran in Samba"},
+            actor_id="46",
+        ).save(db)
+
+        event_ts = int(datetime(2026, 8, 28, 12, 0, tzinfo=UTC).timestamp())
+        await _post_tw_order_completed(client, db, timestamp=event_ts)
+
+        await db.refresh(test_driver)
+        # Result still ingested…
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.mvr_completed_at is not None
+        assert test_driver.mvr_report_document_id is not None
+        # …but the candidate is not moved.
+        assert test_driver.lifecycle_stage == LifecycleStage.screening
+        assert await _mvr_auto_advance_activities(db, test_driver.id) == []
+
+    @pytest.mark.asyncio
+    async def test_order_completed_does_not_auto_advance_after_manual_stage_change(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        test_driver: Driver,
+    ):
+        """Recruiter already moved the candidate after this order was placed."""
+        await _enable_mvr_auto_advance(db, test_carrier)
+        ordered_at = datetime.now(UTC) - timedelta(hours=2)
+        test_driver.lifecycle_stage = LifecycleStage.screening
+        test_driver.mvr_status = "pending"
+        test_driver.mvr_ordered_at = ordered_at
+        test_driver.mvr_completed_at = None
+        await test_driver.save(db)
+
+        activity = CandidateActivity(
+            driver_id=test_driver.id,
+            type="stage_change",
+            description="Stage changed from Screening to Compliance Review",
+            metadata_={
+                "old_stage": "screening",
+                "new_stage": "background_check",
+            },
+            actor_id="46",
+        )
+        await activity.save(db)
+
+        await _post_tw_order_completed(client, db)
+
+        await db.refresh(test_driver)
+        assert test_driver.mvr_status == "clear"
+        assert test_driver.mvr_completed_at is not None
+        assert test_driver.mvr_report_document_id is not None
+        assert test_driver.lifecycle_stage == LifecycleStage.screening
+        assert await _mvr_auto_advance_activities(db, test_driver.id) == []
 
 
 # ---------------------------------------------------------------------------
@@ -1736,6 +1916,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -1798,6 +1979,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -1885,6 +2067,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
         ):
@@ -1941,6 +2124,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2015,6 +2199,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ),
             patch(
@@ -2149,6 +2334,95 @@ class TestAccusourceWebhook:
         )
 
     @pytest.mark.asyncio
+    async def test_cross_channel_profile_id_without_hint_mutates_neither_driver(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+        other_carrier: Client,
+    ):
+        """Carrier A's MVR and carrier B's drug share profile_id, no hint.
+
+        Same-channel ambiguity does not fire (one match per channel), but the
+        match set spans two tenants. Treat as ambiguous and mutate neither.
+        """
+        driver_a = Driver(
+            client_id=test_carrier.id,
+            first_name="Carrier",
+            last_name="A-Mvr",
+            email="carrier-a-mvr@accusource.test",
+            mvr_order_id=_AS_PROFILE_ID,
+            mvr_provider="accusource",
+            mvr_status="pending",
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_a.save(db)
+
+        driver_b = Driver(
+            client_id=other_carrier.id,
+            first_name="Carrier",
+            last_name="B-Drug",
+            email="carrier-b-drug@accusource.test",
+            drug_test_status="scheduled",
+            drug_test_notes={
+                "provider": "accusource",
+                "profile_id": _AS_PROFILE_ID,
+            },
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver_b.save(db)
+
+        mock_logger = MagicMock()
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch("src.api.v1.endpoints.webhooks.logger", mock_logger),
+            patch(
+                "fleetmule_core.integrations.accusource.build_accusource_client",
+            ) as mock_build_client,
+        ):
+            resp = await client.post(
+                _ACCUSOURCE_URL,
+                json={
+                    "type": "service_status_change",
+                    "payload": {
+                        "profile_id": int(_AS_PROFILE_ID),
+                        "service_name": "MVR",
+                        "status": "Completed",
+                    },
+                },
+            )
+
+        assert resp.status_code == 200
+
+        await db.refresh(driver_a)
+        await db.refresh(driver_b)
+        assert driver_a.mvr_status == "pending"
+        assert driver_b.drug_test_status == "scheduled"
+
+        mock_build_client.assert_not_called()
+
+        ambiguous_calls = [
+            call
+            for call in mock_logger.warning.call_args_list
+            if call.args and call.args[0] == "accusource_webhook_ambiguous_profile"
+        ]
+        assert len(ambiguous_calls) == 1
+        assert ambiguous_calls[0].kwargs["profile_id"] == _AS_PROFILE_ID
+        assert ambiguous_calls[0].kwargs["channel"] == "cross_tenant"
+        assert ambiguous_calls[0].kwargs["match_count"] == 2
+        assert sorted(ambiguous_calls[0].kwargs["client_ids"]) == sorted(
+            [test_carrier.id, other_carrier.id]
+        )
+
+    @pytest.mark.asyncio
     async def test_colliding_profile_id_with_client_hint_updates_only_hinted_driver(
         self,
         client: AsyncClient,
@@ -2200,6 +2474,7 @@ class TestAccusourceWebhook:
             ),
             patch(
                 "fleetmule_core.integrations.accusource.build_accusource_client",
+                new_callable=AsyncMock,
                 return_value=mock_client,
             ) as mock_build_client,
             patch(
@@ -2230,5 +2505,178 @@ class TestAccusourceWebhook:
         assert driver_b.mvr_status == "pending"
         assert driver_b.mvr_report_document_id is None
 
-        # Platform AccuSource client used once for the hinted driver only.
-        mock_build_client.assert_called_once_with()
+        # Per-carrier AccuSource client used once for the hinted driver's carrier.
+        mock_build_client.assert_called_once()
+        _args, _kwargs = mock_build_client.call_args
+        assert _args[1] == test_carrier.id
+
+
+# ---------------------------------------------------------------------------
+# i3screen outbound webhooks
+# ---------------------------------------------------------------------------
+
+_I3SCREEN_STATUS_URL = "/api/v1/webhooks/i3screen/status"
+_I3SCREEN_RESULT_URL = "/api/v1/webhooks/i3screen/result"
+
+
+class TestI3ScreenWebhook:
+    """POST /api/v1/webhooks/i3screen/status|result"""
+
+    @staticmethod
+    def _settings(
+        *, username: str = "hook-user", password: str = "hook-pass", env: str = "dev"
+    ):
+        mock_settings = MagicMock()
+        mock_settings.i3screen.webhook_username = username
+        mock_settings.i3screen.webhook_password.get_secret_value.return_value = password
+        mock_settings.ENV = env
+        mock_settings.WEBHOOK_RATE_LIMIT = "100/minute"
+        return mock_settings
+
+    @staticmethod
+    def _auth(
+        username: str = "hook-user", password: str = "hook-pass"
+    ) -> dict[str, str]:
+        token = base64.b64encode(f"{username}:{password}".encode()).decode()
+        return {"Authorization": f"Basic {token}"}
+
+    @pytest.mark.asyncio
+    async def test_401_wrong_basic_auth(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                headers=self._auth("wrong", "creds"),
+                json={"caseNumber": "1", "status": "Scheduled"},
+            )
+        assert resp.status_code == 401
+        body = resp.json()
+        assert body["success"] is False
+        assert "errorMessage" in body
+
+    @pytest.mark.asyncio
+    async def test_400_invalid_json_with_auth(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(),
+        ):
+            resp = await client.post(
+                _I3SCREEN_RESULT_URL,
+                headers={**self._auth(), "Content-Type": "application/json"},
+                content=b"{not json",
+            )
+        assert resp.status_code == 400
+        assert resp.json()["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_400_missing_case_number(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                headers=self._auth(),
+                json={"status": "Scheduled"},
+            )
+        assert resp.status_code == 400
+        assert resp.json()["success"] is False
+
+    @pytest.mark.asyncio
+    async def test_200_acks_before_processing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_carrier: Client,
+    ):
+        driver = Driver(
+            client_id=test_carrier.id,
+            first_name="Ivy",
+            last_name="Screen",
+            email="ivy@i3screen.test",
+            drug_test_status="pending",
+            drug_test_notes={
+                "provider": "i3screen",
+                "order_reference_number": f"{test_carrier.id}-ref",
+            },
+            lifecycle_stage=LifecycleStage.background_check,
+        )
+        await driver.save(db)
+        assert driver.id is not None
+        ref = f"{test_carrier.id}-{driver.id}-aabbccdd"
+        driver.drug_test_notes = {
+            **(driver.drug_test_notes or {}),
+            "order_reference_number": ref,
+        }
+        await driver.save(db)
+
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+            patch(
+                "fleetmule_core.services.notification_service.notify_screening_complete",
+                new_callable=AsyncMock,
+            ),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                headers=self._auth(),
+                json={
+                    "caseNumber": "1234567890123",
+                    "customerReferenceId": ref,
+                    "status": "Scheduled",
+                    "statusDatetime": "2026-08-01 10:00:00",
+                },
+            )
+
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+        await db.refresh(driver)
+        assert driver.drug_test_status == "scheduled"
+
+    @pytest.mark.asyncio
+    async def test_orphan_still_returns_200(
+        self, client: AsyncClient, db: AsyncSession
+    ):
+        with (
+            patch(
+                "src.api.v1.endpoints.webhooks.get_settings",
+                return_value=self._settings(),
+            ),
+            patch(
+                "fleetmule_core.db.session.async_session_factory",
+                _make_tw_session_factory(db),
+            ),
+        ):
+            resp = await client.post(
+                _I3SCREEN_RESULT_URL,
+                headers=self._auth(),
+                json={
+                    "caseNumber": "999",
+                    "customerReferenceId": None,
+                    "result": "POSITIVE",
+                },
+            )
+        assert resp.status_code == 200
+        assert resp.json() == {"success": True}
+
+    @pytest.mark.asyncio
+    async def test_503_when_auth_missing_in_prod(self, client: AsyncClient):
+        with patch(
+            "src.api.v1.endpoints.webhooks.get_settings",
+            return_value=self._settings(username="", password="", env="prod"),
+        ):
+            resp = await client.post(
+                _I3SCREEN_STATUS_URL,
+                json={"caseNumber": "1", "status": "Scheduled"},
+            )
+        assert resp.status_code == 503
+        assert resp.json()["success"] is False
