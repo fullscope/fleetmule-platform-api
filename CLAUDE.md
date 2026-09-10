@@ -139,6 +139,75 @@ The lifespan is composed inside `_mcp_http_app.lifespan(app)` so FastMCP's `Stre
 
 `Settings` inherits from `InfraSettings`, `ThirdPartySettings`, `ChatSettings`, `SecuritySettings`, `BaseSettings`. Loaded from `.env` with prefix `APP_` and nested delimiter `__`. Singleton via `@lru_cache` on `get_settings()`; `prod` env forces `DEBUG=False`, `LOG_LEVEL=INFO`, `ENABLE_DOCS=False`.
 
+### Autopilot rollout switches
+
+Reading a carrier and acting on one are separate questions, and each has its
+own switches. Molly reads a carrier's inbound messages only when **three**
+agree, and they are three because they answer to three different people:
+`APP_AUTOPILOT_ENABLED` (the platform), `APP_AUTOPILOT_CARRIER_ALLOWLIST` (ops),
+and `CarrierAutopilotConfig.enabled` (the carrier's own settings page). A fourth
+decides whether she may then act. `services/autopilot/pilot.py` owns both
+questions and the reasoning.
+
+Two things are easy to get backwards:
+
+- **Empty means *no* carrier**, not "unrestricted". Reading is billed — a model
+  round-trip and a metered `uc_autopilot_triage` row per inbound message — and
+  the carrier's own toggle is on a page the carrier controls, so without the
+  allowlist "who are we paying to read" is answered by whoever clicked it. An
+  environment that never sets the variable spends nothing.
+- **The gate goes above `classify_message`, never below it.** That call *is* the
+  cost, so a check further down stops the action and still pays for the read.
+  The listener's pre-flight asks the same question through the same function,
+  which saves the queued task and the log line; `triage_service` is the
+  authority.
+
+Triage is not the only autopilot path that runs per carrier. `claim_sla`'s
+deadline sweep is a proactive outbound send on a timer, otherwise gated only by
+the carrier's own two switches, so it carries the same allowlist filter — in
+its SQL, beside those switches, because the sweep is budget-capped and a
+post-query skip would spend the budget on carriers that can never escalate.
+Without it, flipping `APP_AUTOPILOT_ENABLED` on for the pilot would start
+alerting every carrier who happens to have turned claim autopilot on. It
+deliberately ignores the *live* list: the deadline is the carrier's own
+whoever opened the claim, and suppressing the alert would let it pass in
+silence. Any third path that runs per carrier needs the same question asked of
+it.
+
+`APP_AUTOPILOT_LIVE_CARRIERS` decides what happens *after* a read, and **shadow
+is the default**: an allowlisted carrier not named there classifies, records
+what Molly would have done as a `suggested` action event, and stops. That
+status is what keeps a shadow run out of the ladder — `record_action` returns
+before touching any counter for a status outside `executed`/`prepared`.
+
+What shadow changes for the carrier's people is small, and worth knowing before
+one goes on. A would-act disposition collapses to `suggest` rather than
+`manual`, and `suggest` is what the `conversation_updated` event carries — but
+nothing in fm-web reads that field today, so no screen offers the action. The
+visible trace is the activity log's "Not run" rows and, on the claims path,
+pattern rows appearing in the Rule Manager. A surface that later renders
+`suggest` as a one-click offer will make it on shadow carriers too, and what
+the operator does with it is a human action, which shadow does not gate.
+
+Both lists are empty-means-nobody, and in the same direction on purpose: being
+named once buys a read, acting has to be asked for separately. A carrier added
+to the pilot and forgotten in the live list stays in shadow, so an edit made at
+speed costs a measurement rather than an action on somebody's account. Naming a
+carrier live without allowlisting it does nothing — the live list widens what
+follows a read, it never authorises one.
+
+Setting a carrier up for shadow means both of the carrier's own switches, not
+just `enabled`. The claims spine bootstraps — it offers to act on the first
+occurrence, with no ladder history — only when `claim_autopilot_enabled` is on,
+so a carrier without it has nothing to measure on the claims path until the
+humans have promoted a rule there themselves.
+
+Both accept `62,17` as well as `[62, 17]`, because an ECS task definition
+carries the former. That needs `NoDecode` on the annotation: the env source
+decodes JSON for a complex type *before* any validator runs, so without it the
+comma form raises `SettingsError` out of the source — and the deploy that fails
+to boot is the one turning the pilot on.
+
 ### Route Hierarchy (src/api/v1/api.py)
 
 Top-level: `/auth`, `/users`, `/admin`, `/notifications`, `/public`, `/webhooks`, `/research`, `/document-templates`, `/vehicles/vin-decode` (and its doubled twin — see below), `/esign` (global), `/twilio`

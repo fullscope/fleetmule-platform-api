@@ -52,8 +52,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
 from src.services.autopilot import claim_autopilot
+from src.settings.settings import get_settings
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def _pilot_allowlist(monkeypatch):
+    """A fresh, empty pilot allowlist per test; ``_carrier`` opts a carrier in.
+
+    Replaced rather than mutated because the set is a live object on a cached
+    settings instance — a carrier added by one test would otherwise still be
+    listed in the next.
+
+    The live list is replaced too, even though nothing here adds to it: the
+    sweep's shadow test asserts a carrier is *absent* from it, and reading the
+    process-wide object would make that assertion depend on what the rest of
+    the suite did to it.
+    """
+    monkeypatch.setattr(get_settings(), "AUTOPILOT_CARRIER_ALLOWLIST", set())
+    monkeypatch.setattr(get_settings(), "AUTOPILOT_LIVE_CARRIERS", set())
 
 
 # ──────────────────────────────────────────────
@@ -69,6 +87,9 @@ async def _carrier(
     if autopilot:
         # The switches ship off, so anything that reads the policy back out of
         # the database — the SLA sweep, chiefly — needs the carrier opted in.
+        # The sweep also filters on the pilot allowlist, which is ops's half of
+        # the same decision, so an opted-in carrier needs both.
+        get_settings().AUTOPILOT_CARRIER_ALLOWLIST.add(carrier.id)
         await config_service.upsert(
             db, carrier.id, {"enabled": True, "claim_autopilot_enabled": True}
         )
@@ -1066,6 +1087,86 @@ class TestSlaSweep:
         escalate.assert_awaited_once()
         await db.refresh(claim)
         assert claim.sla_last_escalated_at is not None
+
+    async def test_a_carrier_outside_the_pilot_is_never_escalated(
+        self, db: AsyncSession
+    ):
+        """A proactive outbound send on a timer, otherwise gated only by two
+        switches on a page the carrier controls.
+
+        Without the allowlist here, flipping ``APP_AUTOPILOT_ENABLED`` on for
+        the pilot would start alerting every carrier who happens to have turned
+        claim autopilot on — the exact reading the pilot precondition exists to
+        close, one path over from triage.
+        """
+        from src.services.autopilot.claim_sla import sweep_claim_deadlines
+
+        carrier = await _carrier(db, "8880075")
+        # Ops takes them back out; the carrier's own switches stay on.
+        get_settings().AUTOPILOT_CARRIER_ALLOWLIST.discard(carrier.id)
+        incident = Incident(
+            client_id=carrier.id,
+            incident_number="INC-2026-00075",
+            incident_datetime=datetime.now(UTC) - timedelta(days=10),
+        )
+        await incident.save(db)
+        claim = IncidentClaim(
+            incident_id=incident.id,
+            claim_number="SLA-75",
+            response_deadline=datetime.now(UTC) + timedelta(hours=12),
+        )
+        await claim.save(db)
+
+        with patch(
+            "src.services.autopilot.claim_sla.escalate_claim_deadline",
+            new=AsyncMock(return_value=1),
+        ) as escalate:
+            result = await sweep_claim_deadlines(db)
+
+        # Not merely un-escalated: never examined, because the filter is in the
+        # SQL. A budget-capped sweep must not spend its budget on carriers that
+        # can never escalate.
+        assert result.examined == 0
+        assert result.escalated == 0
+        escalate.assert_not_awaited()
+        await db.refresh(claim)
+        assert claim.sla_last_escalated_at is None
+
+    async def test_a_shadow_carrier_is_still_escalated(self, db: AsyncSession):
+        """Shadow deliberately does *not* gate this, and the other side of that
+        decision needs pinning too.
+
+        Shadow governs what Molly does with an inbound message. The deadline
+        on a claim is the carrier's own whoever opened it, so suppressing the
+        alert would let a real date pass in silence — the failure this module
+        exists to prevent.
+        """
+        from src.services.autopilot.claim_sla import sweep_claim_deadlines
+
+        carrier = await _carrier(db, "8880076")
+        # In the pilot, and not in the live list: shadow, by default.
+        assert carrier.id not in get_settings().AUTOPILOT_LIVE_CARRIERS
+        incident = Incident(
+            client_id=carrier.id,
+            incident_number="INC-2026-00076",
+            incident_datetime=datetime.now(UTC) - timedelta(days=10),
+        )
+        await incident.save(db)
+        claim = IncidentClaim(
+            incident_id=incident.id,
+            claim_number="SLA-76",
+            response_deadline=datetime.now(UTC) + timedelta(hours=12),
+        )
+        await claim.save(db)
+
+        with patch(
+            "src.services.autopilot.claim_sla.escalate_claim_deadline",
+            new=AsyncMock(return_value=1),
+        ) as escalate:
+            result = await sweep_claim_deadlines(db)
+
+        assert result.escalated == 1
+        escalate.assert_awaited_once()
 
     async def test_a_claim_alerted_recently_is_skipped(self, db: AsyncSession):
         from src.services.autopilot.claim_sla import sweep_claim_deadlines
