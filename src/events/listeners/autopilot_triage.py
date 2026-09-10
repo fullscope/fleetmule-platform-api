@@ -21,8 +21,7 @@ stays proportionate:
 
 * The platform switch is on. ``APP_AUTOPILOT_ENABLED`` defaults False, and off
   means Molly does not read the inbox at all — checked here, before the DB
-  round-trip, because reading is a metered model call per inbound message and
-  the per-carrier switches only gate what happens *after* the reading.
+  round-trip, because reading is a metered model call per inbound message.
 * Incoming messages only. Outgoing replies are the operator's own words and are
   already read by the conversation-analysis pass.
 * Readable messages only, judged by the same per-channel reader the classifier
@@ -37,6 +36,12 @@ stays proportionate:
   deserves the second look.
 * A carrier must be resolvable. The platform (NULL-carrier) inbox has no rules,
   no claims and no notification audience.
+* That carrier is in the pilot and has switched autopilot on. Both are asked
+  through ``autopilot.pilot``, in the same call ``triage_service`` makes, so
+  the pre-flight and the authority cannot drift. Checked here rather than
+  earlier because they need the carrier id the bullet above resolves; the
+  allowlist is an in-memory set and goes first, so only a carrier already in
+  the pilot pays for the config read behind it.
 * A per-message Redis key makes the enqueue idempotent, so two updates landing
   together cannot cause two classifications for the same message.
 """
@@ -50,6 +55,7 @@ from fleetmule_core.models.uc_message import UcMessage
 from sqlmodel import select
 
 from src.events.dispatcher import UcEventContext
+from src.services.autopilot import pilot
 from src.services.autopilot.message_body import has_readable_content
 from src.settings import settings
 
@@ -127,7 +133,21 @@ async def _is_eligible(ctx: UcEventContext, message_id: int) -> bool:
         if carrier_id is None:
             conversation = await UcConversation.find(db, message.conversation_id)
             carrier_id = conversation.carrier_id if conversation else None
-        return carrier_id is not None
+        if carrier_id is None:
+            return False
+
+        # The same call ``triage_service`` makes, so the two cannot drift into
+        # two answers. It asks the free gates first — the allowlist is an
+        # in-memory set — and costs one indexed SELECT only for a carrier
+        # already in the pilot. Worth it: without it an allowlisted carrier that
+        # has not switched autopilot on yet gets a Celery task and an INFO line
+        # for every inbound message, for as long as that state lasts — and the
+        # task would do nothing but log.
+        #
+        # ``triage_service`` re-checks regardless; it is the authority and this
+        # is the pre-flight.
+        skip, _policy = await pilot.resolve_for_read(db, carrier_id)
+        return skip is None
 
 
 async def _already_read(db, message_id: int) -> bool:

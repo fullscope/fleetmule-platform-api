@@ -20,6 +20,7 @@ from fleetmule_core.models.autopilot import (
     AutopilotActionStatus,
     AutopilotActionType,
     AutopilotActor,
+    AutopilotPatternRule,
     AutopilotRuleStatus,
     MessageCategory,
     MessageClassification,
@@ -802,6 +803,50 @@ class TestActivityLogAndUndo:
         )
         assert molly_only.json()["items"] == []
 
+    async def test_the_log_says_which_rows_an_undo_would_act_on(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """``undoable`` is the undo service's own rule, served beside the row so
+        the client draws the button from it rather than from a copy of the
+        status set. Both sides: an action that ran, and the two an undo refuses
+        — a shadow entry that never ran, and one already undone."""
+        carrier = await _carrier(db, "7770091")
+        await give_carrier_access(db, admin_user, carrier)
+        classification = await _classification(db, carrier)
+
+        ids: dict[str, int] = {}
+        for name, status_ in (
+            ("ran", AutopilotActionStatus.executed),
+            ("never_ran", AutopilotActionStatus.suggested),
+            ("undone", AutopilotActionStatus.undone),
+        ):
+            event = AutopilotActionEvent(
+                carrier_id=carrier.id,
+                pattern_key="dispatch:rate-confirmation:route:none",
+                category=MessageCategory.dispatch,
+                subtype="rate-confirmation",
+                action_type=AutopilotActionType.route,
+                destination="none",
+                performed_by=AutopilotActor.molly,
+                status=status_,
+                conversation_id=classification.conversation_id,
+                undone_at=datetime.now(UTC) if name == "undone" else None,
+            )
+            await event.save(db)
+            ids[name] = event.id
+
+        response = await client.get(
+            f"{_base(carrier.id)}/events", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
+        undoable = {e["id"]: e["undoable"] for e in response.json()["items"]}
+        assert undoable == {
+            ids["ran"]: True,
+            ids["never_ran"]: False,
+            ids["undone"]: False,
+        }
+
     async def test_undoing_a_routing_action_restores_the_assignment(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
@@ -1060,6 +1105,52 @@ class TestActivityLogAndUndo:
 
         # Still there.
         assert await ClaimEvent.find(db, foreign_event.id) is not None
+
+    async def test_undo_refuses_an_action_that_was_never_taken(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A shadow-mode entry records what Molly *would* have done.
+
+        Every other undo path records an override on the way through, and two
+        overrides in five runs pause the rule — so letting this one through
+        would demote a rule over an action nobody took. Refused before it gets
+        there, and the event is left exactly as it was.
+        """
+        carrier = await _carrier(db, "7770037")
+        await give_carrier_access(db, admin_user, carrier)
+        classification = await _classification(db, carrier)
+
+        event = AutopilotActionEvent(
+            carrier_id=carrier.id,
+            pattern_key="dispatch:rate-confirmation:route:none",
+            category=MessageCategory.dispatch,
+            subtype="rate-confirmation",
+            action_type=AutopilotActionType.route,
+            destination="none",
+            performed_by=AutopilotActor.molly,
+            status=AutopilotActionStatus.suggested,
+            conversation_id=classification.conversation_id,
+            ran_from_rule=False,
+            result={"shadow": True, "intended_reason": "rule_active"},
+            summary="Shadow mode: would have run route (rule_active).",
+        )
+        await event.save(db)
+
+        response = await client.post(
+            f"{_base(carrier.id)}/events/{event.id}/undo", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["reversed"] is False
+        assert body["reason"] == "nothing_was_done"
+        assert body["demoted"] is False
+
+        # ``record_override`` flips the event to ``undone`` and stamps
+        # ``undone_at``; both being untouched is what says it never ran.
+        await db.refresh(event)
+        assert event.status is AutopilotActionStatus.suggested
+        assert event.undone_at is None
 
     async def test_undo_refuses_to_reverse_a_human_recorded_action(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
@@ -1535,6 +1626,47 @@ class TestStarterTemplates:
         by_key = {t["key"]: t for t in listing.json()}
         assert by_key["mvr-results-to-dq-file"]["already_present"] is True
         assert by_key["rate-cons-to-dispatch"]["already_present"] is False
+
+    async def test_an_applied_template_stays_flagged_behind_busier_rules(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The flag was read off the first 500 rows of the Rule Manager listing,
+        which is ordered by activity — and a template nothing has counted since
+        it was applied sorts last. Behind 500 busier rules it fell out of that
+        window, and onboarding offered it again."""
+        carrier = await _carrier(db, "7770092")
+        await give_carrier_access(db, admin_user, carrier)
+        applied = await client.post(
+            f"{_base(carrier.id)}/templates/mvr-results-to-dq-file/apply",
+            headers=_auth(admin_token),
+            json={},
+        )
+        assert applied.status_code == 201, applied.text
+
+        # As many recently seen rules as the window the flag used to read.
+        seen = datetime.now(UTC)
+        db.add_all(
+            [
+                AutopilotPatternRule(
+                    carrier_id=carrier.id,
+                    pattern_key=f"dispatch:busy-{n}:route:none",
+                    category=MessageCategory.dispatch,
+                    subtype=f"busy-{n}",
+                    action_type=AutopilotActionType.route,
+                    last_seen_at=seen,
+                )
+                for n in range(500)
+            ]
+        )
+        await db.commit()
+
+        listing = await client.get(
+            f"{_base(carrier.id)}/templates", headers=_auth(admin_token)
+        )
+
+        assert listing.status_code == 200
+        by_key = {t["key"]: t for t in listing.json()}
+        assert by_key["mvr-results-to-dq-file"]["already_present"] is True
 
     async def test_unknown_template_is_404(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str

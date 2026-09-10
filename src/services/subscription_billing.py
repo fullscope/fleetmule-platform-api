@@ -163,22 +163,33 @@ async def _sync_stripe_discount(db: AsyncSession, sub: CarrierSubscription) -> N
         logger.warning("subscription_stripe_discount_sync_failed", user_id=sub.user_id)
 
 
-async def reprice_custom_subscription(
+async def apply_custom_price(
     db: AsyncSession,
     sub: CarrierSubscription,
     *,
     unit_amount_cents: int,
 ) -> None:
-    """Re-price an active custom subscription in place (prorated) to a new amount.
+    """Move a live subscription onto the client's custom price, from the next cycle.
 
     Mints (or reuses) a per-client Stripe Price for ``unit_amount_cents`` on the
     subscription's billing interval, memoizes it on the client's
     ``client_discounts`` row, then modifies the live Stripe subscription with
-    ``proration_behavior="create_prorations"`` — the unused portion of the old
-    price is credited and only the difference bills on the next invoice (nothing is
-    charged at change time).  Used when a super-admin changes a client's custom
-    price while they hold an active custom subscription.  Raises on Stripe failure
-    so the caller can surface it (nothing else is mutated on failure).
+    ``proration_behavior="none"`` — the period the client has already paid for is
+    left completely untouched (no credit, no charge, no adjustment line) and the
+    new amount is simply what the next invoice bills.
+
+    Used when a super-admin sets or changes a client's custom price.  It covers
+    both entry points:
+
+    * the client is **already on a custom price** — a straight re-price;
+    * the client is on a **standard tier** — they are switched onto the custom
+      price, which means ``tier_id`` is dropped, any tier coupon is cleared
+      (a custom price is absolute, discounts never stack on it) and any pending
+      truck-count auto-upgrade is cancelled, since ``is_custom_price`` exempts
+      them from tier matching for good.
+
+    Raises on Stripe failure so the caller can surface it (nothing else is
+    mutated on failure).
     """
     if not sub.stripe_subscription_id:
         return
@@ -205,7 +216,7 @@ async def reprice_custom_subscription(
         lambda: svc.modify_subscription_price(
             subscription_id=sub.stripe_subscription_id,
             price_id=price_id,
-            proration_behavior="create_prorations",
+            proration_behavior="none",
             metadata={
                 "user_id": str(sub.user_id),
                 "billing_interval": interval_str,
@@ -214,6 +225,15 @@ async def reprice_custom_subscription(
             clear_discounts=True,
         )
     )
+    # The subscription is now billed on an absolute negotiated amount: no tier,
+    # no coupon, and exempt from truck-count auto-upgrade (so a pending one is
+    # dropped rather than left to fire at the next billing date).
+    switched_from_tier_id = None if sub.is_custom_price else sub.tier_id
+    sub.is_custom_price = True
+    sub.tier_id = None
+    sub.scheduled_tier_id = None
+    sub.scheduled_change_at = None
+    sub.scheduled_change_notified_at = None
     sub.discount_synced_cents = None
     await sub.save(db)
     logger.info(
@@ -221,6 +241,7 @@ async def reprice_custom_subscription(
         user_id=sub.user_id,
         unit_amount_cents=unit_amount_cents,
         interval=interval_str,
+        switched_from_tier_id=switched_from_tier_id,
     )
 
 
