@@ -92,6 +92,18 @@ requires_agent_actions_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates agent actions",
 )
 
+#: Whether it also carries the approval surfaces' half — the agent events, the
+#: Telegram decision buttons and the approvals listing — a release after agent
+#: actions. ``src/api/agent_action.py`` keys the app on the same check; delete
+#: it with the pin bump past that release.
+APPROVAL_SURFACES_IN_CORE = AGENT_ACTIONS_IN_CORE and (
+    importlib.util.find_spec("fleetmule_core.services.agent_actions.events") is not None
+)
+requires_approval_surfaces_core = pytest.mark.skipif(
+    not APPROVAL_SURFACES_IN_CORE,
+    reason="fleetmule-core pin predates the agent approval surfaces",
+)
+
 
 @pytest.fixture(scope="session")
 def test_settings():

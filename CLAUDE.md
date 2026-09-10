@@ -425,6 +425,24 @@ they stay tagged so Molly can still author automations, and declare
 `create_automation`, which is Tier B and so always held for a person wherever
 the policy is on.
 
+The approval surfaces hang off the same routers. `/users/me/agent-approvals`
+lists, untagged, the proposals `/count` counts across the caller's carriers.
+Each row's `can_give_feedback` is `service.can_undo` without the reversal.
+Every change a person could be looking at is published once it has committed —
+a proposal, and the outcome of a write the policy let through, from the
+middleware; a decision or undo from the write routes; any other run's outcome
+and a lapse from the workers — on `events.types.AgentEventType`,
+which `uc_ws` forwards filtered by `carrier_id` like the UnifiedChat events.
+The payload is ids and a status, and the browser refetches. A run somebody
+approved tells whoever asked for it how it went. A proposal notification reaches
+Telegram with Approve and Reject buttons (`notification_dispatch`), which the
+bot decides as the person who pressed. Web chat streams a `data-action-card`
+for a held write and stores it in the assistant message's `attachments` with
+`kind: agent_action`, returned apart as `MessageRead.action_cards`. All of it
+waits on a core release after agent actions: `APPROVAL_SURFACES_IN_CORE` keeps
+publishing off and the listing unmounted before it, and `tests/conftest.py`
+carries `requires_approval_surfaces_core`.
+
 **None of that is mounted at a `fleetmule-core` pin without agent actions**,
 the same window as the policy's: `AGENT_ACTIONS_IN_CORE` in
 `src/api/agent_action.py` guards the middleware, the routers and the two beats,

@@ -6,7 +6,9 @@
     ``acks_late``: a worker killed mid-run redelivers, and the redelivery finds
     the row already claimed and runs nothing. Never retried — the request may
     have landed — and a run cut off before recording its outcome is marked
-    interrupted by ``run_due_agent_actions`` instead.
+    interrupted by ``run_due_agent_actions`` instead. Once a run settles,
+    whoever it was approved for is told how it went, and so is any browser
+    showing it.
 
 ``expire_agent_actions``
     Lapses proposals nobody decided in time and tells whoever asked. Each
@@ -28,10 +30,18 @@ the tasks, so this module loads at a core pin that predates it.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import structlog
 
+from src.events.types import AgentEventType
+from src.services.agent_actions.realtime import publish, worker_publisher
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+
+if TYPE_CHECKING:  # imported inside the tasks, for the reason given above
+    from fleetmule_core.models.agent_action import AgentAction
+    from sqlmodel.ext.asyncio.session import AsyncSession
 
 logger = structlog.get_logger()
 
@@ -59,6 +69,8 @@ async def _execute_agent_action_async(action_id: int) -> None:
 
     async with get_async_db() as db:
         action = await run_action(db, action_id)
+        if action is not None:
+            await _report_outcomes(db, [action])
     if action is None:
         logger.info("agent_action_not_runnable", action_id=action_id)
     else:
@@ -85,6 +97,7 @@ async def _expire_agent_actions_async() -> None:
 
     async with get_async_db() as db:
         expired = await service.expire_due(db)
+        lapsed = [(action.client_id, action.id) for action in expired]
         notified = 0
         for action in expired:
             if action.requested_by_user_id is None:
@@ -104,6 +117,10 @@ async def _expire_agent_actions_async() -> None:
                     "agent_action_expiry_notification_failed", action_id=action.id
                 )
         await db.commit()
+    await _publish(
+        AgentEventType.ACTION_DECIDED,
+        [(carrier_id, action_id, "expired") for carrier_id, action_id in lapsed],
+    )
     if expired:
         logger.info("agent_actions_expired", expired=len(expired), notified=notified)
 
@@ -123,6 +140,7 @@ async def _run_due_agent_actions_async() -> None:
 
     async with get_async_db() as db:
         stalled = await service.fail_stalled(db)
+        await _report_outcomes(db, stalled)
         runnable = await service.runnable_ids(db)
     for action_id in runnable:
         enqueue_execution(action_id)
@@ -132,3 +150,93 @@ async def _run_due_agent_actions_async() -> None:
             interrupted=len(stalled),
             enqueued=len(runnable),
         )
+
+
+def _outcome_recipient(action: AgentAction) -> int | None:
+    """Who hears how a run went: the person it was asked for, once somebody approved it.
+
+    A run nobody approved — one the policy allowed, or only deferred until quiet
+    hours ended — was Molly acting on her own, which the digest reports rather
+    than a notice per run. With nobody recorded as asking, the approver hears.
+    """
+    if action.decided_by_user_id is None:
+        return None
+    return action.requested_by_user_id or action.decided_by_user_id
+
+
+async def _report_outcomes(db: AsyncSession, actions: list[AgentAction]) -> None:
+    """Tell each settled run's person how it went, and any browser showing it.
+
+    Each notification sits in its own savepoint, so one that fails costs only
+    itself, and they commit together. Never raises: the outcomes are already
+    recorded, and reporting them is not worth failing the task over.
+    """
+    from fleetmule_core.models.agent_action import AgentActionStatus  # noqa: PLC0415
+    from fleetmule_core.services import notification_service  # noqa: PLC0415
+
+    settled = [
+        (
+            action.client_id,
+            action.id,
+            action.status,
+            action.summary,
+            _outcome_recipient(action),
+        )
+        for action in actions
+    ]
+    notified = 0
+    for carrier_id, action_id, status, summary, recipient in settled:
+        if recipient is None:
+            continue
+        try:
+            async with db.begin_nested():
+                await notification_service.notify_agent_action_outcome(
+                    client_id=carrier_id,
+                    action_id=action_id,
+                    recipient_id=recipient,
+                    summary=summary,
+                    succeeded=status is AgentActionStatus.executed,
+                    db=db,
+                )
+            notified += 1
+        except Exception:
+            logger.exception(
+                "agent_action_outcome_notification_failed", action_id=action_id
+            )
+    if notified:
+        try:
+            await db.commit()
+        except Exception:
+            logger.exception("agent_action_outcome_notifications_lost", count=notified)
+    await _publish(
+        AgentEventType.ACTION_EXECUTED,
+        [
+            (carrier_id, action_id, status.value)
+            for carrier_id, action_id, status, _, _ in settled
+        ],
+    )
+
+
+async def _publish(
+    event_type: AgentEventType, changes: list[tuple[int, int, str]]
+) -> None:
+    """Tell open browsers about *changes*, each ``(carrier_id, action_id, status)``.
+
+    Never raises: a browser that misses one catches up on its next refetch.
+    """
+    if not changes:
+        return
+    try:
+        async with worker_publisher() as redis:
+            if redis is None:
+                return
+            for carrier_id, action_id, status in changes:
+                await publish(
+                    redis,
+                    event_type,
+                    carrier_id=carrier_id,
+                    action_id=action_id,
+                    status=status,
+                )
+    except Exception:
+        logger.warning("agent_action_events_not_published", exc_info=True)

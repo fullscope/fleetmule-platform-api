@@ -19,6 +19,8 @@ pytest.importorskip(
 )
 
 from datetime import UTC, datetime, timedelta  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+from unittest.mock import AsyncMock  # noqa: E402
 
 from fastapi.routing import APIRoute  # noqa: E402
 from fleetmule_core.models.agent_action import (  # noqa: E402
@@ -31,6 +33,10 @@ from fleetmule_core.models.audit_log import AuditLog  # noqa: E402
 from fleetmule_core.models.carrier import Carrier as Client  # noqa: E402
 from fleetmule_core.models.carrier_role import CarrierRole  # noqa: E402
 from fleetmule_core.models.driver import Driver  # noqa: E402
+from fleetmule_core.models.notification import (  # noqa: E402
+    NotificationType,
+    UserNotification,
+)
 from fleetmule_core.models.task import Task, TaskStatus  # noqa: E402
 from fleetmule_core.models.user import User  # noqa: E402
 from fleetmule_core.models.user_carrier_role import UserCarrierRole  # noqa: E402
@@ -46,9 +52,12 @@ from sqlmodel import select  # noqa: E402
 
 from src.api.agent_action import declared_action  # noqa: E402
 from src.core.security import create_access_token  # noqa: E402
+from src.events.types import AgentEventType  # noqa: E402
 from src.middleware import agent_policy  # noqa: E402
 from src.services.agent_actions import executors  # noqa: E402
 from src.settings import get_settings as _orig_get_settings  # noqa: E402
+from src.workers.tasks import agent_actions as agent_action_tasks  # noqa: E402
+from tests.conftest import requires_approval_surfaces_core  # noqa: E402
 
 TEST_BOT_KEY = "agent-actions-test-bot-key-32-bytes-minimum"
 
@@ -794,6 +803,7 @@ class TestCarryingItOut:
         )
 
         assert detail.json()["can_undo"] is False
+        assert detail.json()["can_give_feedback"] is False
         assert undo.status_code == 403
 
     @pytest.mark.asyncio
@@ -823,6 +833,26 @@ class TestCarryingItOut:
         )
         assert action.status is AgentActionStatus.executed
         assert action.feedback is None
+
+    @pytest.mark.asyncio
+    async def test_an_approver_may_rate_what_cannot_be_undone(
+        self, client: AsyncClient, db: AsyncSession, govern, enqueued
+    ):
+        """Feedback follows the undo rule without needing a reversal to exist."""
+        carrier, owner, _recruiter, action_id = await self._approved(
+            client, db, govern, "AA300103", "Rated, then rejected"
+        )
+        reject = await client.post(
+            _actions(carrier, f"/{action_id}/reject"), headers=_auth(owner)
+        )
+
+        detail = await client.get(
+            _actions(carrier, f"/{action_id}"), headers=_auth(owner)
+        )
+
+        assert reject.status_code == 200
+        assert detail.json()["can_undo"] is False
+        assert detail.json()["can_give_feedback"] is True
 
     @pytest.mark.asyncio
     async def test_a_redelivered_run_does_nothing(
@@ -988,3 +1018,240 @@ class TestTheHouseRule:
             declared_action(r.openapi_extra) == "create_automation" for r in writes
         )
         assert is_tier_b("create_automation")
+
+
+# ──────────────────────────────────────────────
+# Approval surfaces
+# ──────────────────────────────────────────────
+
+
+@requires_approval_surfaces_core
+class TestTheApprovalSurfaces:
+    @pytest.mark.asyncio
+    async def test_the_inbox_lists_what_the_count_counts_with_its_carrier(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        carrier, owner = await _setup(db, govern, "AA400001")
+        viewer = await _member(db, carrier, "viewer", "viewer-aa400001@aa.test")
+        first = await _propose_task(client, carrier, owner, title="First")
+        second = await _propose_task(client, carrier, owner, title="Second")
+
+        async def inbox(user: User, **params: int) -> dict:
+            response = await client.get(
+                "/api/v1/users/me/agent-approvals", headers=_auth(user), params=params
+            )
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        owners = await inbox(owner)
+        count = await client.get(
+            "/api/v1/users/me/agent-approvals/count", headers=_auth(owner)
+        )
+        page = await inbox(owner, limit=1)
+
+        assert [item["id"] for item in owners["items"]] == [second, first]
+        assert {item["carrier_name"] for item in owners["items"]} == {carrier.name}
+        assert all(item["can_decide"] for item in owners["items"])
+        assert count.json()["count"] == len(owners["items"])
+        assert (await inbox(viewer))["items"] == []
+        assert ([item["id"] for item in page["items"]], page["has_more"]) == (
+            [second],
+            True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_held_write_announces_its_proposal(
+        self, client: AsyncClient, db: AsyncSession, govern, monkeypatch
+    ):
+        published = AsyncMock()
+        monkeypatch.setattr(agent_policy, "publish_from_app", published)
+        carrier, owner = await _setup(db, govern, "AA400002")
+
+        action_id = await _propose_task(client, carrier, owner)
+
+        published.assert_awaited_once()
+        assert published.await_args.args[1] is AgentEventType.ACTION_PROPOSED
+        assert published.await_args.kwargs == {
+            "carrier_id": carrier.id,
+            "action_id": action_id,
+            "status": "proposed",
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("usdot", "body", "response_status", "outcome"),
+        [
+            pytest.param(
+                "AA400003", {"title": "Just do it"}, 201, "executed", id="ran"
+            ),
+            pytest.param("AA400006", {}, 422, "failed", id="refused-by-the-route"),
+        ],
+    )
+    async def test_a_write_the_policy_lets_through_announces_its_outcome(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        govern,
+        monkeypatch,
+        usdot: str,
+        body: dict,
+        response_status: int,
+        outcome: str,
+    ):
+        """Once the outcome has committed, and not as a proposal: nothing waits."""
+        order: list[str] = []
+        published = AsyncMock(side_effect=lambda *_, **__: order.append("published"))
+        monkeypatch.setattr(agent_policy, "publish_from_app", published)
+        event.listen(db.sync_session, "after_commit", lambda _: order.append("commit"))
+        carrier, owner = await _setup(
+            db, govern, usdot, autonomy={"task_management": "autonomous"}
+        )
+
+        response = await client.post(_tasks(carrier), headers=_as_bot(owner), json=body)
+
+        assert response.status_code == response_status, response.text
+        [row] = await _rows(db, carrier)
+        assert row.status.value == outcome
+        published.assert_awaited_once()
+        assert published.await_args.args[1] is AgentEventType.ACTION_EXECUTED
+        assert published.await_args.kwargs == {
+            "carrier_id": carrier.id,
+            "action_id": row.id,
+            "status": outcome,
+        }
+        assert order[-2:] == ["commit", "published"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("usdot", "allowlisted", "headers"),
+        [
+            pytest.param("AA400007", True, _auth, id="a-person-s-token"),
+            pytest.param("AA400008", None, _as_bot, id="platform-flag-off"),
+            pytest.param("AA400009", False, _as_bot, id="carrier-off-the-allowlist"),
+        ],
+    )
+    async def test_a_write_nobody_governs_announces_nothing(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        govern,
+        monkeypatch,
+        usdot: str,
+        allowlisted: bool | None,
+        headers,
+    ):
+        """The write the policy would let through, reaching the route unrecorded."""
+        published = AsyncMock()
+        monkeypatch.setattr(agent_policy, "publish_from_app", published)
+        carrier = await _carrier(db, usdot)
+        owner = await _member(db, carrier, "carrier_owner", f"owner-{usdot}@aa.test")
+        await _policy(db, carrier, autonomy={"task_management": "autonomous"})
+        if allowlisted is not None:
+            govern(carrier.id if allowlisted else carrier.id + 1000)
+
+        response = await client.post(
+            _tasks(carrier), headers=headers(owner), json={"title": "Just do it"}
+        )
+
+        assert response.status_code == 201, response.text
+        assert await _rows(db, carrier) == []
+        published.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_publish_that_fails_leaves_the_allowed_write_as_it_was(
+        self, client: AsyncClient, db: AsyncSession, govern, monkeypatch
+    ):
+        from src.main import app
+
+        redis = SimpleNamespace(publish=AsyncMock(side_effect=ConnectionError("down")))
+        monkeypatch.setattr(app.state, "unifiedchat_redis", redis, raising=False)
+        carrier, owner = await _setup(
+            db, govern, "AA400010", autonomy={"task_management": "autonomous"}
+        )
+
+        response = await client.post(
+            _tasks(carrier), headers=_as_bot(owner), json={"title": "Just do it"}
+        )
+
+        assert response.status_code == 201, response.text
+        [row] = await _rows(db, carrier)
+        assert row.status is AgentActionStatus.executed
+        redis.publish.assert_awaited_once()
+        assert redis.publish.await_args.args[0] == AgentEventType.ACTION_EXECUTED.value
+
+    @pytest.mark.asyncio
+    async def test_deciding_announces_the_decision(
+        self, client: AsyncClient, db: AsyncSession, govern, enqueued, monkeypatch
+    ):
+        published = AsyncMock()
+        monkeypatch.setattr(
+            "src.api.v1.endpoints.agent_actions.publish_from_app", published
+        )
+        carrier, owner = await _setup(db, govern, "AA400004")
+        approved = await _propose_task(client, carrier, owner, title="Yes")
+        rejected = await _propose_task(client, carrier, owner, title="No")
+
+        for action_id, verb in ((approved, "approve"), (rejected, "reject")):
+            response = await client.post(
+                _actions(carrier, f"/{action_id}/{verb}"), headers=_auth(owner)
+            )
+            assert response.status_code == 200, response.text
+
+        assert [(c.args[1], c.kwargs) for c in published.await_args_list] == [
+            (
+                AgentEventType.ACTION_DECIDED,
+                {"carrier_id": carrier.id, "action_id": approved, "status": "approved"},
+            ),
+            (
+                AgentEventType.ACTION_DECIDED,
+                {"carrier_id": carrier.id, "action_id": rejected, "status": "rejected"},
+            ),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_run_tells_the_person_it_was_for_how_it_went(
+        self, client: AsyncClient, db: AsyncSession, govern, enqueued, monkeypatch
+    ):
+        published = AsyncMock()
+        monkeypatch.setattr(agent_action_tasks, "_publish", published)
+        carrier, owner = await _setup(db, govern, "AA400005")
+        recruiter = await _member(db, carrier, "recruiter", "rec-aa400005@aa.test")
+        action_id = await _propose_task(client, carrier, recruiter)
+        approval = await client.post(
+            _actions(carrier, f"/{action_id}/approve"), headers=_auth(owner)
+        )
+        assert approval.status_code == 200, approval.text
+
+        action = await executors.run_action(db, action_id)
+        await agent_action_tasks._report_outcomes(db, [action])
+
+        told = (
+            await db.exec(
+                select(UserNotification).where(
+                    UserNotification.entity_type == "agent_action",
+                    UserNotification.entity_id == action_id,
+                )
+            )
+        ).all()
+        assert [(n.user_id, n.type) for n in told] == [
+            (recruiter.id, NotificationType.agent_action_executed)
+        ]
+        published.assert_awaited_once_with(
+            AgentEventType.ACTION_EXECUTED, [(carrier.id, action_id, "executed")]
+        )
+
+    def test_only_a_run_somebody_approved_has_someone_to_tell(self):
+        recipient = agent_action_tasks._outcome_recipient
+
+        assert (
+            recipient(SimpleNamespace(decided_by_user_id=None, requested_by_user_id=3))
+            is None
+        )
+        assert (
+            recipient(SimpleNamespace(decided_by_user_id=5, requested_by_user_id=3))
+            == 3
+        )
+        assert (
+            recipient(SimpleNamespace(decided_by_user_id=5, requested_by_user_id=None))
+            == 5
+        )

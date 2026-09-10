@@ -30,6 +30,7 @@ from fleetmule_core.settings import get_settings as get_core_settings
 
 __all__ = [
     "AGENT_ACTIONS_IN_CORE",
+    "APPROVAL_SURFACES_IN_CORE",
     "AGENT_ACTION_KEY",
     "NO_SIDE_EFFECT",
     "agent_action",
@@ -48,6 +49,16 @@ __all__ = [
 #: own imports raises instead of silently unmounting the gate.
 AGENT_ACTIONS_IN_CORE = (
     importlib.util.find_spec("fleetmule_core.services.agent_actions") is not None
+)
+
+#: Whether it also carries what the approval surfaces use: the agent events, the
+#: Telegram decision buttons and the approvals listing, a core release after the
+#: actions. Until then nothing publishes, the listing is not mounted, and a
+#: proposal notification — which that release introduces — never arrives.
+APPROVAL_SURFACES_IN_CORE = (
+    AGENT_ACTIONS_IN_CORE
+    and importlib.util.find_spec("fleetmule_core.services.agent_actions.events")
+    is not None
 )
 
 #: The OpenAPI operation extension carrying the declaration.
