@@ -813,6 +813,122 @@ class TestUpdateConversation:
         assert response.status_code == 200
         assert response.json()["status"] == "resolved"
 
+    async def test_update_assignee_to_carrier_member(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """PATCH /{id} assigns a user who holds a role on the conversation's carrier."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        member = await _make_user(db, "assignee@test.com")
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"assignee_id": member.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        await db.refresh(conv)
+        assert conv.assignee_id == member.id
+
+    @pytest.mark.parametrize(
+        "outsider_carrier_id",
+        [None, 999],
+        ids=["no_carrier_role", "other_carrier_role"],
+    )
+    async def test_update_assignee_outside_carrier_rejected(
+        self, uc_client: tuple, db: AsyncSession, outsider_carrier_id: int | None
+    ):
+        """An assignee with no role on the conversation's carrier — including one
+        whose role is on a different carrier — is refused with 400, and nothing
+        else in the request is applied."""
+        ac, mock_dispatcher, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id, status="open")
+        outsider = await _make_user(
+            db, "outsider@test.com", carrier_id=outsider_carrier_id
+        )
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"status": "resolved", "assignee_id": outsider.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Assignee is not a member of this carrier"
+
+        await db.refresh(conv)
+        assert conv.assignee_id is None
+        assert conv.status == "open"
+        mock_dispatcher.dispatch.assert_not_called()
+
+    async def test_update_assignee_null_unassigns_a_departed_assignee(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Clearing the assignee is never refused, even when the current one has
+        since lost their role on the carrier."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id)
+        departed = await _make_user(db, "departed@test.com", carrier_id=None)
+        conv.assignee_id = departed.id
+        await conv.save(db)
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"assignee_id": None},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        await db.refresh(conv)
+        assert conv.assignee_id is None
+
+    async def test_update_resending_unchanged_departed_assignee_still_saves(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Only a change of assignee is checked: echoing the current one back
+        alongside another field still saves after that person left the carrier."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db)
+        conv = await _make_conversation(db, inbox.id, contact.id, status="open")
+        departed = await _make_user(db, "departed@test.com", carrier_id=None)
+        conv.assignee_id = departed.id
+        await conv.save(db)
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"status": "resolved", "assignee_id": departed.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        await db.refresh(conv)
+        assert conv.status == "resolved"
+        assert conv.assignee_id == departed.id
+
+    async def test_update_assignee_platform_inbox_skips_membership_check(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """Platform-inbox conversations (carrier_id IS NULL) have no carrier to
+        check against, so any user can be assigned there — as for members."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db, carrier_id=None)
+        contact = await _make_contact(db, carrier_id=None)
+        conv = await _make_conversation(db, inbox.id, contact.id, carrier_id=None)
+        assignee = await _make_user(db, "platform-assignee@test.com", carrier_id=None)
+
+        response = await ac.patch(
+            BASE + f"/{conv.id}",
+            json={"assignee_id": assignee.id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert response.status_code == 200
+        await db.refresh(conv)
+        assert conv.assignee_id == assignee.id
+
     async def test_update_conversation_forbidden_cross_tenant(
         self, uc_client: tuple, db: AsyncSession
     ):
