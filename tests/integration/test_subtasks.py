@@ -9,6 +9,7 @@ from datetime import timedelta
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.notification import NotificationType, UserNotification
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -18,6 +19,7 @@ from fleetmule_core.rbac.carrier_role_service import (
 )
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlmodel import select
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -432,6 +434,138 @@ class TestSubtaskCRUD:
         assert sub1["sort_order"] == 1
         assert sub2["sort_order"] == 2
         assert sub3["sort_order"] == 3
+
+
+# ---------------------------------------------------------------------------
+# TestSubtaskAssignmentNotifications
+# ---------------------------------------------------------------------------
+
+
+async def _task_assigned_notifications(
+    db: AsyncSession, task_id: int
+) -> list[UserNotification]:
+    result = await db.exec(
+        select(UserNotification).where(
+            UserNotification.type == NotificationType.task_assigned,
+            UserNotification.entity_type == "task",
+            UserNotification.entity_id == task_id,
+        )
+    )
+    return list(result.all())
+
+
+class TestSubtaskAssignmentNotifications:
+    """Assigning a subtask must reach its assignee, like assigning a task does."""
+
+    @pytest.mark.asyncio
+    async def test_create_subtask_with_assignee_notifies_them(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+    ):
+        """POST with assignee_id creates a task_assigned notification for them."""
+        carrier = await _make_carrier(db, "7773001")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Onboard Jane Doe")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks",
+            json={"title": "Collect MVR", "assignee_id": test_user.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 201
+
+        notifications = await _task_assigned_notifications(db, task.id)
+        assert [n.user_id for n in notifications] == [test_user.id]
+        assert "Collect MVR" in notifications[0].message
+        assert "Onboard Jane Doe" in notifications[0].message
+        assert notifications[0].client_id == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_create_subtask_assigned_to_self_notifies_nobody(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Self-assignment is silent — you already know you did it."""
+        carrier = await _make_carrier(db, "7773002")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Self parent")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks",
+            json={"title": "Mine", "assignee_id": admin_user.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 201
+
+        assert await _task_assigned_notifications(db, task.id) == []
+
+    @pytest.mark.asyncio
+    async def test_reassigning_a_subtask_notifies_the_new_assignee(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+    ):
+        """PUT that changes assignee_id notifies the new owner exactly once."""
+        carrier = await _make_carrier(db, "7773003")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Reassign parent")
+        subtask = await _create_subtask(
+            client, carrier.id, task.id, admin_token, title="Unowned step"
+        )
+
+        assert await _task_assigned_notifications(db, task.id) == []
+
+        resp = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks/{subtask['id']}",
+            json={"assignee_id": test_user.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+
+        notifications = await _task_assigned_notifications(db, task.id)
+        assert [n.user_id for n in notifications] == [test_user.id]
+
+    @pytest.mark.asyncio
+    async def test_editing_a_subtask_without_reassigning_notifies_nobody(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_user: User,
+    ):
+        """A title edit must not re-notify the existing assignee."""
+        carrier = await _make_carrier(db, "7773004")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Edit parent")
+        subtask = await _create_subtask(
+            client,
+            carrier.id,
+            task.id,
+            admin_token,
+            title="Owned step",
+            assignee_id=test_user.id,
+        )
+        assert len(await _task_assigned_notifications(db, task.id)) == 1
+
+        resp = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks/{subtask['id']}",
+            json={"title": "Owned step (renamed)"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+
+        assert len(await _task_assigned_notifications(db, task.id)) == 1
 
 
 # ---------------------------------------------------------------------------
