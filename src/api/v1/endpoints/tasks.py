@@ -11,7 +11,7 @@ from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
-from fleetmule_core.services import audit_service, notification_service
+from fleetmule_core.services import audit_service
 from fleetmule_core.services.task_autoclose_service import overdue_open_predicate
 from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
@@ -44,6 +44,8 @@ from src.schemas.task import (
     TaskRead,
     TaskUpdate,
 )
+from src.services.autopilot.membership import is_carrier_member
+from src.services.task_notifications import notify_task_assigned_if_member
 from src.utils.filenames import (
     is_inline_unsafe,
     resolve_content_type,
@@ -144,6 +146,27 @@ async def _inject_dispute_summaries(
         object.__setattr__(task, "dispute_opened_at", dispute.opened_at)
         object.__setattr__(task, "dispute_due_date", dispute.due_date)
         object.__setattr__(task, "dispute_lawyer_name", lawyer_name)
+
+
+async def _assert_assignees_are_members(
+    db: AsyncSessionDep,
+    client_id: int,
+    assignee_ids: list[int],
+) -> None:
+    """Reject an assignee who has no membership on this carrier.
+
+    ``assignee_ids`` is caller-supplied and unconstrained by a foreign key —
+    without this, a task could be assigned to a user whose only carrier
+    membership is a different one, and that user would then receive this
+    carrier's task title/details via every notification channel
+    (in-app/email/Telegram; see ``notify_task_assigned_if_member``).
+    """
+    for assignee_id in assignee_ids:
+        if not await is_carrier_member(db, carrier_id=client_id, user_id=assignee_id):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(f"Assignee {assignee_id} is not a member of this carrier"),
+            )
 
 
 async def _enrich_task_read(db: AsyncSessionDep, task: Task) -> None:
@@ -330,6 +353,7 @@ async def create_task(
     await _assert_dispute_link_owned(
         db, client.id, task_in.linked_entity_type, task_in.linked_entity_id
     )
+    await _assert_assignees_are_members(db, client.id, task_in.assignee_ids)
     task = Task(
         client_id=client.id,
         created_by=current_user.id,
@@ -363,13 +387,13 @@ async def create_task(
         if assignee_id == current_user.id:
             continue
         try:
-            await notification_service.notify_task_assigned(
+            await notify_task_assigned_if_member(
+                db,
                 client_id=client.id,
                 task_id=task.id,
                 task_title=task.title[:255],
                 assignee_id=assignee_id,
                 assigner_name=assigner_name or current_user.email,
-                db=db,
             )
         except Exception:
             logger.exception(
@@ -455,6 +479,10 @@ async def update_task(
             detail="Only the task creator can reassign this task",
         )
 
+    # Only for the ids actually being set — a ``None`` means "clear the list".
+    if update_data.get("assignee_ids"):
+        await _assert_assignees_are_members(db, client.id, update_data["assignee_ids"])
+
     # Capture the prior assignee set so we can notify only newly-added users.
     prior_assignee_ids = set(task.assignee_ids or [])
 
@@ -531,13 +559,13 @@ async def update_task(
             if assignee_id == current_user.id:
                 continue
             try:
-                await notification_service.notify_task_assigned(
+                await notify_task_assigned_if_member(
+                    db,
                     client_id=client.id,
                     task_id=task.id,
                     task_title=task.title[:255],
                     assignee_id=assignee_id,
                     assigner_name=assigner_name or current_user.email,
-                    db=db,
                 )
             except Exception:
                 logger.exception(
@@ -1146,13 +1174,13 @@ async def _notify_subtask_assignee(
     # so cap the composed label before it reaches the insert.
     label = f"{subtask.title} ({task.title})"[:255]
     try:
-        await notification_service.notify_task_assigned(
+        await notify_task_assigned_if_member(
+            db,
             client_id=task.client_id,
             task_id=task.id,
             task_title=label,
             assignee_id=assignee_id,
             assigner_name=assigner_name,
-            db=db,
         )
     except Exception:
         logger.exception(
@@ -1202,6 +1230,8 @@ async def create_subtask(
 ) -> Any:
     """Create a new subtask under a task."""
     await _ensure_task_visible(db, task, current_user, client.id)
+    if body.assignee_id is not None:
+        await _assert_assignees_are_members(db, client.id, [body.assignee_id])
 
     # Auto-assign sort_order = max + 1
     max_stmt = select(func.max(Subtask.sort_order)).where(Subtask.task_id == task.id)
@@ -1271,6 +1301,9 @@ async def update_subtask(
     """Update a subtask."""
     await _ensure_task_visible(db, task, current_user, client.id)
     update_data = body.model_dump(exclude_unset=True)
+
+    if update_data.get("assignee_id") is not None:
+        await _assert_assignees_are_members(db, client.id, [update_data["assignee_id"]])
 
     old_completed = subtask.is_completed
     prior_assignee_id = subtask.assignee_id

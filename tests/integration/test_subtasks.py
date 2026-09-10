@@ -5,7 +5,9 @@ All subtask routes are nested under:
 """
 
 from datetime import timedelta
+from unittest.mock import MagicMock
 
+import celery
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -180,6 +182,7 @@ class TestSubtaskCRUD:
         """POST with assignee_id persists the assigned user."""
         carrier = await _make_carrier(db, "7771002")
         await _add_membership(db, admin_user, carrier)
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Assigned parent")
 
         resp = await client.post(
@@ -469,6 +472,7 @@ class TestSubtaskAssignmentNotifications:
         """POST with assignee_id creates a task_assigned notification for them."""
         carrier = await _make_carrier(db, "7773001")
         await _add_membership(db, admin_user, carrier)
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Onboard Jane Doe")
 
         resp = await client.post(
@@ -518,6 +522,7 @@ class TestSubtaskAssignmentNotifications:
         """PUT that changes assignee_id notifies the new owner exactly once."""
         carrier = await _make_carrier(db, "7773003")
         await _add_membership(db, admin_user, carrier)
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Reassign parent")
         subtask = await _create_subtask(
             client, carrier.id, task.id, admin_token, title="Unowned step"
@@ -547,6 +552,7 @@ class TestSubtaskAssignmentNotifications:
         """A title edit must not re-notify the existing assignee."""
         carrier = await _make_carrier(db, "7773004")
         await _add_membership(db, admin_user, carrier)
+        await _add_membership(db, test_user, carrier)
         task = await _make_task(db, carrier.id, title="Edit parent")
         subtask = await _create_subtask(
             client,
@@ -566,6 +572,97 @@ class TestSubtaskAssignmentNotifications:
         assert resp.status_code == 200
 
         assert len(await _task_assigned_notifications(db, task.id)) == 1
+
+
+# ---------------------------------------------------------------------------
+# TestSubtaskAssignmentCrossTenant
+# ---------------------------------------------------------------------------
+
+
+class TestSubtaskAssignmentCrossTenant:
+    """A subtask assignee must hold membership on the task's own carrier.
+
+    Regression coverage for the cross-tenant leak api#544 introduced: an
+    assignee whose only carrier membership is a *different* carrier used to
+    be accepted (201) and then notified with this carrier's task/subtask
+    title over in-app, email and Telegram.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_subtask_with_outsider_assignee_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """An assignee who only belongs to a different carrier is rejected."""
+        carrier = await _make_carrier(db, "7774001")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Onboard Jane Doe")
+
+        other_carrier = await _make_carrier(db, "7774002", "Other Carrier LLC")
+        outsider, _ = await _make_non_admin_member(
+            db, other_carrier, admin_user, "outsider_subtask@example.com"
+        )
+
+        send_task = MagicMock()
+        monkeypatch.setattr(celery.current_app, "send_task", send_task)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks",
+            json={"title": "Collect MVR", "assignee_id": outsider.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 422
+        assert await _task_assigned_notifications(db, task.id) == []
+        send_task.assert_not_called()
+
+        # The subtask itself must not have been persisted either.
+        sub_result = await db.exec(select(Subtask).where(Subtask.task_id == task.id))
+        assert sub_result.first() is None
+
+    @pytest.mark.asyncio
+    async def test_reassigning_a_subtask_to_an_outsider_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Reassigning to a non-member is rejected the same way as create."""
+        carrier = await _make_carrier(db, "7774003")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Reassign parent")
+        subtask = await _create_subtask(
+            client, carrier.id, task.id, admin_token, title="Unowned step"
+        )
+
+        other_carrier = await _make_carrier(db, "7774004", "Other Carrier LLC 2")
+        outsider, _ = await _make_non_admin_member(
+            db, other_carrier, admin_user, "outsider_reassign@example.com"
+        )
+
+        send_task = MagicMock()
+        monkeypatch.setattr(celery.current_app, "send_task", send_task)
+
+        resp = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}/subtasks/{subtask['id']}",
+            json={"assignee_id": outsider.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 422
+        assert await _task_assigned_notifications(db, task.id) == []
+        send_task.assert_not_called()
+
+        # The subtask's assignee must be unchanged (still unassigned).
+        sub_result = await db.exec(select(Subtask).where(Subtask.id == subtask["id"]))
+        persisted = sub_result.one()
+        assert persisted.assignee_id is None
 
 
 # ---------------------------------------------------------------------------

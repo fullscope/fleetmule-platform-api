@@ -1,7 +1,9 @@
 """Integration tests for the Tasks CRUD endpoints."""
 
 from datetime import UTC, date, datetime, timedelta
+from unittest.mock import MagicMock
 
+import celery
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -350,6 +352,7 @@ class TestTasksCreateEndpoint:
         """All optional fields are accepted and persisted."""
         carrier = await _make_carrier(db, "9991002")
         await _add_membership(db, admin_user, carrier)
+        await _add_membership(db, test_user, carrier)
 
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/tasks/",
@@ -1398,6 +1401,105 @@ class TestTasksAssignmentNotifications:
             )
         )
         assert result.first() is None
+
+
+# ---------------------------------------------------------------------------
+# Cross-tenant assignee rejection
+# ---------------------------------------------------------------------------
+
+
+class TestTasksAssignmentCrossTenant:
+    """An assignee must hold membership on the task's own carrier.
+
+    Regression coverage for the cross-tenant leak: an assignee whose only
+    carrier membership is a *different* carrier used to be accepted (201/200)
+    and then notified with this carrier's task title/details over in-app,
+    email and Telegram.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_task_with_outsider_assignee_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Creating a task assigned to a non-member of this carrier is rejected."""
+        carrier = await _make_carrier(db, "9997001")
+        await _add_membership(db, admin_user, carrier)
+
+        other_carrier = await _make_carrier(db, "9997002", "Other Carrier LLC")
+        outsider, _ = await _make_non_admin_member(
+            db, other_carrier, admin_user, "outsider_create@example.com"
+        )
+
+        send_task = MagicMock()
+        monkeypatch.setattr(celery.current_app, "send_task", send_task)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"title": "Carrier A secret task", "assignee_ids": [outsider.id]},
+        )
+
+        assert response.status_code == 422
+
+        # No task was persisted for this carrier with that title.
+        result = await db.exec(
+            select(Task).where(
+                Task.client_id == carrier.id, Task.title == "Carrier A secret task"
+            )
+        )
+        assert result.first() is None
+
+        # Nothing dispatched on any channel.
+        notif_result = await db.exec(
+            select(UserNotification).where(UserNotification.user_id == outsider.id)
+        )
+        assert notif_result.first() is None
+        send_task.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_update_task_reassign_to_outsider_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Reassigning an existing task to a non-member is rejected."""
+        carrier = await _make_carrier(db, "9997003")
+        await _add_membership(db, admin_user, carrier)
+        task = await _make_task(db, carrier.id, title="Reassign target")
+
+        other_carrier = await _make_carrier(db, "9997004", "Other Carrier LLC 2")
+        outsider, _ = await _make_non_admin_member(
+            db, other_carrier, admin_user, "outsider_update@example.com"
+        )
+
+        send_task = MagicMock()
+        monkeypatch.setattr(celery.current_app, "send_task", send_task)
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/tasks/{task.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"assignee_ids": [outsider.id]},
+        )
+
+        assert response.status_code == 422
+
+        result = await db.exec(select(Task).where(Task.id == task.id))
+        persisted = result.one()
+        assert persisted.assignee_ids == []
+
+        notif_result = await db.exec(
+            select(UserNotification).where(UserNotification.user_id == outsider.id)
+        )
+        assert notif_result.first() is None
+        send_task.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

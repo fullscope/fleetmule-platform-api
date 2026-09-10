@@ -65,13 +65,13 @@ from fleetmule_core.services import (
     carrier_memory_service,
     driver_service,
     hiring_service,
-    notification_service,
 )
 from sqlmodel import desc, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
+from src.services.task_notifications import notify_task_assigned_if_member
 from src.services.unifiedchat_service.conversation.analysis import (
     AnalysisDeps,
     ConversationAnalysisOutput,
@@ -1072,14 +1072,14 @@ class ConversationAnalysisService:
         # learning the task exists short of opening the board.
         if assignee_id is not None:
             try:
-                await notification_service.notify_task_assigned(
+                await notify_task_assigned_if_member(
+                    self.db,
                     client_id=carrier_id,
                     task_id=task.id,
                     # ``entity_name`` is VARCHAR(255); task titles allow 500.
                     task_title=task.title[:255],
                     assignee_id=assignee_id,
                     assigner_name=_AI_ACTOR_NAME,
-                    db=self.db,
                 )
                 await self.db.commit()
             except Exception:
