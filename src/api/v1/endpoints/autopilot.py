@@ -70,7 +70,7 @@ from src.schemas.autopilot import (
 from src.services.autopilot.escalation import notify_rule_transition
 from src.services.autopilot.membership import is_carrier_member
 from src.services.autopilot.triage_service import record_manual_action
-from src.services.autopilot.undo import undo_action
+from src.services.autopilot.undo import can_undo, undo_action
 
 logger = structlog.get_logger(__name__)
 
@@ -569,7 +569,9 @@ async def list_autopilot_events(
         offset=offset,
     )
     return ActionEventPage(
-        items=[ActionEventRead.from_model(e) for e in events[:limit]],
+        items=[
+            ActionEventRead.from_model(e, undoable=can_undo(e)) for e in events[:limit]
+        ],
         limit=limit,
         offset=offset,
         has_more=len(events) > limit,

@@ -8,11 +8,17 @@ somewhere it can be tested on its own.
 
 What it owns is the *order* and the *guards*:
 
-* Nothing is read at all while ``APP_AUTOPILOT_ENABLED`` is off. That is a
-  platform switch, distinct from the carrier's own two: those govern what Molly
-  may *do*, this governs whether she reads. Reading costs a model call and a
-  metered usage row per message, so a carrier that never asked for autopilot
-  must not be billed for one from the moment the code ships.
+* Nothing is read until three switches agree — the platform's, the pilot
+  allowlist's and the carrier's own. See ``autopilot.pilot``, which owns that
+  question and the reason each one exists. Reading costs a model call and a
+  metered usage row per message, so the check sits *above* ``classify_message``
+  rather than anywhere downstream of it: a gate below that call stops the
+  action and still pays for the read.
+* An allowlisted carrier is read and **not** acted on unless it is also named
+  in ``APP_AUTOPILOT_LIVE_CARRIERS``. Shadow is the default: every disposition
+  that would act collapses to ``suggest``, and what she would have done is
+  recorded as a ``suggested`` action event — the row a precision report
+  compares against what the human actually did.
 * Only inbound, content-bearing messages are triaged. An operator's own reply is
   already covered by the conversation-analysis pass, and re-triaging it would
   double-count every pattern.
@@ -35,6 +41,7 @@ from datetime import UTC, datetime
 import structlog
 from fleetmule_core.models.autopilot import (
     AutopilotActionEvent,
+    AutopilotActionStatus,
     AutopilotActionType,
     AutopilotActor,
     AutopilotPatternRule,
@@ -51,7 +58,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.events.dispatcher import UcEventDispatcher
 from src.events.types import UcEventType
-from src.services.autopilot import claim_autopilot, document_filing
+from src.services.autopilot import claim_autopilot, document_filing, pilot
 from src.services.autopilot.attachments import message_attachment_names
 from src.services.autopilot.classifier import (
     ClassificationError,
@@ -64,7 +71,6 @@ from src.services.autopilot.message_body import render_message_body
 from src.services.unifiedchat_service.usage_tracking import (
     track_autopilot_triage_tokens,
 )
-from src.settings import settings
 
 logger = structlog.get_logger(__name__)
 
@@ -145,21 +151,35 @@ async def triage_message(
         result.skipped_reason = "no_carrier"
         return result
 
-    if not settings.AUTOPILOT_ENABLED:
-        # The listener already refuses to enqueue while the platform switch is
-        # off; this covers a task that was queued before it was flipped, and any
-        # future caller that reaches the service directly. Checked *before*
-        # ``classify_message`` because that call is the cost — a Gemini
-        # round-trip plus a metered ``uc_autopilot_triage`` row per message.
+    # Every gate is checked here, *before* ``classify_message``, because that
+    # call is the cost — a Gemini round-trip plus a metered
+    # ``uc_autopilot_triage`` row per message. A gate anywhere downstream stops
+    # the action and still pays for the read, which is precisely the billing
+    # exposure the pilot precondition exists to close.
+    #
+    # The listener already refuses to enqueue for a carrier outside the pilot,
+    # so what still reaches here is a task queued before a switch was flipped,
+    # a carrier ops allowlisted that has not turned its own switch on yet, or a
+    # future caller reaching the service directly. That is what keeps the log
+    # line below from being one INFO per inbound message per unpiloted carrier:
+    # those messages are refused before a task is ever queued, and the few that
+    # do land here are each a pilot-setup fact somebody wants to see.
+    #
+    # The carrier's config is resolved inside that call and only past the free
+    # gates, so a read refused by the platform switch or the allowlist costs no
+    # query either.
+    skip, policy = await pilot.resolve_for_read(db, carrier_id)
+    if skip is not None:
         logger.info(
-            "autopilot_triage_platform_disabled",
+            "autopilot_triage_skipped",
             carrier_id=carrier_id,
             message_id=message_id,
+            reason=skip,
         )
-        result.skipped_reason = "autopilot_disabled_platform"
+        result.skipped_reason = skip
         return result
 
-    policy = await config_service.resolve(db, carrier_id)
+    shadow = pilot.is_shadow(carrier_id)
 
     try:
         verdict, usage = await classify_message(
@@ -214,6 +234,7 @@ async def triage_message(
             classification=classification,
             policy=policy,
             result=result,
+            shadow=shadow,
         )
 
     # A message that opened a matter can still have a learned rule of its own —
@@ -231,6 +252,7 @@ async def triage_message(
             policy=policy,
             result=result,
             set_disposition=not opens_matter,
+            shadow=shadow,
         )
 
     if dispatcher is not None:
@@ -245,6 +267,7 @@ async def triage_message(
         subtype=result.subtype,
         confidence=result.confidence,
         disposition=result.disposition,
+        shadow=shadow,
         actions=result.actions_taken,
         claim_id=result.claim_id,
         escalated=result.escalated,
@@ -279,6 +302,7 @@ async def _handle_claims(
     classification: MessageClassification,
     policy: AutopilotPolicy,
     result: TriageResult,
+    shadow: bool,
 ) -> None:
     """Route a message about a loss event into the full claim workflow.
 
@@ -292,6 +316,10 @@ async def _handle_claims(
     hardcoded ``claims``: a safety accident report arriving here still counts
     toward the safety ladder, so an operator reading the rules sees the pattern
     under the category the message was actually classified as.
+
+    *shadow* carries no default, so a caller cannot omit it. A default of False
+    would fail open — the one mistake here opens a real claim on a carrier the
+    pilot is supposed to be only measuring.
     """
     disposition = await pattern_service.resolve_disposition(
         db,
@@ -303,6 +331,26 @@ async def _handle_claims(
         policy=policy,
         allow_bootstrap=policy.claim_autopilot_enabled,
     )
+    if shadow and disposition.acts:
+        # Only when there was something to stop. A message she would have left
+        # for a human anyway is already fully described by its classification,
+        # and an event for it would claim an offer that was never on the table.
+        #
+        # The reason is read off the disposition *before* it is collapsed:
+        # afterwards it carries the ``shadow_mode:`` prefix, and the summary
+        # this writes already says so in words.
+        await _record_shadow_intent(
+            db,
+            carrier_id=carrier_id,
+            message=message,
+            conversation=conversation,
+            classification=classification,
+            action_type=AutopilotActionType.create_claim,
+            destination="none",
+            policy=policy,
+            intended_reason=disposition.reason,
+        )
+        disposition = pilot.shadowed(disposition)
     result.disposition = disposition.mode
 
     if not disposition.acts:
@@ -346,6 +394,7 @@ async def _handle_generic(
     classification: MessageClassification,
     policy: AutopilotPolicy,
     result: TriageResult,
+    shadow: bool,
     set_disposition: bool = True,
 ) -> None:
     """Apply a learned rule for this subtype, if this carrier has earned one.
@@ -360,14 +409,20 @@ async def _handle_generic(
     A pattern that is only *suggested* is still looked up, and the disposition
     reported back is ``suggest`` rather than ``manual`` — the inbox needs to know
     there is a one-click option for this message, which is the whole point of the
-    middle rung. Nothing is executed and no action event is written: an offer the
-    operator has not accepted is not a decision, and recording it would let Molly
-    count its own suggestions toward promotion.
+    middle rung. Nothing is executed and no action event is written, because an
+    offer the operator has not accepted is not a decision.
+
+    That is a choice about what belongs in the activity log, not a guard: a
+    ``suggested`` event could not move the ladder anyway, since only
+    ``executed`` and ``prepared`` are counted (``_COUNTABLE_STATUSES`` in
+    ``pattern_service``). Shadow mode relies on exactly that, and writes one.
 
     ``set_disposition`` is False when this runs *after* the claim spine already
     handled the message. The rule still executes, but the reported disposition
     stays the one the claim path decided: a message whose matter was opened on
     autopilot has not become "manual" just because no filing rule exists yet.
+
+    *shadow* carries no default, for the reason given in ``_handle_claims``.
     """
     rule = await _candidate_rule(db, carrier_id, classification)
     if rule is None:
@@ -389,6 +444,21 @@ async def _handle_generic(
         policy=policy,
         allow_bootstrap=False,
     )
+    if shadow and disposition.acts:
+        # See the same guard in ``_handle_claims``, including why the reason is
+        # read before the collapse rather than after.
+        await _record_shadow_intent(
+            db,
+            carrier_id=carrier_id,
+            message=message,
+            conversation=conversation,
+            classification=classification,
+            action_type=rule.action_type,
+            destination=rule.destination,
+            policy=policy,
+            intended_reason=disposition.reason,
+        )
+        disposition = pilot.shadowed(disposition)
     if set_disposition:
         result.disposition = disposition.mode
     if not disposition.acts:
@@ -405,6 +475,93 @@ async def _handle_generic(
         disposition=disposition,
         policy=policy,
         result=result,
+    )
+
+
+async def _record_shadow_intent(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    message: UcMessage,
+    conversation: UcConversation,
+    classification: MessageClassification,
+    action_type: AutopilotActionType,
+    destination: str,
+    policy: AutopilotPolicy,
+    intended_reason: str,
+) -> None:
+    """Record what Molly would have done, on a carrier where she may not.
+
+    This row *is* the pilot's measurement. A classification says what she read
+    the message as; this says what she would have done about it — and the two
+    together are what a precision report compares against the action a human
+    actually took.
+
+    Written only when the disposition was about to act: a message she would
+    have left for a human anyway is already fully described by its
+    classification, and an event for it would claim an offer that was never on
+    the table.
+
+    *intended_reason* is the disposition's reason as it stood **before** the
+    collapse — ``rule_active``, ``bootstrap_pattern`` — because that is the
+    interesting half. The collapsed one just says shadow mode, which the
+    summary says in words anyway. It is recorded twice on purpose: in the
+    summary for whoever reads the activity log, and in ``result`` so the
+    precision report selects on a field rather than on a sentence.
+
+    ``suggested`` is what keeps this out of the ladder, and it does so early:
+    ``record_action`` returns as soon as it sees a status outside
+    ``_COUNTABLE_STATUSES``, before ``last_seen_at``, ``execution_count``, the
+    windowed recount and the ladder itself. So a shadow run cannot promote,
+    demote or age the rule it was prevented from running.
+
+    Not ``_record_and_notify`` with a flag: that helper announces the ladder
+    transition its ``record_action`` returned, and a ``suggested`` status
+    returns none — so the announcing half would be dead code here, and reusing
+    it would suggest a shadow run could move a rule.
+
+    ``ran_from_rule`` is False, which is simply what happened: no rule ran, she
+    was stopped before it could. It is also the value that keeps the row
+    outside ``_countable_evidence``, so the status filter and the evidence
+    predicate would both have to fail before a pilot could move a carrier's
+    ladder.
+
+    One thing it *does* change: ``record_action`` creates the pattern row if it
+    is absent, which on the claims path can mean a rule that did not exist
+    before. That is the same thing a real bootstrap run does, and it is wanted
+    — the pattern showing up in the Rule Manager is what the pilot is for. The
+    row arrives empty and stays that way until somebody acts: a shadow run
+    moves no count on it, so while the carrier is in shadow the only thing that
+    can is a human's own triage.
+    """
+    await pattern_service.record_action(
+        db,
+        carrier_id=carrier_id,
+        category=classification.category,
+        subtype=classification.subtype,
+        action_type=action_type,
+        destination=destination,
+        performed_by=AutopilotActor.molly,
+        policy=policy,
+        status=AutopilotActionStatus.suggested,
+        message_id=message.id,
+        conversation_id=conversation.id,
+        classification_id=classification.id,
+        ran_from_rule=False,
+        # Structured as well as narrated. The precision report selects on
+        # ``result["shadow"]``; parsing the summary for a prefix would make the
+        # wording of a customer-visible sentence load-bearing.
+        result={"shadow": True, "intended_reason": intended_reason},
+        summary=(
+            f"Shadow mode: would have run {action_type.value} ({intended_reason})."
+        ),
+    )
+    logger.info(
+        "autopilot_shadow_intent_recorded",
+        carrier_id=carrier_id,
+        message_id=message.id,
+        action_type=action_type.value,
+        reason=intended_reason,
     )
 
 

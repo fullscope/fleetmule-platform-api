@@ -34,9 +34,33 @@ from sqlmodel import select
 
 from src.services.autopilot import triage_service
 from src.services.autopilot.classifier import ClaimFields, MessageTriageOutput
+from src.settings.settings import get_settings
 from tests.conftest import give_carrier_access
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture(autouse=True)
+def _pilot_allowlist(monkeypatch):
+    """Fresh, empty pilot lists for every test.
+
+    Reading a carrier takes three yeses — the platform switch, ops adding the
+    carrier to ``APP_AUTOPILOT_CARRIER_ALLOWLIST``, and the carrier's own
+    ``enabled`` column — and *acting* on one takes a fourth,
+    ``APP_AUTOPILOT_LIVE_CARRIERS``. ``conftest`` gives the suite the platform
+    switch; ``_setup`` gives a carrier the rest.
+
+    Replaced per test rather than mutated globally: these are live objects on a
+    cached settings instance, so a carrier added by one test would otherwise
+    still be listed in the next.
+
+    Empty by default on purpose. A test that wants a carrier read and acted on
+    says so by going through ``_setup``; the gates' own tests are free to leave
+    a list empty and assert nothing happened.
+    """
+    monkeypatch.setattr(get_settings(), "AUTOPILOT_CARRIER_ALLOWLIST", set())
+    monkeypatch.setattr(get_settings(), "AUTOPILOT_LIVE_CARRIERS", set())
+
 
 _USAGE = {"input_tokens": 100, "output_tokens": 20, "model_spec": "test"}
 
@@ -77,7 +101,12 @@ async def _setup(
     await carrier.save(db)
     if autopilot:
         # Autopilot ships off, so a carrier that is supposed to act has to be
-        # opted in the same way a real one is — through the config row.
+        # opted in the same way a real one is: ops puts it in the pilot
+        # allowlist *and* the live list, and the carrier turns its own switch
+        # on. All three, because any one alone leaves the message unread or
+        # unacted-on — shadow is what an allowlisted carrier gets by default.
+        get_settings().AUTOPILOT_CARRIER_ALLOWLIST.add(carrier.id)
+        get_settings().AUTOPILOT_LIVE_CARRIERS.add(carrier.id)
         await config_service.upsert(
             db, carrier.id, {"enabled": True, "claim_autopilot_enabled": True}
         )
@@ -527,13 +556,22 @@ class TestClaimsHandoff:
         assert "create_claim" in result.actions_taken
         assert result.claim_id is not None
 
-    async def test_a_carrier_that_never_opted_in_only_classifies(
+    async def test_a_carrier_that_never_opted_in_is_not_even_read(
         self, db: AsyncSession
     ):
         """The state every existing carrier is in the moment this deploys.
 
-        No config row at all — nobody has been to the settings page. The claim
-        notice is read and queued, and Molly opens nothing.
+        No config row at all — nobody has been to the settings page. Molly does
+        not read the message, and that is the change: she used to classify it
+        and queue the reading, which cost a model call and a metered usage row
+        per message on every carrier who had never asked for the feature.
+
+        What it costs is the head start. A manual action is recorded against a
+        classification, so a carrier with none has an empty triage queue and
+        nothing for its operators to record against — the ladder starts from
+        zero on the day they opt in rather than arriving already built. That is
+        the trade the rollout precondition asks for: the alternative bills
+        every carrier from the day the code deploys.
         """
         _c, _conv, message = await _setup(db, "6660033", autopilot=False)
         verdict = _verdict(
@@ -541,13 +579,16 @@ class TestClaimsHandoff:
             subtype="new-claim-notice",
             claim=ClaimFields(claim_number="CLM-503"),
         )
-        with _patched(verdict):
+        with _patched(verdict) as classify:
             result = await triage_service.triage_message(db, message_id=message.id)
 
-        assert result.disposition == "manual"
+        assert result.skipped_reason == "autopilot_carrier_not_allowlisted"
+        assert result.classification_id is None
         assert result.claim_id is None
         assert result.actions_taken == []
-        assert result.classification_id is not None
+        # The assertion the acceptance criterion is written against: the
+        # classifier is the cost, so "no rows" has to mean "never called".
+        classify.assert_not_awaited()
 
     async def test_claim_autopilot_can_be_switched_off_per_carrier(
         self, db: AsyncSession
@@ -568,7 +609,13 @@ class TestClaimsHandoff:
         # turns off acting, not reading.
         assert result.classification_id is not None
 
-    async def test_autopilot_disabled_carrier_only_classifies(self, db: AsyncSession):
+    async def test_a_carrier_who_switched_it_off_is_not_read(self, db: AsyncSession):
+        """Allowlisted by ops, switched off by the carrier — still no read.
+
+        The three gates are an AND, and this is the one the carrier controls.
+        Turning it off has to stop the spending as well as the acting, or
+        "off" bills them anyway.
+        """
         carrier, _conv, message = await _setup(db, "6660032")
         await config_service.upsert(db, carrier.id, {"enabled": False})
         verdict = _verdict(
@@ -576,12 +623,13 @@ class TestClaimsHandoff:
             subtype="new-claim-notice",
             claim=ClaimFields(claim_number="CLM-502"),
         )
-        with _patched(verdict):
+        with _patched(verdict) as classify:
             result = await triage_service.triage_message(db, message_id=message.id)
 
-        assert result.disposition == "manual"
+        assert result.skipped_reason == "autopilot_disabled_for_carrier"
+        assert result.classification_id is None
         assert result.actions_taken == []
-        assert result.classification_id is not None
+        classify.assert_not_awaited()
 
     async def test_claim_fields_are_flattened_for_the_claim_autopilot(
         self, db: AsyncSession

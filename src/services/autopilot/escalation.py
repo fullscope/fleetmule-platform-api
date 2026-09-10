@@ -286,6 +286,26 @@ async def notify_rule_transition(
     else:
         return 0
 
+    # Names the *transition*, not the rule. Keying on the rule alone would
+    # announce a pattern once in its life, and the ladder deliberately
+    # re-prompts a declined suggestion as the count climbs — three asks two
+    # apart, so 5, 7, 9 on the default threshold. The count is what lets those
+    # through while collapsing a redelivery of the same one: a retried Celery
+    # task, or a second triage of one message. The event type rather than
+    # ``to_status``, because that is what the notification says — the two agree
+    # on the promotions and diverge on a demotion, which lands on ``paused``.
+    # Carrier-scoped because ``uq_user_notifications_dedup`` is per recipient
+    # and one user can hold a role at several carriers.
+    #
+    # Two identical transitions at one count still collapse — demoted, resumed
+    # and demoted again before the windowed count moved. That costs one prompt
+    # about a rule the Rule Manager already shows as paused, and the
+    # alternative is a key carrying a timestamp, which is no key at all.
+    dedup_key = (
+        f"autopilot_rule:{carrier_id}:{transition.pattern_rule_id}:"
+        f"{event_type.value}:{transition.occurrence_count}"
+    )
+
     try:
         async with db.begin_nested():
             notifications = await notification_service.notify_client_users_rbac(
@@ -298,6 +318,7 @@ async def notify_rule_transition(
                 action_url="/settings?tab=automations&subtab=autopilot",
                 entity_type="autopilot_rule",
                 entity_id=transition.pattern_rule_id,
+                dedup_key=dedup_key,
             )
     except Exception:
         logger.warning(
