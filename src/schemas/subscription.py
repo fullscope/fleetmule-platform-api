@@ -189,8 +189,13 @@ class ClientCustomPriceUpdate(BaseModel):
 
     # Absolute custom monthly / annual price in cents.  ``null`` or 0 clears that
     # interval's offer.
-    custom_price_cents: int | None = Field(default=None, ge=0)
-    custom_annual_price_cents: int | None = Field(default=None, ge=0)
+    #
+    # Both are **required** — this is a full replace, and clearing the interval a
+    # client is billed on now cancels + refunds their subscription, so an omitted
+    # key must not read as "clear".  A caller that means to clear one sends it
+    # explicitly as ``null``.
+    custom_price_cents: int | None = Field(..., ge=0)
+    custom_annual_price_cents: int | None = Field(..., ge=0)
 
 
 # ---------------------------------------------------------------------------
@@ -206,6 +211,11 @@ class AdminClientSubscriptionRead(BaseModel):
     # True when the current subscription is billed on the negotiated custom price
     # (drives the "clearing custom price cancels the sub" admin confirm).
     is_custom_price: bool = False
+    # True when the subscription is backed by a Stripe subscription we can change
+    # in place.  With an active/past_due ``status`` this is the client-side
+    # mirror of ``_is_live_sub``, so the drawer only confirms billing changes for
+    # a save that will actually reach Stripe.
+    has_stripe_subscription: bool = False
     truck_count: int = 0
     # ``discount_cents`` is the configured amount; ``discount_active`` reflects
     # whether it is currently within its effective window.

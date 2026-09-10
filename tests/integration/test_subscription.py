@@ -2286,6 +2286,286 @@ class TestConfigClearsCustomPrice:
         assert res.json()["repriced_subscription"] is False
         assert len(fake.modify_calls) == 0
 
+    async def test_unrelated_save_does_not_push_a_stale_offer_onto_a_tier_sub(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # A client on a standard tier whose row already carries an old custom
+        # offer.  The drawer is a full replace and echoes that offer back on
+        # every save, so editing an unrelated field must NOT migrate them onto
+        # it — that would drop their tier, their tier coupon and any pending
+        # truck-count upgrade.
+        carrier = await _make_carrier(db, usdot="8881047")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=70_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            is_custom_price=False,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_stale_offer",
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "discount_cents": 0,
+                "custom_price_cents": 70_000,
+                "custom_annual_price_cents": None,
+                "free_use_start_at": None,
+                "free_use_end_at": None,
+                "min_balance_cents": -25_000,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["switched_to_custom"] is False
+        assert body["repriced_subscription"] is False
+        assert body["min_balance_cents"] == -25_000
+        assert len(fake.modify_calls) == 0
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is False
+        assert refreshed.tier_id == tiers[0].id
+
+    async def test_changing_the_offer_still_switches_a_tier_sub(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # The other half of the guard above: an actual change to the stored
+        # amount still moves the tier client onto the custom price.
+        carrier = await _make_carrier(db, usdot="8881048")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=70_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            is_custom_price=False,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_offer_changed",
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/config",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "discount_cents": 0,
+                "custom_price_cents": 75_000,
+                "custom_annual_price_cents": None,
+                "free_use_start_at": None,
+                "free_use_end_at": None,
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["switched_to_custom"] is True
+        assert len(fake.modify_calls) == 1
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is True
+        assert refreshed.tier_id is None
+
+
+class TestAdminCustomPriceEndpointApplies:
+    """The standalone PUT /custom-price shares the config drawer's contract."""
+
+    async def test_partial_body_is_rejected(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+    ):
+        # Both amounts are required: an omitted key must never be read as
+        # "clear", which for the interval a client is billed on would cancel and
+        # refund their subscription.
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={"custom_price_cents": 80_000},
+        )
+        assert res.status_code == 422
+
+    async def test_setting_a_price_switches_a_tier_sub(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        carrier = await _make_carrier(db, usdot="8881049")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            is_custom_price=False,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_ep_switch",
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "custom_price_cents": 65_000,
+                "custom_annual_price_cents": None,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["switched_to_custom"] is True
+        assert body["repriced_subscription"] is True
+        assert len(fake.modify_calls) == 1
+        assert fake.modify_calls[0]["proration_behavior"] == "none"
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is True
+        assert refreshed.tier_id is None
+
+    async def test_unrelated_interval_save_leaves_a_tier_sub_alone(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # Re-sending the stored monthly offer while setting an annual one must
+        # not push the (unchanged) monthly amount onto their tier subscription.
+        carrier = await _make_carrier(db, usdot="8881050")
+        await give_carrier_access(db, test_user, carrier)
+        tiers = await subscription_service.get_or_seed_tiers(db)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=70_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=tiers[0].id,
+            is_custom_price=False,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_ep_untouched",
+        )
+        await sub.save(db)
+
+        fake = _FakeStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "custom_price_cents": 70_000,
+                "custom_annual_price_cents": 700_000,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["switched_to_custom"] is False
+        assert body["repriced_subscription"] is False
+        assert len(fake.modify_calls) == 0
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert refreshed.is_custom_price is False
+        assert refreshed.tier_id == tiers[0].id
+
+    async def test_explicit_null_on_the_billed_interval_cancels(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user,
+        super_admin_token,
+        monkeypatch,
+    ):
+        # Clearing is still available — it just has to be said explicitly.
+        carrier = await _make_carrier(db, usdot="8881051")
+        await give_carrier_access(db, test_user, carrier)
+        await _seed_account(db, test_user.id)
+        now = datetime.now(UTC)
+        await subscription_service.set_custom_price(
+            db, test_user.id, monthly_cents=90_000
+        )
+        sub = CarrierSubscription(
+            user_id=test_user.id,
+            tier_id=None,
+            is_custom_price=True,
+            billing_interval="month",
+            status=SubscriptionStatus.active,
+            stripe_subscription_id="sub_ep_clear",
+            current_period_start=now - timedelta(days=10),
+            current_period_end=now + timedelta(days=20),
+        )
+        await sub.save(db)
+        await subscription_service.record_payment(
+            db,
+            user_id=test_user.id,
+            subscription_id=sub.id,
+            tier_id=None,
+            tier_name="Custom plan",
+            amount_cents=90_000,
+            status="paid",
+            stripe_invoice_id="in_ep",
+            stripe_payment_intent_id="pi_ep",
+            period_start=now - timedelta(days=10),
+            period_end=now + timedelta(days=20),
+            paid_at=now - timedelta(days=10),
+        )
+
+        fake = _FakeCancelStripe()
+        monkeypatch.setattr(admin_sub_ep, "get_stripe_service", lambda: fake)
+        monkeypatch.setattr(sb_billing, "get_stripe_service", lambda: fake)
+
+        res = await client.put(
+            f"/api/v1/admin/subscription/clients/{test_user.id}/custom-price",
+            headers={"Authorization": f"Bearer {super_admin_token}"},
+            json={
+                "custom_price_cents": None,
+                "custom_annual_price_cents": None,
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["canceled_subscription"] is True
+        assert body["refunded_cents"] > 0
+
+        refreshed = await subscription_service.get_subscription(db, test_user.id)
+        assert str(refreshed.status) == "canceled"
+
 
 class TestLapsedFreeUseCatchup:
     """Days used after a free period lapsed are collected once at Checkout.
