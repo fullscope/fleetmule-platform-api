@@ -78,6 +78,13 @@ def _in_utc(since: datetime) -> datetime:
         ) from exc
 
 
+#: Which of the feed a reader may see, as core's ``reader_visibility`` rules it
+#: where the installed core has one — the digest reads the same rule. A core
+#: that carries the feed and predates that function gets the copy in
+#: :func:`_visibility`, which can go once the pin carries it.
+_reader_visibility = getattr(activity, "reader_visibility", None)
+
+
 async def _visibility(
     db: AsyncSession, user: User, carrier_id: int
 ) -> activity.Visibility:
@@ -91,6 +98,8 @@ async def _visibility(
     async def may(key: str) -> bool:
         return await has_carrier_permission(db, user, carrier_id, key)
 
+    if _reader_visibility is not None:
+        return await _reader_visibility(user.id, may)
     return activity.Visibility(
         tasks=await may("tasks.view"),
         tasks_of=None if await may("tasks.delete") else user.id,

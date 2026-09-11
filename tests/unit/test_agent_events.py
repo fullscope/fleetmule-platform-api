@@ -25,9 +25,21 @@ class TestTheSocket:
 
     def test_an_event_reaches_only_members_of_its_carrier(self) -> None:
         event = {"carrier_id": 7, "action_id": 3, "status": "proposed"}
+        channel = AgentEventType.ACTION_PROPOSED.value
 
-        assert _event_visible_to(event, {7}, include_null=False) is True
-        assert _event_visible_to(event, {8}, include_null=True) is False
+        assert _event_visible_to(event, {7}, False, channel=channel, user_id=5) is True
+        assert _event_visible_to(event, {8}, True, channel=channel, user_id=5) is False
+
+    def test_a_digest_reaches_its_reader_and_nobody_else_at_the_carrier(self) -> None:
+        """A digest is one person's, down to which records it lists, so a
+        colleague's browser is told nothing of it."""
+        event = {"carrier_id": 7, "digest_id": 3, "user_id": 5}
+        channel = AgentEventType.DIGEST_READY.value
+
+        assert _event_visible_to(event, {7}, False, channel=channel, user_id=5) is True
+        assert _event_visible_to(event, {7}, False, channel=channel, user_id=6) is False
+        # And still only where they are a member.
+        assert _event_visible_to(event, {8}, True, channel=channel, user_id=5) is False
 
 
 class TestPublishing:

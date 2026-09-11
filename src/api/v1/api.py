@@ -2,7 +2,11 @@ import importlib.util
 
 from fastapi import APIRouter, Depends
 
-from src.api.agent_action import AGENT_ACTIONS_IN_CORE, AGENT_ACTIVITY_IN_CORE
+from src.api.agent_action import (
+    AGENT_ACTIONS_IN_CORE,
+    AGENT_ACTIVITY_IN_CORE,
+    AGENT_DIGEST_IN_CORE,
+)
 from src.api.v1.endpoints import (
     activity_log,
     admin,
@@ -117,6 +121,8 @@ if AGENT_ACTIONS_IN_CORE:
     from src.api.v1.endpoints import agent_actions  # noqa: E402
 if AGENT_ACTIVITY_IN_CORE:
     from src.api.v1.endpoints import agent_activity  # noqa: E402
+if AGENT_DIGEST_IN_CORE:
+    from src.api.v1.endpoints import agent_digests  # noqa: E402
 
 api_router = APIRouter()
 
@@ -737,6 +743,20 @@ api_router.include_router(
     prefix="/users/me/inbox-channel-notifications",
     tags=["notifications", "agent:user_prefs"],
 )
+# Molly's digest: when a person gets theirs is one more of their own settings,
+# tagged like those above for the same reason. The digest itself is untagged —
+# opening it records the person's click-through, which a tool must not.
+if AGENT_DIGEST_IN_CORE:
+    api_router.include_router(
+        agent_digests.preferences_router,
+        prefix="/users/me/digest-preferences",
+        tags=["notifications", "agent:user_prefs"],
+    )
+    api_router.include_router(
+        agent_digests.me_router,
+        prefix="/users/me/agent-digests",
+        tags=["molly", "agent-digests"],
+    )
 
 # Molly memories (user-scoped, personal AI preferences)
 api_router.include_router(

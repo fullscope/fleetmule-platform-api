@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.machinery
+import itertools
 import sys
 import types
 from dataclasses import dataclass
@@ -477,3 +478,49 @@ class TestTheSummaryRoute:
         assert datetime.fromisoformat(body.pop("since")) == since
         assert body.pop("hidden") == []
         assert body == {state.value: count for state, count in counts.items()}
+
+
+@pytest.mark.skipif(
+    not hasattr(
+        importlib.import_module(_SERVICE) if importlib.util.find_spec(_SERVICE) else (),
+        "reader_visibility",
+    ),
+    reason="the installed fleetmule-core predates reader_visibility",
+)
+@pytest.mark.parametrize(
+    "held",
+    [
+        frozenset(keys)
+        for size in range(len(_EVERY_KEY) + 1)
+        for keys in itertools.combinations(sorted(_EVERY_KEY), size)
+    ],
+)
+async def test_the_router_s_own_rule_is_core_s(monkeypatch, held) -> None:
+    """Where core has ``reader_visibility`` the router calls it, and the copy it
+    keeps for a core without one says the same thing, for every set of
+    permissions a reader can hold.
+
+    Skipped on a core that has no such function, which is the window the copy
+    exists for; renamed there, this skips and the router keeps answering from
+    the copy.
+    """
+    from fleetmule_core.services.agent_activity_service import reader_visibility
+
+    from src.api.v1.endpoints import agent_activity as endpoint
+
+    # The branch that runs in production, before the fallback is forced below.
+    assert endpoint._reader_visibility is reader_visibility
+
+    async def may(key: str) -> bool:
+        return key in held
+
+    async def has_permission(_db, _user, _carrier_id, key) -> bool:
+        return key in held
+
+    monkeypatch.setattr(endpoint, "has_carrier_permission", has_permission)
+    monkeypatch.setattr(endpoint, "_reader_visibility", None)
+    reader = SimpleNamespace(id=42)
+
+    assert await endpoint._visibility(None, reader, 7) == await reader_visibility(
+        42, may
+    )

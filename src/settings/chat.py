@@ -136,6 +136,17 @@ class ChatSettings(BaseSettings):
     # Unattended reports benefit from the strongest available reasoning model
     # since there's no user to ask a follow-up if it under-delivers.
     CRON_AGENT_MODEL: str = "google-gla:gemini-3.1-pro-preview"
+    #: Run the hourly Molly digest pass. Off, no digest is built or sent,
+    #: whatever anyone's preferences say; on, everyone who may approve Molly's
+    #: requests gets one daily unless they chose otherwise, by email as well as
+    #: in the app.
+    AGENT_DIGESTS_ENABLED: bool = False
+    #: Rewrite each Molly digest into a few sentences with CRON_AGENT_MODEL
+    #: before it is sent. Off, the digest's own list goes out; on, a rewrite the
+    #: unattended output guard refuses, or a carrier out of credit, still gets
+    #: the list. The rewrite is routed to APP_AGENT_QUEUE_NAME, so turn this on
+    #: where a worker consumes that queue.
+    DIGEST_LLM_POLISH: bool = False
 
     # ── LLM provider API keys ────────────────────────────────────────────
     # Kept as individual fields so secrets managers can inject them as
