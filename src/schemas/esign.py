@@ -260,6 +260,7 @@ class EsignRepeatableGroupDef(SQLModel):
     signer_role: str | None = None
     filled_by: str | None = None
     required: bool = False
+    order: int = 0
     min_rows: int = 0
     max_rows: int = 10
     default_rows: int = 0
