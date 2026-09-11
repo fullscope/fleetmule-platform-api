@@ -3136,7 +3136,7 @@ class TestGetBasicScoresIncludeAdjusted:
             mcs150_mileage,
             sms_scores,
         ):
-            return ([], "local")
+            return ([], "computed")
 
         fmcsa, sms = self._fmcsa_patches()
         with (
@@ -3182,7 +3182,7 @@ class TestGetBasicScoresIncludeAdjusted:
             mcs150_mileage,
             sms_scores,
         ):
-            return ([], "local")
+            return ([], "computed")
 
         fmcsa, sms = self._fmcsa_patches()
         with (
@@ -3201,3 +3201,33 @@ class TestGetBasicScoresIncludeAdjusted:
 
         assert response.status_code == 200
         assert response.json()["basic_scores"] == []
+
+    @pytest.mark.asyncio
+    async def test_predict_include_adjusted_returns_adjusted_hos(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """POST /basics/predict?include_adjusted=true wires the same overlay."""
+        carrier = await _make_client_with_dot(db, usdot="ADJHTTP5")
+        await _add_carrier_owner_access(db, admin_user, carrier)
+        await self._seed_hos_removed(db, carrier)
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/compliance/basics/predict",
+            params={"months_ahead": 0, "include_adjusted": "true"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        months = response.json()["months"]
+        assert len(months) == 1
+        hos = next(
+            b for b in months[0]["basics"] if b["category_key"] == "hos_compliance"
+        )
+        assert hos["measure"] == 5.0
+        assert hos["adjusted_measure"] == 0.0
+        assert hos["adjusted_delta_pct"] == -100.0
+        assert hos["dispute_adjusted_violation_count"] == 1
