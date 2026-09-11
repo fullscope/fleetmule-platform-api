@@ -141,8 +141,9 @@ app.conf.beat_schedule = {
         "schedule": 6 * 60 * 60.0,  # every 6 hours
     },
     "finalize-monthly-safety-scores": {
-        # Freeze prior calendar-month Samsara/Motive score snapshots so MoM
-        # comparison does not drift after the live Driver score moves on.
+        # Freeze prior-month snapshots and (Samsara) refresh the open-month
+        # MTD snapshot. Live scores stay on the 30-minute beat so we do not
+        # double a sequential per-driver GET on that path.
         "task": "src.workers.tasks.safety_score_finalize.poll_finalize_monthly_scores",
         "schedule": crontab(hour=4, minute=15),  # daily 04:15 UTC
     },

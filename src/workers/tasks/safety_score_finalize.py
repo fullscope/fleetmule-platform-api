@@ -1,8 +1,12 @@
-"""Finalize previous-month telematics safety-score snapshots.
+"""Daily telematics safety-score snapshots.
 
-Runs daily. For each active Samsara/Motive integration, re-fetches the
-previous calendar month with ``is_final=True`` so MoM comparison has a
-frozen score even after the live Driver column moves on.
+For each active Samsara/Motive integration:
+
+* Freeze the previous calendar month (``is_final=True``) so MoM comparison
+  does not drift after the live Driver column moves on.
+* Samsara only: also refresh the **open** month (``is_final=False``). The
+  30-minute safety-event beat writes the rolling 30-day live column only —
+  Samsara's score endpoint is one sequential GET per driver.
 """
 
 from __future__ import annotations
@@ -17,7 +21,8 @@ logger = structlog.get_logger(__name__)
 
 @app.task(name="src.workers.tasks.safety_score_finalize.poll_finalize_monthly_scores")
 def poll_finalize_monthly_scores() -> None:
-    """Dispatch previous-month finalize for every active telematics integration."""
+    """Dispatch previous-month finalize (and Samsara open-month MTD) for
+    every active telematics integration."""
     return run_async(_poll())
 
 
@@ -81,6 +86,7 @@ async def _finalize(integration_id: int) -> dict:
     )
     from fleetmule_core.services.driver_safety_score_service import (
         finalize_previous_month_scores,
+        sync_samsara_monthly_scores,
     )
 
     async with get_async_db() as db:
@@ -89,13 +95,24 @@ async def _finalize(integration_id: int) -> dict:
             return {"snapshots": 0}
 
         encryption_svc = get_encryption_service()
+        result: dict
         if integration.provider == TelematicsProvider.samsara:
+            samsara_svc = get_samsara_service()
             result = await finalize_previous_month_scores(
                 db,
                 integration,
-                samsara_svc=get_samsara_service(),
+                samsara_svc=samsara_svc,
                 encryption_svc=encryption_svc,
             )
+            open_month = await sync_samsara_monthly_scores(
+                db,
+                integration,
+                samsara_svc,
+                encryption_svc,
+                is_final=False,
+                update_live_driver=False,
+            )
+            result = {**result, "open_month": open_month}
         elif integration.provider == TelematicsProvider.motive:
             from src.services.motive_compat import get_motive_service
 

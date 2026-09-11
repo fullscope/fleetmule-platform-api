@@ -18,10 +18,15 @@ from fleetmule_core.models.carrier_integration import (
 )
 from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
 from fleetmule_core.models.safety_event import SafetyEvent, SafetyEventState
-from fleetmule_core.models.user import User
-from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
+from fleetmule_core.models.user import SystemRoleEnum, User
+from fleetmule_core.rbac.carrier_role_service import (
+    assign_carrier_role,
+    auto_assign_carrier_owner,
+)
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.core.security import create_access_token, get_password_hash
 
 
 async def _make_carrier(
@@ -1078,3 +1083,75 @@ class TestDriverSafetyEventsDateFilter:
         )
 
         assert response.status_code == 422
+
+
+async def _member_token(
+    db: AsyncSession,
+    *,
+    actor: User,
+    carrier: Client,
+    email: str,
+    role: str,
+) -> str:
+    user = User(
+        email=email,
+        first_name="Role",
+        last_name=role.replace("_", " ").title(),
+        hashed_password=get_password_hash("password123"),
+        role=SystemRoleEnum.user,
+        is_active=True,
+    )
+    await user.save(db)
+    membership = UserClientMembership(
+        user_id=user.id, client_id=carrier.id, access_scope="full"
+    )
+    await membership.save(db)
+    await assign_carrier_role(
+        db, user=user, carrier_id=carrier.id, role_name=role, actor=actor
+    )
+    return create_access_token(subject=user.id, expires_delta=timedelta(hours=24))
+
+
+class TestSafetyViewPermission:
+    """recruiter and billing_manager are the carrier roles that lack safety.view."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("role", ["recruiter", "billing_manager"])
+    async def test_safety_view_gates_reject_roles_without_key(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        role: str,
+    ):
+        suffix = "1" if role == "recruiter" else "2"
+        carrier = await _make_carrier(db, admin_user, usdot=f"254000{suffix}")
+        driver = await _make_driver(db, carrier, email=f"sv-{role}@example.com")
+        integration = await _make_integration(db, carrier)
+        event = await _make_safety_event(
+            db,
+            carrier,
+            integration,
+            external_event_id=f"evt-sv-{role}",
+            driver_id=driver.id,
+        )
+        token = await _member_token(
+            db,
+            actor=admin_user,
+            carrier=carrier,
+            email=f"{role}.sv@example.com",
+            role=role,
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        paths = [
+            f"/api/v1/carriers/{carrier.id}/safety-events/",
+            f"/api/v1/carriers/{carrier.id}/safety-events/summary",
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}",
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/period-summary",
+            f"/api/v1/carriers/{carrier.id}/safety-events/driver/{driver.id}/score-snapshots",
+            f"/api/v1/carriers/{carrier.id}/safety-events/{event.id}/media-urls",
+            f"/api/v1/carriers/{carrier.id}/drivers/{driver.id}/evaluation-resets",
+        ]
+        for path in paths:
+            response = await client.get(path, headers=headers)
+            assert response.status_code == 403, path

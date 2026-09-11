@@ -219,6 +219,10 @@ async def create_driver_evaluation_reset(
 
     Does **not** change provider coaching states on safety events. Past events
     remain for before/after comparison; new metrics count from ``reset_at``.
+
+    Intentionally agent-callable: the drivers router is tagged
+    ``agent:hiring`` / ``agent:driver_ops``, so Molly can reset the window
+    the same way a dispatcher would after coaching.
     """
     from fleetmule_core.services import driver_safety_score_service as score_svc
 
