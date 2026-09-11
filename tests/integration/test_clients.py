@@ -879,6 +879,11 @@ class TestAssistantSettings:
         assert response.json()["assistant"] == {
             "alert_nudge_enabled": True,
             "proactive_followups_enabled": False,
+            # Off by default: the first pass over a carrier that has never had
+            # it crosses every candidate already blocked, and a standing
+            # backlog announced as news is how a signal teaches people to
+            # ignore it.
+            "event_agents_enabled": False,
         }
 
     @pytest.mark.asyncio
@@ -970,6 +975,11 @@ class TestAssistantSettings:
         assert response.json()["assistant"] == {
             "alert_nudge_enabled": True,
             "proactive_followups_enabled": False,
+            # Off by default: the first pass over a carrier that has never had
+            # it crosses every candidate already blocked, and a standing
+            # backlog announced as news is how a signal teaches people to
+            # ignore it.
+            "event_agents_enabled": False,
         }
 
         await db.refresh(test_client)

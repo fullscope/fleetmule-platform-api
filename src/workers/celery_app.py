@@ -257,6 +257,15 @@ app.conf.include = [
     # Domain-event outbox relay (DB-only; deliberately on the default queue —
     # it is what wakes the agent workers, so it must not queue behind them)
     "src.workers.tasks.domain_event_relay",
+    # Deterministic event handlers. Also the default queue, and for the same
+    # reason: they are milliseconds of DB work, and behind a queue busy with
+    # multi-minute triage runs the task about a blocked candidate would arrive
+    # late for nothing.
+    "src.workers.tasks.event_handler_runner",
+    # The LLM path for event-driven runs. Routed to the agent queue by
+    # AGENT_TASK_GLOBS below — a multi-minute model run, unlike its
+    # deterministic sibling above.
+    "src.workers.tasks.event_agent_runner",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
     "src.workers.tasks.overlay_ai_detect",
@@ -329,6 +338,7 @@ app.conf.include = [
 # only testable if the membership is something a test can read.
 AGENT_TASK_GLOBS = (
     "src.workers.tasks.agent_runner.*",
+    "src.workers.tasks.event_agent_runner.*",
     "src.workers.tasks.background_agent.*",
     "src.workers.tasks.autopilot.*",
 )

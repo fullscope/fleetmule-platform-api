@@ -307,17 +307,17 @@ async def ensure_initial_admin(db: AsyncSession, email: str) -> None:
 
 async def ensure_system_automations_for_existing_carriers(db: AsyncSession) -> None:
     """Backfill/normalize the system ScheduledTask rows (compliance scan,
-    FMCSA auto-sync, Document Analysis, Daily Brief) for every existing
-    carrier.
+    FMCSA auto-sync, Document Analysis, Daily Brief, and one compliance
+    reminder per shipped preset) for every existing carrier.
 
     Idempotent — ``seed_system_automations`` creates any missing row and
     normalizes an existing one (cadence, name, forced-active status unless
     the carrier's ``system_automations_pausable`` flag is set). The Daily
-    Brief is the one row this does not normalize back to active: it is
-    seeded paused and left however the carrier last set it, because it
-    sends a recurring message to people. This backfill is how existing
-    carriers get that row at all, so the enablement route has something to
-    switch. Runs on
+    Brief and the compliance reminders are the rows this does not normalize
+    back to active: they are seeded paused and left however the carrier last
+    set them, because they send recurring messages to people. This backfill is
+    how existing carriers get those rows at all, so their setup routes have
+    something to switch. Runs on
     every startup so carriers created before this automation policy shipped
     (and carriers created before ALERT-1, when only ``document_ai_backfill``
     was backfilled) converge without a manual migration step. A single

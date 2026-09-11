@@ -15,7 +15,6 @@ from fleetmule_core.models.uc_conversation_participant import UcConversationPart
 from fleetmule_core.models.uc_inbox import UcInbox
 from fleetmule_core.models.uc_message import ChannelType, UcMessage
 from fleetmule_core.models.user import User
-from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.task import TaskRead
 from pydantic import BaseModel, model_validator
@@ -42,6 +41,7 @@ from src.schemas.uc_conversation import (
 )
 from src.schemas.uc_inbox import InboxRead
 from src.schemas.uc_message import MessageRead
+from src.services.autopilot.membership import is_carrier_member
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )
@@ -1004,6 +1004,26 @@ async def _assert_can_manage_task_creation(
         )
 
 
+async def _assert_carrier_member(
+    db: AsyncSession, conversation: UcConversation, user_id: int, *, detail: str
+) -> None:
+    """Refuse handing a conversation to a user with no role on its carrier.
+
+    The UC scope proves only that the *caller* may see this conversation; a user
+    id in the body is unconstrained, so without this an in-scope caller could
+    make another carrier's user a member or the assignee — the two things
+    ``analysis_service._resolve_assignee`` picks an AI-created task's assignee
+    from. Platform-inbox conversations (``carrier_id IS NULL``) are system-admin
+    only and have no carrier to check against, so they are exempt.
+    """
+    if conversation.carrier_id is None:
+        return
+    if not await is_carrier_member(
+        db, carrier_id=conversation.carrier_id, user_id=user_id
+    ):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
 async def _dispatch_members_changed(dispatcher, conversation: UcConversation) -> None:
     """Notify clients to refresh after a conversation's member list changes."""
     await dispatcher.dispatch(
@@ -1068,22 +1088,9 @@ async def add_conversation_member(
             detail="User not found",
         )
 
-    # The target user must belong to the conversation's carrier, otherwise an
-    # owner/admin could assign someone from an unrelated carrier as a member.
-    # Platform-inbox conversations (carrier_id IS NULL) are system-admin only
-    # and have no carrier to check membership against, so skip the check there.
-    if conversation.carrier_id is not None:
-        membership = await db.exec(
-            select(UserCarrierRole.id).where(
-                UserCarrierRole.user_id == body.user_id,
-                UserCarrierRole.carrier_id == conversation.carrier_id,
-            )
-        )
-        if membership.first() is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="User is not a member of this carrier",
-            )
+    await _assert_carrier_member(
+        db, conversation, body.user_id, detail="User is not a member of this carrier"
+    )
 
     await add_member(db, conversation_id, body.user_id)
     await _dispatch_members_changed(dispatcher, conversation)
@@ -1194,7 +1201,10 @@ async def update_conversation(
     db: AsyncSession = Depends(get_uc_db),
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
-    """Update a conversation (status, assignee, priority, etc.)."""
+    """Update a conversation (status, assignee, priority, etc.).
+
+    A new assignee must hold a role on the conversation's carrier (400 otherwise).
+    """
     conversation = await UcConversation.find(db, conversation_id)
     if not conversation:
         raise HTTPException(
@@ -1209,6 +1219,18 @@ async def update_conversation(
     # without blocking the other (scope-only) fields in the same request.
     if "ai_task_creation_enabled" in data:
         await _assert_can_manage_task_creation(db, current_user, conversation)
+    # Only a *change* of assignee is checked. ``null`` unassigns, and echoing the
+    # current assignee back beside another field must still save after that
+    # person has left the carrier: this refuses what a request adds, not what the
+    # row already holds.
+    new_assignee_id = data.get("assignee_id")
+    if new_assignee_id is not None and new_assignee_id != conversation.assignee_id:
+        await _assert_carrier_member(
+            db,
+            conversation,
+            new_assignee_id,
+            detail="Assignee is not a member of this carrier",
+        )
     for key, value in data.items():
         setattr(conversation, key, value)
     await conversation.save(db)

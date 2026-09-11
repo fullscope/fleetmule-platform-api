@@ -420,3 +420,46 @@ def mock_s3(test_settings):
 # └── e2e/
 #     ├── __init__.py
 #     └── test_workflows.py
+
+
+# ---------------------------------------------------------------------------
+# Pin-window markers
+# ---------------------------------------------------------------------------
+#
+# This repo lands code before the ``fleetmule-core`` release it needs — that is
+# the protocol — so for a window ``main`` runs against a core without the new
+# enum members, models and helpers. Code guards for it; tests have to as well,
+# or the suite reports a deploy that is working exactly as designed as dozens
+# of failures and buries whatever else broke.
+#
+# Defined once here rather than as a ``skipif`` at each site: the condition is
+# a fact about the deploy, not about any one test, and a copy per file is a
+# copy to update when the pin moves.
+
+
+def _core_has(module: str, name: str | None = None) -> bool:
+    import importlib
+    import importlib.util
+
+    if importlib.util.find_spec(module) is None:
+        return False
+    if name is None:
+        return True
+    return hasattr(importlib.import_module(module), name)
+
+
+requires_event_agents = pytest.mark.skipif(
+    not _core_has("fleetmule_core.models.scheduled_task", "ScheduledTaskType")
+    or not hasattr(
+        __import__(
+            "fleetmule_core.models.scheduled_task", fromlist=["ScheduledTaskType"]
+        ).ScheduledTaskType,
+        "event_agent",
+    ),
+    reason="fleetmule-core pin predates the event_agent scheduled-task type",
+)
+
+requires_domain_events = pytest.mark.skipif(
+    not _core_has("fleetmule_core.models.domain_event"),
+    reason="fleetmule-core pin predates the domain-event outbox",
+)

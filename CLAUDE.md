@@ -92,14 +92,57 @@ things about it read like bugs and are not:
   Terminal rows carry `failed_at`; `attempts = 0` there means the relay
   declined to dispatch (soft-deleted carrier) rather than gave up.
 
-`dispatch_domain_event(db, event)` is the seam subscribers plug into and
-returns nothing today — the trigger catalog is a later workstream. It takes the
-session holding the claim on purpose: a subscriber's own run row has to commit
-with `published_at`, or a crash between two commits leaves a run recorded for
-an event still pending. Like `automation_runner`, the relay stays off
-`AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent runs,
-so behind them it would be delivering the events that wake the next runs from
-behind the last ones.
+`dispatch_domain_event(db, event, redis=…)` is the seam subscribers plug into.
+It takes
+the session holding the claim on purpose: a subscriber's own run row has to
+commit with `published_at`, or a crash between two commits leaves a run
+recorded for an event still pending. Like `automation_runner`, the relay stays
+off `AGENT_TASK_GLOBS` deliberately: it is what *starts* event-driven agent
+runs, so behind them it would be delivering the events that wake the next runs
+from behind the last ones.
+
+It feeds `services/event_trigger_dispatch.py`, which turns one event into runs
+for the carrier's `event_agent` subscriptions. Four gates, cheapest first:
+match (type, entity, source, payload conditions) → the carrier's
+`assistant.event_agents_enabled` → a daily cap → a Redis cooldown keyed on the
+*entity*, not the event. Only the last step is a guarantee: the run row's
+`uq_run_per_task_event` is what makes a redelivery a no-op, and everything
+above it only makes refusing cheaper. Redis being absent or broken dispatches
+rather than refuses — the index still holds, so an outage costs coalescing and
+not correctness.
+
+**The message goes out before the run row commits**, keeping the relay's own
+ordering. That leaves a window where a worker cannot see the run yet, which
+`event_handler_runner` and `event_agent_runner` handle by retrying rather than
+giving up; if the transaction rolled back instead, the row never appears, the
+retries run out, and the event is still pending for the next pass. Committing
+first would close that window and open a worse one — a run nobody executes and
+an event marked done.
+
+Two runners, on purpose. `event_handler_runner` executes a named function from
+`event_handlers.EVENT_HANDLERS`: no model call, no credit check, default queue.
+`event_agent_runner` wakes the orchestrator, charges `CATEGORY_MOLLY_AGENT`,
+and is routed to the agent queue by `AGENT_TASK_GLOBS`. Charging the
+deterministic path would spend a carrier's AI allowance on arithmetic and stop
+it noticing things the moment the allowance ran out.
+
+`workers/headless_run.py` is what `event_agent_runner` and `agent_runner`
+share — the two callers that run a model unattended, not the deterministic
+one, which needs no identity at all. It carries membership, credit, the Gemini
+backoff, the turn note, and the one-shot output guard. The guard is the half
+that is easy to leave behind and the one that matters most: nobody is reading,
+so an answer ending in "Would you like me to?" is not a short report but no
+report, and without the guard it is recorded as a successful run and — on the
+scheduled path — delivered to a customer. It buys exactly one corrective turn
+and then fails the run. Identity is deliberately *not* shared: a scheduled
+automation runs as its author or not at all, while a platform-seeded trigger
+has no author and stands in as an active `carrier_owner` via
+`resolve_system_run_identity`. Giving the scheduled path that fallback would
+hand a run whose author is gone access nobody granted.
+
+`EVENT_HANDLERS` is also the contract with `fm-core`: the catalog there is
+seeded against `frozenset(EVENT_HANDLERS)`, so a subscription is never written
+for a handler this deploy cannot run.
 
 The daily prompt-evolution pass (`src/services/prompt_evolution/`, beat task `prompt_evolution_pass`) analyses Molly turn telemetry, files bug-candidate issues, and drafts prompt-improvement PRs on the agents repo. It no-ops unless the `APP_PROMPT_EVOLUTION__*` GitHub App credentials are set — credential presence is the on/off switch, there is no separate flag. Reviewer/operator guide: `docs/prompt-evolution.md` in fleetmule-agents.
 
@@ -220,6 +263,19 @@ VIN decode answers at two paths and both are real. `vin_router` is mounted under
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.
 
+**The committed manifest can be legitimately ahead of the pin, and the PR gate
+goes red for it.** `artifacts/agent_tool_manifest.json` is generated from the
+live OpenAPI schema, so any enum value that arrives with a newer
+`fleetmule-core` — a new `ScheduledTaskType`, say — is absent when the generator
+runs at the current pin. A branch that lands the routes before the pin bump
+therefore commits a manifest the gate cannot reproduce, and
+"Verify agent tool manifest is up-to-date" fails until the bump lands. That red
+check is the expected state for the window, **not** something to fix by
+committing a regenerated manifest: doing so drops the new values, and the next
+push to `main` after the pin bump regenerates them straight back, so the only
+thing achieved is a manifest that was briefly wrong in the other direction. Fix
+it by merging the pin bump, which is what the merge order in the PR says.
+
 Routes carry `agent:*` tags (e.g. `agent:hiring`, `agent:driver_ops`) to classify them for per-domain sub-agents in `fleetmule-agent-tgbot`. `TagFilter` exposes a route to MCP if and only if it carries at least one `agent:*` tag — a route without one is invisible to sub-agents. Tags are set per router, so a handler that should not be a tool needs a router of its own: `vehicles.scan_router` (`POST /carriers/{client_id}/vehicles/scan-registration`, cab card → prefilled add-vehicle form) is mounted separately and untagged, because a multipart upload is only reachable from the orchestrator and a sub-agent cannot send one.
 
 `scheduled_tasks.brief_router` uses that same pattern as a **security**
@@ -240,7 +296,29 @@ not cover). `delete_scheduled_task` is already covered by its `is_system` guard.
 `proactive_followup` carries the same three refusals for the same reason, and a
 fourth write route added later needs a fourth — which is what
 `test_every_write_route_the_agent_can_reach_refuses_the_brief` enumerates, so
-the gap fails a test rather than going quiet in production.
+the gap fails a test rather than going quiet in production. That sweep sends
+`{"status": "active"}` and nothing else, deliberately: any second field is
+refused by the generic `is_system` guard whatever the task type, so a sweep
+sending one goes green without ever reaching the type's own refusal.
+
+`compliance_reminders.router` is the third router on that pattern, mounted at
+`/carriers/{client_id}/compliance-reminders` — its own prefix rather than a
+path under `scheduled-tasks`, whose router already claims
+`GET /{scheduled_task_id}` and would match a sibling path first and 422 on the
+integer. It carries the `GET` and the `PUT` that switch a reminder on and set
+its lead time, and the tagged router refuses `compliance_reminder` on *every*
+write: `create_scheduled_task` (422), `update_scheduled_task` (403, with no
+per-field carve-out — unlike the brief, a reminder's schedule comes from its
+preset and its lead time has a route of its own) and `trigger_scheduled_task`
+(403, an unsolicited send from a row the carrier left switched off, for which
+no period dedup key has been claimed). `update_compliance_reminder` is also in
+`CRITICAL_OPERATION_IDS`, which fails if an `agent:*` tag is ever added.
+
+Both routes' `description=` strings keep every refusal inside the first 400
+characters, because that is where the generated manifest truncates: a refusal
+below the cut is read by no sub-agent, so the model retries a 403 it was never
+told about. `test_every_refusal_survives_the_summary_truncation` reads them
+back out of the committed manifest.
 
 ### MCP Server (src/mcp/)
 

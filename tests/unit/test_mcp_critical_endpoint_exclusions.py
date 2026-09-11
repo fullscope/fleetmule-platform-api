@@ -56,8 +56,29 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # can tell them apart. The tagged create/update/trigger routes refuse
         # this task type for the same reason — see test_daily_brief.py.
         "set_daily_brief_enablement",
+        # compliance reminders — the same argument, and the same mechanism.
+        # Switching one on starts a recurring outbound message on the
+        # obligation's own schedule; the rows ship paused so a human decides,
+        # and the tagged create/update/trigger routes refuse this task type
+        # for the same reason — see test_compliance_reminders.py. Only the
+        # write: reading which reminders are on is not a blast radius.
+        "update_compliance_reminder",
     }
 )
+
+
+#: Entries whose router is mounted only once the ``fleetmule-core`` pin carries
+#: what it imports. Named rather than inferred from "the route is missing",
+#: because *missing* is also what a renamed or deleted endpoint looks like —
+#: and that is the case this test exists to catch. An entry stays here only
+#: while its feature is in the pin window; it comes out with the pin bump.
+_PIN_WINDOW_OPERATION_IDS: frozenset[str] = frozenset({"update_compliance_reminder"})
+
+
+def test_the_pin_window_list_is_a_subset_of_the_critical_ones() -> None:
+    """A name that drifted out of ``CRITICAL_OPERATION_IDS`` would sit here
+    exempting nothing, which is indistinguishable from being enforced."""
+    assert _PIN_WINDOW_OPERATION_IDS <= CRITICAL_OPERATION_IDS
 
 
 @pytest.fixture(scope="module")
@@ -84,6 +105,17 @@ def test_critical_endpoint_has_no_agent_tag(
     Excluded endpoints therefore hold the invariant: no such tag → not a tool.
     """
     route = routes_by_operation_id.get(operation_id)
+    if route is None and operation_id in _PIN_WINDOW_OPERATION_IDS:
+        # Its router is behind a ``ModuleNotFoundError`` guard in ``api.py``
+        # and this deploy's ``fleetmule-core`` does not carry what it imports,
+        # so the route is absent *on purpose* — the feature does not exist yet
+        # at this pin. Skipping rather than passing: this entry has to start
+        # asserting for real the moment the pin moves, and a silent pass would
+        # leave it never doing so.
+        pytest.skip(
+            f"{operation_id!r}'s router is not mounted at this fleetmule-core "
+            "pin; the exclusion is checked once the pin moves"
+        )
     assert route is not None, (
         f"operation_id {operation_id!r} is no longer registered on the app — "
         "either the endpoint was renamed or removed. Update this test."
