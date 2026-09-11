@@ -32,6 +32,7 @@ from httpx import AsyncClient
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.v1.endpoints import permit_portal as permit_portal_endpoint
 from src.core.security import create_access_token, get_password_hash
 
 # ---------------------------------------------------------------------------
@@ -420,6 +421,50 @@ class TestCreatePermitConfigEndpoint:
         assert data["auto_sync"] is True
         assert data["sync_interval_minutes"] == 120
         assert data["config_data"] == {"kyu": "741231"}
+        assert data["id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_config_survives_a_failed_sweep_provision(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A failed sweep provision is logged, not turned into a 500.
+
+        The config is already committed by the time the sweep row is seeded,
+        so a failure there must not lose the carrier the thing it asked for.
+        The trap is the recovery itself: ``db.rollback()`` expires every
+        in-session object regardless of ``expire_on_commit=False``, so reading
+        ``config`` afterwards raises MissingGreenlet and 500s the request that
+        the fallback exists to keep alive.
+        """
+        carrier = await _create_carrier(db, admin_user, "9400012")
+        # Read before the request: the endpoint's own rollback expires every
+        # object in this session, ``carrier`` included, and re-reading one here
+        # would fail the test on the very trap it is checking the endpoint for.
+        carrier_id = carrier.id
+
+        async def _boom(*args, **kwargs):
+            raise RuntimeError("scheduled_tasks unavailable")
+
+        monkeypatch.setattr(
+            permit_portal_endpoint, "ensure_permit_inventory_fetch_task", _boom
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier_id}/permits/config",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"permit_type": "kentucky", "config_data": {"kyu": "741232"}},
+        )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["permit_type"] == "kentucky"
+        assert data["client_id"] == carrier_id
+        assert data["config_data"] == {"kyu": "741232"}
         assert data["id"] is not None
 
     @pytest.mark.asyncio
@@ -1109,6 +1154,16 @@ class TestAddVehicleToPortalEndpoint:
     ):
         """POSTing add-vehicle for Kentucky returns 202."""
         carrier = await _create_carrier(db, admin_user, "9700001")
+        # A real vehicle: the endpoint resolves and tenant-checks it on the
+        # request path (like remove-vehicle does), so a fabricated id is a 404
+        # rather than a dispatch the worker later discards.
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="4201",
+            vin="1FUJGLDR8CLBP8834",
+            type=VehicleType.tractor,
+        )
+        await vehicle.save(db)
 
         dispatched: list = []
 
@@ -1124,7 +1179,7 @@ class TestAddVehicleToPortalEndpoint:
 
         monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
 
-        payload = {"vehicle_id": 42}
+        payload = {"vehicle_id": vehicle.id}
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=kentucky",
             headers={"Authorization": f"Bearer {admin_token}"},
@@ -1134,6 +1189,43 @@ class TestAddVehicleToPortalEndpoint:
         data = response.json()
         assert data["status"] == "dispatched"
         assert len(dispatched) == 1
+
+    @pytest.mark.asyncio
+    async def test_add_vehicle_for_another_carriers_vehicle_is_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Tenant check on the request path, not in the worker: a foreign id
+        must never reach a dispatched enrollment."""
+        carrier = await _create_carrier(db, admin_user, "9700002")
+        other = await _create_carrier(db, admin_user, "9700003")
+        foreign = Vehicle(
+            client_id=other.id,
+            unit_number="7",
+            vin="1FUJGLDR8CLBP8835",
+            type=VehicleType.tractor,
+        )
+        await foreign.save(db)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **k: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/add-vehicle?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": foreign.id},
+        )
+
+        assert response.status_code == 404
+        assert dispatched == []
 
     @pytest.mark.asyncio
     async def test_add_vehicle_uninvestigated_portal_returns_404(
