@@ -2,6 +2,9 @@ from datetime import datetime
 from typing import Literal
 
 from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.schemas.permit_auto_enroll import (  # noqa: F401
+    PermitAutoEnrollSettings,
+)
 from fleetmule_core.schemas.pipeline import (
     VALID_STEP_IDS,
     AutoAdvanceConfig,
@@ -284,6 +287,7 @@ class ClientSettingsRead(SQLModel):
     default_providers: DefaultProvidersSettings | None = None
     assistant: AssistantSettings | None = None
     winter_chains: WinterChainsSettings | None = None
+    permit_auto_enroll: PermitAutoEnrollSettings | None = None
 
 
 class ClientSettingsUpdate(SQLModel):
@@ -301,6 +305,9 @@ class ClientSettingsUpdate(SQLModel):
     #: Whole-block replace (like ``insurance_notification``) — the UI always
     #: sends the complete winter-chains config it just rendered.
     winter_chains: WinterChainsSettings | None = None
+    #: Whole-block replace, same as ``winter_chains``. Absent leaves the stored
+    #: block untouched; ``null`` clears it, which resolves back to disabled.
+    permit_auto_enroll: PermitAutoEnrollSettings | None = None
 
     @field_validator("hiring_requirements")
     @classmethod

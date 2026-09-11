@@ -897,6 +897,14 @@ async def _persist_portal_inventory(
 
     await _maybe_notify(fetch, portal_label)
 
+    # The fleet-vs-portal comparison, for sweep-initiated runs only (the flag is
+    # on the row, so New York's two-phase CSV ingestion reaches here too). A
+    # cancelled run holds a partial snapshot: auditing it would report units as
+    # missing that were simply never reached — and, with auto-enrollment on,
+    # enrol them.
+    if getattr(fetch, "audit_on_complete", False) and not cancelled:
+        await _maybe_audit(fetch, portal_label)
+
     logger.info(
         "permit_fetch_persist_completed",
         carrier_id=carrier_id,
@@ -2861,6 +2869,32 @@ async def _maybe_notify(fetch, portal_label: str) -> None:
     except Exception as exc:
         logger.warning(
             "permit_fetch_notify_failed", fetch_id=fetch.id, error=str(exc)[:200]
+        )
+
+
+async def _maybe_audit(fetch, portal_label: str) -> None:
+    """Run the fleet-vs-portal audit on a fresh session, never fatally.
+
+    Own session for the same reason ``_maybe_notify`` has one: this is the last
+    thing a run does, and the caller's session may be the one that just failed
+    to write. Never fatal, because the fetch itself succeeded and its snapshot
+    is saved — failing the task here would mark a good run failed and invite a
+    re-fetch of a portal that has just been read.
+    """
+    from src.services.permit_inventory_audit import audit_after_fetch
+
+    try:
+        async with get_async_db() as db:
+            await audit_after_fetch(db, fetch=fetch, portal_label=portal_label)
+            await db.commit()
+    except Exception as exc:
+        logger.warning(
+            "permit_fetch_audit_failed",
+            fetch_id=fetch.id,
+            client_id=fetch.client_id,
+            permit_type=str(fetch.permit_type),
+            error=str(exc)[:200],
+            exc_info=True,
         )
 
 

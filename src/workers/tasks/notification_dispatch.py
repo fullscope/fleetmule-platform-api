@@ -184,6 +184,72 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _inline_keyboard(buttons: object, base_url: str) -> dict | None:
+    """Build a Telegram ``inline_keyboard`` from a payload's button rows.
+
+    Two button kinds, and a button must carry exactly one of them:
+
+    * ``url`` — a site-relative value is resolved against the frontend base URL
+      here, because ``fleetmule-core`` builds the payload and has no frontend
+      base URL of its own, exactly as with ``action_url``.
+    * ``callback_data`` — posted back to ``fleetmule-agent-tgbot``, which routes
+      it by prefix. Telegram rejects a value over 64 bytes, so an oversized one
+      is dropped here rather than costing the whole message.
+
+    Returns ``None`` for anything unusable rather than raising: a malformed
+    button must cost the message its keyboard, never its delivery. Telegram
+    rejects the whole ``sendMessage`` call on a bad ``reply_markup``, so a
+    button we cannot build is the difference between a plain alert and no alert.
+    """
+    if not isinstance(buttons, list) or not buttons:
+        return None
+    rows: list[list[dict[str, str]]] = []
+    for row in buttons:
+        if not isinstance(row, list):
+            continue
+        built: list[dict[str, str]] = []
+        for button in row:
+            if not isinstance(button, dict):
+                continue
+            text = button.get("text")
+            if not text:
+                continue
+            url = button.get("url")
+            callback_data = button.get("callback_data")
+            # Exactly one action. Telegram picks a winner when both are set,
+            # and which one is not worth relying on.
+            if bool(url) == bool(callback_data):
+                continue
+            if callback_data:
+                if len(str(callback_data).encode("utf-8")) > 64:
+                    logger.warning(
+                        "telegram_callback_data_too_long",
+                        prefix=str(callback_data)[:24],
+                    )
+                    continue
+                built.append({"text": str(text), "callback_data": str(callback_data)})
+                continue
+            if not isinstance(url, str):
+                # The payload is JSON off a queue, so the type is a claim, not
+                # a guarantee. ``startswith`` on a non-string raises, and this
+                # function's whole contract is that a malformed button costs
+                # the keyboard and never the message.
+                logger.warning(
+                    "telegram_button_url_not_a_string", url_type=type(url).__name__
+                )
+                continue
+            if url.startswith("/"):
+                url = f"{base_url}{url}"
+            elif not url.startswith(("http://", "https://")):
+                # Neither site-relative nor absolute — not something Telegram
+                # will accept, and not something to guess at.
+                continue
+            built.append({"text": str(text), "url": url})
+        if built:
+            rows.append(built)
+    return {"inline_keyboard": rows} if rows else None
+
+
 @app.task(
     bind=True,
     name="notifications.send_telegram",
@@ -283,19 +349,25 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         message = payload.get("message", "")
         action_url = payload.get("action_url")
         ai_summary = payload.get("ai_summary")
+        base_url = settings.FRONTEND_BASE_URL.rstrip("/")
 
         # Build Telegram Markdown message
         text = f"*{title}*\n\n{message}"
         if ai_summary:
             text += f"\n\n🤖 *Molly Summary:*\n{ai_summary}"
-        if action_url:
-            base_url = settings.FRONTEND_BASE_URL.rstrip("/")
+
+        reply_markup = _inline_keyboard(payload.get("telegram_buttons"), base_url)
+        # The bare link is the fallback for a notification with no buttons. When
+        # there are buttons they carry the same destination, so repeating it in
+        # the body is noise.
+        if action_url and reply_markup is None:
             text += f"\n\n{base_url}{action_url}"
 
         service = TelegramShareService(bot_token=bot_token)
         delivered = await service.send_message(
             chat_id=user.telegram_chat_id,
             text=text,
+            reply_markup=reply_markup,
         )
         if not delivered:
             raise RuntimeError(
