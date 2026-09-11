@@ -38,7 +38,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
-from src.workers.run_failure import record_run_failure
+from src.workers.run_failure import fail_unexecuted_run, record_run_failure
 
 logger = structlog.get_logger()
 
@@ -94,8 +94,23 @@ def execute_event_agent(self, task_id: int, run_id: int, event_id: int) -> None:
     the handlers are not: they must not queue behind it.
     """
     found = run_async(_execute(task_id, run_id, event_id))
-    if not found:
+    if found:
+        return
+
+    # The deterministic runner's window, and its end: out of retries, the run
+    # is closed rather than left pending with nothing that will execute it.
+    if self.request.retries < _VISIBILITY_RETRIES:
         raise self.retry(countdown=_VISIBILITY_DELAY_SECONDS)
+    run_async(
+        fail_unexecuted_run(
+            runner="event_agent",
+            task_id=task_id,
+            run_id=run_id,
+            event_id=event_id,
+            retries=_VISIBILITY_RETRIES,
+            delay_seconds=_VISIBILITY_DELAY_SECONDS,
+        )
+    )
 
 
 async def _execute(task_id: int, run_id: int, event_id: int) -> bool:

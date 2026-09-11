@@ -21,12 +21,12 @@ from __future__ import annotations
 
 import itertools
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import fleetmule_core.models  # noqa: F401 — registers every table on the metadata
 import pytest
 import pytest_asyncio
-from celery.exceptions import SoftTimeLimitExceeded
+from celery.exceptions import Retry, SoftTimeLimitExceeded
 
 # Skipped, not a collection error, while the ``fleetmule-core`` pin predates
 # the release carrying these models — which is the window this repo ships into
@@ -61,7 +61,7 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.workers import headless_run
+from src.workers import headless_run, run_failure
 from src.workers.headless_run import HeadlessRunResult
 from src.workers.tasks import event_agent_runner, event_handler_runner
 from tests.conftest import requires_agent_policy_core
@@ -403,6 +403,98 @@ class TestDeterministicRunner:
         await db.refresh(run)
         assert run.status is RunStatus.timeout
         assert run.error_message == "Handler exceeded its time limit."
+
+
+class TestARunNoWorkerFound:
+    """What becomes of a run once its runner's visibility retries are spent.
+
+    The relay commits after it enqueues, so the row usually lands just after
+    the last attempt — and then nothing would ever execute it.
+    """
+
+    @staticmethod
+    async def _give_up(db: AsyncSession, task, event, run) -> None:
+        with patch.object(run_failure, "get_async_db", _db_ctx(db)):
+            await run_failure.fail_unexecuted_run(
+                runner="event_handler",
+                task_id=task.id,
+                run_id=run.id,
+                event_id=event.id,
+                retries=3,
+                delay_seconds=5,
+            )
+
+    async def test_a_run_still_pending_is_closed_and_says_why(self, db: AsyncSession):
+        _c, task, event, run = await _setup(db)
+
+        await self._give_up(db, task, event, run)
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == (
+            "The run row was not visible after 4 attempts over 15s."
+        )
+        assert run.started_at is not None
+        assert run.started_at == run.finished_at
+        assert run.duration_ms == 0
+
+    async def test_a_run_a_worker_took_meanwhile_is_left_alone(self, db: AsyncSession):
+        _c, task, event, run = await _setup(db)
+        run.status = RunStatus.running
+        db.add(run)
+        await db.commit()
+
+        await self._give_up(db, task, event, run)
+
+        await db.refresh(run)
+        assert run.status is RunStatus.running
+        assert run.finished_at is None
+
+    @pytest.mark.parametrize(
+        ("runner", "module", "celery_task"),
+        [
+            (
+                "event_handler",
+                event_handler_runner,
+                event_handler_runner.execute_event_handler,
+            ),
+            ("event_agent", event_agent_runner, event_agent_runner.execute_event_agent),
+        ],
+        ids=["handler", "agent"],
+    )
+    def test_only_the_last_attempt_closes_the_run(self, runner, module, celery_task):
+        """Both sides of the retry budget, for both runners.
+
+        Called through ``run`` under a pushed request: calling the task itself
+        pushes a fresh request, which would reset ``retries`` to 0.
+        """
+        with (
+            patch.object(module, "_execute", MagicMock()),
+            patch.object(module, "run_async", return_value=False),
+            patch.object(module, "fail_unexecuted_run", MagicMock()) as close,
+        ):
+            celery_task.push_request(retries=module._VISIBILITY_RETRIES - 1)
+            try:
+                with pytest.raises(Retry):
+                    celery_task.run(1, 2, 3)
+            finally:
+                celery_task.pop_request()
+            close.assert_not_called()
+
+            celery_task.push_request(retries=module._VISIBILITY_RETRIES)
+            try:
+                celery_task.run(1, 2, 3)
+            finally:
+                celery_task.pop_request()
+
+        close.assert_called_once_with(
+            runner=runner,
+            task_id=1,
+            run_id=2,
+            event_id=3,
+            retries=module._VISIBILITY_RETRIES,
+            delay_seconds=module._VISIBILITY_DELAY_SECONDS,
+        )
 
 
 class TestSummaryLine:
