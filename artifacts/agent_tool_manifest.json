@@ -11125,6 +11125,8 @@
       "parameters_json_schema": {
         "properties": {
           "action_id": {
+            "maximum": 2147483647,
+            "minimum": 1,
             "title": "Action Id",
             "type": "integer",
             "x-param-in": "path"
@@ -16415,6 +16417,8 @@
           "entity_id": {
             "anyOf": [
               {
+                "maximum": 2147483647,
+                "minimum": 1,
                 "type": "integer"
               },
               {
@@ -16428,6 +16432,7 @@
             "anyOf": [
               {
                 "maxLength": 50,
+                "pattern": "^[a-z][a-z0-9_]*$",
                 "type": "string"
               },
               {

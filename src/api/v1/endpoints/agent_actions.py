@@ -18,9 +18,9 @@ replays the held request as the approver.
 """
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from fleetmule_core.models.agent_action import (
     AgentAction,
     AgentActionStatus,
@@ -60,6 +60,19 @@ write_router = APIRouter()
 me_router = APIRouter()
 
 _VIEW = Depends(require_carrier_permission("agent.view"))
+
+#: The largest id PostgreSQL's INTEGER columns hold. An id past it is refused up
+#: front: bound as a parameter it would fail the request with a 500, where the
+#: caller needs to hear the id is wrong.
+MAX_RECORD_ID = 2**31 - 1
+
+#: How a record's type is spelled: a snake_case name, as the policy middleware
+#: records one from a route's ``*_id`` path parameter. Anything else names no
+#: record, and a NUL in it would fail the listing on PostgreSQL with a 500.
+ENTITY_TYPE_PATTERN = r"^[a-z][a-z0-9_]*$"
+
+#: An agent action's id in a path, refused where no row can have it.
+ActionId = Annotated[int, Path(ge=1, le=MAX_RECORD_ID)]
 
 
 def _past_its_deadline(action: AgentAction) -> bool:
@@ -124,8 +137,8 @@ async def list_agent_actions(
     client: ClientDep,
     status_filter: AgentActionStatus | None = Query(None, alias="status"),
     source_kind: AgentSourceKind | None = Query(None),
-    entity_type: str | None = Query(None, max_length=50),
-    entity_id: int | None = Query(None),
+    entity_type: str | None = Query(None, max_length=50, pattern=ENTITY_TYPE_PATTERN),
+    entity_id: int | None = Query(None, ge=1, le=MAX_RECORD_ID),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> Any:
@@ -165,7 +178,7 @@ async def list_agent_actions(
     operation_id="get_agent_action",
 )
 async def get_agent_action(
-    action_id: int,
+    action_id: ActionId,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
@@ -232,7 +245,7 @@ async def _decide(
     operation_id="approve_agent_action",
 )
 async def approve_agent_action(
-    action_id: int,
+    action_id: ActionId,
     request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -261,7 +274,7 @@ async def approve_agent_action(
     operation_id="reject_agent_action",
 )
 async def reject_agent_action(
-    action_id: int,
+    action_id: ActionId,
     request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -286,7 +299,7 @@ async def reject_agent_action(
     operation_id="undo_agent_action",
 )
 async def undo_agent_action(
-    action_id: int,
+    action_id: ActionId,
     request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -342,7 +355,7 @@ async def undo_agent_action(
     operation_id="record_agent_action_feedback",
 )
 async def record_agent_action_feedback(
-    action_id: int,
+    action_id: ActionId,
     body: AgentActionFeedbackCreate,
     db: AsyncSessionDep,
     current_user: CurrentUser,

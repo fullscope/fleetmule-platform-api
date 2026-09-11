@@ -51,6 +51,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 from sqlmodel import select  # noqa: E402
 
 from src.api.agent_action import declared_action  # noqa: E402
+from src.api.v1.endpoints.agent_actions import MAX_RECORD_ID  # noqa: E402
 from src.core.security import create_access_token  # noqa: E402
 from src.events.types import AgentEventType  # noqa: E402
 from src.middleware import agent_policy  # noqa: E402
@@ -1279,3 +1280,89 @@ class TestTheApprovalSurfaces:
             recipient(SimpleNamespace(decided_by_user_id=5, requested_by_user_id=None))
             == 5
         )
+
+
+class TestImpossibleRecordsAreRefused:
+    """PostgreSQL's INTEGER columns hold nothing past ``2**31 - 1`` and its text
+    no NUL, and binding either fails the request as a 500 rather than matching
+    nothing; the caller is told the value is wrong instead."""
+
+    @pytest.mark.parametrize(
+        ("entity_type", "entity_id"),
+        [
+            ("driver", 0),
+            ("driver", MAX_RECORD_ID + 1),
+            ("Driver", 3),
+            ("\x00driver", 3),
+        ],
+        ids=["id-zero", "id-past-integer", "type-not-snake-case", "type-with-nul"],
+    )
+    @pytest.mark.asyncio
+    async def test_the_listing_refuses_a_record_no_row_can_name(
+        self, client: AsyncClient, db: AsyncSession, govern, entity_type, entity_id
+    ):
+        carrier, owner = await _setup(db, govern, "AA209100")
+
+        response = await client.get(
+            _actions(carrier),
+            headers=_auth(owner),
+            params={"entity_type": entity_type, "entity_id": entity_id},
+        )
+
+        assert response.status_code == 422, response.text
+
+    @pytest.mark.parametrize(
+        ("method", "suffix", "body"),
+        [
+            ("GET", "", None),
+            ("POST", "/approve", None),
+            ("POST", "/reject", None),
+            ("POST", "/undo", None),
+            ("POST", "/feedback", {"feedback": "up"}),
+        ],
+        ids=["detail", "approve", "reject", "undo", "feedback"],
+    )
+    @pytest.mark.parametrize(
+        "action_id", [0, MAX_RECORD_ID + 1], ids=["zero", "past-integer"]
+    )
+    @pytest.mark.asyncio
+    async def test_every_action_route_refuses_an_id_no_row_can_have(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        govern,
+        method: str,
+        suffix: str,
+        body: dict | None,
+        action_id: int,
+    ):
+        carrier, owner = await _setup(db, govern, "AA209101")
+
+        response = await client.request(
+            method,
+            _actions(carrier, f"/{action_id}{suffix}"),
+            headers=_auth(owner),
+            json=body,
+        )
+
+        assert response.status_code == 422, response.text
+
+    @pytest.mark.asyncio
+    async def test_the_last_id_and_a_snake_case_type_are_looked_up(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        """The other side of both bounds: nothing matches, and nothing is refused."""
+        carrier, owner = await _setup(db, govern, "AA209102")
+
+        listed = await client.get(
+            _actions(carrier),
+            headers=_auth(owner),
+            params={"entity_type": "work_order", "entity_id": MAX_RECORD_ID},
+        )
+        detail = await client.get(
+            _actions(carrier, f"/{MAX_RECORD_ID}"), headers=_auth(owner)
+        )
+
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["items"] == []
+        assert detail.status_code == 404, detail.text
