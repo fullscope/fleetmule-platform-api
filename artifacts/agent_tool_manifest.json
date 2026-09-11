@@ -7673,17 +7673,6 @@
       "operation_id": "create_task",
       "parameters_json_schema": {
         "properties": {
-          "ai_dedup_key": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Ai Dedup Key"
-          },
           "assignee_ids": {
             "items": {
               "type": "integer"
@@ -7695,16 +7684,6 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "created_source": {
-            "default": "human",
-            "description": "Who created the task — a human user or an automated AI agent.",
-            "enum": [
-              "human",
-              "ai_agent"
-            ],
-            "title": "TaskCreatedSource",
-            "type": "string"
           },
           "description": {
             "anyOf": [
@@ -7795,28 +7774,6 @@
             ],
             "title": "TaskPriority",
             "type": "string"
-          },
-          "source_conversation_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Conversation Id"
-          },
-          "source_message_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Message Id"
           },
           "status": {
             "default": "todo",
