@@ -695,6 +695,30 @@ class TestDeciding:
         assert detail.json()["payload"]["path"] == _tasks(carrier)
 
     @pytest.mark.asyncio
+    async def test_a_proposal_past_its_deadline_offers_no_decision(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        """From the deadline itself, before the sweep records the lapse.
+
+        The row still says ``proposed`` then, and approving it answers 410.
+        """
+        carrier, owner = await _setup(db, govern, "AA209001")
+        action_id = await _propose_task(client, carrier, owner)
+        row = await service.get_action(db, carrier_id=carrier.id, action_id=action_id)
+        row.expires_at = datetime.now(UTC) - timedelta(minutes=1)
+        db.add(row)
+        await db.commit()
+
+        listing = await client.get(_actions(carrier), headers=_auth(owner))
+        detail = await client.get(
+            _actions(carrier, f"/{action_id}"), headers=_auth(owner)
+        )
+
+        [item] = [item for item in listing.json()["items"] if item["id"] == action_id]
+        assert item["can_decide"] is False
+        assert detail.json()["can_decide"] is False
+
+    @pytest.mark.asyncio
     async def test_a_page_costs_the_same_queries_whatever_its_length(
         self, client: AsyncClient, db: AsyncSession, engine, govern
     ):

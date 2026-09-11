@@ -17,6 +17,7 @@ A request whose route enforces no permission is decided only by an
 replays the held request as the approver.
 """
 
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -61,10 +62,28 @@ me_router = APIRouter()
 _VIEW = Depends(require_carrier_permission("agent.view"))
 
 
+def _past_its_deadline(action: AgentAction) -> bool:
+    """Whether *action*'s deadline has passed, the sweep having recorded it or not.
+
+    The rule the service refuses a decision on — approve answers 410 — which
+    holds from the deadline itself, while the row can still say ``proposed``.
+    fleetmule-core keeps it in the private ``_is_past_expiry``
+    (``services/agent_actions/service.py``), so it is restated here.
+    """
+    expires_at = action.expires_at
+    if expires_at is None:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return expires_at <= datetime.now(UTC)
+
+
 async def _affordances(
     db: AsyncSession, action: AgentAction, user: User
 ) -> dict[str, bool]:
-    decidable = action.status is AgentActionStatus.proposed
+    decidable = action.status is AgentActionStatus.proposed and not (
+        _past_its_deadline(action)
+    )
     undoable = executor_for(action).can_undo(action)
     # The decide rule is asked only of a proposal; the undo rule is asked once
     # and serves both undo and feedback. They differ: the person who asked may
