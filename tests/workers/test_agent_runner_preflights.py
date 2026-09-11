@@ -441,6 +441,83 @@ class TestSuccessPath:
         assert record_kwargs["input_tokens"] == 10
         assert record_kwargs["output_tokens"] == 20
 
+    async def test_a_failed_run_started_over_keeps_nothing_of_its_failure(self):
+        """A trigger that could not confirm its run was queued closes it failed,
+        and a runner can still receive it. Run to success, it carries no
+        failure message — which the read schema would show as a failure."""
+        from datetime import UTC, datetime, timedelta
+
+        from fleetmule_core.models.scheduled_task import RunStatus
+
+        closed = datetime.now(UTC) - timedelta(minutes=1)
+        task = _make_task(client_id=10, agent_prompt="List expiring CDLs")
+        run = _make_run(status=RunStatus.failed, started_at=closed)
+        run.finished_at = closed
+        run.duration_ms = 0
+        run.error_message = "Couldn't confirm this run was queued."
+        mock_db = _make_mock_db(
+            task=task,
+            run=run,
+            user=_make_user(),
+            client=_make_client(client_id=10),
+            idempotency_status=RunStatus.failed,
+        )
+        written: list = []
+
+        async def _commit():
+            written.append(
+                (run.status, run.error_message, run.finished_at, run.duration_ms)
+            )
+
+        mock_db.commit = AsyncMock(side_effect=_commit)
+        orchestrator = MagicMock()
+        orchestrator.run = AsyncMock(
+            return_value=_make_agent_result(
+                "Driver report: all CDLs current, no expirations found this period."
+            )
+        )
+
+        with (
+            patch(
+                "src.workers.tasks.agent_runner.get_async_db",
+                return_value=_async_db_ctx(mock_db),
+            ),
+            patch("src.workers.tasks.agent_runner.ensure_worker_agents_configured"),
+            patch(
+                "fleetmule_core.services.usage.usage_service.check_credit_limit",
+                new_callable=AsyncMock,
+                return_value=(True, 0, 500_000),
+            ),
+            patch(
+                "fleetmule_agents.orchestrator.build_orchestrator",
+                return_value=(orchestrator, {}),
+            ),
+            patch(
+                "src.workers.tasks.agent_runner.build_unattended_run_model",
+                return_value=MagicMock(name="run_model"),
+            ),
+            patch(
+                "fleetmule_agents.core.limits.default_usage_limits",
+                return_value=MagicMock(name="usage_limits"),
+            ),
+            patch(
+                "fleetmule_core.services.tasks_service.deliver_output",
+                new_callable=AsyncMock,
+            ),
+            patch(
+                "fleetmule_core.services.usage.usage_service.record_usage",
+                new_callable=AsyncMock,
+            ),
+        ):
+            from src.workers.tasks.agent_runner import _execute_cron_agent_async
+
+            await _execute_cron_agent_async(task_id=1, run_id=100)
+
+        # Written running with no finish or message, and ended without one.
+        assert (RunStatus.running, None, None, None) in written
+        assert run.status == RunStatus.success
+        assert run.error_message is None
+
 
 # ---------------------------------------------------------------------------
 # One-shot output guard

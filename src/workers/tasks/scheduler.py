@@ -6,6 +6,7 @@ import structlog
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+from src.workers.run_failure import close_unqueued_run
 
 logger = structlog.get_logger()
 
@@ -123,7 +124,15 @@ async def _poll_due_tasks_async():
 
                 await db.commit()
                 await db.refresh(run)
+            except Exception:
+                logger.error(
+                    "scheduler_dispatch_error",
+                    task_id=task.id,
+                    exc_info=True,
+                )
+                continue
 
+            try:
                 # Dispatch to appropriate runner
                 if task.task_type == ScheduledTaskType.cron_agent:
                     from src.workers.tasks.agent_runner import execute_cron_agent
@@ -133,18 +142,36 @@ async def _poll_due_tasks_async():
                     from src.workers.tasks.automation_runner import execute_automation
 
                     execute_automation.delay(task.id, run.id)
-
-                logger.info(
-                    "scheduler_dispatched_task",
-                    task_id=task.id,
-                    run_id=run.id,
-                    task_type=str(task.task_type),
-                    schedule_type=str(task.schedule_type),
-                    next_run_at=task.next_run_at,
-                )
             except Exception:
+                # The run is committed and its schedule moved on, and nothing
+                # executes a run whose message never reached the broker —
+                # ``reap_zombie_runs`` only looks at ``running`` rows — so it is
+                # closed rather than left ``pending`` for good. The schedule is
+                # not wound back: a publish can raise after the broker took the
+                # message, and the occurrence would then run twice. A one-time
+                # automation stays completed, and a person can trigger it again.
                 logger.error(
                     "scheduler_dispatch_error",
                     task_id=task.id,
+                    run_id=run.id,
                     exc_info=True,
                 )
+                try:
+                    await close_unqueued_run(db, run)
+                except Exception:
+                    logger.error(
+                        "scheduler_unqueued_run_not_closed",
+                        task_id=task.id,
+                        run_id=run.id,
+                        exc_info=True,
+                    )
+                continue
+
+            logger.info(
+                "scheduler_dispatched_task",
+                task_id=task.id,
+                run_id=run.id,
+                task_type=str(task.task_type),
+                schedule_type=str(task.schedule_type),
+                next_run_at=task.next_run_at,
+            )

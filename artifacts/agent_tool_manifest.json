@@ -30325,7 +30325,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/trigger",
       "risk_tier": "b",
-      "summary": "Runs a scheduled task now, outside its schedule. Four types always refuse and must not be retried: proactive_followup, daily_brief and compliance_reminder return 403 (outbound messages, each managed from its own settings page); event_agent returns 422 (its runs are about a specific event; a manual one has none). Otherwise returns the created run (status=pending); poll list_scheduled_task_runs."
+      "summary": "Runs a scheduled task now. Four types always refuse and must not be retried: proactive_followup, daily_brief and compliance_reminder return 403 (outbound messages managed from their own settings pages); event_agent returns 422 (a run is about a specific event; a manual one has none). Otherwise returns the run: pending, or failed if dispatch raised; check list_scheduled_task_runs before retrying."
     },
     {
       "action_type": "other",

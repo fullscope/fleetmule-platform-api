@@ -23,7 +23,8 @@ in async code raises ``MissingGreenlet`` rather than loading it.
 ``agent_runner`` and ``automation_runner`` each carry their own older copy of
 this recovery. This exists so the two event runners share one instead of
 growing a third and a fourth — and, for the same reason, one way of closing a
-run neither of them could see in time.
+run neither of them could see in time, and one of closing a run whose message
+may never have been queued, which the scheduler and the trigger route share.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from datetime import UTC, datetime
 
 import structlog
 from fleetmule_core.models.scheduled_task import RunStatus, ScheduledTaskRun
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.workers.async_bridge import get_async_db
@@ -137,3 +139,35 @@ async def fail_unexecuted_run(
         logger.exception(
             "event_run_abandon_failed", runner=runner, task_id=task_id, run_id=run_id
         )
+
+
+async def close_unqueued_run(db: AsyncSession, run: ScheduledTaskRun) -> None:
+    """Close *run* as failed unless a runner has taken it, then reload it.
+
+    Called when publishing the run's message raised. A publish can raise after
+    the broker took the message, so a runner may already be working the run, or
+    be done with it: only a run still ``pending`` is closed, in one conditional
+    statement so the check and the write cannot fall either side of the
+    runner's own. Nobody ran it, so it takes one instant as its start and its
+    finish. The message says only what is known.
+    """
+    now = datetime.now(UTC)
+    await db.execute(
+        update(ScheduledTaskRun)
+        .where(
+            ScheduledTaskRun.id == run.id,
+            ScheduledTaskRun.status == RunStatus.pending,
+        )
+        .values(
+            status=RunStatus.failed,
+            error_message=(
+                "Couldn't confirm this run was queued. If it doesn't start "
+                "shortly, trigger it again."
+            ),
+            started_at=now,
+            finished_at=now,
+            duration_ms=0,
+        )
+    )
+    await db.commit()
+    await db.refresh(run)

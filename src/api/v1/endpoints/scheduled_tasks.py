@@ -35,6 +35,7 @@ from src.services.schedule_service import (
     compute_next_run,
     validate_schedule,
 )
+from src.workers.run_failure import close_unqueued_run
 
 router = APIRouter()
 
@@ -720,12 +721,12 @@ async def delete_scheduled_task(
         # manifest truncates this field there, and what a sub-agent never
         # reads is the refusals — so they go near the front, not after the
         # polling advice.
-        "Runs a scheduled task now, outside its schedule. Four types always "
-        "refuse and must not be retried: proactive_followup, daily_brief and "
-        "compliance_reminder return 403 (outbound messages, each managed from "
-        "its own settings page); event_agent returns 422 (its runs are about a "
-        "specific event; a manual one has none). Otherwise returns the created "
-        "run (status=pending); poll list_scheduled_task_runs."
+        "Runs a scheduled task now. Four types always refuse and must not be "
+        "retried: proactive_followup, daily_brief and compliance_reminder return "
+        "403 (outbound messages managed from their own settings pages); "
+        "event_agent returns 422 (a run is about a specific event; a manual one "
+        "has none). Otherwise returns the run: pending, or failed if dispatch "
+        "raised; check list_scheduled_task_runs before retrying."
     ),
 )
 async def trigger_scheduled_task(
@@ -828,8 +829,18 @@ async def trigger_scheduled_task(
             from src.workers.tasks.automation_runner import execute_automation
 
             execute_automation.delay(task.id, run.id)
-    except Exception:
-        logger.warning("celery_dispatch_failed", task_id=task.id, run_id=run.id)
+    except Exception as exc:
+        # A run whose message never reached the broker is executed by nothing,
+        # and ``reap_zombie_runs`` only looks at ``running`` rows, so left
+        # ``pending`` it would read as work still to come for good. Closed
+        # instead, and returned as it then stands.
+        logger.warning(
+            "celery_dispatch_failed",
+            task_id=task.id,
+            run_id=run.id,
+            error=type(exc).__name__,
+        )
+        await close_unqueued_run(db, run)
 
     return run
 
