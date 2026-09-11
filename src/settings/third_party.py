@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fleetmule_core.settings import QuestEspConfig
+from fleetmule_core.settings import CarrierOkConfig, QuestEspConfig
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings
 
@@ -500,6 +500,9 @@ class ThirdPartySettings(BaseSettings):
 
     # SearchMule — SMS BASIC percentiles (slow upstream; dedicated endpoint)
     searchmule: SearchMuleConfig = Field(default_factory=SearchMuleConfig)
+
+    # CarrierOK — SMS measures + percentiles + ISS overlay (lazy /v2/profile)
+    carrierok: CarrierOkConfig = Field(default_factory=CarrierOkConfig)
 
     # SMS — Twilio
     TWILIO_ACCOUNT_SID: str = ""

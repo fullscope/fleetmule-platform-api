@@ -139,6 +139,52 @@ def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | 
     return cached.data
 
 
+async def _with_carrierok_sms_overlay(
+    db: AsyncSession,
+    dot: str,
+    response: ComplianceBasicsResponse,
+) -> ComplianceBasicsResponse:
+    """Overlay cached CarrierOK measures/percentiles/ISS; enqueue a lazy refresh.
+
+    Peer group, inspections, and violations on ``basic_scores`` are unchanged.
+    The in-process FMCSA cache is *not* mutated — overlay is applied per request
+    so a background refresh is visible without waiting for the 30m TTL.
+    """
+    from fleetmule_core.services.carrierok_sms_service import (
+        enqueue_refresh_if_needed,
+        get_snapshot_record,
+        is_carrierok_enabled,
+        overlay_carrierok_basics,
+        snapshot_from_record,
+    )
+
+    record = await get_snapshot_record(db, dot)
+    enqueue_refresh_if_needed(dot, record)
+    if not is_carrierok_enabled():
+        return response
+    parsed = snapshot_from_record(record)
+    if parsed is None:
+        return response
+
+    overlaid_scores = overlay_carrierok_basics(response.basic_scores, parsed)
+    overview = response.carrier_overview
+    if overview is not None and parsed.iss_value:
+        overview = overview.model_copy(
+            update={
+                "iss_score": parsed.iss_value,
+                "iss_recommendation": parsed.iss_recommendation,
+                "iss_recommendation_reason": parsed.iss_recommendation_reason,
+            }
+        )
+    return response.model_copy(
+        update={
+            "basic_scores": overlaid_scores,
+            "carrier_overview": overview,
+            "source": "mixed" if response.source else "mixed",
+        }
+    )
+
+
 # ---------- Alerts ----------
 
 # Alerts carry two independent "type" axes: `entity_type` (which side of the
@@ -590,14 +636,14 @@ async def get_basic_scores(
 
     hit = _get_fresh_basics_cache(dot, now)
     if hit is not None:
-        return hit
+        return await _with_carrierok_sms_overlay(db, dot, hit)
 
     async with _basics_lock_for(dot):
         # Another waiter may have filled the cache while we awaited the lock.
         now = time.monotonic()
         hit = _get_fresh_basics_cache(dot, now)
         if hit is not None:
-            return hit
+            return await _with_carrierok_sms_overlay(db, dot, hit)
 
         stale = _basics_cache.get(dot)
         try:
@@ -626,7 +672,7 @@ async def get_basic_scores(
                         dot=dot,
                         error=str(carrier_res),
                     )
-                    return stale.data
+                    return await _with_carrierok_sms_overlay(db, dot, stale.data)
                 logger.error("Failed to fetch BASIC scores", error=str(carrier_res))
                 raise HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
@@ -718,7 +764,7 @@ async def get_basic_scores(
                 expires_at=time.monotonic() + _BASICS_CACHE_TTL_SECONDS,
                 shape_version=_BASICS_CACHE_SHAPE_VERSION,
             )
-            return response
+            return await _with_carrierok_sms_overlay(db, dot, response)
         except HTTPException:
             raise
         except Exception as e:
@@ -726,7 +772,7 @@ async def get_basic_scores(
                 logger.warning(
                     "fmcsa_fetch_failed_returning_stale", dot=dot, error=str(e)
                 )
-                return stale.data
+                return await _with_carrierok_sms_overlay(db, dot, stale.data)
             logger.error("Failed to fetch BASIC scores", error=str(e))
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -743,12 +789,13 @@ async def get_basic_scores(
 async def get_basic_percentiles(
     current_user: CurrentUser,
     client: ClientDep,
+    db: AsyncSessionDep,
 ) -> ComplianceBasicsPercentilesResponse:
-    """SearchMule SMS BASIC percentiles + intervention thresholds.
+    """SMS BASIC percentiles + intervention thresholds.
 
-    Kept separate from ``GET /basics`` because SearchMule often takes 3–4s.
-    The UI loads measure cards from ``/basics`` immediately, then overlays
-    these percentiles asynchronously. Results are cached in-process (30m).
+    Prefer a persisted CarrierOK snapshot when one exists. SearchMule remains
+    the fallback. CarrierOK HTTP is never on this path — a miss enqueues a
+    background refresh.
     """
     if not client.usdot_number:
         raise HTTPException(
@@ -757,6 +804,34 @@ async def get_basic_percentiles(
         )
 
     from fleetmule_core.integrations.searchmule import fetch_basics_percentiles
+    from fleetmule_core.services.carrierok_sms_service import (
+        basics_percentiles_from_snapshot,
+        enqueue_refresh_if_needed,
+        get_snapshot_record,
+        is_carrierok_enabled,
+        snapshot_from_record,
+    )
+
+    record = await get_snapshot_record(db, client.usdot_number)
+    enqueue_refresh_if_needed(client.usdot_number, record)
+    parsed = snapshot_from_record(record)
+    if parsed is not None and is_carrierok_enabled():
+        cok_result = basics_percentiles_from_snapshot(parsed)
+        return ComplianceBasicsPercentilesResponse(
+            basics=[
+                BasicPercentileScore(
+                    category=item.label,
+                    category_key=item.category_key,
+                    percentile=item.percentile,
+                    threshold=item.threshold,
+                    exceeds_threshold=item.exceeds_threshold,
+                )
+                for item in cok_result.basics
+            ],
+            source=cok_result.source,
+            snapshot_month=cok_result.snapshot_month,
+            available=bool(cok_result.basics),
+        )
 
     result = await fetch_basics_percentiles(client.usdot_number)
     if result is None or not result.basics:
@@ -2230,6 +2305,13 @@ async def sync_compliance_data(
 
         clear_sms_output_cache(client.usdot_number)
         clear_basics_percentiles_cache(client.usdot_number)
+        from fleetmule_core.services.carrierok_sms_service import (
+            enqueue_refresh_if_needed,
+            get_snapshot_record,
+        )
+
+        cok_record = await get_snapshot_record(db, client.usdot_number)
+        enqueue_refresh_if_needed(client.usdot_number, cok_record)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )

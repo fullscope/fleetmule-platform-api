@@ -141,6 +141,8 @@ class CarrierSafetyOverview(BaseModel):
     out_of_service_date: str | None = None
     driver_oos_rate_national_average: str | None = None
     vehicle_oos_rate_national_average: str | None = None
+    iss_recommendation: str | None = None
+    iss_recommendation_reason: str | None = None
 
 
 class ComplianceBasicsResponse(BaseModel):
