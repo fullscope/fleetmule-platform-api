@@ -12,6 +12,7 @@ from fleetmule_core.services.notification_preferences_service import (
     get_user_preferences,
 )
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, CurrentUser
 from src.schemas.notification import (
     InboxChannelNotifications,
@@ -58,6 +59,7 @@ async def get_notification_preferences(
     "",
     response_model=dict[str, dict[str, bool]],
     operation_id="update_notification_preferences",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_notification_preferences(
     *,
@@ -99,6 +101,7 @@ async def get_inbox_channel_notifications(
     "",
     response_model=InboxChannelNotifications,
     operation_id="update_inbox_channel_notifications",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_inbox_channel_notifications(
     *,

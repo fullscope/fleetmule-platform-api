@@ -9,14 +9,15 @@ from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from redis.asyncio import Redis
 from sqlmodel import select
 
-from src.events.types import UcEventType
+from src.events.types import AgentEventType, UcEventType
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
 
-# All event channels the frontend should receive
-_CHANNELS = [e.value for e in UcEventType]
+# All event channels the frontend should receive. An agent-action event carries
+# ``carrier_id``, so the same visibility rule applies to it.
+_CHANNELS = [e.value for e in UcEventType] + [e.value for e in AgentEventType]
 
 
 async def _resolve_ws_user(

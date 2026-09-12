@@ -44,7 +44,7 @@ there, and both fail silently when broken:
   broker.** Nothing raises, nothing retries, and no metric moves — it simply
   never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
   `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
-  `agent_runner`, `background_agent`, `autopilot` — onto a dedicated queue, and
+  `agent_runner`, `background_agent`, `autopilot`, `agent_actions` — onto a dedicated queue, and
   it stays on the default until a worker consuming `agents` is actually running
   in that environment. Setting it is a deploy-time change, not a code change,
   and the value is stripped and rejected when blank for the same reason: a
@@ -57,7 +57,8 @@ there, and both fail silently when broken:
   agent runs included — a reaper behind the wedge it clears is useless. Work
   that sits *inside* a glob but must not follow it is listed by exact name in
   `AGENT_QUEUE_EXCEPTIONS` (exact names beat globs in Celery's router), the same
-  device the permit sweepers and the permit-health orchestrator use.
+  device the permit sweepers, the permit-health orchestrator and the two
+  agent-action sweeps use.
   `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
   hold both rules.
 
@@ -335,6 +336,156 @@ characters, because that is where the generated manifest truncates: a refusal
 below the cut is read by no sub-agent, so the model retries a 403 it was never
 told about. `test_every_refusal_survives_the_summary_truncation` reads them
 back out of the committed manifest.
+
+`agent_policy.read_router` / `write_router` (`/carriers/{client_id}/agent-policy`)
+is the same boundary again, for the controls over the agent itself: the GET is
+tagged `agent:settings` so Molly can explain her own limits, and `PUT`,
+`/pause` and `/resume` are untagged so she cannot raise her own autonomy,
+clear her own cap, or resume herself after somebody pressed stop. The untagged
+writes are held by `CRITICAL_OPERATION_IDS`; both directions — writes untagged,
+GET tagged — by `test_agent_policy.py`, which *calls* the writes rather than
+reading their tags. The tagged door into the same policy is closed too:
+`ClientSettingsUpdate` refuses an `agent` key with a 422 instead of letting
+`extra="ignore"` answer 200 over a no-op.
+
+**The policy is enforced only where agent actions are switched on.**
+`src/middleware/agent_policy.py`, and the in-process `gate_action` in
+`fleetmule_agents`, call `decide()` for Molly's writes on a carrier that
+`governed_carriers()` (`src/api/agent_action.py`) names — the gate mounted,
+fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` on, the carrier allowlisted. Anywhere
+else its levels, pause, shadow mode and caps change nothing she does, and
+`enabled` stays the one live control, through the membership grant
+`agent_runner` reads. `AgentPolicyRead.in_force` is computed from the same
+function, the GET's docstring tells the model to report limits as in force only
+when it is true, and `/pause` says the same to a reader.
+
+Her service account is kept out of every surface built for people, and each
+kind needs its own guard: lists and counts filter with `not_service_account()`
+(`src/utils/service_accounts.py`, re-exported from `src.deps.rbac`), and the
+routes that take a user id — assign and revoke a member role, add a conversation
+member or assignee, set a recruiter — refuse it, since leaving her out of the
+list does not stop a caller who already has her id. Core refuses the role changes
+too; the routes are there so the refusal reads as a 400 rather than core's 403.
+
+A failed identity lookup in `headless_run.resolve_molly_actor` fails the run
+rather than falling back to the identity the runner resolved. Falling back would
+widen authority on exactly the carrier that turned the policy on to narrow it.
+
+**None of that is registered at a `fleetmule-core` pin that predates the
+policy.** `api.py` checks `find_spec("fleetmule_core.services.agent_policy")`
+and skips both routers when it is absent, so the app still boots; the tests
+`importorskip` or carry `requires_agent_policy_core` from `tests/conftest.py`,
+and `_PIN_WINDOW_OPERATION_IDS` in `tests/unit/test_mcp_critical_endpoint_exclusions.py`
+names the roster entries allowed to be missing in that window, each with the
+core module it waits for. The pin on `main` carries the policy, so the
+routes register, those tests run, and the committed `agent_tool_manifest.json`
+carries `get_agent_policy`. The guards now serve only a deploy on an older core:
+remove the marker and its uses, and those `_PIN_WINDOW_OPERATION_IDS` entries,
+once none runs one.
+
+**Every agent-reachable write says which governed action it is.** An
+`agent:*`-tagged write route declares
+`openapi_extra=agent_action("order_mvr")` (`src/api/agent_action.py`), and
+`scripts/generate_agent_tool_manifest.py` refuses to build while one lacks it,
+so a write is classified on the PR that tags it. `NO_SIDE_EFFECT` is only for a
+handler that writes nothing and sends nothing — a lookup sent as a POST, a
+preview, a presigned URL; anything else takes a real type, and `other` (always
+held for approval) when none fits. `test_agent_action_declarations.py` pins
+that every write declares one and how the screening, messaging and payment
+routes are classified.
+
+`src/middleware/agent_policy.py` is what reads them. It governs a write only
+when it carries `X-Bot-Api-Key` — the Tier-2 tools, the headless runners and the
+MCP proxy's in-process calls — to a route with a declared action, on a carrier
+fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` and
+`APP_AGENT_ACTIONS_CARRIER_ALLOWLIST` let through (off and empty by default).
+Those checks read no body and run no query, and they run first: with the flag
+off every request passes exactly as before. A person's bearer token is never
+governed, and neither is a route with no carrier to consult (`/users/me/*`,
+`/notifications/*`). A governed request is recorded and answered 409 (held for
+approval, queued, or recorded only), 403 `AGENT_POLICY_DENIED` or 413 — or sent
+on and settled from its response. A run names itself with
+`X-Fleetmule-Agent-Source` — an unattended source such as `cron_agent` or
+`background_agent` proposes for days, while a missing or unknown name is read
+as chat and lapses in five minutes — and its author with
+`X-Fleetmule-Requested-By`.
+
+`agent_actions.read_router` / `write_router` (`/carriers/{client_id}/agent-actions`)
+is the tag boundary again: the listing and detail are tagged `agent:tasks` so
+Molly can say what is waiting on a person, while approve, reject, undo and
+feedback are untagged and held by `CRITICAL_OPERATION_IDS`;
+`/users/me/agent-approvals/count` is untagged too. Undo and feedback are an
+approver's whoever asked — `service.can_undo`, which also computes each row's
+`can_undo` — and answer 403 to anyone else. Approving enqueues
+`tasks/agent_actions.execute_agent_action`, which replays the held request
+in-process as the approver (`services/agent_actions/executors.py`) — their
+permissions and the route's own audit apply — and records the outcome as
+Molly's. Scheduled-task writes are the exception to "controls are untagged":
+they stay tagged so Molly can still author automations, and declare
+`create_automation`, which is Tier B and so always held for a person wherever
+the policy is on.
+
+The approval surfaces hang off the same routers. `/users/me/agent-approvals`
+lists, untagged, the proposals `/count` counts across the caller's carriers.
+Each row's `can_give_feedback` is `service.can_undo` without the reversal.
+Every change a person could be looking at is published once it has committed —
+a proposal, and the outcome of a write the policy let through, from the
+middleware; a decision or undo from the write routes; any other run's outcome
+and a lapse from the workers — on `events.types.AgentEventType`,
+which `uc_ws` forwards filtered by `carrier_id` like the UnifiedChat events.
+The payload is ids and a status, and the browser refetches. A run somebody
+approved tells whoever asked for it how it went. A proposal notification reaches
+Telegram with Approve and Reject buttons (`notification_dispatch`), which the
+bot decides as the person who pressed. Web chat streams a `data-action-card`
+for a held write and stores it in the assistant message's `attachments` with
+`kind: agent_action`, returned apart as `MessageRead.action_cards`. All of it
+waits on a core release after agent actions: `APPROVAL_SURFACES_IN_CORE` keeps
+publishing off and the listing unmounted before it, and `tests/conftest.py`
+carries `requires_approval_surfaces_core`.
+
+**None of that is mounted at a `fleetmule-core` pin without agent actions**,
+the same window as the policy's: `AGENT_ACTIONS_IN_CORE` in
+`src/api/agent_action.py` guards the middleware, the routers and the two beats,
+`tests/conftest.py` carries the same check, and
+`_PIN_WINDOW_OPERATION_IDS` names the roster entries allowed to be
+missing. The declarations are plain strings and are live either way. A manifest
+built at a pin that predates the policy's taxonomy carries each write's
+`action_type` but no `risk_tier`. The pin on `main` carries both, so
+all of it is live and the committed manifest carries `risk_tier` on every
+write entry.
+
+Both headless runners — `agent_runner` and `event_agent_runner` — act as Molly's
+service user instead of the identity they resolved (the creator, a trigger's
+`run_as_user_id`, or the owner stand-in) **only on a carrier where she holds
+`molly_agent`**, i.e. one that enabled the policy. Everywhere else each keeps
+that identity, because acting as her without the membership would 403 every
+tool call. `external_user_id` is the half that matters: it is what the REST
+tools send back and what the bot-auth middleware turns into the JWT, so setting
+`deps.user` alone would change the label and not the authority. The resolved
+identity is recorded as `metadata.requested_by_user_id`; delivery targeting and
+usage attribution do not change.
+
+Service accounts (`users.is_service`, today only Molly) are refused at **every
+route that issues a credential** — password login and its 2FA step, the Google
+callback, forgot-password and the reset link, the admin password reset, the
+Telegram token exchange and 2FA setup — and answered like an unknown account
+wherever a distinct response would confirm one exists. They are **not** refused
+in JWT resolution (`get_current_user`, `authenticate_request`): Molly's runs
+authenticate through a token minted for her id, so a refusal there switches off
+every unattended run while looking exactly like hardening. The admin reset is
+the one that matters most — a password set there is what the plain login route
+would otherwise accept. Each check reads `getattr(user, "is_service", False)`
+because the pinned core may predate the column;
+`test_service_account_credentials.py` covers both sides and skips until it
+exists.
+
+People *counted* rather than authenticated need the same care: the members
+list, the usage page's team-members seat count, and the admin carrier and
+hierarchy views each join `users` and filter with `not_service_account()` from
+`src/deps/rbac.py`, so enabling Molly neither lists her as a colleague nor
+spends a seat. A new query over `user_carrier_roles` that means "people" does
+the same. Nor is she invited like one: both invite routes refuse her address,
+and they and the member-role route refuse to give a person `molly_agent`.
 
 ### MCP Server (src/mcp/)
 

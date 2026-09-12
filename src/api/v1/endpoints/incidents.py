@@ -47,6 +47,7 @@ from fleetmule_core.services import claim_matter_service, incident_service
 from fleetmule_core.services.docs.pdf import pdf_service
 from sqlmodel import func, select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.deps.rbac import require_carrier_permission
@@ -1284,6 +1285,7 @@ async def export_incidents(
     response_model=IncidentScanResult,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="scan_incident_document",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def scan_incident_document(
     client: ClientDep,
@@ -1351,6 +1353,7 @@ async def scan_incident_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident",
+    openapi_extra=agent_action("other"),
 )
 async def create_incident(
     client: ClientDep,
@@ -1451,6 +1454,7 @@ async def get_incident(incident_id: int, client: ClientDep, db: AsyncSessionDep)
     response_model=IncidentDetailRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident",
+    openapi_extra=agent_action("other"),
 )
 async def update_incident(
     incident_id: int,
@@ -1556,6 +1560,7 @@ async def update_incident(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_incident(
     incident_id: int,
@@ -1588,6 +1593,7 @@ async def delete_incident(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident_claim",
+    openapi_extra=agent_action("create_claim"),
 )
 async def create_incident_claim(
     incident_id: int,
@@ -1625,6 +1631,7 @@ async def create_incident_claim(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_claim",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_incident_claim(
     incident_id: int,
@@ -1689,6 +1696,7 @@ def _build_attachment_s3_key(
     response_model=PresignedMediaUploadResponse,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="presign_incident_attachment_upload",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def presign_incident_attachment_upload(
     incident_id: int,
@@ -1720,6 +1728,7 @@ async def presign_incident_attachment_upload(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="upload_incident_attachment",
+    openapi_extra=agent_action("file_document"),
 )
 async def upload_incident_attachment(
     incident_id: int,
@@ -1813,6 +1822,7 @@ async def upload_incident_attachment(
     response_model=IncidentAttachmentRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident_attachment",
+    openapi_extra=agent_action("file_document"),
 )
 async def update_incident_attachment(
     incident_id: int,
@@ -1866,6 +1876,7 @@ async def update_incident_attachment(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_attachment",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_incident_attachment(
     incident_id: int,
@@ -1927,6 +1938,7 @@ async def list_incident_adjusters(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident_adjuster",
+    openapi_extra=agent_action("other"),
 )
 async def create_incident_adjuster(
     incident_id: int,
@@ -1960,6 +1972,7 @@ async def create_incident_adjuster(
     response_model=IncidentAdjusterRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident_adjuster",
+    openapi_extra=agent_action("other"),
 )
 async def update_incident_adjuster(
     incident_id: int,
@@ -2002,6 +2015,7 @@ async def update_incident_adjuster(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_adjuster",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_incident_adjuster(
     incident_id: int,
@@ -2104,6 +2118,7 @@ async def list_incident_notes(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="create_incident_note",
+    openapi_extra=agent_action("add_note"),
 )
 async def create_incident_note(
     incident_id: int,
@@ -2142,6 +2157,7 @@ async def create_incident_note(
     response_model=IncidentNoteRead,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="update_incident_note",
+    openapi_extra=agent_action("add_note"),
 )
 async def update_incident_note(
     incident_id: int,
@@ -2193,6 +2209,7 @@ async def update_incident_note(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("incidents.manage"))],
     operation_id="delete_incident_note",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_incident_note(
     incident_id: int,

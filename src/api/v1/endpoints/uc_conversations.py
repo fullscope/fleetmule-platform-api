@@ -1024,6 +1024,16 @@ async def _assert_carrier_member(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
+def _refuse_service_account(user: User | None, *, detail: str) -> None:
+    """Refuse handing a conversation to a service account.
+
+    Molly holds a real carrier role, so :func:`_assert_carrier_member` admits
+    her by id although no picker offers her. Members and assignees are staff.
+    """
+    if getattr(user, "is_service", False):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+
 async def _dispatch_members_changed(dispatcher, conversation: UcConversation) -> None:
     """Notify clients to refresh after a conversation's member list changes."""
     await dispatcher.dispatch(
@@ -1088,6 +1098,9 @@ async def add_conversation_member(
             detail="User not found",
         )
 
+    _refuse_service_account(
+        user, detail="A service account cannot be a conversation member"
+    )
     await _assert_carrier_member(
         db, conversation, body.user_id, detail="User is not a member of this carrier"
     )
@@ -1230,6 +1243,10 @@ async def update_conversation(
             conversation,
             new_assignee_id,
             detail="Assignee is not a member of this carrier",
+        )
+        _refuse_service_account(
+            await User.find(db, new_assignee_id),
+            detail="A service account cannot be a conversation assignee",
         )
     for key, value in data.items():
         setattr(conversation, key, value)

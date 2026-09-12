@@ -500,6 +500,71 @@ class TestOwnerRoleAssignmentRejected:
         assert resp.status_code == 400
 
 
+class TestMollyServiceRoleAssignmentRejected:
+    """Molly's service role is never given to a person, by either route.
+
+    Both routes reach ``assign_carrier_role``, which refuses the role too — but
+    as a raw ``PermissionDenied``. The routes pre-check it for a clean 400, the
+    same way they pre-check ``carrier_owner``. These run at any core pin: the
+    refusal happens before the role is looked up, so they do not depend on the
+    seed having created ``molly_agent`` yet.
+    """
+
+    async def test_invite_with_molly_agent_role_returns_400(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        carrier = await _make_carrier(db, name="Invite Molly Reject Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/invite",
+            json={
+                "email": "invited_as_molly@example.com",
+                "carrier_role_name": "molly_agent",
+            },
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 400
+        # The pre-check's own message — not a RoleNotFound that happens to
+        # share the status code on a pin where the role is not seeded.
+        assert "service role" in resp.json()["detail"]
+
+    async def test_assign_member_role_with_molly_agent_returns_400(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        member = await _make_user(db, email="assign_molly_reject_member@example.com")
+        carrier = await _make_carrier(db, name="Assign Molly Reject Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await _give_membership(db, member, carrier)
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles",
+            json={"carrier_role_name": "molly_agent"},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code == 400
+        assert "service role" in resp.json()["detail"]
+
+    async def test_assigning_an_ordinary_role_still_works(
+        self, client: AsyncClient, db: AsyncSession, test_user: User
+    ):
+        """The exempt side — the refusal must not have refused everything."""
+        member = await _make_user(db, email="assign_viewer_ok_member@example.com")
+        carrier = await _make_carrier(db, name="Assign Viewer OK Carrier")
+        await give_carrier_access(db, test_user, carrier)
+        await _give_membership(db, member, carrier)
+        await db.commit()
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/members/{member.id}/roles",
+            json={"carrier_role_name": "viewer"},
+            headers={"Authorization": f"Bearer {_token_for(test_user)}"},
+        )
+        assert resp.status_code in (200, 201), resp.text
+
+
 @_skip_if_no_subscription_transfer
 class TestTransferOwnershipCarriesSubscription:
     """The plan someone else set the carrier up on stays with the carrier.

@@ -24,11 +24,12 @@ caller rather than to whichever one was written first.
 **Identity is the interesting one.** A scheduled automation runs as the person
 who saved it, which is a real answer with a real audit trail. An event-driven
 trigger is seeded by the platform and has no author, so it needs a stand-in:
-today an active ``carrier_owner``, and the service identity the governance
-workstream introduces once that exists. The fallback is deliberately narrow —
-an owner, active, of this carrier — because "run as somebody" is an authority
-question and the wrong answer is a run acting with more access than anyone
-intended.
+an active ``carrier_owner``. The fallback is deliberately narrow — an owner,
+active, of this carrier — because "run as somebody" is an authority question
+and the wrong answer is a run acting with more access than anyone intended.
+Whichever identity a caller resolves, a carrier that enabled the autonomy
+policy has the run act as Molly instead, with that identity kept as who asked:
+both callers ask :func:`resolve_molly_actor` the same way.
 """
 
 from __future__ import annotations
@@ -120,6 +121,103 @@ async def resolve_system_run_identity(
         )
     ).first()
     return owner
+
+
+class MollyActorUnresolved(RuntimeError):
+    """A run could not tell whether it acts as Molly, so it did not run.
+
+    Raised instead of answering with the identity the caller resolved: on a
+    carrier that enabled the policy, that identity is the broader authority the
+    policy exists to stop lending out, and a fallback nobody sees would restore
+    it for as long as the failure lasts. Each runner records it on the run row.
+    A scheduled automation tries again at its next run; an event-driven run is
+    not retried.
+    """
+
+
+async def resolve_molly_actor(db: AsyncSession, carrier_id: int) -> User | None:
+    """Molly's service user when this carrier has enabled the autonomy policy.
+
+    Both headless callers ask this after their preflight and, when it answers,
+    act as Molly with the identity they resolved kept as
+    ``requested_by_user_id`` — intent, not authority. Otherwise an owner who
+    saved an automation in March lends her owner-level authority, unattended
+    and indefinitely, and a trigger's ``run_as_user_id`` or owner stand-in
+    does the same.
+
+    Returns ``None`` — meaning "act as the identity the caller resolved, as
+    before" — in two cases, and each is deliberate:
+
+    * **The pinned ``fleetmule-core`` has no identity service.** This lands
+      three merges before the pin bump reaches this repo, and nothing enforces
+      the order (the ``test`` job here is ``if: false``). ``ModuleNotFoundError``
+      only, so a module that *is* there and fails to import still raises.
+    * **The carrier has not enabled the policy**, so Molly holds no global
+      ``molly_agent`` role there. Acting as her on that carrier would give her
+      no permissions at all and break every automation the moment this
+      deploys, so the switch arrives per carrier, with the policy that grants
+      the role — not with the release. A membership she holds under any other
+      role does not count: the actor follows the role the identity service
+      grants.
+
+    **A lookup that fails raises** :class:`MollyActorUnresolved` rather than
+    joining those two. "Could not tell" is not "has not opted in": answering
+    with the caller's identity would widen authority on exactly the carriers
+    that turned the policy on to narrow it. It costs little availability — a
+    database that cannot answer this query is not one the run would have got
+    far on.
+
+    The caller's preflight still runs first either way, against the identity it
+    resolved: whether the automation has somebody with access to run for, and
+    whether the carrier has credit, do not change with who acts.
+    """
+    try:
+        from fleetmule_core.services.agent_identity_service import (  # noqa: PLC0415
+            MOLLY_SERVICE_ROLE,
+            get_molly_user,
+        )
+    except ModuleNotFoundError:
+        return None
+
+    try:
+        # A savepoint, so a failed lookup is bounded to itself. This is the
+        # run's own session, and on PostgreSQL one failed statement aborts the
+        # whole transaction; a runner recovering the session before it records
+        # the failure is not something this should depend on. SQLite stays
+        # usable after a failed statement, so the suite cannot tell the two
+        # apart — this only matters for real on PostgreSQL.
+        async with db.begin_nested():
+            molly = await get_molly_user(db)
+            if molly is None:
+                return None
+            # The global ``molly_agent`` role specifically, not any membership she
+            # holds: the identity service grants and revokes exactly that row, so
+            # it is the one that means "this carrier enabled the policy". A
+            # hand-written row under some other role must not make her the actor.
+            result = await db.execute(
+                select(UserCarrierRole)
+                .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+                .where(
+                    UserCarrierRole.user_id == molly.id,
+                    UserCarrierRole.carrier_id == carrier_id,
+                    CarrierRole.name == MOLLY_SERVICE_ROLE,
+                    CarrierRole.carrier_id.is_(None),
+                )
+            )
+            if result.first() is None:
+                return None
+    except Exception as exc:
+        logger.error(
+            "headless_run_molly_actor_lookup_failed",
+            carrier_id=carrier_id,
+            exc_info=True,
+        )
+        raise MollyActorUnresolved(
+            "Could not determine which identity this run acts as, so it did not run."
+        ) from exc
+
+    logger.info("headless_run_acting_as_molly", carrier_id=carrier_id, user_id=molly.id)
+    return molly
 
 
 async def preflight_headless_run(
@@ -269,6 +367,17 @@ _DELEGATION_SENTINELS = (
     "[SUB_AGENT_QUOTA",
 )
 
+# A run that asked for something a person has to approve has finished its work:
+# the proposal *is* the report, and it says the action is awaiting approval
+# rather than claiming it done. A corrective turn would only make it retry the
+# request or say otherwise. "awaiting approval" is the wording the agents are
+# taught; "waiting for approval" is how a model says it unprompted.
+_AWAITING_APPROVAL_PHRASES = (
+    "awaiting approval",
+    "waiting for approval",
+    "[pending_approval:",
+)
+
 _CORRECTIVE_MESSAGE = (
     "There is no human in this conversation and nobody can reply. Do not ask "
     "questions or offer options. Proceed with reasonable assumptions (state "
@@ -287,14 +396,17 @@ def _looks_interactive(text: str) -> bool:
 
     True when it is empty or very short, ends with a question mark, contains a
     phrase that solicits a reply, or is mostly a delegation sentinel rather
-    than a finished report.
+    than a finished report. False for a report that says an action is waiting
+    for approval, whatever else it contains.
     """
     stripped = (text or "").strip()
     if len(stripped) < _MIN_REPORT_LENGTH:
         return True
+    lowered = stripped.lower()
+    if any(phrase in lowered for phrase in _AWAITING_APPROVAL_PHRASES):
+        return False
     if stripped.endswith("?"):
         return True
-    lowered = stripped.lower()
     if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
         return True
     if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):

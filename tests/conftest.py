@@ -16,6 +16,7 @@ import authlib.deprecate  # noqa: F401
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
+import importlib.util  # noqa: E402
 import os  # noqa: E402
 from datetime import timedelta
 from unittest.mock import AsyncMock, patch
@@ -64,6 +65,44 @@ from src.db.models import (  # noqa: F401 — registers UC tables with SQLModel.
 )
 from src.main import app
 from src.settings import Settings, get_settings
+
+#: Whether the pinned ``fleetmule-core`` carries Molly's service identity and the
+#: agent autonomy policy. ``users.is_service``, the identity service and the
+#: policy arrive in one release, so one marker covers every test that needs them.
+#: Keyed on the release having shipped rather than on a symbol a test reads, so a
+#: later rename fails those tests instead of skipping them. Delete it in the
+#: commit that moves the pin past that release.
+AGENT_POLICY_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy") is not None
+)
+requires_agent_policy_core = pytest.mark.skipif(
+    not AGENT_POLICY_IN_CORE,
+    reason="fleetmule-core pin predates the agent autonomy policy",
+)
+
+#: Whether the pinned ``fleetmule-core`` carries agent actions — the table, the
+#: gate and the approvals — which ship in the release after the policy. The same
+#: reasoning as above, and ``src/api/agent_action.py`` keys the app's own
+#: mounting on the same check. Delete it with the pin bump past that release.
+AGENT_ACTIONS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_actions") is not None
+)
+requires_agent_actions_core = pytest.mark.skipif(
+    not AGENT_ACTIONS_IN_CORE,
+    reason="fleetmule-core pin predates agent actions",
+)
+
+#: Whether it also carries the approval surfaces' half — the agent events, the
+#: Telegram decision buttons and the approvals listing — a release after agent
+#: actions. ``src/api/agent_action.py`` keys the app on the same check; delete
+#: it with the pin bump past that release.
+APPROVAL_SURFACES_IN_CORE = AGENT_ACTIONS_IN_CORE and (
+    importlib.util.find_spec("fleetmule_core.services.agent_actions.events") is not None
+)
+requires_approval_surfaces_core = pytest.mark.skipif(
+    not APPROVAL_SURFACES_IN_CORE,
+    reason="fleetmule-core pin predates the agent approval surfaces",
+)
 
 
 @pytest.fixture(scope="session")

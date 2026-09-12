@@ -18,7 +18,10 @@ platform saying it looked when it did not.
 
 *Who* the run acts as is resolved here rather than shared, because the two
 callers genuinely differ: a scheduled automation runs as its author, and a
-platform-seeded trigger has no author to run as.
+platform-seeded trigger has no author to run as. What they share is the switch
+made on top of that answer: where the carrier enabled the autonomy policy the
+run acts as Molly, and the identity resolved here is kept as who asked
+(``headless_run.resolve_molly_actor``).
 
 **Autonomy is a prompt instruction, not an enforcement.** ``report_only`` is
 told to the model and is not a sandbox; the tools it holds are the ones its
@@ -109,8 +112,10 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
     from src.workers.headless_run import (
         HeadlessOutputError,
         HeadlessPreflightError,
+        MollyActorUnresolved,
         build_headless_deps,
         preflight_headless_run,
+        resolve_molly_actor,
         resolve_system_run_identity,
     )
 
@@ -178,6 +183,11 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
                 # that spends the allowance.
                 charge_credits=True,
             )
+            # Where the carrier enabled the autonomy policy the run acts as
+            # Molly, and the identity resolved above is kept as who asked — the
+            # same switch ``agent_runner`` makes. A lookup that cannot tell
+            # raises rather than run as that identity.
+            molly = await resolve_molly_actor(db, task.client_id)
 
             result = await _run(
                 db=db,
@@ -185,7 +195,8 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
                 run=run,
                 event=event,
                 config=config,
-                user=user,
+                user=molly or user,
+                requested_by_user_id=user.id if molly is not None else None,
                 build_deps=build_headless_deps,
                 telemetry=telemetry,
             )
@@ -224,6 +235,16 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
                 run_id=run_id,
                 reason=str(exc),
             )
+            await record_run_failure(
+                db,
+                run_id=run_id,
+                status=RunStatus.failed,
+                error_message=str(exc),
+                started=started,
+            )
+        except MollyActorUnresolved as exc:
+            # Refused rather than run as the identity above. The resolver has
+            # logged why, so the row carries only the sentence for the carrier.
             await record_run_failure(
                 db,
                 run_id=run_id,
@@ -346,13 +367,18 @@ async def _record_usage(
         await db.rollback()
 
 
-async def _run(*, db, task, run, event, config, user, build_deps, telemetry):
+async def _run(
+    *, db, task, run, event, config, user, requested_by_user_id, build_deps, telemetry
+):
     """Build this run's deps and prompt, then hand off to the shared machinery.
 
     Everything about *how* an unattended run is executed — the Gemini backoff,
     the corrective turn, the turn note — lives in ``headless_run`` and is shared
     with ``agent_runner``. What is event-specific is only the prefix, the
     surface name and the metadata that ties the run back to its event.
+
+    *requested_by_user_id* is the identity the run would have acted as when it
+    acts as Molly instead, and ``None`` when it does not.
     """
     from src.settings import get_settings  # noqa: PLC0415
     from src.workers.agent_support import build_unattended_run_model  # noqa: PLC0415
@@ -362,6 +388,7 @@ async def _run(*, db, task, run, event, config, user, build_deps, telemetry):
         "scheduled_task_id": task.id,
         "run_id": run.id,
         "domain_event_id": event.id,
+        "requested_by_user_id": requested_by_user_id,
     }
     deps = build_deps(
         user=user,

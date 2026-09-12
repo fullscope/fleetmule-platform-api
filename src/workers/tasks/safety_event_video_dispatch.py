@@ -72,6 +72,7 @@ async def _send_safety_event_videos(
     from sqlmodel import select
 
     from src.settings import settings
+    from src.utils.service_accounts import not_service_account
 
     event_type = NotificationEventType.safety_event_created
     config = EVENT_CATALOG.get(event_type)
@@ -116,6 +117,11 @@ async def _send_safety_event_videos(
                 select(User).where(
                     User.id.in_(list(candidate_user_ids)),
                     User.is_active.is_(True),
+                    # The copy of ``notify_client_users_rbac`` has to carry that
+                    # function's service-account filter too, or the first role
+                    # granted to Molly that is also a safety role sends her
+                    # these messages.
+                    not_service_account(),
                 )
             )
             users = list(user_result.all())

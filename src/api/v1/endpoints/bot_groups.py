@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.bot_allowed_group import (
@@ -42,6 +43,7 @@ async def list_bot_groups(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="add_bot_group",
+    openapi_extra=agent_action("update_settings"),
 )
 async def add_bot_group(
     db: AsyncSessionDep,
@@ -96,6 +98,7 @@ async def add_bot_group(
     response_model=BotAllowedGroupRead,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="update_bot_group",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_bot_group(
     db: AsyncSessionDep,
@@ -125,6 +128,7 @@ async def update_bot_group(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("clients.edit"))],
     operation_id="delete_bot_group",
+    openapi_extra=agent_action("update_settings"),
 )
 async def delete_bot_group(
     db: AsyncSessionDep,
