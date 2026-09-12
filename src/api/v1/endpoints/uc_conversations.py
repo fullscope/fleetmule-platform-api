@@ -41,7 +41,7 @@ from src.schemas.uc_conversation import (
 )
 from src.schemas.uc_inbox import InboxRead
 from src.schemas.uc_message import MessageRead
-from src.services.autopilot.membership import is_carrier_member
+from src.services.membership import is_carrier_member
 from src.services.unifiedchat_service.builders.conversation_builder import (
     ConversationBuilder,
 )

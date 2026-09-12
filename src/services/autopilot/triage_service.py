@@ -66,8 +66,8 @@ from src.services.autopilot.classifier import (
     classify_message,
 )
 from src.services.autopilot.escalation import notify_rule_transition
-from src.services.autopilot.membership import is_carrier_member
 from src.services.autopilot.message_body import render_message_body
+from src.services.membership import is_carrier_member
 from src.services.unifiedchat_service.usage_tracking import (
     track_autopilot_triage_tokens,
 )

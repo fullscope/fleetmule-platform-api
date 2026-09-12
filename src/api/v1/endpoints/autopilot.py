@@ -68,9 +68,9 @@ from src.schemas.autopilot import (
     UndoResult,
 )
 from src.services.autopilot.escalation import notify_rule_transition
-from src.services.autopilot.membership import is_carrier_member
 from src.services.autopilot.triage_service import record_manual_action
 from src.services.autopilot.undo import can_undo, undo_action
+from src.services.membership import is_carrier_member
 
 logger = structlog.get_logger(__name__)
 
