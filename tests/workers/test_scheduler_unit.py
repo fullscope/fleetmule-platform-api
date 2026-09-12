@@ -554,6 +554,83 @@ class TestPollDueTasksAsync:
         actual_call = mock_cron_agent_task.delay.call_args_list[0]
         assert actual_call == call(task2.id, run2.id)
 
+    async def test_a_failed_commit_is_rolled_back_before_the_next_task(self):
+        """The failure mode the `refresh` test above cannot reach.
+
+        `refresh` raising leaves the session usable, so that test passes with
+        or without a rollback. A failed `commit()` does not: SQLAlchemy has
+        rolled the transaction back internally and refuses further work until
+        an explicit `rollback()`, so without one the next task's `add()` /
+        `commit()` raises `PendingRollbackError`, lands in the same handler,
+        and the whole remainder of `runnable` is skipped — logging one line per
+        task, as though each had failed on its own account.
+        """
+        from src.workers.tasks.scheduler import _poll_due_tasks_async
+
+        task1 = _make_mock_task(task_id=5, client_id=30, task_type_value="cron_agent")
+        task2 = _make_mock_task(task_id=6, client_id=30, task_type_value="cron_agent")
+
+        run1 = _make_mock_run(run_id=105, scheduled_task_id=5)
+        run2 = _make_mock_run(run_id=106, scheduled_task_id=6)
+
+        mock_result = MagicMock()
+        mock_result.all.return_value = [task1, task2]
+
+        mock_db = AsyncMock()
+        mock_db.add = MagicMock()
+        mock_db.exec = AsyncMock(return_value=mock_result)
+        _make_savepoint(mock_db)
+
+        commit_calls = 0
+        rolled_back_after: list[int] = []
+
+        async def _commit():
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                raise RuntimeError("commit failed for task 5")
+
+        async def _rollback():
+            rolled_back_after.append(commit_calls)
+
+        mock_db.commit = AsyncMock(side_effect=_commit)
+        mock_db.rollback = AsyncMock(side_effect=_rollback)
+
+        run_cls = MagicMock(side_effect=[run1, run2])
+        mock_cron_agent_task = MagicMock()
+        core_module = _make_core_module_mock(run_cls=run_cls)
+
+        with (
+            patch(
+                "src.workers.tasks.scheduler.get_async_db",
+                return_value=_make_db_ctx(mock_db),
+            ),
+            patch.dict(
+                "sys.modules",
+                {
+                    "fleetmule_core.models.scheduled_task": core_module,
+                    "sqlmodel": MagicMock(select=MagicMock(return_value=MagicMock())),
+                    "src.workers.tasks.agent_runner": MagicMock(
+                        execute_cron_agent=mock_cron_agent_task
+                    ),
+                    "src.workers.tasks.automation_runner": MagicMock(
+                        execute_automation=MagicMock()
+                    ),
+                },
+            ),
+            patch(
+                "src.workers.tasks.scheduler._calculate_next_run",
+                return_value=datetime.now(UTC) + timedelta(hours=1),
+            ),
+        ):
+            await _poll_due_tasks_async()
+
+        # The rollback happened, and it happened before the second commit.
+        assert rolled_back_after == [1]
+        # And the task behind the failure was still dispatched.
+        assert mock_cron_agent_task.delay.call_count == 1
+        assert mock_cron_agent_task.delay.call_args_list[0] == call(task2.id, run2.id)
+
     async def test_dispatch_error_on_delay_does_not_stop_loop(self):
         """When .delay() itself raises, remaining tasks are still processed."""
         from src.workers.tasks.scheduler import _poll_due_tasks_async

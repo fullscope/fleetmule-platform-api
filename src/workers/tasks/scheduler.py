@@ -125,6 +125,14 @@ async def _poll_due_tasks_async():
                 await db.commit()
                 await db.refresh(run)
             except Exception:
+                # Roll back before carrying on, or this task's failure becomes
+                # every later task's. A failed ``commit()`` leaves the session
+                # in a state that refuses further work, so the next iteration's
+                # ``add()``/``commit()`` raises ``PendingRollbackError``, lands
+                # in this same handler, and the rest of ``runnable`` is skipped
+                # — while the log shows one line per task and reads as "this
+                # one failed, the pass continued".
+                await db.rollback()
                 logger.error(
                     "scheduler_dispatch_error",
                     task_id=task.id,
