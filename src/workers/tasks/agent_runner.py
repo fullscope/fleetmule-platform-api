@@ -20,6 +20,7 @@ from src.workers.headless_run import (
     HeadlessPreflightError,
     build_headless_deps,
     preflight_headless_run,
+    resolve_molly_actor,
     run_headless_orchestrator,
 )
 
@@ -274,17 +275,40 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             # the surface name.
             from src.settings import get_settings  # noqa: PLC0415
 
+            # ── Who this run acts as ───────────────────────────────────────
+            # Historically: the automation's *creator*. An owner who saved an
+            # automation in March was lending Molly owner-level authority,
+            # unattended, indefinitely. Where the carrier has enabled the
+            # autonomy policy, Molly acts as herself instead and the creator
+            # becomes ``requested_by_user_id`` — intent, not authority.
+            #
+            # ``build_headless_deps`` takes both ``user`` and ``external_user_id``
+            # from it, and ``external_user_id`` is the half that actually changes
+            # anything: it is what the Tier-2 REST tools send back to the API,
+            # and what the bot-auth middleware turns into the JWT every
+            # permission check then reads.
+            acting_user = user
+            requested_by_user_id: int | None = None
+            molly = await resolve_molly_actor(db, task.client_id)
+            if molly is not None:
+                acting_user = molly
+                requested_by_user_id = task.created_by
+
             result = await run_headless_orchestrator(
                 prompt=task.agent_prompt or "Generate a report.",
                 system_prompt_prefix=_build_cron_prompt_prefix(
                     client_name, task.client_id
                 ),
                 deps=build_headless_deps(
-                    user=user,
+                    user=acting_user,
                     client_id=task.client_id,
                     db=db,
                     surface_name="cron_agent",
-                    metadata={"scheduled_task_id": task.id, "run_id": run.id},
+                    metadata={
+                        "scheduled_task_id": task.id,
+                        "run_id": run.id,
+                        "requested_by_user_id": requested_by_user_id,
+                    },
                 ),
                 model=build_unattended_run_model(get_settings().CRON_AGENT_MODEL),
                 span_name="cron",

@@ -16,7 +16,7 @@ from sqlalchemy import distinct, func
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
-from src.deps.rbac import require_carrier_permission
+from src.deps.rbac import not_service_account, require_carrier_permission
 from src.schemas.usage import (
     CategoryUsage,
     CountsMoMResponse,
@@ -135,6 +135,7 @@ async def get_usage_summary(
     Includes credit and count usage for Molly AI and Document AI categories,
     plus the carrier's team member count vs. the configured limit.
     """
+    from fleetmule_core.models.user import User  # noqa: PLC0415
     from fleetmule_core.models.user_carrier_role import UserCarrierRole  # noqa: PLC0415
     from fleetmule_core.services.usage.carrier_statistics_service import (  # noqa: PLC0415
         get_entity_counts,
@@ -318,10 +319,13 @@ async def get_usage_summary(
     entity_counts: EntityCountsUsage | None = None
 
     if month_start == current_month_start:
+        # Team members are people. A service account holds a carrier role but is
+        # not a seat, and counting it would spend one of the carrier's seats for
+        # enabling Molly.
         result = await db.exec(
-            select(func.count(distinct(UserCarrierRole.user_id))).where(
-                UserCarrierRole.carrier_id == client.id
-            )
+            select(func.count(distinct(UserCarrierRole.user_id)))
+            .join(User, User.id == UserCarrierRole.user_id)
+            .where(UserCarrierRole.carrier_id == client.id, not_service_account())
         )
         member_count = result.one() or 0
         team_members_limit = limits["team_members_limit"]

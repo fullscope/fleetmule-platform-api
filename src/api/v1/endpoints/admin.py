@@ -339,6 +339,15 @@ async def reset_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
 
+    # Setting a password is the one step that would let a service account sign
+    # in through the ordinary login route. Refused here explicitly — this is an
+    # admin surface, so naming the reason leaks nothing the caller lacks.
+    if getattr(user, "is_service", False):
+        raise HTTPException(
+            status_code=403,
+            detail="Service accounts have no password and cannot be given one.",
+        )
+
     current_is_super_admin = current_user.role == SystemRoleEnum.super_admin
     target_is_admin = user.role in (SystemRoleEnum.super_admin, SystemRoleEnum.admin)
     if not current_is_super_admin and target_is_admin:

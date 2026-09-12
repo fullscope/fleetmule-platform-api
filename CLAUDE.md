@@ -336,6 +336,81 @@ below the cut is read by no sub-agent, so the model retries a 403 it was never
 told about. `test_every_refusal_survives_the_summary_truncation` reads them
 back out of the committed manifest.
 
+`agent_policy.read_router` / `write_router` (`/carriers/{client_id}/agent-policy`)
+is the same boundary again, for the controls over the agent itself: the GET is
+tagged `agent:settings` so Molly can explain her own limits, and `PUT`,
+`/pause` and `/resume` are untagged so she cannot raise her own autonomy,
+clear her own cap, or resume herself after somebody pressed stop. The untagged
+writes are held by `CRITICAL_OPERATION_IDS`; both directions — writes untagged,
+GET tagged — by `test_agent_policy.py`, which *calls* the writes rather than
+reading their tags. The tagged door into the same policy is closed too:
+`ClientSettingsUpdate` refuses an `agent` key with a 422 instead of letting
+`extra="ignore"` answer 200 over a no-op.
+
+**The policy is stored and reported, not yet enforced.** Nothing in this repo
+calls `decide()`, so its levels, pause, shadow mode and caps change nothing
+Molly does; `enabled` is the one live control, through the membership grant
+`agent_runner` reads. The GET's docstring tells the model to report the policy
+as configured rather than in force, and `/pause` says the same to a reader —
+both have to change in the change that makes an action path call `decide()`.
+
+Her service account is kept out of every surface built for people, and each
+kind needs its own guard: lists and counts filter with `not_service_account()`
+(`src/utils/service_accounts.py`, re-exported from `src.deps.rbac`), and the
+routes that take a user id — assign and revoke a member role, add a conversation
+member or assignee, set a recruiter — refuse it, since leaving her out of the
+list does not stop a caller who already has her id. Core refuses the role changes
+too; the routes are there so the refusal reads as a 400 rather than core's 403.
+
+A failed identity lookup in `headless_run.resolve_molly_actor` fails the run
+rather than falling back to the identity the runner resolved. Falling back would
+widen authority on exactly the carrier that turned the policy on to narrow it.
+
+**None of that is registered at a `fleetmule-core` pin that predates the
+policy.** `api.py` checks `find_spec("fleetmule_core.services.agent_policy")`
+and skips both routers when it is absent, so the app still boots; the tests
+`importorskip` or carry `requires_agent_policy_core` from `tests/conftest.py`,
+and `_PIN_WINDOW_OPERATION_IDS` in `tests/unit/test_mcp_critical_endpoint_exclusions.py`
+names the roster entries allowed to be missing in that window, each with the
+core module it waits for. The pin on `main` carries the policy, so the
+routes register, those tests run, and the committed `agent_tool_manifest.json`
+carries `get_agent_policy`. The guards now serve only a deploy on an older core:
+remove the marker and its uses, and those `_PIN_WINDOW_OPERATION_IDS` entries,
+once none runs one.
+
+Both headless runners — `agent_runner` and `event_agent_runner` — act as Molly's
+service user instead of the identity they resolved (the creator, a trigger's
+`run_as_user_id`, or the owner stand-in) **only on a carrier where she holds
+`molly_agent`**, i.e. one that enabled the policy. Everywhere else each keeps
+that identity, because acting as her without the membership would 403 every
+tool call. `external_user_id` is the half that matters: it is what the REST
+tools send back and what the bot-auth middleware turns into the JWT, so setting
+`deps.user` alone would change the label and not the authority. The resolved
+identity is recorded as `metadata.requested_by_user_id`; delivery targeting and
+usage attribution do not change.
+
+Service accounts (`users.is_service`, today only Molly) are refused at **every
+route that issues a credential** — password login and its 2FA step, the Google
+callback, forgot-password and the reset link, the admin password reset, the
+Telegram token exchange and 2FA setup — and answered like an unknown account
+wherever a distinct response would confirm one exists. They are **not** refused
+in JWT resolution (`get_current_user`, `authenticate_request`): Molly's runs
+authenticate through a token minted for her id, so a refusal there switches off
+every unattended run while looking exactly like hardening. The admin reset is
+the one that matters most — a password set there is what the plain login route
+would otherwise accept. Each check reads `getattr(user, "is_service", False)`
+because the pinned core may predate the column;
+`test_service_account_credentials.py` covers both sides and skips until it
+exists.
+
+People *counted* rather than authenticated need the same care: the members
+list, the usage page's team-members seat count, and the admin carrier and
+hierarchy views each join `users` and filter with `not_service_account()` from
+`src/deps/rbac.py`, so enabling Molly neither lists her as a colleague nor
+spends a seat. A new query over `user_carrier_roles` that means "people" does
+the same. Nor is she invited like one: both invite routes refuse her address,
+and they and the member-role route refuse to give a person `molly_agent`.
+
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
