@@ -597,31 +597,29 @@ async def _load_insurance_notifications(
 APPLICATION_LINK_SOURCES_KEY = "application_link_sources"
 
 
+def _carrier_apply_url(carrier: Carrier) -> str:
+    """The carrier's apply link — always on the driver portal.
+
+    The single place an apply URL is built, so the link a carrier copies from
+    the dashboard and the one emailed or texted to a candidate are the same
+    link. The carrier app hosts no application flow of its own.
+    """
+    base = get_settings().DRIVER_PORTAL_BASE_URL.rstrip("/")
+    return f"{base}/apply/{carrier.public_application_token}"
+
+
 def _build_application_link_read(carrier: Carrier) -> ApplicationLinkRead:
     """Build the ApplicationLinkRead response from a carrier.
 
-    Which flow the link opens is controlled by
-    ``APP_DRIVER_PORTAL_APPLY_ENABLED``:
+    The link always opens the driver portal, where a candidate keeps one
+    portable profile they can reuse for the next carrier instead of re-typing
+    everything into a per-carrier form. The carrier app hosts no application
+    flow of its own any more.
 
-    * on (default) — the driver portal, where a candidate keeps one portable
-      profile they can reuse for the next carrier instead of re-typing
-      everything into a per-carrier form;
-    * off — this app's own ``/apply/start/<token>`` intake form, which creates
-      a one-off lead whose data stays with this carrier.
-
-    Both routes stay live whichever way the flag is set, so a link already
-    printed on a flyer or sent by SMS keeps working after a flip: the carrier
-    app's ``/apply/start`` forwards to the portal while the flag is on, and the
-    portal's own apply page keeps resolving while it is off. Only *newly
-    copied* links change.
+    Links already printed on a flyer or sent by SMS keep working: the carrier
+    app's legacy ``/apply/start/<token>`` route forwards to the portal.
     """
-    settings = get_settings()
-    if settings.DRIVER_PORTAL_APPLY_ENABLED:
-        base = settings.DRIVER_PORTAL_BASE_URL.rstrip("/")
-        url = f"{base}/apply/{carrier.public_application_token}"
-    else:
-        base = settings.FRONTEND_BASE_URL.rstrip("/")
-        url = f"{base}/apply/start/{carrier.public_application_token}"
+    url = _carrier_apply_url(carrier)
     # ``settings`` is a free-form JSON column, so the saved value is only a
     # list because the writer here made it one. A dict or a bare string under
     # this key — written by an older shape, a fixture, or a hand-edited row —
@@ -1134,9 +1132,36 @@ async def send_application(
     candidate: DriverDep,
     body: SendApplicationRequest | None = None,
 ) -> Any:
-    """Send application link to candidate via email and/or SMS."""
+    """Send application link to candidate via email and/or SMS.
+
+    The candidate is invited through the carrier's universal apply link on the
+    driver portal, not a per-candidate tokenized link into this app. When they
+    identify themselves there the portal adopts the record this carrier
+    already has for them rather than creating a second one.
+    """
     send_email = body.send_email if body else True
     send_sms = body.send_sms if body else False
+
+    # The invite now rides the carrier's public link, so it has to be on — an
+    # invite sent while it is off would land the candidate on the portal's
+    # "not accepting applications" page. Fail loudly here instead, since the
+    # carrier can fix it from the same screen.
+    if not client.public_application_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                "This carrier's application link is turned off, so an invited "
+                "candidate could not open it. Turn the application link on to "
+                "send applications."
+            ),
+        )
+    # Lazily minted on first use, exactly as GET /application-link does — a
+    # carrier that has never opened that screen still has no token.
+    if client.public_application_token is None:
+        client.public_application_token = secrets.token_urlsafe(32)
+        await client.save(db)
+
+    apply_url = _carrier_apply_url(client)
 
     try:
         result = await hiring_service.send_application_link(
@@ -1145,7 +1170,7 @@ async def send_application(
             client_id=client.id,
             candidate=candidate,
             client_name=client.name,
-            frontend_base_url=get_settings().FRONTEND_BASE_URL,
+            apply_url=apply_url,
             send_email=send_email,
             send_sms=send_sms,
         )
@@ -1154,9 +1179,7 @@ async def send_application(
 
     # Send SMS inline so delivery errors surface as actionable 4xx responses
     if send_sms and "sms_pending" in result.get("channels", []):
-        application_link = (
-            f"{get_settings().FRONTEND_BASE_URL}/apply/{candidate.application_token}"
-        )
+        application_link = apply_url
         sms_service = get_sms_service()
         if sms_service.is_configured():
             try:
