@@ -509,4 +509,7 @@ def require_carrier_permission(permission_key: str) -> Callable:
                 detail="Permission denied",
             )
 
+    # Read by the agent policy middleware: whoever approves a held request must
+    # hold the permission the route it replays enforces.
+    _check.permission_key = permission_key  # type: ignore[attr-defined]
     return _check

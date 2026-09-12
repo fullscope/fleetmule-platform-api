@@ -14,6 +14,7 @@ from fleetmule_core.models.scheduled_task import (
 from fleetmule_core.services.compliance_service import system_automations_pausable
 from sqlmodel import func, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -305,6 +306,7 @@ async def list_scheduled_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="create_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Create a scheduled task (automation) for a carrier",
     description=(
         "Creates a new scheduled task. See the task_type field description (or "
@@ -471,6 +473,7 @@ async def get_scheduled_task(
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="update_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Update a scheduled task (partial update)",
     description=(
         # Refusals first, and the whole block kept under 400 characters: the
@@ -679,6 +682,7 @@ async def update_scheduled_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="delete_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Delete a scheduled task",
     description="Permanently deletes a scheduled task. System-managed tasks (is_system=true) cannot be deleted — returns 403.",
 )
@@ -709,6 +713,7 @@ async def delete_scheduled_task(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="trigger_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Manually trigger an immediate run of a scheduled task",
     description=(
         # Kept under 400 characters on purpose: the generated agent tool

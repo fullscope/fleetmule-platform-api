@@ -17,6 +17,7 @@ from sqlalchemy import case, func, or_
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -319,6 +320,7 @@ async def list_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.create"))],
     operation_id="create_task",
+    openapi_extra=agent_action("create_task"),
 )
 async def create_task(
     db: AsyncSessionDep,
@@ -424,6 +426,7 @@ async def get_task(
     response_model=TaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="update_task",
+    openapi_extra=agent_action("update_task"),
 )
 async def update_task(
     db: AsyncSessionDep,
@@ -579,6 +582,7 @@ async def update_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_task",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_task(
     db: AsyncSessionDep,
@@ -617,6 +621,7 @@ async def delete_task(
     response_model=TaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="complete_task",
+    openapi_extra=agent_action("close_task"),
 )
 async def complete_task(
     db: AsyncSessionDep,
@@ -683,6 +688,7 @@ async def complete_task(
     response_model=TaskBulkStatusResponse,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="bulk_update_task_status",
+    openapi_extra=agent_action("update_task"),
 )
 async def bulk_update_task_status(
     db: AsyncSessionDep,
@@ -794,6 +800,7 @@ async def bulk_update_task_status(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="upload_task_attachment",
+    openapi_extra=agent_action("file_document"),
 )
 async def upload_task_attachment(
     db: AsyncSessionDep,
@@ -886,10 +893,14 @@ async def upload_task_attachment(
     return attachment
 
 
+# NO_SIDE_EFFECT on purpose: this only signs a URL. Nothing is attached until
+# ``record_task_attachment`` records it, and that route is governed as
+# ``file_document``.
 @router.post(
     "/{task_id}/attachments/presign",
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="presign_task_attachment",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def presign_task_attachment(
     db: AsyncSessionDep,
@@ -938,6 +949,7 @@ async def presign_task_attachment(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="record_task_attachment",
+    openapi_extra=agent_action("file_document"),
 )
 async def record_task_attachment(
     db: AsyncSessionDep,
@@ -1060,6 +1072,7 @@ async def download_task_attachment(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_task_attachment",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_task_attachment(
     db: AsyncSessionDep,
@@ -1192,6 +1205,7 @@ async def list_subtasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="create_subtask",
+    openapi_extra=agent_action("update_task"),
 )
 async def create_subtask(
     db: AsyncSessionDep,
@@ -1259,6 +1273,7 @@ async def create_subtask(
     response_model=SubtaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="update_subtask",
+    openapi_extra=agent_action("update_task"),
 )
 async def update_subtask(
     db: AsyncSessionDep,
@@ -1339,6 +1354,7 @@ async def update_subtask(
     response_model=SubtaskRead,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="toggle_subtask",
+    openapi_extra=agent_action("update_task"),
 )
 async def toggle_subtask(
     db: AsyncSessionDep,
@@ -1408,6 +1424,7 @@ async def toggle_subtask(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="delete_subtask",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_subtask(
     db: AsyncSessionDep,
@@ -1436,6 +1453,7 @@ async def delete_subtask(
     response_model=list[SubtaskRead],
     dependencies=[Depends(require_carrier_permission("tasks.edit"))],
     operation_id="reorder_subtasks",
+    openapi_extra=agent_action("update_task"),
 )
 async def reorder_subtasks(
     db: AsyncSessionDep,

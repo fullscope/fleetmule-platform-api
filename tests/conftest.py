@@ -80,6 +80,18 @@ requires_agent_policy_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the agent autonomy policy",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries agent actions — the table, the
+#: gate and the approvals — which ship in the release after the policy. The same
+#: reasoning as above, and ``src/api/agent_action.py`` keys the app's own
+#: mounting on the same check. Delete it with the pin bump past that release.
+AGENT_ACTIONS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_actions") is not None
+)
+requires_agent_actions_core = pytest.mark.skipif(
+    not AGENT_ACTIONS_IN_CORE,
+    reason="fleetmule-core pin predates agent actions",
+)
+
 
 @pytest.fixture(scope="session")
 def test_settings():

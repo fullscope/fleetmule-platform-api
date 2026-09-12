@@ -68,7 +68,7 @@ from src.services.autopilot.escalation import notify_rule_transition
 
 logger = structlog.get_logger(__name__)
 
-__all__ = ["UndoOutcome", "can_undo", "undo_action"]
+__all__ = ["UndoOutcome", "can_undo", "reverse", "undo_action"]
 
 #: The statuses that mean something actually happened. Anything else — a
 #: shadow-mode ``suggested`` entry, a ``failed`` one — is a record of an action
@@ -191,6 +191,24 @@ async def _reverse(
             ],
         )
 
+    return await reverse(db, carrier_id=carrier_id, action_type=action, payload=payload)
+
+
+async def reverse(
+    db: AsyncSession,
+    *,
+    carrier_id: int,
+    action_type: AutopilotActionType,
+    payload: dict,
+) -> UndoOutcome:
+    """Reverse one side effect, described by the ids its ``payload`` carries.
+
+    The half of :func:`undo_action` that knows nothing about the event: no
+    override is recorded and no rule is touched. The agent-action executors
+    take back what an approval created through here, so a task or a claim is
+    undone by the same code whichever door made it.
+    """
+    action = action_type
     if action is AutopilotActionType.route:
         return await _undo_route(db, carrier_id=carrier_id, payload=payload)
     if action is AutopilotActionType.create_task:

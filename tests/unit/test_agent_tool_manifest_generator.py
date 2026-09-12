@@ -45,6 +45,71 @@ def _schema(operation_id: str | None, *, tagged: bool = True) -> dict[str, Any]:
     return {"components": {}, "paths": {"/api/v1/thing": {"get": operation}}}
 
 
+def _write_schema(declaration: str | None, *, method: str = "post") -> dict[str, Any]:
+    """One agent-tagged operation on *method*, declaring *declaration* if given."""
+    operation: dict[str, Any] = {
+        "tags": ["tasks", "agent:tasks"],
+        "description": "Do a thing.",
+        "parameters": [],
+        "operationId": "do_thing",
+    }
+    if declaration is not None:
+        operation["x-agent-action"] = declaration
+    return {"components": {}, "paths": {"/api/v1/thing": {method: operation}}}
+
+
+class TestWritesDeclareTheirAction:
+    """A write an agent can reach says which governed action it is, or no manifest."""
+
+    @pytest.mark.parametrize("method", ["post", "put", "patch", "delete"])
+    def test_an_undeclared_write_is_reported(self, generator, method):
+        manifest, unusable = generator.build_manifest(
+            _write_schema(None, method=method)
+        )
+
+        assert manifest["entry_count"] == 0
+        assert len(unusable) == 1
+        assert "x-agent-action" in unusable[0]
+
+    def test_a_read_needs_no_declaration(self, generator):
+        """The exempt side: only writes are governed."""
+        manifest, unusable = generator.build_manifest(_write_schema(None, method="get"))
+
+        assert unusable == []
+        assert "action_type" not in manifest["tools"][0]
+
+    def test_a_declared_write_carries_its_action_type(self, generator):
+        manifest, unusable = generator.build_manifest(_write_schema("create_task"))
+
+        assert unusable == []
+        assert manifest["tools"][0]["action_type"] == "create_task"
+
+    def test_the_tier_is_core_s_when_core_can_say(self, generator):
+        pytest.importorskip(
+            "fleetmule_core.services.agent_policy.taxonomy",
+            reason="fleetmule-core pin predates the action taxonomy",
+        )
+        tiers = {
+            action: generator.build_manifest(_write_schema(action))[0]["tools"][0][
+                "risk_tier"
+            ]
+            for action in ("create_task", "order_mvr", "not_a_real_action")
+        }
+
+        assert tiers == {"create_task": "a", "order_mvr": "b", "not_a_real_action": "b"}
+
+    def test_a_write_with_no_side_effect_carries_no_tier(self, generator):
+        manifest, _ = generator.build_manifest(_write_schema("none"))
+
+        assert manifest["tools"][0]["action_type"] == "none"
+        assert "risk_tier" not in manifest["tools"][0]
+
+    def test_the_key_is_the_one_the_routes_write(self, generator):
+        from src.api.agent_action import AGENT_ACTION_KEY
+
+        assert generator.AGENT_ACTION_KEY == AGENT_ACTION_KEY
+
+
 class TestUnusableOperationsAreRejected:
     """A tagged operation the consumer would skip must fail generation."""
 

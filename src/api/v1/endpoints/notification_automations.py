@@ -8,6 +8,7 @@ from fleetmule_core.services.notification_preferences_service import (
 )
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -121,6 +122,7 @@ async def list_notification_automations(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="create_notification_automation",
+    openapi_extra=agent_action("create_automation"),
 )
 async def create_notification_automation(
     db: AsyncSessionDep,
@@ -162,6 +164,7 @@ async def create_notification_automation(
     response_model=NotificationAutomationRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="update_notification_automation",
+    openapi_extra=agent_action("create_automation"),
 )
 async def update_notification_automation(
     db: AsyncSessionDep,
@@ -245,6 +248,7 @@ async def update_notification_automation(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="delete_notification_automation",
+    openapi_extra=agent_action("create_automation"),
 )
 async def delete_notification_automation(
     db: AsyncSessionDep,

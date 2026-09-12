@@ -2,6 +2,7 @@ import importlib.util
 
 from fastapi import APIRouter, Depends
 
+from src.api.agent_action import AGENT_ACTIONS_IN_CORE
 from src.api.v1.endpoints import (
     activity_log,
     admin,
@@ -112,6 +113,8 @@ _AGENT_POLICY_IN_CORE = (
 )
 if _AGENT_POLICY_IN_CORE:
     from src.api.v1.endpoints import agent_policy  # noqa: E402
+if AGENT_ACTIONS_IN_CORE:
+    from src.api.v1.endpoints import agent_actions  # noqa: E402
 
 api_router = APIRouter()
 
@@ -482,6 +485,26 @@ if _AGENT_POLICY_IN_CORE:
         agent_policy.write_router,
         prefix="/carriers/{client_id}/agent-policy",
         tags=["molly", "agent-policy"],
+    )
+# agent-actions: what Molly did or asked to do, and the decisions on it. The same
+# split once more, for the most direct reason of the three: an agent that could
+# reach approve would turn every proposal into an action it took on its own. The
+# tagged reads let her say what is waiting on a person.
+if AGENT_ACTIONS_IN_CORE:
+    api_router.include_router(
+        agent_actions.read_router,
+        prefix="/carriers/{client_id}/agent-actions",
+        tags=["molly", "agent-actions", "agent:tasks"],
+    )
+    api_router.include_router(
+        agent_actions.write_router,
+        prefix="/carriers/{client_id}/agent-actions",
+        tags=["molly", "agent-actions"],
+    )
+    api_router.include_router(
+        agent_actions.me_router,
+        prefix="/users",
+        tags=["users", "agent-actions"],
     )
 # permits: fleet manages vehicle permits
 api_router.include_router(

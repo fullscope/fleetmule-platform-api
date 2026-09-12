@@ -367,6 +367,17 @@ _DELEGATION_SENTINELS = (
     "[SUB_AGENT_QUOTA",
 )
 
+# A run that asked for something a person has to approve has finished its work:
+# the proposal *is* the report, and it says the action is awaiting approval
+# rather than claiming it done. A corrective turn would only make it retry the
+# request or say otherwise. "awaiting approval" is the wording the agents are
+# taught; "waiting for approval" is how a model says it unprompted.
+_AWAITING_APPROVAL_PHRASES = (
+    "awaiting approval",
+    "waiting for approval",
+    "[pending_approval:",
+)
+
 _CORRECTIVE_MESSAGE = (
     "There is no human in this conversation and nobody can reply. Do not ask "
     "questions or offer options. Proceed with reasonable assumptions (state "
@@ -385,14 +396,17 @@ def _looks_interactive(text: str) -> bool:
 
     True when it is empty or very short, ends with a question mark, contains a
     phrase that solicits a reply, or is mostly a delegation sentinel rather
-    than a finished report.
+    than a finished report. False for a report that says an action is waiting
+    for approval, whatever else it contains.
     """
     stripped = (text or "").strip()
     if len(stripped) < _MIN_REPORT_LENGTH:
         return True
+    lowered = stripped.lower()
+    if any(phrase in lowered for phrase in _AWAITING_APPROVAL_PHRASES):
+        return False
     if stripped.endswith("?"):
         return True
-    lowered = stripped.lower()
     if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
         return True
     if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):

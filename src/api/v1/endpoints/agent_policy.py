@@ -118,9 +118,9 @@ async def get_agent_policy(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Read-only: Molly's autonomy policy for this carrier. Its levels, pause,
-    shadow mode and caps are recorded but not yet applied to what she does, so
-    report them as configured, never as limits in force. Use
+    """Read-only: Molly's autonomy policy for this carrier. Report its levels,
+    pause, shadow mode and caps as limits in force only when ``in_force`` is
+    true; otherwise they are recorded but not applied. Use
     ``effective_autonomy``, not ``autonomy``. Molly cannot change any of it —
     that needs someone who manages her settings, usually the owner or an admin;
     say so rather than offering to.
@@ -276,12 +276,11 @@ async def pause_agent_policy(
 ) -> Any:
     """Pause Molly for this carrier, keeping the policy intact.
 
-    Records the pause and reports it; it does not yet stop anything. A paused
-    policy refuses every action once asked — that is ``decide()`` — but no
-    action path in this repo calls it yet, so until one does a paused Molly
-    acts exactly as an unpaused one. What *is* live is the membership: her
-    carrier role is kept, so an automation here still runs with her narrow role
-    instead of falling back to its author's.
+    Where the policy is in force (``in_force``), a paused policy refuses every
+    write it governs — ``decide()`` answers ``policy_paused`` — so Molly's
+    writes stop; elsewhere the pause is recorded and reported and stops nothing.
+    Either way her carrier role is kept, so an automation here still runs with
+    her narrow role instead of falling back to its author's.
 
     Distinct from ``enabled = false``: the configuration and her carrier
     membership both survive, so resuming is one click rather than a settings

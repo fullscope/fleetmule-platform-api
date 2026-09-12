@@ -28,6 +28,8 @@ from fleetmule_core.models.agent_policy import (
 from fleetmule_core.services.agent_policy.service import ResolvedAgentPolicy
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from src.api.agent_action import policy_in_force
+
 _HHMM_HELP = "expected 24-hour HH:MM, e.g. '22:00'"
 
 #: Fields where an explicit ``null`` is a value: it clears the map or the
@@ -92,7 +94,8 @@ class AgentPolicyRead(BaseModel):
     ``effective_autonomy`` is the level that applies; ``autonomy`` is what was
     configured, and ``capped`` names each capability held lower than configured
     and the switch holding it. ``is_default`` is true when no policy has ever
-    been saved, so every value is the shipped one.
+    been saved, so every value is the shipped one. ``in_force`` is true only
+    where the policy decides what Molly does.
     """
 
     # OpenAPI publishes the docstring above with the tagged GET, so it is
@@ -117,6 +120,11 @@ class AgentPolicyRead(BaseModel):
     demote_window_days: int
     is_default: bool
 
+    #: Whether any of this decides what Molly does right now: agent actions are
+    #: switched on for this carrier and the policy is enabled. False means it is
+    #: recorded and reported only — see ``src/api/agent_action.py``.
+    in_force: bool
+
     @classmethod
     def from_resolved(cls, resolved: ResolvedAgentPolicy) -> AgentPolicyRead:
         return cls(
@@ -139,6 +147,7 @@ class AgentPolicyRead(BaseModel):
             demote_after_overrides=resolved.demote_after_overrides,
             demote_window_days=resolved.demote_window_days,
             is_default=resolved.is_default,
+            in_force=policy_in_force(resolved.carrier_id, resolved.enabled),
         )
 
 

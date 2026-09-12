@@ -32,6 +32,7 @@ from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -501,12 +502,16 @@ async def _entity_names(
     }
 
 
+# NO_SIDE_EFFECT on purpose: this only signs a URL. Nothing is filed until
+# ``create_document`` records the upload, and that route is governed as
+# ``file_document``.
 @router.post(
     "/presign",
     response_model=PresignedUrlResponse,
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="generate_presigned_url",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def generate_presigned_url(
     db: AsyncSessionDep,
@@ -546,6 +551,7 @@ async def generate_presigned_url(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="create_document",
+    openapi_extra=agent_action("file_document"),
 )
 async def create_document(
     db: AsyncSessionDep,
@@ -633,6 +639,7 @@ async def create_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="upload_document",
+    openapi_extra=agent_action("file_document"),
 )
 async def upload_document(
     db: AsyncSessionDep,
@@ -836,6 +843,7 @@ async def upload_document(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="extract_document_data_endpoint",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def extract_document_data_endpoint(
     db: AsyncSessionDep,
@@ -899,6 +907,7 @@ async def extract_document_data_endpoint(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="add_document_label",
+    openapi_extra=agent_action("file_document"),
 )
 async def add_document_label(
     db: AsyncSessionDep,
@@ -946,6 +955,7 @@ async def add_document_label(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="update_document_label",
+    openapi_extra=agent_action("file_document"),
 )
 async def update_document_label(
     db: AsyncSessionDep,
@@ -988,6 +998,7 @@ async def update_document_label(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="delete_document_label",
+    openapi_extra=agent_action("file_document"),
 )
 async def delete_document_label(
     db: AsyncSessionDep,
@@ -1028,6 +1039,7 @@ async def delete_document_label(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.request"))],
     operation_id="request_documents_from_driver",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def request_documents_from_driver(
     db: AsyncSessionDep,
@@ -1210,6 +1222,7 @@ async def get_document(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="update_document",
+    openapi_extra=agent_action("file_document"),
 )
 async def update_document(
     db: AsyncSessionDep,
@@ -1242,6 +1255,7 @@ async def update_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="create_document_file",
+    openapi_extra=agent_action("file_document"),
 )
 async def create_document_file(
     db: AsyncSessionDep,
@@ -1341,6 +1355,7 @@ async def download_document_file(
     response_model=EntityDocumentFileRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="rename_document_file",
+    openapi_extra=agent_action("file_document"),
 )
 async def rename_document_file(
     db: AsyncSessionDep,
@@ -1370,6 +1385,7 @@ async def rename_document_file(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="delete_document",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_document(
     db: AsyncSessionDep,
@@ -1398,6 +1414,7 @@ async def delete_document(
     response_model=EntityDocumentRead,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="link_document",
+    openapi_extra=agent_action("link_record"),
 )
 async def link_document(
     db: AsyncSessionDep,
@@ -1539,6 +1556,7 @@ def _validate_telegram_config(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="send_documents_to_telegram",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1601,6 +1619,7 @@ async def send_documents_to_telegram(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="send_driver_documents_to_telegram",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_driver_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1673,6 +1692,7 @@ async def send_driver_documents_to_telegram(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.view"))],
     operation_id="send_vehicle_documents_to_telegram",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_vehicle_documents_to_telegram(
     db: AsyncSessionDep,
@@ -1743,6 +1763,7 @@ async def send_vehicle_documents_to_telegram(
     status_code=status.HTTP_200_OK,
     dependencies=[Depends(require_carrier_permission("documents.bulk_intake"))],
     operation_id="bulk_document_intake",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def bulk_document_intake(
     db: AsyncSessionDep,

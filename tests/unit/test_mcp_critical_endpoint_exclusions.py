@@ -74,6 +74,15 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "update_agent_policy",
         "pause_agent_policy",
         "resume_agent_policy",
+        # agent actions — deciding what Molly asked to do. She acts as the
+        # signed-in user, so an approve she could call would make every
+        # proposal an action she took on her own. The listing and the detail
+        # are deliberately *not* here: they are tagged so she can say what is
+        # waiting on a person.
+        "approve_agent_action",
+        "reject_agent_action",
+        "undo_agent_action",
+        "record_agent_action_feedback",
     }
 )
 
@@ -89,6 +98,10 @@ _PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
     "update_agent_policy": "fleetmule_core.services.agent_policy",
     "pause_agent_policy": "fleetmule_core.services.agent_policy",
     "resume_agent_policy": "fleetmule_core.services.agent_policy",
+    "approve_agent_action": "fleetmule_core.services.agent_actions",
+    "reject_agent_action": "fleetmule_core.services.agent_actions",
+    "undo_agent_action": "fleetmule_core.services.agent_actions",
+    "record_agent_action_feedback": "fleetmule_core.services.agent_actions",
 }
 
 
