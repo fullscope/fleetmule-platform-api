@@ -47,7 +47,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from src.api.agent_action import NO_SIDE_EFFECT, declared_action, governed_carriers
 from src.api.deps import _resolve_user_by_surface
+from src.events.types import AgentEventType
 from src.mcp.bot_auth_middleware import ALLOWED_SURFACES
+from src.services.agent_actions.realtime import publish_from_app
 from src.settings import get_settings
 
 logger = structlog.get_logger(__name__)
@@ -155,6 +157,15 @@ class AgentPolicyMiddleware:
                 verdict=result.verdict.value,
                 reason=detail.get("reason"),
                 action_id=action_id,
+            )
+        if detail.get("code") == gate.APPROVAL_REQUIRED and action_id is not None:
+            # Past the commit, so a browser refetching on it finds the proposal.
+            await publish_from_app(
+                scope.get("app"),
+                AgentEventType.ACTION_PROPOSED,
+                carrier_id=carrier_id,
+                action_id=action_id,
+                status=detail["status"],
             )
         if result.verdict is gate.GateVerdict.proceed:
             if action_id is None:
@@ -378,14 +389,17 @@ async def _settle(
     status_code: int | None,
     body: bytes,
 ) -> None:
-    """Record the outcome of an allowed request. Never raises past the response."""
+    """Record the outcome of an allowed request, then publish it.
+
+    Never raises past the response.
+    """
     succeeded = status_code is not None and 200 <= status_code < 300
     try:
         async with _session(scope) as db:
             action = await service.get_action(
                 db, carrier_id=carrier_id, action_id=action_id
             )
-            await service.record_outcome(
+            action = await service.record_outcome(
                 db,
                 action=action,
                 succeeded=succeeded,
@@ -402,7 +416,18 @@ async def _settle(
                     else "The route raised before responding."
                 ),
             )
+            settled = action.status.value
     except Exception:
         # The response has gone; a row left ``executing`` is settled as
-        # interrupted by the sweep instead.
+        # interrupted by the sweep instead, which publishes it then.
         logger.exception("agent_policy_settle_failed", action_id=action_id)
+        return
+    # Past the commit, so a browser refetching on it finds the outcome — the
+    # event a run the worker carries out publishes too.
+    await publish_from_app(
+        scope.get("app"),
+        AgentEventType.ACTION_EXECUTED,
+        carrier_id=carrier_id,
+        action_id=action_id,
+        status=settled,
+    )

@@ -44,9 +44,13 @@ class AgentActionListItem(SQLModel):
     can_decide: bool
     #: Whether an undo would be attempted rather than refused, for this person.
     can_undo: bool
+    #: Whether this person may say whether Molly got it right.
+    can_give_feedback: bool
 
     @classmethod
-    def fields_from(cls, row: Any, *, can_decide: bool, can_undo: bool) -> dict:
+    def fields_from(
+        cls, row: Any, *, can_decide: bool, can_undo: bool, can_give_feedback: bool
+    ) -> dict:
         return {
             "id": row.id,
             "carrier_id": row.client_id,
@@ -71,13 +75,21 @@ class AgentActionListItem(SQLModel):
             "created_at": row.created_at,
             "can_decide": can_decide,
             "can_undo": can_undo,
+            "can_give_feedback": can_give_feedback,
         }
 
     @classmethod
     def from_model(
-        cls, row: Any, *, can_decide: bool, can_undo: bool
+        cls, row: Any, *, can_decide: bool, can_undo: bool, can_give_feedback: bool
     ) -> AgentActionListItem:
-        return cls(**cls.fields_from(row, can_decide=can_decide, can_undo=can_undo))
+        return cls(
+            **cls.fields_from(
+                row,
+                can_decide=can_decide,
+                can_undo=can_undo,
+                can_give_feedback=can_give_feedback,
+            )
+        )
 
 
 class AgentActionRead(AgentActionListItem):
@@ -96,11 +108,14 @@ class AgentActionRead(AgentActionListItem):
 
     @classmethod
     def from_model(
-        cls, row: Any, *, can_decide: bool, can_undo: bool
+        cls, row: Any, *, can_decide: bool, can_undo: bool, can_give_feedback: bool
     ) -> AgentActionRead:
         return cls(
             **AgentActionListItem.fields_from(
-                row, can_decide=can_decide, can_undo=can_undo
+                row,
+                can_decide=can_decide,
+                can_undo=can_undo,
+                can_give_feedback=can_give_feedback,
             ),
             acting_user_id=row.acting_user_id,
             source_ref=row.source_ref or {},
@@ -143,3 +158,18 @@ class AgentApprovalCount(BaseModel):
     """Proposals, across the caller's carriers, the caller could decide now."""
 
     count: int
+
+
+class AgentApprovalItem(AgentActionListItem):
+    """A proposal in the caller's approvals inbox, which spans their carriers."""
+
+    carrier_name: str | None
+
+
+class AgentApprovalPage(SQLModel):
+    """A page of the approvals inbox, newest first; ``has_more`` from a probe."""
+
+    items: list[AgentApprovalItem]
+    limit: int
+    offset: int
+    has_more: bool

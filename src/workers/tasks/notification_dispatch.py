@@ -25,6 +25,7 @@ from fleetmule_core.services.telegram_share_service import (
     TelegramShareService,
 )
 
+from src.api.agent_action import APPROVAL_SURFACES_IN_CORE
 from src.services.telegram_destination_service import (
     drop_unconnected_chat_ids,
     get_connected_chat_ids,
@@ -250,6 +251,48 @@ def _inline_keyboard(buttons: object, base_url: str) -> dict | None:
     return {"inline_keyboard": rows} if rows else None
 
 
+def _agent_action_keyboard(payload: dict) -> dict | None:
+    """Approve and Reject buttons for a proposal notification, or ``None``.
+
+    Pressed into the Telegram bot, whose callback handler decides the action as
+    the person who pressed (``fleetmule_core.services.agent_actions.telegram``
+    is the encoding both sides share). Always ``None`` at a core without that
+    module, which is imported only past the check.
+    """
+    if (
+        not APPROVAL_SURFACES_IN_CORE
+        or payload.get("event_type") != "agent_action_proposed"
+        or payload.get("entity_type") != "agent_action"
+    ):
+        return None
+    carrier_id = payload.get("client_id")
+    action_id = payload.get("entity_id")
+    if not isinstance(carrier_id, int) or not isinstance(action_id, int):
+        return None
+    from fleetmule_core.services.agent_actions.telegram import (  # noqa: PLC0415
+        decision_callback_data,
+    )
+
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "Approve",
+                    "callback_data": decision_callback_data(
+                        carrier_id, action_id, approve=True
+                    ),
+                },
+                {
+                    "text": "Reject",
+                    "callback_data": decision_callback_data(
+                        carrier_id, action_id, approve=False
+                    ),
+                },
+            ]
+        ]
+    }
+
+
 @app.task(
     bind=True,
     name="notifications.send_telegram",
@@ -362,6 +405,10 @@ async def _send_notification_telegram_async(user_id: int, payload: dict) -> None
         # the body is noise.
         if action_url and reply_markup is None:
             text += f"\n\n{base_url}{action_url}"
+        # Approve and Reject decide the action rather than open it, so a proposal
+        # keeps its link above and gains these buttons below.
+        if reply_markup is None:
+            reply_markup = _agent_action_keyboard(payload)
 
         service = TelegramShareService(bot_token=bot_token)
         delivered = await service.send_message(

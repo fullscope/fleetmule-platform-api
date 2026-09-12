@@ -636,6 +636,37 @@ class MessageRead(BaseModel):
     output_tokens: int | None
     created_at: datetime
     attachments: list[dict[str, Any]] | None = None
+    #: Approval cards for what Molly asked a person to decide in this turn.
+    action_cards: list[dict[str, Any]] | None = None
+
+
+#: ``kind`` of an approval card stored in ``ChatMessage.attachments`` beside the
+#: files a turn handed over; ``_message_read`` returns the two apart.
+ACTION_CARD_KIND = "agent_action"
+
+
+def _message_read(m: ChatMessage) -> MessageRead:
+    """A stored message as the client reads it: its files and its approval cards."""
+    files: list[dict[str, Any]] = []
+    cards: list[dict[str, Any]] = []
+    for entry in m.attachments or []:
+        if isinstance(entry, dict) and entry.get("kind") == ACTION_CARD_KIND:
+            cards.append({k: v for k, v in entry.items() if k != "kind"})
+        else:
+            files.append(entry)
+    return MessageRead(
+        id=m.id,
+        conversation_id=m.conversation_id,
+        role=m.role,
+        content=m.content,
+        tool_name=m.tool_name,
+        model_spec=m.model_spec,
+        input_tokens=m.input_tokens,
+        output_tokens=m.output_tokens,
+        created_at=m.created_at,
+        attachments=_with_attachment_urls(files or None),
+        action_cards=cards or None,
+    )
 
 
 class FilePartInput(BaseModel):
@@ -851,21 +882,7 @@ async def list_messages(
     )
     result = await db.exec(stmt)
     msgs = result.all()
-    return [
-        MessageRead(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            role=m.role,
-            content=m.content,
-            tool_name=m.tool_name,
-            model_spec=m.model_spec,
-            input_tokens=m.input_tokens,
-            output_tokens=m.output_tokens,
-            created_at=m.created_at,
-            attachments=_with_attachment_urls(m.attachments),
-        )
-        for m in msgs
-    ]
+    return [_message_read(m) for m in msgs]
 
 
 @conversation_router.post("/{conversation_id}/stream")
@@ -1130,21 +1147,7 @@ async def list_global_messages(
     )
     result = await db.exec(stmt)
     msgs = result.all()
-    return [
-        MessageRead(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            role=m.role,
-            content=m.content,
-            tool_name=m.tool_name,
-            model_spec=m.model_spec,
-            input_tokens=m.input_tokens,
-            output_tokens=m.output_tokens,
-            created_at=m.created_at,
-            attachments=_with_attachment_urls(m.attachments),
-        )
-        for m in msgs
-    ]
+    return [_message_read(m) for m in msgs]
 
 
 @global_conversation_router.post("/conversations/{conversation_id}/stream")
@@ -1317,6 +1320,10 @@ def _build_streaming_response(
     # end-of-stream so a page reload re-renders the cards from the DB.
     emitted_file_cards: list[dict[str, str]] = []
 
+    # Approval cards for actions Molly asked the person in this conversation to
+    # decide, one per action. Persisted beside the file cards.
+    emitted_action_cards: list[dict[str, Any]] = []
+
     # Dedupe guard: ``get_task_guide`` may be called more than once for the
     # same guide within a single turn (e.g. the model re-checks itself); the
     # UI only needs the card once per stream. Persistence of the card is out
@@ -1393,6 +1400,72 @@ def _build_streaming_response(
             _encode_ui_message_chunk(
                 {
                     "type": "data-file-card",
+                    "data": card,
+                    "transient": True,
+                }
+            )
+        )
+
+    async def _emit_action_card(payload: dict[str, Any]) -> None:
+        """Push a Vercel AI v5 ``data-action-card`` chunk for an action awaiting approval.
+
+        ``fleetmule_agents`` calls ``deps.action_card_callback`` with the gate's
+        answer when a write Molly makes is held for approval — the body the
+        policy middleware answers with. ``action_id`` and ``carrier_id`` (ints)
+        and ``code``, ``status``, ``mode`` and ``summary`` (non-empty strings)
+        are required; anything else is logged and dropped so a misbehaving tool
+        can't sink the whole stream.
+
+        One card per action: the same proposal returned again replaces its
+        card. Persisted with the file cards (see ``_on_complete``) so a reload
+        shows it, while the browser reads the action's live state by id.
+        """
+        if not isinstance(payload, dict):
+            logger.warning(
+                "chat_action_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="not_a_dict",
+                payload_type=type(payload).__name__,
+            )
+            return
+        ids = [payload.get("action_id"), payload.get("carrier_id")]
+        texts = [payload.get(key) for key in ("code", "status", "mode", "summary")]
+        if not all(
+            isinstance(value, int) and not isinstance(value, bool) for value in ids
+        ) or not all(isinstance(value, str) and value for value in texts):
+            logger.warning(
+                "chat_action_card_invalid_payload",
+                conversation_id=str(conversation_id),
+                reason="missing_or_bad_fields",
+                keys=sorted(str(k) for k in payload),
+            )
+            return
+
+        def _optional_text(key: str) -> str | None:
+            value = payload.get(key)
+            return value if isinstance(value, str) else None
+
+        warning = payload.get("duplicate_warning")
+        card = {
+            "action_id": payload["action_id"],
+            "carrier_id": payload["carrier_id"],
+            "code": payload["code"],
+            "status": payload["status"],
+            "mode": payload["mode"],
+            "summary": payload["summary"],
+            "message": _optional_text("message") or "",
+            "expires_at": _optional_text("expires_at"),
+            "execute_after": _optional_text("execute_after"),
+            "duplicate_warning": warning if isinstance(warning, dict) else None,
+        }
+        emitted_action_cards[:] = [
+            c for c in emitted_action_cards if c["action_id"] != card["action_id"]
+        ]
+        emitted_action_cards.append(card)
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-action-card",
                     "data": card,
                     "transient": True,
                 }
@@ -1544,6 +1617,16 @@ def _build_streaming_response(
         and getattr(run.platform_deps, "guide_callback", None) is None
     ):
         run.platform_deps.guide_callback = _emit_guide_card
+
+    # Lets a write Molly makes that waits on a person's approval put the card
+    # in front of the person in this conversation. ``action_card_callback``
+    # postdates the currently-pinned ``fleetmule-agents`` tag — same
+    # ``hasattr`` guard and only-fill-when-unset rule as ``guide_callback``.
+    if (
+        hasattr(run.platform_deps, "action_card_callback")
+        and getattr(run.platform_deps, "action_card_callback", None) is None
+    ):
+        run.platform_deps.action_card_callback = _emit_action_card
 
     # Lets the orchestrator hand a long job to the background worker instead
     # of making the user wait for it. Wired only with a known user and a
@@ -1735,10 +1818,11 @@ def _build_streaming_response(
                     )
                     return
 
-                if not emitted_file_cards:
+                if not emitted_file_cards and not emitted_action_cards:
                     return
                 # Stored shape matches the frontend ``ChatAttachment`` schema
                 # so the DB refetch replaces the in-flight cards seamlessly.
+                # Approval cards share the column, marked with ``kind``.
                 try:
                     assistant_msg.attachments = [
                         {
@@ -1747,6 +1831,9 @@ def _build_streaming_response(
                             "url": c["signed_url"],
                         }
                         for c in emitted_file_cards
+                    ] + [
+                        {**card, "kind": ACTION_CARD_KIND}
+                        for card in emitted_action_cards
                     ]
                     await assistant_msg.save(db)
                 except Exception:
