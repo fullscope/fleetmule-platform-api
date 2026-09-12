@@ -359,9 +359,16 @@ else its levels, pause, shadow mode and caps change nothing she does, and
 `enabled` stays the one live control, through the membership grant
 `agent_runner` reads. `AgentPolicyRead.in_force` is computed from the same
 function, and the GET's docstring tells the model to report limits as in force
-only when it is true. The pause is the exception: `agent_actions_on` says where
-it would hold, which is on any carrier agent actions are switched on for, even
-while the policy is disabled — as both the GET and `/pause` tell their readers.
+only when it is true. `AgentPolicyRead.autonomy_lowered` names each capability
+fm-core's trust loop lowered after repeat corrections *and that is still
+lowered*, with when and how many, so a level that moved by itself does not read
+as one somebody moved — and a carrier who has put it back is not told it is
+still down. It is empty on a core that predates the loop, which the pin this
+repo carries is, so it stays empty until that pin moves past the release
+carrying `agent_policy.trust_loop`. The pause is the exception:
+`agent_actions_on` says where it would hold, which is on any carrier agent
+actions are switched on for, even while the policy is disabled — as both the
+GET and `/pause` tell their readers.
 
 Her service account is kept out of every surface built for people, and each
 kind needs its own guard: lists and counts filter with `not_service_account()`

@@ -111,6 +111,11 @@ class TestRead:
         assert body["enabled"] is False
         assert body["shadow_mode"] is True
         assert body["paused"] is False
+        # A carrier the loop has never touched has nothing lowered. Asserted at
+        # every pin: before the trust loop shipped this is the ``getattr``
+        # fallback answering, after it, the real empty map — and the field must
+        # be present either way, since the surface reads it unconditionally.
+        assert body["autonomy_lowered"] == {}
 
     @pytest.mark.asyncio
     async def test_reading_does_not_create_a_row(

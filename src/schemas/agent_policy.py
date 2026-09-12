@@ -111,7 +111,14 @@ class AgentPolicyRead(BaseModel):
 
     ``effective_autonomy`` is the level that applies; ``autonomy`` is what was
     configured, and ``capped`` names each capability held lower than configured
-    and the switch holding it. ``is_default`` is true when no policy has ever
+    and the switch holding it. ``autonomy_lowered`` names each capability the
+    trust loop lowered after repeat corrections — with when and how many — and
+    that is still on the rung it left; one the carrier has since raised again is
+    not in it. It cannot tell that rung apart from the same level set by hand:
+    raise a lowered capability and then set it back to approval yourself and it
+    reads as lowered, with the loop's original date. Nothing records who last
+    wrote ``autonomy``, so a surface attributing a level to Molly has to carry
+    that caveat until something does. ``is_default`` is true when no policy has ever
     been saved, so every value is the shipped one. ``in_force`` is true only
     where the policy decides what Molly does. ``agent_actions_on`` is true where
     a pause would hold her back, even while the policy is disabled.
@@ -137,6 +144,10 @@ class AgentPolicyRead(BaseModel):
     approval_ttl_days: int
     demote_after_overrides: int
     demote_window_days: int
+    #: ``{capability: {"at": ISO 8601, "corrections": n}}`` for the demotions
+    #: that still stand. Empty on a core that predates the trust loop, where no
+    #: level moves by itself.
+    autonomy_lowered: dict = Field(default_factory=dict)
     is_default: bool
 
     #: Whether any of this decides what Molly does right now: agent actions are
@@ -175,6 +186,14 @@ class AgentPolicyRead(BaseModel):
             approval_ttl_days=resolved.approval_ttl_days,
             demote_after_overrides=resolved.demote_after_overrides,
             demote_window_days=resolved.demote_window_days,
+            # getattr: the pinned core may predate the trust loop. Keys are
+            # capabilities there and strings here, like every other map above.
+            autonomy_lowered={
+                capability.value: dict(entry)
+                for capability, entry in (
+                    getattr(resolved, "autonomy_lowered", None) or {}
+                ).items()
+            },
             is_default=resolved.is_default,
             in_force=policy_in_force(resolved.carrier_id, resolved.enabled),
             agent_actions_on=resolved.carrier_id in governed_carriers(),
