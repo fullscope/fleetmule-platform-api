@@ -251,6 +251,14 @@ async def setup_2fa(
     not set) until the user confirms a code via ``/me/2fa/enable``. Rejected
     if 2FA is already active — disable it first to re-provision.
     """
+    # A service account has no password to pair a second factor with, and
+    # provisioning one is a step towards giving it a credential.
+    if getattr(current_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Service accounts cannot set up two-factor authentication.",
+        )
+
     if current_user.totp_enabled:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

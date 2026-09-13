@@ -56,6 +56,37 @@ class TestBuildCronPromptPrefix:
 
 
 class TestLooksInteractive:
+    def test_a_report_of_a_proposal_waiting_for_approval_is_final(self):
+        """The proposal is the report; a question in it does not make it junk."""
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        text = (
+            "I asked to order an MVR for Jane Doe. It is waiting for approval "
+            "and nothing has been ordered yet. Would you like a reminder?"
+        )
+        assert _looks_interactive(text) is False
+
+    def test_the_taught_wording_counts_as_a_proposal_report(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        text = (
+            "The MVR order for Jane Doe is awaiting approval, so nothing has "
+            "been ordered yet. Do you want me to remind the owner?"
+        )
+        assert _looks_interactive(text) is False
+
+    def test_the_tag_alone_counts_as_a_proposal_report(self):
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        text = "[PENDING_APPROVAL:12] Order an MVR for candidate 5 — shall I wait?"
+        assert _looks_interactive(text) is False
+
+    def test_an_empty_answer_is_still_interactive_whatever_it_says(self):
+        """The whitelist runs after the length check, not before it."""
+        from src.workers.tasks.agent_runner import _looks_interactive
+
+        assert _looks_interactive("waiting for approval") is True
+
     def test_empty_string_is_interactive(self):
         from src.workers.tasks.agent_runner import _looks_interactive
 

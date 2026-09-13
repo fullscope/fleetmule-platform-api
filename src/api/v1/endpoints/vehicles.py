@@ -13,6 +13,7 @@ from fleetmule_core.models.driver import (
 from fleetmule_core.services import fleet_service
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -327,6 +328,7 @@ async def list_vehicles(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="create_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def create_vehicle(
     client: ClientDep,
@@ -400,6 +402,7 @@ async def get_chains_summary(
     response_model=ChainsTagResult,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="set_vehicle_chains_tag",
+    openapi_extra=agent_action("other"),
 )
 async def set_chains_tag(
     client: ClientDep,
@@ -460,6 +463,7 @@ async def get_vehicle_detail(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def update_vehicle(
     client: ClientDep,
@@ -517,6 +521,7 @@ async def update_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="archive_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def archive_vehicle(
     vehicle: VehicleDep,
@@ -538,6 +543,7 @@ async def archive_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="restore_vehicle",
+    openapi_extra=agent_action("other"),
 )
 async def restore_vehicle(
     client: ClientDep,
@@ -562,6 +568,7 @@ async def restore_vehicle(
     response_model=VehicleRead,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="update_vehicle_odometer",
+    openapi_extra=agent_action("other"),
 )
 async def update_odometer(
     vehicle: VehicleDep,
@@ -604,6 +611,7 @@ async def list_assignments(
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
     operation_id="assign_driver_to_vehicle",
+    openapi_extra=agent_action("link_record"),
 )
 async def assign_driver(
     vehicle: VehicleDep,
@@ -632,6 +640,7 @@ async def assign_driver(
     response_model=VehicleAssignmentRead,
     dependencies=[Depends(require_carrier_permission("fleet.assign"))],
     operation_id="unassign_driver_from_vehicle",
+    openapi_extra=agent_action("link_record"),
 )
 async def unassign_driver(
     vehicle: VehicleDep,

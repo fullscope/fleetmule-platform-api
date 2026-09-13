@@ -49,7 +49,10 @@ async def get_telegram_token(
     # inactive.
     user = await user_service.find_by_telegram_id(db, body.telegram_chat_id)
 
-    if user is None:
+    # A service account is answered as though nothing were linked: Molly's
+    # runs authenticate through the bot key and ``external_user_id``, never
+    # through a Telegram session, so there is no legitimate token to mint.
+    if user is None or getattr(user, "is_service", False):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No user linked to this Telegram account",

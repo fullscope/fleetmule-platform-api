@@ -49,6 +49,8 @@ from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 from structlog.testing import capture_logs
 
+from tests.conftest import requires_agent_policy_core
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -362,6 +364,63 @@ class TestSafetyEventVideoAutomationGroupDelivery:
             == user_with_telegram.telegram_chat_id
         )
         mock_tg_instance.send_video_by_file_id.assert_not_awaited()
+
+    @requires_agent_policy_core
+    async def test_a_service_account_holding_a_safety_role_gets_no_video(
+        self,
+        db: AsyncSession,
+        carrier: Client,
+        integration: CarrierIntegration,
+        safety_event: SafetyEvent,
+        user_with_telegram: User,
+        fleet_manager_role: CarrierRole,
+    ):
+        """The recipient query is a hand-written copy of
+        ``notify_client_users_rbac``, so it needs that function's
+        service-account filter as well. Molly with a safety role and a chat id
+        — neither true today — would otherwise start receiving these videos;
+        the person beside her still does."""
+        from src.workers.tasks.safety_event_video_dispatch import (
+            _send_safety_event_videos,
+        )
+
+        molly = User(
+            email="molly@agents.fleetmule.internal",
+            first_name="Molly",
+            role=SystemRoleEnum.user,
+            is_active=True,
+            is_service=True,
+            telegram_chat_id="999000111",
+        )
+        await molly.save(db)
+        await UserCarrierRole(
+            user_id=molly.id,
+            carrier_id=carrier.id,
+            carrier_role_id=fleet_manager_role.id,
+        ).save(db)
+
+        mock_tg_instance = MagicMock()
+        mock_tg_instance.send_video = AsyncMock(return_value="fid")
+        mock_tg_instance.send_video_by_file_id = AsyncMock(return_value="fid")
+        mock_tg_cls = MagicMock(return_value=mock_tg_instance)
+        mock_settings = _make_mock_settings()
+
+        p1, p2, p3, p4 = _dispatch_kwargs(db, mock_settings, mock_tg_cls)
+        with p1, p2, p3, p4:
+            await _send_safety_event_videos(
+                carrier.id, [safety_event.id], integration.id
+            )
+
+        sent_to = {
+            call.kwargs["chat_id"]
+            for sender in (
+                mock_tg_instance.send_video,
+                mock_tg_instance.send_video_by_file_id,
+            )
+            for call in sender.await_args_list
+        }
+        assert user_with_telegram.telegram_chat_id in sent_to
+        assert molly.telegram_chat_id not in sent_to
 
     async def test_inactive_rule_no_group_send(
         self,

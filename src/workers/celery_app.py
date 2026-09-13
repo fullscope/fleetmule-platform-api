@@ -7,6 +7,7 @@ from celery.signals import (  # noqa: F401 — used by decorators
     worker_process_init,
 )
 
+from src.api.agent_action import AGENT_ACTIONS_IN_CORE
 from src.settings import settings
 
 app = Celery("fleetmule")
@@ -251,6 +252,19 @@ if settings.PERMIT_HEALTH_CHECK_ENABLED:
         "schedule": crontab(minute=20, hour="*/6"),
     }
 
+# Agent actions: expiring proposals nobody decided, and running the approved
+# ones that should be running. Every minute because the interactive proposals
+# they expire last five. Only once the pinned fleetmule-core carries the table.
+if AGENT_ACTIONS_IN_CORE:
+    app.conf.beat_schedule["expire-agent-actions"] = {
+        "task": "src.workers.tasks.agent_actions.expire_agent_actions",
+        "schedule": 60.0,
+    }
+    app.conf.beat_schedule["run-due-agent-actions"] = {
+        "task": "src.workers.tasks.agent_actions.run_due_agent_actions",
+        "schedule": 60.0,
+    }
+
 app.conf.include = [
     "src.workers.tasks.scheduler",
     "src.workers.tasks.automation_runner",
@@ -268,6 +282,7 @@ app.conf.include = [
     "src.workers.tasks.event_agent_runner",
     "src.workers.tasks.agent_runner",
     "src.workers.tasks.background_agent",
+    "src.workers.tasks.agent_actions",
     "src.workers.tasks.overlay_ai_detect",
     "src.workers.tasks.pev_retry",
     "src.workers.tasks.clearinghouse_consent_poll",
@@ -341,6 +356,7 @@ AGENT_TASK_GLOBS = (
     "src.workers.tasks.event_agent_runner.*",
     "src.workers.tasks.background_agent.*",
     "src.workers.tasks.autopilot.*",
+    "src.workers.tasks.agent_actions.*",
 )
 
 # Exact task names inside those globs that must NOT follow them, routed back to
@@ -356,7 +372,11 @@ AGENT_TASK_GLOBS = (
 # with multi-minute triage runs it is the pass that silently arrives late, and
 # what it protects is measured in hours. Same shape as the permit sweepers and
 # the permit-health orchestrator below.
-AGENT_QUEUE_EXCEPTIONS = ("src.workers.tasks.autopilot.sweep_claim_deadlines",)
+AGENT_QUEUE_EXCEPTIONS = (
+    "src.workers.tasks.autopilot.sweep_claim_deadlines",
+    "src.workers.tasks.agent_actions.expire_agent_actions",
+    "src.workers.tasks.agent_actions.run_due_agent_actions",
+)
 
 app.conf.task_routes = {
     # The permit sweepers are DB-only and exist to clean up after a browser

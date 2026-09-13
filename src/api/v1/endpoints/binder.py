@@ -107,6 +107,7 @@ from fleetmule_core.services.binder import (
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser, VehicleDep
 from src.deps.rbac import require_carrier_permission
 from src.schemas.binder import (
@@ -1071,6 +1072,7 @@ def _binder_file_payload(f) -> dict:
     response_model=BinderVehicleDocumentsRead,
     dependencies=[Depends(require_carrier_permission("binder.manage"))],
     operation_id="set_vehicle_binder_document_enabled",
+    openapi_extra=agent_action("link_record"),
 )
 async def set_vehicle_binder_document_enabled(
     db: AsyncSessionDep,
@@ -1104,6 +1106,7 @@ async def set_vehicle_binder_document_enabled(
     response_model=BinderBulkToggleResult,
     dependencies=[Depends(require_carrier_permission("binder.manage"))],
     operation_id="set_binder_documents_enabled_bulk",
+    openapi_extra=agent_action("link_record"),
 )
 async def set_binder_documents_enabled_bulk(
     db: AsyncSessionDep,
@@ -1154,6 +1157,7 @@ async def set_binder_documents_enabled_bulk(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="upload_vehicle_binder_document",
+    openapi_extra=agent_action("file_document"),
 )
 async def upload_vehicle_binder_document(
     db: AsyncSessionDep,
@@ -1232,6 +1236,7 @@ async def upload_vehicle_binder_document(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("documents.upload"))],
     operation_id="upload_binder_document_bulk",
+    openapi_extra=agent_action("file_document"),
 )
 async def upload_binder_document_bulk(
     db: AsyncSessionDep,
@@ -1539,6 +1544,7 @@ async def download_vehicle_binder_document_file(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="create_vehicle_binder_share_link",
+    openapi_extra=agent_action("other"),
 )
 async def create_vehicle_binder_share_link(
     db: AsyncSessionDep,
@@ -1786,6 +1792,7 @@ async def _live_or_fresh_link(
     response_model=BinderQrCardRead,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="get_vehicle_binder_qr_card",
+    openapi_extra=agent_action("other"),
 )
 async def get_vehicle_binder_qr_card(
     db: AsyncSessionDep,
@@ -1901,6 +1908,7 @@ async def download_binder_qr_card(
     response_model=BinderDeliveryRead,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="deliver_driver_binder",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def deliver_driver_binder(
     db: AsyncSessionDep,
@@ -1988,6 +1996,7 @@ async def deliver_driver_binder(
     response_model=BinderDeliveryRead,
     dependencies=[Depends(require_carrier_permission("binder.share"))],
     operation_id="deliver_vehicle_binder",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def deliver_vehicle_binder(
     db: AsyncSessionDep,

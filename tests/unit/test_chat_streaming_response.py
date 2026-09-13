@@ -24,6 +24,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2181,3 +2182,166 @@ class TestAgentRunFailures:
         error = next(p for p in payloads if p.get("type") == "error")
         assert "Usage limit reached" in error["errorText"]
         service.persist_error_tombstone.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Approval cards (action_card_callback → data-action-card chunks)
+# ---------------------------------------------------------------------------
+
+
+def _held(**overrides: Any) -> dict[str, Any]:
+    """The gate's answer for a write held for approval, as fleetmule-agents passes it."""
+    detail: dict[str, Any] = {
+        "code": "AGENT_APPROVAL_REQUIRED",
+        "message": "Run an MVR for Jane Doe — awaiting approval.",
+        "reason": "tier_b_requires_approval",
+        "action_id": 42,
+        "carrier_id": 7,
+        "status": "proposed",
+        "summary": "Run an MVR for Jane Doe",
+        "risk_tier": "b",
+        "mode": "interactive",
+        "expires_at": "2026-09-10T12:05:00+00:00",
+        "execute_after": None,
+        "duplicate_warning": {
+            "kind": "recent_order",
+            "field": "mvr_ordered_at",
+            "ordered_at": "2026-09-07T12:00:00+00:00",
+            "days_ago": 3,
+            "message": "An MVR was already ordered for this person 3 days ago.",
+        },
+    }
+    detail.update(overrides)
+    return detail
+
+
+async def _stream_handing_over(*payloads: Any) -> list[dict[str, Any]]:
+    """Every frame of a turn in which the agent hands *payloads* to the card callback."""
+    db = MagicMock()
+    service = MagicMock()
+    service.persist_result = AsyncMock()
+    service.persist_error_tombstone = AsyncMock()
+
+    class _Deps:
+        progress_callback = None
+        attachment_callback = None
+        attached_file_resolver = None
+        action_card_callback = None
+
+    run = _fake_prepared_run()
+    run.platform_deps = _Deps()
+
+    async def _record_chunks(*_a, **_kw):
+        await asyncio.sleep(0)
+        for payload in payloads:
+            await run.platform_deps.action_card_callback(payload)
+        yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+    event_stream = MagicMock()
+    event_stream.transform_stream = MagicMock(return_value=MagicMock())
+    event_stream.encode_stream = _record_chunks
+    adapter_instance = MagicMock()
+    adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+    adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+    adapter_cls = MagicMock(return_value=adapter_instance)
+
+    with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        frames = await _drain(response)
+    return _parse_sse_data_lines(frames)
+
+
+class TestActionCardCallbackWiring:
+    async def test_not_installed_where_the_agents_pin_predates_it(self) -> None:
+        """Deps without the field are left alone rather than given a new attribute."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert not hasattr(run.platform_deps, "action_card_callback")
+
+    async def test_a_held_write_streams_its_card(self) -> None:
+        payloads = await _stream_handing_over(_held())
+
+        [card] = [p for p in payloads if p.get("type") == "data-action-card"]
+        assert card == {
+            "type": "data-action-card",
+            "data": {
+                "action_id": 42,
+                "carrier_id": 7,
+                "code": "AGENT_APPROVAL_REQUIRED",
+                "status": "proposed",
+                "mode": "interactive",
+                "summary": "Run an MVR for Jane Doe",
+                "message": "Run an MVR for Jane Doe — awaiting approval.",
+                "expires_at": "2026-09-10T12:05:00+00:00",
+                "execute_after": None,
+                "duplicate_warning": _held()["duplicate_warning"],
+            },
+            "transient": True,
+        }
+
+    async def test_an_unusable_payload_is_dropped_and_the_stream_survives(
+        self,
+    ) -> None:
+        payloads = await _stream_handing_over(
+            ["not", "a", "dict"],
+            _held(action_id="42"),
+            _held(action_id=True),
+            _held(carrier_id=None),
+            _held(summary=""),
+            _held(status=None),
+        )
+
+        assert not any(p.get("type") == "data-action-card" for p in payloads)
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+
+class TestStoredApprovalCards:
+    @staticmethod
+    def _stored(attachments: list[dict[str, Any]] | None) -> MagicMock:
+        return MagicMock(
+            id=uuid.uuid4(),
+            conversation_id=uuid.uuid4(),
+            role="assistant",
+            content="ok",
+            tool_name=None,
+            model_spec=None,
+            input_tokens=None,
+            output_tokens=None,
+            created_at=datetime.now(UTC),
+            attachments=attachments,
+        )
+
+    def test_cards_come_back_apart_from_the_files(self) -> None:
+        file = {"filename": "report.csv", "mediaType": "text/csv", "url": "https://x"}
+        card = {"action_id": 42, "carrier_id": 7, "status": "proposed"}
+
+        read = chat_route._message_read(
+            self._stored([file, {**card, "kind": chat_route.ACTION_CARD_KIND}])
+        )
+
+        assert read.attachments == [file]
+        assert read.action_cards == [card]
+
+    def test_a_message_with_neither_reads_as_it_did(self) -> None:
+        read = chat_route._message_read(self._stored(None))
+
+        assert read.attachments is None
+        assert read.action_cards is None

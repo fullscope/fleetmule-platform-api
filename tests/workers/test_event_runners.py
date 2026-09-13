@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import itertools
 from contextlib import asynccontextmanager
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import fleetmule_core.models  # noqa: F401 — registers every table on the metadata
 import pytest
@@ -64,6 +64,7 @@ from sqlmodel.ext.asyncio.session import AsyncSession
 from src.workers import headless_run
 from src.workers.headless_run import HeadlessRunResult
 from src.workers.tasks import event_agent_runner, event_handler_runner
+from tests.conftest import requires_agent_policy_core
 
 _seq = itertools.count(66_000_001)
 
@@ -194,6 +195,57 @@ def _db_ctx(db: AsyncSession):
         yield db
 
     return _ctx
+
+
+async def _enable_molly(db: AsyncSession, carrier: Carrier) -> User:
+    """What enabling the autonomy policy grants: Molly, with her role, on *carrier*.
+
+    This module's engine is unseeded, so the global role the seed would create
+    is created here; ``ensure_molly_membership`` refuses to invent it.
+    """
+    from fleetmule_core.services.agent_identity_service import (  # noqa: PLC0415
+        MOLLY_SERVICE_ROLE,
+        ensure_molly_membership,
+    )
+
+    await CarrierRole(name=MOLLY_SERVICE_ROLE, description="Molly").save(db)
+    return await ensure_molly_membership(db, carrier.id)
+
+
+async def _drive_llm_run(
+    db: AsyncSession, task: ScheduledTask, run: ScheduledTaskRun, event: DomainEvent
+):
+    """Run an LLM trigger through ``_execute``; the run row and the deps it built.
+
+    Only the credit check, the model and the usage row are stubbed. Identity —
+    the owner stand-in, the preflight's membership check and the Molly resolver
+    — runs against the session, and the deps are the ones ``_run`` built.
+    """
+    built: dict = {}
+
+    async def _orchestrate(**kwargs):
+        built["deps"] = kwargs["deps"]
+        return HeadlessRunResult(output="A summary.")
+
+    with (
+        patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+        patch.object(headless_run, "run_headless_orchestrator", _orchestrate),
+        patch("src.workers.agent_support.ensure_worker_agents_configured"),
+        patch("src.workers.agent_support.build_unattended_run_model"),
+        patch(
+            "fleetmule_core.services.usage.usage_service.check_credit_limit",
+            new_callable=AsyncMock,
+            return_value=(True, 0, 500_000),
+        ),
+        patch(
+            "fleetmule_core.services.usage.usage_service.record_usage",
+            new_callable=AsyncMock,
+        ),
+    ):
+        assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+    await db.refresh(run)
+    return run, built.get("deps")
 
 
 class TestDeterministicRunner:
@@ -476,6 +528,72 @@ class TestAgentRunner:
         await db.refresh(run)
         assert run.status is RunStatus.failed, "run left stuck at running"
         assert run.error_message
+
+
+class TestWhoTheRunActsAs:
+    """The switch ``agent_runner`` makes, made here from the same resolver.
+
+    ``external_user_id`` is asserted beside ``user``: it is what the REST tools
+    authenticate as, so moving one without the other changes nothing Molly may
+    do.
+    """
+
+    async def test_a_carrier_without_the_policy_acts_as_the_identity_it_resolved(
+        self, db: AsyncSession
+    ):
+        """Every carrier on merge day: nobody acts as Molly, nobody is asked for."""
+        carrier = await _carrier(db)
+        owner = await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        run, deps = await _drive_llm_run(db, task, run, event)
+
+        assert run.status is RunStatus.success
+        assert deps.user.id == owner.id
+        assert deps.external_user_id == str(owner.id)
+        assert deps.metadata["requested_by_user_id"] is None
+        assert deps.metadata["domain_event_id"] == event.id
+
+    @requires_agent_policy_core
+    async def test_an_opted_in_carrier_acts_as_molly_for_the_identity_it_resolved(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        owner = await _owner(db, carrier)
+        molly = await _enable_molly(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        run, deps = await _drive_llm_run(db, task, run, event)
+
+        assert run.status is RunStatus.success
+        assert deps.user.id == molly.id
+        assert deps.external_user_id == str(molly.id)
+        assert deps.metadata["requested_by_user_id"] == owner.id
+
+    @requires_agent_policy_core
+    async def test_a_failed_identity_lookup_fails_the_run_and_never_runs_it(
+        self, db: AsyncSession, monkeypatch
+    ):
+        """Not run as the owner stand-in instead: that is the wider authority."""
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        await _enable_molly(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        async def _boom(*_args, **_kwargs):
+            raise RuntimeError("the database went away")
+
+        monkeypatch.setattr(
+            "fleetmule_core.services.agent_identity_service.get_molly_user", _boom
+        )
+
+        run, deps = await _drive_llm_run(db, task, run, event)
+
+        assert deps is None
+        assert run.status is RunStatus.failed
+        assert run.error_message.startswith(
+            "Could not determine which identity this run acts as"
+        )
 
 
 class TestAutonomyPrompt:

@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -385,6 +386,7 @@ async def _sync_pev_with_employment(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_pev_request",
+    openapi_extra=agent_action("update_driver"),
 )
 async def create_pev_request(
     db: AsyncSessionDep,
@@ -591,6 +593,7 @@ async def get_pev_request(
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_pev_request",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_pev_request(
     db: AsyncSessionDep,
@@ -639,6 +642,7 @@ async def send_pev_request(
     response_model=PevRequestRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="update_pev_request",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_pev_request(
     db: AsyncSessionDep,
@@ -724,6 +728,7 @@ async def update_pev_request(
     response_model=PevScheduledSendRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_pev_schedule",
+    openapi_extra=agent_action("update_driver"),
 )
 async def create_pev_schedule(
     db: AsyncSessionDep,
@@ -777,6 +782,7 @@ async def create_pev_schedule(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="cancel_pev_schedule",
+    openapi_extra=agent_action("update_driver"),
 )
 async def cancel_pev_schedule(
     db: AsyncSessionDep,
@@ -813,6 +819,7 @@ async def cancel_pev_schedule(
     response_model=PevAttemptRead,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="create_pev_call_log",
+    openapi_extra=agent_action("add_note"),
 )
 async def create_pev_call_log(
     db: AsyncSessionDep,
@@ -859,6 +866,7 @@ async def create_pev_call_log(
     response_model=PevBulkSendResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="send_all_pev_requests",
+    openapi_extra=agent_action("send_external_message"),
 )
 async def send_all_pev_requests(
     db: AsyncSessionDep,
@@ -930,6 +938,7 @@ async def send_all_pev_requests(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="delete_pev_request",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_pev_request(
     db: AsyncSessionDep,
@@ -1043,6 +1052,7 @@ async def download_pev_pdf(
     response_model=DownloadUrlResponse,
     dependencies=[Depends(require_carrier_permission("hiring.manage"))],
     operation_id="generate_pev_report",
+    openapi_extra=agent_action("file_document"),
 )
 async def generate_pev_report(
     db: AsyncSessionDep,

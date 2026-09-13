@@ -29,6 +29,7 @@ from fleetmule_core.services import (
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.integration import (
@@ -395,6 +396,7 @@ async def update_integration(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="delete_integration",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_integration(
     db: AsyncSessionDep,
@@ -595,6 +597,7 @@ async def validate_integration(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="trigger_integration_sync",
+    openapi_extra=agent_action("other"),
 )
 async def trigger_sync(
     db: AsyncSessionDep,
@@ -795,6 +798,7 @@ async def trigger_sync(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="register_integration_webhook",
+    openapi_extra=agent_action("update_settings"),
 )
 async def register_webhook(
     db: AsyncSessionDep,
@@ -917,6 +921,7 @@ async def register_webhook(
     dependencies=[Depends(require_carrier_permission("integrations.manage"))],
     tags=["agent:safety"],
     operation_id="deregister_integration_webhook",
+    openapi_extra=agent_action("update_settings"),
 )
 async def deregister_webhook(
     db: AsyncSessionDep,

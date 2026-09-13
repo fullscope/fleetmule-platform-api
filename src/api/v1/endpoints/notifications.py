@@ -12,6 +12,7 @@ from fleetmule_core.models.notification import (
 )
 from sqlmodel import func, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import AsyncSessionDep, CarrierScope, CurrentUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.schemas.notification import (
@@ -378,6 +379,7 @@ async def get_category_counts(
     "/{notification_id}/read",
     response_model=NotificationRead,
     operation_id="mark_as_read",
+    openapi_extra=agent_action("other"),
 )
 async def mark_as_read(
     db: AsyncSessionDep,
@@ -401,6 +403,7 @@ async def mark_as_read(
     response_model=BulkReadResponse,
     status_code=status.HTTP_200_OK,
     operation_id="mark_all_as_read",
+    openapi_extra=agent_action("other"),
 )
 async def mark_all_as_read(
     db: AsyncSessionDep,
@@ -433,6 +436,7 @@ async def mark_all_as_read(
     "/{notification_id}",
     status_code=status.HTTP_204_NO_CONTENT,
     operation_id="delete_notification",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_notification(
     db: AsyncSessionDep,

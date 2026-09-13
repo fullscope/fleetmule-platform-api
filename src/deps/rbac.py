@@ -30,6 +30,10 @@ from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, CurrentUser
 
+# Defined where the workers can import it without the request layer; the routes
+# import it from here.
+from src.utils.service_accounts import not_service_account  # noqa: F401
+
 log = structlog.get_logger()
 
 # Built-in carrier role whose holders own a prepaid billing balance.
@@ -38,6 +42,12 @@ CARRIER_OWNER_ROLE = "carrier_owner"
 # non-owner team member act on their owner's billing (top-up + subscribe).
 CARRIER_ADMIN_ROLE = "carrier_admin"
 BILLING_MANAGER_ROLE = "billing_manager"
+#: Molly's own service role. Mirrors
+#: ``fleetmule_core.services.agent_identity_service.MOLLY_SERVICE_ROLE``, which
+#: the pinned core does not carry yet — spelled here so the routes that refuse
+#: it can do so at either pin. ``test_agent_policy`` asserts the two agree once
+#: the pin moves.
+MOLLY_SERVICE_ROLE = "molly_agent"
 
 
 async def require_carrier_owner(
@@ -499,4 +509,7 @@ def require_carrier_permission(permission_key: str) -> Callable:
                 detail="Permission denied",
             )
 
+    # Read by the agent policy middleware: whoever approves a held request must
+    # hold the permission the route it replays enforces.
+    _check.permission_key = permission_key  # type: ignore[attr-defined]
     return _check

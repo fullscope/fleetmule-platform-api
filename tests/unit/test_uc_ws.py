@@ -26,7 +26,7 @@ from fastapi.testclient import TestClient
 from fleetmule_core.models.user import SystemRoleEnum, User
 
 from src.api.v1.endpoints import uc_ws
-from src.events.types import UcEventType
+from src.events.types import AgentEventType, UcEventType
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -830,7 +830,8 @@ class TestInboxWs:
 
     def test_subscribe_called_for_all_channels(self):
         """
-        pubsub.subscribe() must be called with all UcEventType channel names.
+        pubsub.subscribe() must be called with every UcEventType and
+        AgentEventType channel name.
         """
         mock_user = _mock_user(user_id=9, role=SystemRoleEnum.super_admin)
         pubsub = _make_redis_pubsub([])
@@ -851,5 +852,7 @@ class TestInboxWs:
                     ws.send_text(json.dumps({"token": token}))
                     ws.close()
 
-        expected_channels = [e.value for e in UcEventType]
+        expected_channels = [e.value for e in UcEventType] + [
+            e.value for e in AgentEventType
+        ]
         pubsub.subscribe.assert_awaited_once_with(*expected_channels)

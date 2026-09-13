@@ -1,5 +1,8 @@
+import importlib.util
+
 from fastapi import APIRouter, Depends
 
+from src.api.agent_action import AGENT_ACTIONS_IN_CORE
 from src.api.v1.endpoints import (
     activity_log,
     admin,
@@ -91,6 +94,27 @@ from src.deps.feature_flags import (
     require_subscription_enabled,
     require_unifiedchat_enabled,
 )
+
+#: Whether the pinned ``fleetmule-core`` carries the autonomy policy.
+#:
+#: This arrives in three merges — the core change and its release tag, then a
+#: pin bump here, then this code — and until the middle one lands the module
+#: does not exist at the version this repo installs. Importing the endpoint
+#: unconditionally would take the whole app down on boot for the length of that
+#: window, and nothing enforces the order: this repo's ``test`` job is
+#: ``if: false``, so a branch landing before the pin bump gets a green tick.
+#:
+#: ``find_spec`` rather than ``try: import`` on purpose — the question is "is
+#: the sibling module there", and catching ImportError around the endpoint
+#: import would also swallow a genuine mistake in the endpoint's *own* imports
+#: and silently unregister the routes.
+_AGENT_POLICY_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy") is not None
+)
+if _AGENT_POLICY_IN_CORE:
+    from src.api.v1.endpoints import agent_policy  # noqa: E402
+if AGENT_ACTIONS_IN_CORE:
+    from src.api.v1.endpoints import agent_actions  # noqa: E402
 
 api_router = APIRouter()
 
@@ -444,6 +468,44 @@ api_router.include_router(
     prefix="/carriers/{client_id}/autopilot",
     tags=["molly", "autopilot"],
 )
+# agent-policy: what Molly is allowed to do for this carrier. Same read/write
+# split as autopilot above and for a stronger reason — these are the controls
+# over the agent itself. The tagged GET lets her explain her own limits when
+# asked; the untagged writes are the only thing standing between her and
+# raising her own autonomy level or resuming herself after somebody pressed
+# stop, because the agent acts as the signed-in user and no permission check
+# can tell the two apart.
+if _AGENT_POLICY_IN_CORE:
+    api_router.include_router(
+        agent_policy.read_router,
+        prefix="/carriers/{client_id}/agent-policy",
+        tags=["molly", "agent-policy", "agent:settings"],
+    )
+    api_router.include_router(
+        agent_policy.write_router,
+        prefix="/carriers/{client_id}/agent-policy",
+        tags=["molly", "agent-policy"],
+    )
+# agent-actions: what Molly did or asked to do, and the decisions on it. The same
+# split once more, for the most direct reason of the three: an agent that could
+# reach approve would turn every proposal into an action it took on its own. The
+# tagged reads let her say what is waiting on a person.
+if AGENT_ACTIONS_IN_CORE:
+    api_router.include_router(
+        agent_actions.read_router,
+        prefix="/carriers/{client_id}/agent-actions",
+        tags=["molly", "agent-actions", "agent:tasks"],
+    )
+    api_router.include_router(
+        agent_actions.write_router,
+        prefix="/carriers/{client_id}/agent-actions",
+        tags=["molly", "agent-actions"],
+    )
+    api_router.include_router(
+        agent_actions.me_router,
+        prefix="/users",
+        tags=["users", "agent-actions"],
+    )
 # permits: fleet manages vehicle permits
 api_router.include_router(
     permits.router,

@@ -63,6 +63,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.attributes import flag_modified
 from sqlmodel import col, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     CarrierDep,
@@ -70,7 +71,11 @@ from src.api.deps import (
 )
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
 from src.core.security import generate_password, get_password_hash
-from src.deps.rbac import require_carrier_permission, require_system_permission
+from src.deps.rbac import (
+    MOLLY_SERVICE_ROLE,
+    require_carrier_permission,
+    require_system_permission,
+)
 from src.schemas.carrier import (
     CarrierCreate,
     CarrierMemberAssignRole,
@@ -107,6 +112,14 @@ router = APIRouter()
 # module maps that specific rejection to a clean 400 pointing callers at the
 # dedicated transfer endpoint instead of a raw 403.
 _OWNER_ROLE_NAME = "carrier_owner"
+_MOLLY_ROLE_ASSIGN_MESSAGE = (
+    "molly_agent is the assistant's own service role and cannot be assigned "
+    "to a person."
+)
+_SERVICE_ACCOUNT_ROLES_MESSAGE = (
+    "That is the assistant's service account. Its access follows Molly's agent "
+    "settings and cannot be changed here."
+)
 _OWNER_ROLE_ASSIGN_MESSAGE = (
     "The Owner role can't be assigned here. Use “Transfer Ownership” in "
     "the carrier's Advanced settings to change who owns this carrier."
@@ -520,6 +533,7 @@ async def get_carrier(
     dependencies=[Depends(require_carrier_permission("carriers.edit"))],
     tags=["agent:settings"],
     operation_id="update_carrier",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_carrier(
     db: AsyncSessionDep,
@@ -775,6 +789,7 @@ async def get_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="update_carrier_settings",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_carrier_settings(
     db: AsyncSessionDep,
@@ -941,6 +956,7 @@ async def update_carrier_settings(
     dependencies=[Depends(require_carrier_permission("settings.manage"))],
     tags=["agent:settings"],
     operation_id="reset_required_documents",
+    openapi_extra=agent_action("update_settings"),
 )
 async def reset_required_documents(
     db: AsyncSessionDep,
@@ -1007,9 +1023,39 @@ async def invite_member(
     If the user already exists, creates the membership and assigns the role.
     If not, creates a new user, sends an invite email, and assigns the role.
     """
+    # Refusals that depend only on the request come before anything is looked
+    # up or created, as in ``client_users.invite_client_user``. Below them this
+    # route inserts the invitee and queues the invite email, and a check placed
+    # after that does all of it for a request it then refuses.
+    #
+    # Ownership is transfer-only (RBV2.9) — reject before calling the core
+    # service so the caller gets a clean 400 instead of a raw 403.
+    if data.carrier_role_name == _OWNER_ROLE_NAME:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+        )
+    # Same shape for Molly's service role, and for the same reason: core
+    # refuses it too, but as a raw PermissionDenied rather than a clean 400.
+    if data.carrier_role_name == MOLLY_SERVICE_ROLE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_MOLLY_ROLE_ASSIGN_MESSAGE,
+        )
+
     # Resolve or create the user.
     result = await db.exec(select(User).where(User.email == data.email))
     existing_user = result.one_or_none()
+
+    # A service account is never a member anyone invites. Its address is a
+    # fixed internal one, so refusing it by name leaks nothing — and letting
+    # it through would hand Molly's account whatever role the invite names,
+    # outside the identity service that is the only thing meant to grant one.
+    if existing_user is not None and getattr(existing_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="That address belongs to a service account and cannot be invited.",
+        )
 
     if existing_user:
         target_user = existing_user
@@ -1076,14 +1122,6 @@ async def invite_member(
                 log.exception("carrier_invite_email_failed", user_id=target_user.id)
 
         background_tasks.add_task(_send_invite)
-
-    # Ownership is transfer-only (RBV2.9) — reject before calling the core
-    # service so the caller gets a clean 400 instead of a raw 403.
-    if data.carrier_role_name == _OWNER_ROLE_NAME:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=_OWNER_ROLE_ASSIGN_MESSAGE,
-        )
 
     # Assign the carrier role (idempotent).
     try:
@@ -1152,6 +1190,14 @@ async def assign_member_role(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
         )
+    # Molly's service account is reachable here by id although the member list
+    # leaves it out, and core refuses to change its roles — so refuse it with
+    # something a person can read instead of core's raw 403.
+    if getattr(target_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_SERVICE_ACCOUNT_ROLES_MESSAGE,
+        )
 
     # Ownership is transfer-only (RBV2.9) — reject before calling the core
     # service so the caller gets a clean 400 instead of a raw 403.
@@ -1159,6 +1205,13 @@ async def assign_member_role(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=_OWNER_ROLE_ASSIGN_MESSAGE,
+        )
+    # Same shape for Molly's service role, and for the same reason: core
+    # refuses it too, but as a raw PermissionDenied rather than a clean 400.
+    if data.carrier_role_name == MOLLY_SERVICE_ROLE:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_MOLLY_ROLE_ASSIGN_MESSAGE,
         )
 
     try:
@@ -1225,6 +1278,13 @@ async def revoke_member_role(
     if target_user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="User not found"
+        )
+    # The revoke half of the rule in ``assign_member_role``: her role goes when
+    # her agent settings switch her off, never from here.
+    if getattr(target_user, "is_service", False):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=_SERVICE_ACCOUNT_ROLES_MESSAGE,
         )
 
     try:
@@ -1453,6 +1513,7 @@ async def list_permissions_catalog(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="create_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def create_role(
     db: AsyncSessionDep,
@@ -1523,6 +1584,7 @@ async def create_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="update_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def update_role(
     db: AsyncSessionDep,
@@ -1592,6 +1654,7 @@ async def update_role(
     dependencies=[Depends(require_carrier_permission("roles.manage"))],
     tags=["agent:settings"],
     operation_id="delete_role",
+    openapi_extra=agent_action("update_settings"),
 )
 async def delete_role(
     db: AsyncSessionDep,
