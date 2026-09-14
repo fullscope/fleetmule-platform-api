@@ -5,11 +5,12 @@ plain Python and costs nothing per event. This is the other path: a model call,
 against a carrier's monthly allowance, for the one shipped trigger where the
 answer is a written summary rather than a lookup.
 
-It reuses ``headless_run`` for everything that is not about *when*: whether the
-identity still has access, whether the carrier has credit, how the deps are
-built, and how the run itself is executed — the Gemini backoff and the one-shot
-output guard included. ``agent_runner`` goes through the same module for the
-same reasons, so neither can quietly grow its own answer.
+It reuses ``headless_run`` for everything that is not about *when*: whether
+Molly is paused for the carrier, whether the identity still has access, whether
+the carrier has credit, how the deps are built, and how the run itself is
+executed — the Gemini backoff and the one-shot output guard included.
+``agent_runner`` goes through the same module for the same reasons, so neither
+can quietly grow its own answer.
 
 The guard is the part this path would most easily have shipped without. Nobody
 is reading, so an answer ending in "Would you like me to open a task?" is not a
@@ -18,7 +19,10 @@ platform saying it looked when it did not.
 
 *Who* the run acts as is resolved here rather than shared, because the two
 callers genuinely differ: a scheduled automation runs as its author, and a
-platform-seeded trigger has no author to run as.
+platform-seeded trigger has no author to run as. What they share is the switch
+made on top of that answer: where the carrier enabled the autonomy policy the
+run acts as Molly, and the identity resolved here is kept as who asked
+(``headless_run.resolve_molly_actor``).
 
 **Autonomy is a prompt instruction, not an enforcement.** ``report_only`` is
 told to the model and is not a sandbox; the tools it holds are the ones its
@@ -35,7 +39,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
-from src.workers.run_failure import record_run_failure
+from src.workers.run_failure import fail_unexecuted_run, record_run_failure
 
 logger = structlog.get_logger()
 
@@ -91,8 +95,23 @@ def execute_event_agent(self, task_id: int, run_id: int, event_id: int) -> None:
     the handlers are not: they must not queue behind it.
     """
     found = run_async(_execute(task_id, run_id, event_id))
-    if not found:
+    if found:
+        return
+
+    # The deterministic runner's window, and its end: out of retries, the run
+    # is closed rather than left pending with nothing that will execute it.
+    if self.request.retries < _VISIBILITY_RETRIES:
         raise self.retry(countdown=_VISIBILITY_DELAY_SECONDS)
+    run_async(
+        fail_unexecuted_run(
+            runner="event_agent",
+            task_id=task_id,
+            run_id=run_id,
+            event_id=event_id,
+            retries=_VISIBILITY_RETRIES,
+            delay_seconds=_VISIBILITY_DELAY_SECONDS,
+        )
+    )
 
 
 async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
@@ -109,8 +128,11 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
     from src.workers.headless_run import (
         HeadlessOutputError,
         HeadlessPreflightError,
+        MollyActorUnresolved,
         build_headless_deps,
+        close_run_while_paused,
         preflight_headless_run,
+        resolve_molly_actor,
         resolve_system_run_identity,
     )
 
@@ -140,6 +162,13 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
             run.finished_at = datetime.now(UTC)
             db.add(run)
             await db.commit()
+            return True
+
+        # A paused Molly's run ends before it starts: no model call, no credit
+        # and no usage row. The dispatcher skips her triggers while she is
+        # paused, so what reaches here was queued before the pause landed, or
+        # dispatched when the dispatcher's own check could not answer.
+        if await close_run_while_paused(db, run, client_id=task.client_id):
             return True
 
         started = datetime.now(UTC)
@@ -178,6 +207,11 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
                 # that spends the allowance.
                 charge_credits=True,
             )
+            # Where the carrier enabled the autonomy policy the run acts as
+            # Molly, and the identity resolved above is kept as who asked — the
+            # same switch ``agent_runner`` makes. A lookup that cannot tell
+            # raises rather than run as that identity.
+            molly = await resolve_molly_actor(db, task.client_id)
 
             result = await _run(
                 db=db,
@@ -185,7 +219,8 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
                 run=run,
                 event=event,
                 config=config,
-                user=user,
+                user=molly or user,
+                requested_by_user_id=user.id if molly is not None else None,
                 build_deps=build_headless_deps,
                 telemetry=telemetry,
             )
@@ -231,6 +266,16 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
                 error_message=str(exc),
                 started=started,
             )
+        except MollyActorUnresolved as exc:
+            # Refused rather than run as the identity above. The resolver has
+            # logged why, so the row carries only the sentence for the carrier.
+            await record_run_failure(
+                db,
+                run_id=run_id,
+                status=RunStatus.failed,
+                error_message=str(exc),
+                started=started,
+            )
         except SoftTimeLimitExceeded:
             await record_run_failure(
                 db,
@@ -259,7 +304,8 @@ async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
             db.add(run)
             await db.commit()
 
-        # Booked for every finished run, whichever branch above ended it. This
+        # Booked for every run that started, whichever branch above ended it;
+        # one closed before it started spent nothing and books nothing. This
         # is the surface that spends the AI allowance — ``preflight_headless_run``
         # is called with ``charge_credits=True`` a few lines up — and a gate
         # that reads a limit it never contributes to can only trip on somebody
@@ -346,13 +392,18 @@ async def _record_usage(
         await db.rollback()
 
 
-async def _run(*, db, task, run, event, config, user, build_deps, telemetry):
+async def _run(
+    *, db, task, run, event, config, user, requested_by_user_id, build_deps, telemetry
+):
     """Build this run's deps and prompt, then hand off to the shared machinery.
 
     Everything about *how* an unattended run is executed — the Gemini backoff,
     the corrective turn, the turn note — lives in ``headless_run`` and is shared
     with ``agent_runner``. What is event-specific is only the prefix, the
     surface name and the metadata that ties the run back to its event.
+
+    *requested_by_user_id* is the identity the run would have acted as when it
+    acts as Molly instead, and ``None`` when it does not.
     """
     from src.settings import get_settings  # noqa: PLC0415
     from src.workers.agent_support import build_unattended_run_model  # noqa: PLC0415
@@ -362,6 +413,7 @@ async def _run(*, db, task, run, event, config, user, build_deps, telemetry):
         "scheduled_task_id": task.id,
         "run_id": run.id,
         "domain_event_id": event.id,
+        "requested_by_user_id": requested_by_user_id,
     }
     deps = build_deps(
         user=user,

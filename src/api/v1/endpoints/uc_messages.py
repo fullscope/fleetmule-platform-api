@@ -23,6 +23,7 @@ from fleetmule_core.models.uc_message import (
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     CurrentUser,
     UcCarrierScope,
@@ -145,6 +146,7 @@ async def list_messages(
     response_model=MessageRead,
     status_code=status.HTTP_201_CREATED,
     operation_id="send_message",
+    openapi_extra=agent_action("send_external_message"),
     tags=["agent:inbox"],
 )
 async def create_message(

@@ -21,6 +21,7 @@ from sqlalchemy import distinct, func
 from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
+from src.deps.rbac import not_service_account
 from src.schemas.usage import (
     CategoryUsage,
     DailyUsageItem,
@@ -308,10 +309,13 @@ async def admin_get_usage_summary(
     entity_counts: EntityCountsUsage | None = None
 
     if month_start == current_month_start:
+        # Team members are people. A service account holds a carrier role but is
+        # not a seat, and counting it would spend one of the carrier's seats for
+        # enabling Molly.
         result = await db.exec(
-            select(func.count(distinct(UserCarrierRole.user_id))).where(
-                UserCarrierRole.carrier_id == carrier.id
-            )
+            select(func.count(distinct(UserCarrierRole.user_id)))
+            .join(User, User.id == UserCarrierRole.user_id)
+            .where(UserCarrierRole.carrier_id == carrier.id, not_service_account())
         )
         member_count = result.one() or 0
         team_members_limit = limits["team_members_limit"]

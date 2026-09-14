@@ -34,6 +34,10 @@ async def _make_carrier(
         usdot_number=usdot,
         driver_count=0,
         vehicle_count=0,
+        # Inviting a candidate sends the carrier's own apply link, so it has to
+        # be live — send-application 422s otherwise rather than mailing a link
+        # that lands on "not accepting applications".
+        public_application_enabled=True,
     )
     await carrier.save(db)
     return carrier

@@ -14,6 +14,7 @@ from fleetmule_core.models.scheduled_task import (
 from fleetmule_core.services.compliance_service import system_automations_pausable
 from sqlmodel import func, select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -34,6 +35,7 @@ from src.services.schedule_service import (
     compute_next_run,
     validate_schedule,
 )
+from src.workers.run_failure import close_unqueued_run
 
 router = APIRouter()
 
@@ -305,6 +307,7 @@ async def list_scheduled_tasks(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="create_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Create a scheduled task (automation) for a carrier",
     description=(
         "Creates a new scheduled task. See the task_type field description (or "
@@ -471,6 +474,7 @@ async def get_scheduled_task(
     response_model=ScheduledTaskRead,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="update_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Update a scheduled task (partial update)",
     description=(
         # Refusals first, and the whole block kept under 400 characters: the
@@ -679,6 +683,7 @@ async def update_scheduled_task(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="delete_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Delete a scheduled task",
     description="Permanently deletes a scheduled task. System-managed tasks (is_system=true) cannot be deleted — returns 403.",
 )
@@ -709,18 +714,19 @@ async def delete_scheduled_task(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("automations.manage"))],
     operation_id="trigger_scheduled_task",
+    openapi_extra=agent_action("create_automation"),
     summary="Manually trigger an immediate run of a scheduled task",
     description=(
         # Kept under 400 characters on purpose: the generated agent tool
         # manifest truncates this field there, and what a sub-agent never
         # reads is the refusals — so they go near the front, not after the
         # polling advice.
-        "Runs a scheduled task now, outside its schedule. Four types always "
-        "refuse and must not be retried: proactive_followup, daily_brief and "
-        "compliance_reminder return 403 (outbound messages, each managed from "
-        "its own settings page); event_agent returns 422 (its runs are about a "
-        "specific event; a manual one has none). Otherwise returns the created "
-        "run (status=pending); poll list_scheduled_task_runs."
+        "Runs a scheduled task now. Four types always refuse and must not be "
+        "retried: proactive_followup, daily_brief and compliance_reminder return "
+        "403 (outbound messages managed from their own settings pages); "
+        "event_agent returns 422 (a run is about a specific event; a manual one "
+        "has none). Otherwise returns the run: pending, or failed if dispatch "
+        "raised; check list_scheduled_task_runs before retrying."
     ),
 )
 async def trigger_scheduled_task(
@@ -823,8 +829,18 @@ async def trigger_scheduled_task(
             from src.workers.tasks.automation_runner import execute_automation
 
             execute_automation.delay(task.id, run.id)
-    except Exception:
-        logger.warning("celery_dispatch_failed", task_id=task.id, run_id=run.id)
+    except Exception as exc:
+        # A run whose message never reached the broker is executed by nothing,
+        # and ``reap_zombie_runs`` only looks at ``running`` rows, so left
+        # ``pending`` it would read as work still to come for good. Closed
+        # instead, and returned as it then stands.
+        logger.warning(
+            "celery_dispatch_failed",
+            task_id=task.id,
+            run_id=run.id,
+            error=type(exc).__name__,
+        )
+        await close_unqueued_run(db, run)
 
     return run
 

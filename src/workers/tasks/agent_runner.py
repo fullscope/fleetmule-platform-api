@@ -19,7 +19,9 @@ from src.workers.celery_app import app
 from src.workers.headless_run import (
     HeadlessPreflightError,
     build_headless_deps,
+    close_run_while_paused,
     preflight_headless_run,
+    resolve_molly_actor,
     run_headless_orchestrator,
 )
 
@@ -222,8 +224,21 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 run_id=run_id,
             )
 
+        # ── Molly paused for this carrier ───────────────────────────────────
+        # Asked before the run is marked running, so a paused Molly spends
+        # nothing, books no usage row and delivers nothing. The scheduler holds
+        # her due runs while she is paused; this is one queued just before the
+        # pause, or started by hand during it.
+        if await close_run_while_paused(db, run, client_id=task.client_id):
+            return
+
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
+        # A run started over starts clean. A failed attempt's finish and message
+        # would otherwise stay on it, and on a success read as that failure.
+        run.finished_at = None
+        run.duration_ms = None
+        run.error_message = None
         db.add(run)
         await db.commit()
 
@@ -274,17 +289,40 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
             # the surface name.
             from src.settings import get_settings  # noqa: PLC0415
 
+            # ── Who this run acts as ───────────────────────────────────────
+            # Historically: the automation's *creator*. An owner who saved an
+            # automation in March was lending Molly owner-level authority,
+            # unattended, indefinitely. Where the carrier has enabled the
+            # autonomy policy, Molly acts as herself instead and the creator
+            # becomes ``requested_by_user_id`` — intent, not authority.
+            #
+            # ``build_headless_deps`` takes both ``user`` and ``external_user_id``
+            # from it, and ``external_user_id`` is the half that actually changes
+            # anything: it is what the Tier-2 REST tools send back to the API,
+            # and what the bot-auth middleware turns into the JWT every
+            # permission check then reads.
+            acting_user = user
+            requested_by_user_id: int | None = None
+            molly = await resolve_molly_actor(db, task.client_id)
+            if molly is not None:
+                acting_user = molly
+                requested_by_user_id = task.created_by
+
             result = await run_headless_orchestrator(
                 prompt=task.agent_prompt or "Generate a report.",
                 system_prompt_prefix=_build_cron_prompt_prefix(
                     client_name, task.client_id
                 ),
                 deps=build_headless_deps(
-                    user=user,
+                    user=acting_user,
                     client_id=task.client_id,
                     db=db,
                     surface_name="cron_agent",
-                    metadata={"scheduled_task_id": task.id, "run_id": run.id},
+                    metadata={
+                        "scheduled_task_id": task.id,
+                        "run_id": run.id,
+                        "requested_by_user_id": requested_by_user_id,
+                    },
                 ),
                 model=build_unattended_run_model(get_settings().CRON_AGENT_MODEL),
                 span_name="cron",
@@ -370,7 +408,7 @@ async def _record_usage_and_deliver(
 ) -> None:
     """Book the run's usage row, then deliver its output — both durably.
 
-    Usage is recorded for every finished run, success or not: a failed run
+    Usage is recorded for every run that started, success or not: a failed run
     that books no row is invisible to per-carrier failure counts, the same
     reason the chat surfaces write a zero-token row on their error paths.
     Delivery still happens only on success — the one-shot guard guarantees

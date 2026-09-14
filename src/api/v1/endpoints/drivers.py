@@ -8,7 +8,9 @@ from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_service, fleet_service
+from sqlalchemy import func
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -26,9 +28,10 @@ from src.schemas.driver import (
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
+    PossibleDuplicateRead,
 )
 from src.schemas.vehicle import VehicleAssignmentRead
-from src.services import attribution_read
+from src.services import attribution_read, duplicate_read
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
@@ -82,6 +85,13 @@ async def list_drivers(
         sort,
         allowed_columns={
             "created_at": Driver.created_at,
+            # Name as displayed ("First Last"), case-insensitive; id keeps
+            # drivers sharing a name in a stable order across pages.
+            "name": (
+                func.lower(Driver.first_name),
+                func.lower(Driver.last_name),
+                Driver.id,
+            ),
             "first_name": Driver.first_name,
             "last_name": Driver.last_name,
             "lifecycle_stage": Driver.lifecycle_stage,
@@ -110,6 +120,7 @@ async def list_drivers(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("drivers.create"))],
     operation_id="create_driver",
+    openapi_extra=agent_action("create_candidate"),
 )
 async def create_driver(
     db: AsyncSessionDep,
@@ -152,6 +163,27 @@ async def get_driver(
 
 
 @router.get(
+    "/{driver_id}/possible-duplicates",
+    response_model=list[PossibleDuplicateRead],
+    dependencies=[Depends(require_carrier_permission("drivers.view"))],
+    operation_id="list_driver_possible_duplicates",
+)
+async def list_driver_possible_duplicates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    driver: DriverDep,
+) -> Any:
+    """Other live records at this carrier that look like the same person.
+
+    Empty for almost every driver.  A non-empty answer means this person's
+    history is split across two rows — documents, PEV and the application are
+    each keyed to one row id, so one of the two profiles will look partly
+    empty.  Reading this merges nothing.
+    """
+    return await duplicate_read.list_possible_duplicates(db, driver)
+
+
+@router.get(
     "/{driver_id}/vehicle-assignments",
     response_model=list[VehicleAssignmentRead],
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
@@ -172,6 +204,7 @@ async def list_driver_vehicle_assignments(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="update_driver",
+    openapi_extra=agent_action("update_driver"),
 )
 async def update_driver(
     db: AsyncSessionDep,
@@ -266,6 +299,7 @@ async def update_driver(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="annual_review_driver",
+    openapi_extra=agent_action("update_driver"),
 )
 async def annual_review_driver(
     db: AsyncSessionDep,
@@ -376,6 +410,7 @@ async def annual_review_driver(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="archive_driver_post",
+    openapi_extra=agent_action("update_driver"),
 )
 async def archive_driver_post(
     db: AsyncSessionDep,
@@ -391,6 +426,7 @@ async def archive_driver_post(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="archive_driver",
+    openapi_extra=agent_action("update_driver"),
 )
 async def archive_driver(
     db: AsyncSessionDep,
@@ -406,6 +442,7 @@ async def archive_driver(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.delete"))],
     operation_id="restore_driver",
+    openapi_extra=agent_action("update_driver"),
 )
 async def restore_driver(
     db: AsyncSessionDep,
@@ -434,6 +471,7 @@ async def restore_driver(
     response_model=DriverRead,
     dependencies=[Depends(require_carrier_permission("drivers.edit"))],
     operation_id="terminate_driver",
+    openapi_extra=agent_action("terminate_driver"),
 )
 async def terminate_driver(
     db: AsyncSessionDep,
@@ -467,6 +505,7 @@ async def terminate_driver(
     response_model=CDLScanResult,
     dependencies=[Depends(require_carrier_permission("drivers.create"))],
     operation_id="scan_cdl",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def scan_cdl(
     current_user: CurrentUser,

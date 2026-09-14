@@ -15,6 +15,8 @@ commit that adds the tag.
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 from fastapi.routing import APIRoute
 
@@ -63,22 +65,67 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         # for the same reason — see test_compliance_reminders.py. Only the
         # write: reading which reminders are on is not a blast radius.
         "update_compliance_reminder",
+        # agent policy — the controls over the agent itself. Molly acts as the
+        # signed-in user, so the missing tag is the only thing separating her
+        # from raising her own autonomy level, clearing her own cap, or
+        # resuming herself after somebody pressed stop. ``get_agent_policy``
+        # is deliberately *not* here: it is tagged so she can explain her
+        # limits when asked.
+        "update_agent_policy",
+        "pause_agent_policy",
+        "resume_agent_policy",
+        # agent actions — deciding what Molly asked to do. She acts as the
+        # signed-in user, so an approve she could call would make every
+        # proposal an action she took on her own. The listing and the detail
+        # are deliberately *not* here: they are tagged so she can say what is
+        # waiting on a person.
+        "approve_agent_action",
+        "reject_agent_action",
+        "undo_agent_action",
+        "record_agent_action_feedback",
+        # a person's own digest — reading it records the click-through it
+        # exists to measure, so a tool call would count as somebody opening
+        # theirs. The preferences beside it are tagged: saying when a digest
+        # arrives is a setting, not a reading of one.
+        "get_agent_digest",
+        # portal login setup — the public, single-use page a state permit
+        # portal password is typed into. The POST body *is* a password, which
+        # is the one value Molly may arrange and must never see; the GET is
+        # here beside it because a tag on either would put the pair on the
+        # agent surface. Unauthenticated by design (the token is the
+        # credential), so an agent tag would also hand her a route with no
+        # carrier scope of its own.
+        "get_portal_login_setup",
+        "submit_portal_login_setup",
     }
 )
 
 
 #: Entries whose router is mounted only once the ``fleetmule-core`` pin carries
-#: what it imports. Named rather than inferred from "the route is missing",
-#: because *missing* is also what a renamed or deleted endpoint looks like —
-#: and that is the case this test exists to catch. An entry stays here only
-#: while its feature is in the pin window; it comes out with the pin bump.
-_PIN_WINDOW_OPERATION_IDS: frozenset[str] = frozenset({"update_compliance_reminder"})
+#: what it imports, each with the core module ``api.py`` waits for. Named rather
+#: than inferred from "the route is missing", because *missing* is also what a
+#: renamed or deleted endpoint looks like — and that is the case this test
+#: exists to catch. An entry is skipped only while its module is absent, so it
+#: asserts for real at the first pin that carries it; delete it with that bump.
+_PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
+    "update_compliance_reminder": "fleetmule_core.services.compliance_reminder_catalog",
+    "update_agent_policy": "fleetmule_core.services.agent_policy",
+    "pause_agent_policy": "fleetmule_core.services.agent_policy",
+    "resume_agent_policy": "fleetmule_core.services.agent_policy",
+    "approve_agent_action": "fleetmule_core.services.agent_actions",
+    "reject_agent_action": "fleetmule_core.services.agent_actions",
+    "undo_agent_action": "fleetmule_core.services.agent_actions",
+    "record_agent_action_feedback": "fleetmule_core.services.agent_actions",
+    "get_agent_digest": "fleetmule_core.services.agent_digest",
+    "get_portal_login_setup": "fleetmule_core.services.portal_login_service",
+    "submit_portal_login_setup": "fleetmule_core.services.portal_login_service",
+}
 
 
 def test_the_pin_window_list_is_a_subset_of_the_critical_ones() -> None:
     """A name that drifted out of ``CRITICAL_OPERATION_IDS`` would sit here
     exempting nothing, which is indistinguishable from being enforced."""
-    assert _PIN_WINDOW_OPERATION_IDS <= CRITICAL_OPERATION_IDS
+    assert _PIN_WINDOW_OPERATION_IDS.keys() <= CRITICAL_OPERATION_IDS
 
 
 @pytest.fixture(scope="module")
@@ -105,9 +152,14 @@ def test_critical_endpoint_has_no_agent_tag(
     Excluded endpoints therefore hold the invariant: no such tag → not a tool.
     """
     route = routes_by_operation_id.get(operation_id)
-    if route is None and operation_id in _PIN_WINDOW_OPERATION_IDS:
-        # Its router is behind a ``ModuleNotFoundError`` guard in ``api.py``
-        # and this deploy's ``fleetmule-core`` does not carry what it imports,
+    window_module = _PIN_WINDOW_OPERATION_IDS.get(operation_id)
+    if (
+        route is None
+        and window_module is not None
+        and importlib.util.find_spec(window_module) is None
+    ):
+        # Its router is behind a guard in ``api.py`` and this deploy's
+        # ``fleetmule-core`` does not carry what it imports,
         # so the route is absent *on purpose* — the feature does not exist yet
         # at this pin. Skipping rather than passing: this entry has to start
         # asserting for real the moment the pin moves, and a silent pass would

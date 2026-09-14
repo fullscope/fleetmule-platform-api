@@ -8,6 +8,7 @@ from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlalchemy import func
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -107,6 +108,7 @@ async def list_permits_by_vehicle(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="create_permit",
+    openapi_extra=agent_action("other"),
 )
 async def create_permit(
     vehicle_id: int,
@@ -159,6 +161,7 @@ async def create_permit(
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="update_permit",
+    openapi_extra=agent_action("other"),
 )
 async def update_permit(
     db: AsyncSessionDep,
@@ -187,6 +190,7 @@ async def update_permit(
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="delete_permit",
+    openapi_extra=agent_action("delete_record"),
 )
 async def delete_permit(
     db: AsyncSessionDep,
@@ -249,6 +253,7 @@ async def list_failed_permits(
     response_model=VehiclePermitRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="retry_permit",
+    openapi_extra=agent_action("other"),
 )
 async def retry_permit(
     db: AsyncSessionDep,
@@ -326,6 +331,7 @@ async def list_upcoming_renewals(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="renew_permit",
+    openapi_extra=agent_action("other"),
 )
 async def renew_permit(
     db: AsyncSessionDep,
@@ -435,6 +441,7 @@ async def get_vehicle_irp_data(
     response_model=VehicleIrpDataRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="update_vehicle_irp_data",
+    openapi_extra=agent_action("other"),
 )
 async def update_vehicle_irp_data(
     vehicle_id: int,
@@ -479,6 +486,7 @@ async def update_vehicle_irp_data(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_irp_extraction",
+    openapi_extra=agent_action("spend_credits"),
 )
 async def trigger_irp_extraction(
     vehicle_id: int,

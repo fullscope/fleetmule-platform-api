@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import ast
 import copy
+import importlib.util
 import inspect
 import json
 import os
@@ -91,6 +92,33 @@ AGENTS_MANIFEST_PATH = (
 )
 
 _AGENT_TAG_PREFIX = "agent:"
+
+_MUTATING_METHODS = frozenset({"post", "put", "patch", "delete"})
+
+#: The OpenAPI extension ``src/api/agent_action.py`` writes. Spelled again
+#: rather than imported, because this script loads before the app does; a test
+#: pins the two spellings together.
+AGENT_ACTION_KEY = "x-agent-action"
+
+
+def _risk_tier(action_type: str) -> str | None:
+    """The tier ``fleetmule-core`` assigns *action_type*, when it can say.
+
+    ``None`` for a route that declares no side effect, and for every route
+    while the pinned core predates the taxonomy — so a manifest built at that
+    pin carries ``action_type`` alone and gains ``risk_tier`` in the
+    regeneration after the pin bump.
+    """
+    if action_type == "none" or (
+        importlib.util.find_spec("fleetmule_core.services.agent_policy") is None
+    ):
+        return None
+    from fleetmule_core.services.agent_policy.taxonomy import (  # noqa: PLC0415
+        resolve_risk_tier,
+    )
+
+    return resolve_risk_tier(action_type).value
+
 
 # Substring marking a FastAPI-synthesised operationId: an id containing it is
 # unusable as a tool name, so an operation carrying one is refused below.
@@ -532,6 +560,21 @@ def build_manifest(
                 "path": path,
                 "summary": summary,
             }
+            if method in _MUTATING_METHODS:
+                # Derived, never listed: a write tagged for an agent that says
+                # nothing about what it does is refused here, on the PR that
+                # tags it.
+                action_type = operation.get(AGENT_ACTION_KEY)
+                if not isinstance(action_type, str) or not action_type:
+                    unusable.append(
+                        f"{method.upper()} {path} — agent-tagged write declares "
+                        f"no {AGENT_ACTION_KEY}; add openapi_extra=agent_action(...)",
+                    )
+                    continue
+                entry["action_type"] = action_type
+                risk_tier = _risk_tier(action_type)
+                if risk_tier is not None:
+                    entry["risk_tier"] = risk_tier
             entries.append(entry)
 
     # Sort entries by operation_id for determinism
@@ -614,7 +657,8 @@ def main(argv: list[str] | None = None) -> int:
         for item in unusable:
             print(f"  - {item}", file=sys.stderr)
         print(
-            "\nGive each an explicit operation_id=, or drop its agent:* tag.",
+            "\nGive each an explicit operation_id= and, for a write, an "
+            "openapi_extra=agent_action(...) declaration — or drop its agent:* tag.",
             file=sys.stderr,
         )
         return 1

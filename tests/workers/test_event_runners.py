@@ -21,12 +21,12 @@ from __future__ import annotations
 
 import itertools
 from contextlib import asynccontextmanager
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import fleetmule_core.models  # noqa: F401 — registers every table on the metadata
 import pytest
 import pytest_asyncio
-from celery.exceptions import SoftTimeLimitExceeded
+from celery.exceptions import Retry, SoftTimeLimitExceeded
 
 # Skipped, not a collection error, while the ``fleetmule-core`` pin predates
 # the release carrying these models — which is the window this repo ships into
@@ -61,9 +61,10 @@ from sqlalchemy.pool import StaticPool
 from sqlmodel import SQLModel, col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from src.workers import headless_run
+from src.workers import headless_run, run_failure
 from src.workers.headless_run import HeadlessRunResult
 from src.workers.tasks import event_agent_runner, event_handler_runner
+from tests.conftest import requires_agent_policy_core
 
 _seq = itertools.count(66_000_001)
 
@@ -194,6 +195,57 @@ def _db_ctx(db: AsyncSession):
         yield db
 
     return _ctx
+
+
+async def _enable_molly(db: AsyncSession, carrier: Carrier) -> User:
+    """What enabling the autonomy policy grants: Molly, with her role, on *carrier*.
+
+    This module's engine is unseeded, so the global role the seed would create
+    is created here; ``ensure_molly_membership`` refuses to invent it.
+    """
+    from fleetmule_core.services.agent_identity_service import (  # noqa: PLC0415
+        MOLLY_SERVICE_ROLE,
+        ensure_molly_membership,
+    )
+
+    await CarrierRole(name=MOLLY_SERVICE_ROLE, description="Molly").save(db)
+    return await ensure_molly_membership(db, carrier.id)
+
+
+async def _drive_llm_run(
+    db: AsyncSession, task: ScheduledTask, run: ScheduledTaskRun, event: DomainEvent
+):
+    """Run an LLM trigger through ``_execute``; the run row and the deps it built.
+
+    Only the credit check, the model and the usage row are stubbed. Identity —
+    the owner stand-in, the preflight's membership check and the Molly resolver
+    — runs against the session, and the deps are the ones ``_run`` built.
+    """
+    built: dict = {}
+
+    async def _orchestrate(**kwargs):
+        built["deps"] = kwargs["deps"]
+        return HeadlessRunResult(output="A summary.")
+
+    with (
+        patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+        patch.object(headless_run, "run_headless_orchestrator", _orchestrate),
+        patch("src.workers.agent_support.ensure_worker_agents_configured"),
+        patch("src.workers.agent_support.build_unattended_run_model"),
+        patch(
+            "fleetmule_core.services.usage.usage_service.check_credit_limit",
+            new_callable=AsyncMock,
+            return_value=(True, 0, 500_000),
+        ),
+        patch(
+            "fleetmule_core.services.usage.usage_service.record_usage",
+            new_callable=AsyncMock,
+        ),
+    ):
+        assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+    await db.refresh(run)
+    return run, built.get("deps")
 
 
 class TestDeterministicRunner:
@@ -353,6 +405,98 @@ class TestDeterministicRunner:
         assert run.error_message == "Handler exceeded its time limit."
 
 
+class TestARunNoWorkerFound:
+    """What becomes of a run once its runner's visibility retries are spent.
+
+    The relay commits after it enqueues, so the row usually lands just after
+    the last attempt — and then nothing would ever execute it.
+    """
+
+    @staticmethod
+    async def _give_up(db: AsyncSession, task, event, run) -> None:
+        with patch.object(run_failure, "get_async_db", _db_ctx(db)):
+            await run_failure.fail_unexecuted_run(
+                runner="event_handler",
+                task_id=task.id,
+                run_id=run.id,
+                event_id=event.id,
+                retries=3,
+                delay_seconds=5,
+            )
+
+    async def test_a_run_still_pending_is_closed_and_says_why(self, db: AsyncSession):
+        _c, task, event, run = await _setup(db)
+
+        await self._give_up(db, task, event, run)
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == (
+            "The run row was not visible after 4 attempts over 15s."
+        )
+        assert run.started_at is not None
+        assert run.started_at == run.finished_at
+        assert run.duration_ms == 0
+
+    async def test_a_run_a_worker_took_meanwhile_is_left_alone(self, db: AsyncSession):
+        _c, task, event, run = await _setup(db)
+        run.status = RunStatus.running
+        db.add(run)
+        await db.commit()
+
+        await self._give_up(db, task, event, run)
+
+        await db.refresh(run)
+        assert run.status is RunStatus.running
+        assert run.finished_at is None
+
+    @pytest.mark.parametrize(
+        ("runner", "module", "celery_task"),
+        [
+            (
+                "event_handler",
+                event_handler_runner,
+                event_handler_runner.execute_event_handler,
+            ),
+            ("event_agent", event_agent_runner, event_agent_runner.execute_event_agent),
+        ],
+        ids=["handler", "agent"],
+    )
+    def test_only_the_last_attempt_closes_the_run(self, runner, module, celery_task):
+        """Both sides of the retry budget, for both runners.
+
+        Called through ``run`` under a pushed request: calling the task itself
+        pushes a fresh request, which would reset ``retries`` to 0.
+        """
+        with (
+            patch.object(module, "_execute", MagicMock()),
+            patch.object(module, "run_async", return_value=False),
+            patch.object(module, "fail_unexecuted_run", MagicMock()) as close,
+        ):
+            celery_task.push_request(retries=module._VISIBILITY_RETRIES - 1)
+            try:
+                with pytest.raises(Retry):
+                    celery_task.run(1, 2, 3)
+            finally:
+                celery_task.pop_request()
+            close.assert_not_called()
+
+            celery_task.push_request(retries=module._VISIBILITY_RETRIES)
+            try:
+                celery_task.run(1, 2, 3)
+            finally:
+                celery_task.pop_request()
+
+        close.assert_called_once_with(
+            runner=runner,
+            task_id=1,
+            run_id=2,
+            event_id=3,
+            retries=module._VISIBILITY_RETRIES,
+            delay_seconds=module._VISIBILITY_DELAY_SECONDS,
+        )
+
+
 class TestSummaryLine:
     """What the automations page says a run did has to match what it did."""
 
@@ -389,6 +533,131 @@ class TestAgentRunner:
         assert run.status is RunStatus.failed
         # No creator and no active owner on this carrier.
         assert "nobody to run as" in run.error_message
+
+    async def test_a_paused_molly_closes_the_run_before_it_starts(
+        self, db: AsyncSession
+    ):
+        """Nothing is configured, run or booked.
+
+        Closed the way a coalesced run is — one instant as its start and its
+        finish — so the activity feed leaves it out as work nobody did.
+        """
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        with (
+            patch.object(event_agent_runner, "get_async_db", _db_ctx(db)),
+            patch.object(
+                headless_run,
+                "paused_policy",
+                new_callable=AsyncMock,
+                return_value=MagicMock(pause_reason=None),
+            ),
+            patch.object(
+                event_agent_runner, "_run", side_effect=AssertionError("must not run")
+            ),
+            patch.object(
+                event_agent_runner,
+                "_record_usage",
+                side_effect=AssertionError("must not book usage"),
+            ),
+            patch(
+                "src.workers.agent_support.ensure_worker_agents_configured"
+            ) as configured,
+        ):
+            assert await event_agent_runner._execute(task.id, run.id, event.id) is True
+
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == (
+            "Molly is paused for this carrier, so this run did not go ahead."
+        )
+        assert run.started_at is not None
+        assert run.started_at == run.finished_at
+        configured.assert_not_called()
+
+    async def test_a_run_a_worker_had_started_keeps_that_start(self, db: AsyncSession):
+        """Reclaimed from a killed worker, or a failed run redelivered.
+
+        That work happened, so the close keeps the times it recorded — the
+        activity feed would otherwise leave it out as a run nobody worked — and
+        says only that it was not run again.
+        """
+        from datetime import UTC, datetime, timedelta
+
+        carrier = await _carrier(db)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        started = datetime.now(UTC) - timedelta(hours=1)
+        finished = started + timedelta(minutes=5)
+        run.status = RunStatus.failed
+        run.started_at = started
+        run.finished_at = finished
+        run.duration_ms = 300_000
+        db.add(run)
+        await db.commit()
+
+        with patch.object(
+            headless_run,
+            "paused_policy",
+            new_callable=AsyncMock,
+            return_value=MagicMock(pause_reason=None),
+        ):
+            closed = await headless_run.close_run_while_paused(
+                db, run, client_id=carrier.id
+            )
+
+        assert closed is True
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+        assert run.error_message == (
+            "Molly is paused for this carrier, so it was not run again."
+        )
+        # SQLite drops the offset on the way back.
+        assert run.started_at.replace(tzinfo=UTC) == started
+        assert run.finished_at.replace(tzinfo=UTC) == finished
+        assert run.duration_ms == 300_000
+
+    async def test_a_run_closed_before_anyone_ran_it_did_not_go_ahead(
+        self, db: AsyncSession
+    ):
+        """A start that is also its finish is a close, not work.
+
+        A trigger that could not confirm its run was queued closes it that way,
+        and a runner can still receive the run afterwards. Asked again while
+        Molly is paused, it did not go ahead — it was never run — and it takes
+        this instant, as any run closed unworked does.
+        """
+        from datetime import UTC, datetime, timedelta
+
+        carrier = await _carrier(db)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+        closed = datetime.now(UTC) - timedelta(minutes=5)
+        run.status = RunStatus.failed
+        run.started_at = closed
+        run.finished_at = closed
+        run.duration_ms = 0
+        db.add(run)
+        await db.commit()
+
+        with patch.object(
+            headless_run,
+            "paused_policy",
+            new_callable=AsyncMock,
+            return_value=MagicMock(pause_reason=None),
+        ):
+            assert await headless_run.close_run_while_paused(
+                db, run, client_id=carrier.id
+            )
+
+        await db.refresh(run)
+        assert run.error_message == (
+            "Molly is paused for this carrier, so this run did not go ahead."
+        )
+        assert run.started_at == run.finished_at
+        # SQLite drops the offset on the way back.
+        assert run.finished_at.replace(tzinfo=UTC) > closed
+        assert run.duration_ms == 0
 
     async def test_the_model_path_is_the_one_that_charges_credit(
         self, db: AsyncSession
@@ -476,6 +745,72 @@ class TestAgentRunner:
         await db.refresh(run)
         assert run.status is RunStatus.failed, "run left stuck at running"
         assert run.error_message
+
+
+class TestWhoTheRunActsAs:
+    """The switch ``agent_runner`` makes, made here from the same resolver.
+
+    ``external_user_id`` is asserted beside ``user``: it is what the REST tools
+    authenticate as, so moving one without the other changes nothing Molly may
+    do.
+    """
+
+    async def test_a_carrier_without_the_policy_acts_as_the_identity_it_resolved(
+        self, db: AsyncSession
+    ):
+        """Every carrier on merge day: nobody acts as Molly, nobody is asked for."""
+        carrier = await _carrier(db)
+        owner = await _owner(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        run, deps = await _drive_llm_run(db, task, run, event)
+
+        assert run.status is RunStatus.success
+        assert deps.user.id == owner.id
+        assert deps.external_user_id == str(owner.id)
+        assert deps.metadata["requested_by_user_id"] is None
+        assert deps.metadata["domain_event_id"] == event.id
+
+    @requires_agent_policy_core
+    async def test_an_opted_in_carrier_acts_as_molly_for_the_identity_it_resolved(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        owner = await _owner(db, carrier)
+        molly = await _enable_molly(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        run, deps = await _drive_llm_run(db, task, run, event)
+
+        assert run.status is RunStatus.success
+        assert deps.user.id == molly.id
+        assert deps.external_user_id == str(molly.id)
+        assert deps.metadata["requested_by_user_id"] == owner.id
+
+    @requires_agent_policy_core
+    async def test_a_failed_identity_lookup_fails_the_run_and_never_runs_it(
+        self, db: AsyncSession, monkeypatch
+    ):
+        """Not run as the owner stand-in instead: that is the wider authority."""
+        carrier = await _carrier(db)
+        await _owner(db, carrier)
+        await _enable_molly(db, carrier)
+        _c, task, event, run = await _setup(db, config=_LLM_CONFIG, carrier=carrier)
+
+        async def _boom(*_args, **_kwargs):
+            raise RuntimeError("the database went away")
+
+        monkeypatch.setattr(
+            "fleetmule_core.services.agent_identity_service.get_molly_user", _boom
+        )
+
+        run, deps = await _drive_llm_run(db, task, run, event)
+
+        assert deps is None
+        assert run.status is RunStatus.failed
+        assert run.error_message.startswith(
+            "Could not determine which identity this run acts as"
+        )
 
 
 class TestAutonomyPrompt:

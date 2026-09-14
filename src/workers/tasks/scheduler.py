@@ -4,8 +4,10 @@ from datetime import UTC, datetime
 
 import structlog
 
+from src.api.agent_action import paused_policy
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
+from src.workers.run_failure import close_unqueued_run
 
 logger = structlog.get_logger()
 
@@ -64,6 +66,32 @@ def poll_due_tasks():
             logger.debug("redis_lock_delete_failed", lock_key=LOCK_KEY, exc_info=True)
 
 
+async def _carriers_holding_molly(db, carrier_ids: set[int]) -> set[int]:
+    """The carriers among *carrier_ids* whose paused policy holds Molly's runs.
+
+    A check that fails holds its carrier too: a run that waits one more pass
+    costs a minute, and one that starts runs Molly straight through a pause.
+    Each check has its own savepoint, because on PostgreSQL a failed statement
+    aborts the transaction, and with it every later check and every dispatch
+    in the pass. A check answered from settings sends nothing, savepoint
+    included.
+    """
+    held: set[int] = set()
+    for carrier_id in sorted(carrier_ids):
+        try:
+            async with db.begin_nested():
+                paused = await paused_policy(db, carrier_id)
+        except Exception:
+            logger.error(
+                "scheduler_pause_check_failed", carrier_id=carrier_id, exc_info=True
+            )
+            held.add(carrier_id)
+            continue
+        if paused is not None:
+            held.add(carrier_id)
+    return held
+
+
 async def _poll_due_tasks_async():
     from fleetmule_core.models.carrier import Carrier as Client
     from fleetmule_core.models.scheduled_task import (
@@ -96,9 +124,35 @@ async def _poll_due_tasks_async():
         if not due_tasks:
             return
 
-        logger.info("scheduler_found_due_tasks", count=len(due_tasks))
+        # Molly's own runs wait while she is paused for their carrier: no run
+        # row, and ``next_run_at`` left where it is, so each runs once she is
+        # resumed and a one-time automation is not spent while she is stopped.
+        # A held task stays due, so every pass counts it again. ``agent_runner``
+        # asks again for a run that was already queued when the pause landed.
+        held = await _carriers_holding_molly(
+            db,
+            {
+                task.client_id
+                for task in due_tasks
+                if task.task_type == ScheduledTaskType.cron_agent
+            },
+        )
+        runnable = [
+            task
+            for task in due_tasks
+            if task.task_type != ScheduledTaskType.cron_agent
+            or task.client_id not in held
+        ]
 
-        for task in due_tasks:
+        # A held task stays due, so a pass with nothing else to run would repeat
+        # this at info every minute for as long as she is paused.
+        (logger.info if runnable else logger.debug)(
+            "scheduler_found_due_tasks",
+            count=len(due_tasks),
+            held=len(due_tasks) - len(runnable),
+        )
+
+        for task in runnable:
             try:
                 # Create run record
                 run = ScheduledTaskRun(
@@ -123,7 +177,23 @@ async def _poll_due_tasks_async():
 
                 await db.commit()
                 await db.refresh(run)
+            except Exception:
+                # Roll back before carrying on, or this task's failure becomes
+                # every later task's. A failed ``commit()`` leaves the session
+                # in a state that refuses further work, so the next iteration's
+                # ``add()``/``commit()`` raises ``PendingRollbackError``, lands
+                # in this same handler, and the rest of ``runnable`` is skipped
+                # — while the log shows one line per task and reads as "this
+                # one failed, the pass continued".
+                await db.rollback()
+                logger.error(
+                    "scheduler_dispatch_error",
+                    task_id=task.id,
+                    exc_info=True,
+                )
+                continue
 
+            try:
                 # Dispatch to appropriate runner
                 if task.task_type == ScheduledTaskType.cron_agent:
                     from src.workers.tasks.agent_runner import execute_cron_agent
@@ -133,18 +203,36 @@ async def _poll_due_tasks_async():
                     from src.workers.tasks.automation_runner import execute_automation
 
                     execute_automation.delay(task.id, run.id)
-
-                logger.info(
-                    "scheduler_dispatched_task",
-                    task_id=task.id,
-                    run_id=run.id,
-                    task_type=str(task.task_type),
-                    schedule_type=str(task.schedule_type),
-                    next_run_at=task.next_run_at,
-                )
             except Exception:
+                # The run is committed and its schedule moved on, and nothing
+                # executes a run whose message never reached the broker —
+                # ``reap_zombie_runs`` only looks at ``running`` rows — so it is
+                # closed rather than left ``pending`` for good. The schedule is
+                # not wound back: a publish can raise after the broker took the
+                # message, and the occurrence would then run twice. A one-time
+                # automation stays completed, and a person can trigger it again.
                 logger.error(
                     "scheduler_dispatch_error",
                     task_id=task.id,
+                    run_id=run.id,
                     exc_info=True,
                 )
+                try:
+                    await close_unqueued_run(db, run)
+                except Exception:
+                    logger.error(
+                        "scheduler_unqueued_run_not_closed",
+                        task_id=task.id,
+                        run_id=run.id,
+                        exc_info=True,
+                    )
+                continue
+
+            logger.info(
+                "scheduler_dispatched_task",
+                task_id=task.id,
+                run_id=run.id,
+                task_type=str(task.task_type),
+                schedule_type=str(task.schedule_type),
+                next_run_at=task.next_run_at,
+            )

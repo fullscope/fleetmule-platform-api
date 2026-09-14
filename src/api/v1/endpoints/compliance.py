@@ -43,6 +43,7 @@ from fleetmule_core.services.sms_clean_rate import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import func, select
 
+from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -491,6 +492,7 @@ async def acknowledge_alert(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="reopen_alert",
+    openapi_extra=agent_action("acknowledge_alert"),
 )
 async def reopen_alert(
     alert_id: int,
@@ -520,6 +522,7 @@ async def reopen_alert(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="acknowledge_alerts_bulk",
+    openapi_extra=agent_action("acknowledge_alert"),
 )
 async def acknowledge_alerts_bulk(
     body: AlertBulkAcknowledge,
@@ -586,6 +589,7 @@ async def get_alert_acknowledgments(
     tags=["agent:compliance"],
     dependencies=[Depends(require_carrier_permission("compliance.alerts.acknowledge"))],
     operation_id="add_alert_comment",
+    openapi_extra=agent_action("add_note"),
 )
 async def add_alert_comment(
     alert_id: int,
@@ -865,6 +869,7 @@ async def get_basic_percentiles(
     response_model=BasicPredictionResponse,
     dependencies=[Depends(require_carrier_permission("compliance.view"))],
     operation_id="predict_basic_scores",
+    openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def predict_basic_scores(
     current_user: CurrentUser,
@@ -1372,6 +1377,7 @@ async def get_inspections(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="create_manual_inspection",
+    openapi_extra=agent_action("other"),
 )
 async def create_manual_inspection(
     body: ManualInspectionCreate,
@@ -1576,6 +1582,7 @@ async def get_inspection_detail(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="update_inspection",
+    openapi_extra=agent_action("other"),
 )
 async def update_inspection(
     inspection_id: int,
@@ -1625,6 +1632,7 @@ async def update_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="link_driver_to_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def link_driver_to_inspection(
     inspection_id: int,
@@ -1689,6 +1697,7 @@ async def link_driver_to_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="unlink_driver_from_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def unlink_driver_from_inspection(
     inspection_id: int,
@@ -1742,6 +1751,7 @@ async def unlink_driver_from_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="link_vehicle_to_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def link_vehicle_to_inspection(
     inspection_id: int,
@@ -1792,6 +1802,7 @@ async def link_vehicle_to_inspection(
     response_model=InspectionRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="unlink_vehicle_from_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def unlink_vehicle_from_inspection(
     inspection_id: int,
@@ -1827,6 +1838,7 @@ async def unlink_vehicle_from_inspection(
     response_model=LinkingResultRead,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="relink_inspection",
+    openapi_extra=agent_action("link_record"),
 )
 async def relink_inspection(
     inspection_id: int,
@@ -2208,6 +2220,7 @@ async def get_sync_status(
     response_model=SyncResponse,
     dependencies=[Depends(require_carrier_permission("compliance.manage"))],
     operation_id="sync_compliance_data",
+    openapi_extra=agent_action("other"),
 )
 async def sync_compliance_data(
     db: AsyncSessionDep,

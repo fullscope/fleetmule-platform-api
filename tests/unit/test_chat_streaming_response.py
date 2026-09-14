@@ -24,6 +24,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2181,3 +2182,340 @@ class TestAgentRunFailures:
         error = next(p for p in payloads if p.get("type") == "error")
         assert "Usage limit reached" in error["errorText"]
         service.persist_error_tombstone.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# Approval cards (action_card_callback → data-action-card chunks)
+# ---------------------------------------------------------------------------
+
+
+def _held(**overrides: Any) -> dict[str, Any]:
+    """The gate's answer for a write held for approval, as fleetmule-agents passes it."""
+    detail: dict[str, Any] = {
+        "code": "AGENT_APPROVAL_REQUIRED",
+        "message": "Run an MVR for Jane Doe — awaiting approval.",
+        "reason": "tier_b_requires_approval",
+        "action_id": 42,
+        "carrier_id": 7,
+        "status": "proposed",
+        "summary": "Run an MVR for Jane Doe",
+        "risk_tier": "b",
+        "mode": "interactive",
+        "expires_at": "2026-09-10T12:05:00+00:00",
+        "execute_after": None,
+        "duplicate_warning": {
+            "kind": "recent_order",
+            "field": "mvr_ordered_at",
+            "ordered_at": "2026-09-07T12:00:00+00:00",
+            "days_ago": 3,
+            "message": "An MVR was already ordered for this person 3 days ago.",
+        },
+    }
+    detail.update(overrides)
+    return detail
+
+
+async def _stream_handing_over(*payloads: Any) -> list[dict[str, Any]]:
+    """Every frame of a turn in which the agent hands *payloads* to the card callback."""
+    db = MagicMock()
+    service = MagicMock()
+    service.persist_result = AsyncMock()
+    service.persist_error_tombstone = AsyncMock()
+
+    class _Deps:
+        progress_callback = None
+        attachment_callback = None
+        attached_file_resolver = None
+        action_card_callback = None
+
+    run = _fake_prepared_run()
+    run.platform_deps = _Deps()
+
+    async def _record_chunks(*_a, **_kw):
+        await asyncio.sleep(0)
+        for payload in payloads:
+            await run.platform_deps.action_card_callback(payload)
+        yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+    event_stream = MagicMock()
+    event_stream.transform_stream = MagicMock(return_value=MagicMock())
+    event_stream.encode_stream = _record_chunks
+    adapter_instance = MagicMock()
+    adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+    adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+    adapter_cls = MagicMock(return_value=adapter_instance)
+
+    with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        frames = await _drain(response)
+    return _parse_sse_data_lines(frames)
+
+
+class TestActionCardCallbackWiring:
+    async def test_not_installed_where_the_agents_pin_predates_it(self) -> None:
+        """Deps without the field are left alone rather than given a new attribute."""
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert not hasattr(run.platform_deps, "action_card_callback")
+
+    async def test_a_held_write_streams_its_card(self) -> None:
+        payloads = await _stream_handing_over(_held())
+
+        [card] = [p for p in payloads if p.get("type") == "data-action-card"]
+        assert card == {
+            "type": "data-action-card",
+            "data": {
+                "action_id": 42,
+                "carrier_id": 7,
+                "code": "AGENT_APPROVAL_REQUIRED",
+                "status": "proposed",
+                "mode": "interactive",
+                "summary": "Run an MVR for Jane Doe",
+                "message": "Run an MVR for Jane Doe — awaiting approval.",
+                "expires_at": "2026-09-10T12:05:00+00:00",
+                "execute_after": None,
+                "duplicate_warning": _held()["duplicate_warning"],
+            },
+            "transient": True,
+        }
+
+    async def test_an_unusable_payload_is_dropped_and_the_stream_survives(
+        self,
+    ) -> None:
+        payloads = await _stream_handing_over(
+            ["not", "a", "dict"],
+            _held(action_id="42"),
+            _held(action_id=True),
+            _held(carrier_id=None),
+            _held(summary=""),
+            _held(status=None),
+        )
+
+        assert not any(p.get("type") == "data-action-card" for p in payloads)
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+
+# ---------------------------------------------------------------------------
+# Portal-login prompts (credential_prompt_callback → data-credential-prompt)
+# ---------------------------------------------------------------------------
+
+
+async def _stream_prompting(
+    *payloads: Any,
+) -> tuple[list[dict[str, Any]], list[Any], Any]:
+    """A turn in which the agent hands *payloads* to the credential callback.
+
+    Returns the frames, what the callback answered, and the message service.
+    The answer matters because it is the line the model relays: a surface that
+    silently failed to deliver but returned a cheerful ack is the failure this
+    whole flow exists to prevent. The service matters because its
+    ``persist_result`` return value is the row a reloaded conversation reads
+    back.
+    """
+    db = MagicMock()
+    service = MagicMock()
+    # A plain namespace rather than a ``MagicMock``, which would answer
+    # ``attachments`` whether or not anything set it.
+    service.persist_result = AsyncMock(return_value=SimpleNamespace())
+    service.persist_error_tombstone = AsyncMock()
+
+    class _Deps:
+        progress_callback = None
+        attachment_callback = None
+        attached_file_resolver = None
+        credential_prompt_callback = None
+
+    run = _fake_prepared_run()
+    run.platform_deps = _Deps()
+    acks: list[Any] = []
+
+    async def _record_chunks(*_a, **_kw):
+        await asyncio.sleep(0)
+        for payload in payloads:
+            acks.append(await run.platform_deps.credential_prompt_callback(payload))
+        yield 'data: {"type":"text-delta","id":"1","delta":"done"}\n\n'
+
+    event_stream = MagicMock()
+    event_stream.transform_stream = MagicMock(return_value=MagicMock())
+    event_stream.encode_stream = _record_chunks
+    adapter_instance = MagicMock()
+    adapter_instance.build_event_stream = MagicMock(return_value=event_stream)
+    adapter_instance.run_stream_native = MagicMock(return_value=MagicMock())
+    adapter_cls = MagicMock(return_value=adapter_instance)
+
+    with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        frames = await _drain(response)
+    return _parse_sse_data_lines(frames), acks, service
+
+
+class TestCredentialPromptCallbackWiring:
+    async def test_not_installed_where_the_agents_pin_predates_it(self) -> None:
+        """Deps without the field are left alone rather than given the attribute.
+
+        The orchestrator filters the setup tool on this field, so inventing it
+        on an older pin would offer a tool whose callback nothing else knows
+        about.
+        """
+        db = MagicMock()
+        service = MagicMock()
+        service.persist_result = AsyncMock()
+        service.persist_error_tombstone = AsyncMock()
+
+        class _Deps:
+            progress_callback = None
+            attachment_callback = None
+            attached_file_resolver = None
+
+        run = _fake_prepared_run()
+        run.platform_deps = _Deps()
+
+        adapter_cls = _install_vercel_adapter_mock(
+            chunks=['data: {"type":"text-delta","id":"1","delta":"ok"}\n\n']
+        )
+        with patch("pydantic_ai.ui.vercel_ai.VercelAIAdapter", new=adapter_cls):
+            response = _build_streaming_response(db, service, run, file_parts=None)
+            await _drain(response)
+
+        assert not hasattr(run.platform_deps, "credential_prompt_callback")
+
+    async def test_the_setup_link_streams_as_a_transient_card(self) -> None:
+        """Transient, unlike the file and action cards it sits beside.
+
+        The URL is a bearer capability to set this carrier's portal password;
+        persisting it onto the assistant message would leave it in a
+        conversation anyone can reload.
+        """
+        payloads, acks, _service = await _stream_prompting(
+            {
+                "portal": "New Mexico TAP",
+                "setup_url": "https://app.test/portal-login/tok",
+                "fields": ["password", "totp_secret"],
+                "expires_at": "2026-09-14T12:20:00+00:00",
+                "session_id": 11,
+            }
+        )
+
+        [card] = [p for p in payloads if p.get("type") == "data-credential-prompt"]
+        assert card["transient"] is True
+        assert card["data"]["setup_url"] == "https://app.test/portal-login/tok"
+        assert card["data"]["fields"] == ["password", "totp_secret"]
+        assert "New Mexico TAP" in acks[0]
+        # The ack is relayed by the model, so it must not carry the link.
+        assert "portal-login/tok" not in acks[0]
+
+    async def test_an_unusable_payload_is_refused_rather_than_dropped(self) -> None:
+        """The other emitters log and return; losing this one costs the answer.
+
+        A dropped card costs a render. A dropped prompt leaves the person with
+        no way to reply while the model tells them they were asked.
+        """
+        payloads, acks, _service = await _stream_prompting(
+            {"portal": "Oregon", "setup_url": None},
+            {"setup_url": "https://app.test/portal-login/tok"},
+            ["not", "a", "dict"],
+        )
+
+        assert not any(p.get("type") == "data-credential-prompt" for p in payloads)
+        assert all(ack.startswith("[ERROR:PROMPT_FAILED]") for ack in acks)
+        assert any(p.get("type") == "text-delta" for p in payloads)
+
+    async def test_nothing_about_the_prompt_is_stored_on_the_message(self) -> None:
+        """The half of "the password never lands in history" this layer owns.
+
+        A conversation is read back on every later turn and by anyone who
+        reloads it, so a link that sets this carrier's portal password must
+        leave no trace in the row — not under ``attachments`` beside the file
+        and approval cards, which are written from the same completion hook and
+        *are* meant to persist.
+
+        Driven through the real adapter rather than the mocked one the class's
+        other cases use, because the mock never reaches that hook: with it, the
+        row is never written and "nothing was stored" would hold for the wrong
+        reason. The prompt is emitted through the callback the response wiring
+        installs, which is how the setup tool reaches it.
+        """
+        payload = {
+            "portal": "Oregon Trucking Online",
+            "setup_url": "https://app.test/portal-login/tok",
+            "fields": ["password"],
+            "expires_at": "2026-09-14T12:20:00+00:00",
+            "session_id": 11,
+        }
+        db = MagicMock()
+        service = MagicMock()
+        # A plain namespace rather than a ``MagicMock``, which would answer
+        # ``attachments`` whether or not anything set it.
+        service.persist_result = AsyncMock(return_value=SimpleNamespace())
+        service.persist_error_tombstone = AsyncMock()
+
+        run = _build_run_with_model(_ScriptedStreamModel([["Sent."]]))
+        run.platform_deps.credential_prompt_callback = None
+
+        response = _build_streaming_response(db, service, run, file_parts=None)
+        ack = await run.platform_deps.credential_prompt_callback(payload)
+        payloads = _parse_sse_data_lines(await _drain(response))
+
+        assert any(p.get("type") == "data-credential-prompt" for p in payloads)
+        assert "portal-login/tok" not in ack
+        # The message was written — without this the assertion below would hold
+        # for the wrong reason, since a completion hook that never ran also
+        # leaves the attribute unset.
+        service.persist_result.assert_awaited_once()
+        # Never assigned: the hook writes ``attachments`` only when a file or
+        # approval card was emitted, and a credential prompt is neither.
+        # Asserting the attribute is absent rather than empty is what makes
+        # appending one to those lists fail here.
+        assert not hasattr(service.persist_result.return_value, "attachments")
+
+
+class TestStoredApprovalCards:
+    @staticmethod
+    def _stored(attachments: list[dict[str, Any]] | None) -> MagicMock:
+        return MagicMock(
+            id=uuid.uuid4(),
+            conversation_id=uuid.uuid4(),
+            role="assistant",
+            content="ok",
+            tool_name=None,
+            model_spec=None,
+            input_tokens=None,
+            output_tokens=None,
+            created_at=datetime.now(UTC),
+            attachments=attachments,
+        )
+
+    def test_cards_come_back_apart_from_the_files(self) -> None:
+        file = {"filename": "report.csv", "mediaType": "text/csv", "url": "https://x"}
+        card = {"action_id": 42, "carrier_id": 7, "status": "proposed"}
+
+        read = chat_route._message_read(
+            self._stored([file, {**card, "kind": chat_route.ACTION_CARD_KIND}])
+        )
+
+        assert read.attachments == [file]
+        assert read.action_cards == [card]
+
+    def test_a_message_with_neither_reads_as_it_did(self) -> None:
+        read = chat_route._message_read(self._stored(None))
+
+        assert read.attachments is None
+        assert read.action_cards is None

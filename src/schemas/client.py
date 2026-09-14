@@ -293,6 +293,18 @@ class ClientSettingsRead(SQLModel):
 class ClientSettingsUpdate(SQLModel):
     """Partial update schema for client settings."""
 
+    # ``extra="ignore"`` is deliberate for everything except one key. This route
+    # carries an ``agent:settings`` tag, so Molly can call it, and silently
+    # dropping an unrecognised block is the right default for a settings body a
+    # UI assembles — but it is exactly wrong for ``agent``: a model that composed
+    # ``{"agent": {"autonomy": {...}}}`` would get a 200 and a response showing
+    # the settings unchanged, and would reasonably report the change as made.
+    #
+    # The autonomy policy is a table of its own behind an untagged write router
+    # precisely so the governed agent cannot rewrite it. Refusing the key is the
+    # other half of that: 422 says the request did nothing, where "ignored" is
+    # indistinguishable from success. This lives in a comment because OpenAPI
+    # publishes the docstring with an agent-tagged route.
     model_config = ConfigDict(extra="ignore")
     required_documents: RequiredDocumentsSettings | None = None
     telegram_bot: TelegramBotSettings | None = None
@@ -308,6 +320,26 @@ class ClientSettingsUpdate(SQLModel):
     #: Whole-block replace, same as ``winter_chains``. Absent leaves the stored
     #: block untouched; ``null`` clears it, which resolves back to disabled.
     permit_auto_enroll: PermitAutoEnrollSettings | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_agent_block(cls, data):
+        """Refuse an ``agent`` key outright rather than ignoring it.
+
+        Checked in ``before`` mode because ``extra="ignore"`` has already
+        discarded the key by the time an ``after`` validator runs — the value
+        under test is gone, and the validator would pass on every request.
+        """
+        if isinstance(data, dict) and "agent" in data:
+            # Molly reads this message and may repeat it, so it says who can
+            # make the change and names no route.
+            raise ValueError(
+                "Molly's autonomy policy is not part of carrier settings and "
+                "cannot be changed here. Someone with permission to manage her "
+                "settings, usually the owner or an admin, can change it; Molly "
+                "cannot."
+            )
+        return data
 
     @field_validator("hiring_requirements")
     @classmethod

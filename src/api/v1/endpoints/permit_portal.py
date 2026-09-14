@@ -41,6 +41,7 @@ from fleetmule_core.services.permit_enrollment_service import (
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
 
+from src.api.agent_action import agent_action
 from src.api.deps import (
     AsyncSessionDep,
     ClientDep,
@@ -215,6 +216,7 @@ async def get_assigned_permit_card(
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="create_permit_config",
+    openapi_extra=agent_action("update_settings"),
     tags=["agent:fleet"],
 )
 async def create_permit_config(
@@ -298,6 +300,7 @@ async def create_permit_config(
     response_model=CarrierPermitConfigRead,
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="update_permit_config",
+    openapi_extra=agent_action("update_settings"),
     tags=["agent:fleet"],
 )
 async def update_permit_config(
@@ -404,6 +407,7 @@ async def delete_permit_config(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="trigger_sync",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def trigger_sync(
@@ -559,6 +563,7 @@ async def get_portal_inventory(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="start_inventory_fetch",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def start_inventory_fetch(
@@ -690,6 +695,7 @@ async def get_inventory_fetch(
     response_model=PermitInventoryFetchRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_inventory_fetch",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def cancel_inventory_fetch(
@@ -854,6 +860,7 @@ async def get_inventory_snapshot(
     "/portal/add-vehicle",
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="add_vehicle_to_portal",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def add_vehicle_to_portal(
@@ -1123,6 +1130,7 @@ _PORTALS_NEEDING_A_DISPLAY: frozenset[PermitType] = frozenset({PermitType.new_yo
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="remove_vehicle_from_portal",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def remove_vehicle_from_portal(
@@ -1300,6 +1308,7 @@ async def remove_vehicle_from_portal(
     response_model=EntityDocumentRead | None,
     responses={202: {"model": PermitDocumentDispatchRead}},
     operation_id="get_permit_document",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def get_permit_document(
@@ -1655,6 +1664,7 @@ async def get_permit_document(
     responses={202: {"model": SyncResultRead}},
     dependencies=[Depends(require_carrier_permission("permits.credentials"))],
     operation_id="verify_portal_credentials",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def verify_portal_credentials(
@@ -1769,6 +1779,7 @@ async def verify_portal_credentials(
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     responses={202: {"model": SyncResultRead}},
     operation_id="pay_past_due_fee",
+    openapi_extra=agent_action("commit_payment"),
     tags=["agent:fleet"],
 )
 async def pay_past_due_fee(
@@ -2231,6 +2242,7 @@ async def list_permit_retries(
     response_model=PermitRetryJobRead,
     dependencies=[Depends(require_carrier_permission("permits.manage"))],
     operation_id="cancel_permit_retry",
+    openapi_extra=agent_action("other"),
     tags=["agent:fleet"],
 )
 async def cancel_permit_retry(

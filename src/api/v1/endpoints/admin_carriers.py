@@ -35,7 +35,7 @@ from sqlmodel import col, select
 
 from src.api.deps import AsyncSessionDep, CurrentUser, SuperAdminUser
 from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
-from src.deps.rbac import require_system_permission
+from src.deps.rbac import not_service_account, require_system_permission
 from src.schemas.admin import (
     CarrierAutomationPolicyRead,
     CarrierAutomationPolicyUpdate,
@@ -92,7 +92,8 @@ async def _build_admin_carrier_read_bulk(
             UserCarrierRole.carrier_id,
             func.count(distinct(UserCarrierRole.user_id)).label("cnt"),
         )
-        .where(col(UserCarrierRole.carrier_id).in_(carrier_ids))
+        .join(User, User.id == UserCarrierRole.user_id)
+        .where(col(UserCarrierRole.carrier_id).in_(carrier_ids), not_service_account())
         .group_by(UserCarrierRole.carrier_id)
     )
 

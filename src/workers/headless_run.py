@@ -24,26 +24,34 @@ caller rather than to whichever one was written first.
 **Identity is the interesting one.** A scheduled automation runs as the person
 who saved it, which is a real answer with a real audit trail. An event-driven
 trigger is seeded by the platform and has no author, so it needs a stand-in:
-today an active ``carrier_owner``, and the service identity the governance
-workstream introduces once that exists. The fallback is deliberately narrow —
-an owner, active, of this carrier — because "run as somebody" is an authority
-question and the wrong answer is a run acting with more access than anyone
-intended.
+an active ``carrier_owner``. The fallback is deliberately narrow — an owner,
+active, of this carrier — because "run as somebody" is an authority question
+and the wrong answer is a run acting with more access than anyone intended.
+Whichever identity a caller resolves, a carrier that enabled the autonomy
+policy has the run act as Molly instead, with that identity kept as who asked:
+both callers ask :func:`resolve_molly_actor` the same way.
 """
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from fleetmule_core.models.carrier_role import CarrierRole
-from fleetmule_core.models.scheduled_task import ScheduledTask
+from fleetmule_core.models.scheduled_task import (
+    RunStatus,
+    ScheduledTask,
+    ScheduledTaskRun,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.agent_action import paused_policy
 
 logger = structlog.get_logger()
 
@@ -122,6 +130,103 @@ async def resolve_system_run_identity(
     return owner
 
 
+class MollyActorUnresolved(RuntimeError):
+    """A run could not tell whether it acts as Molly, so it did not run.
+
+    Raised instead of answering with the identity the caller resolved: on a
+    carrier that enabled the policy, that identity is the broader authority the
+    policy exists to stop lending out, and a fallback nobody sees would restore
+    it for as long as the failure lasts. Each runner records it on the run row.
+    A scheduled automation tries again at its next run; an event-driven run is
+    not retried.
+    """
+
+
+async def resolve_molly_actor(db: AsyncSession, carrier_id: int) -> User | None:
+    """Molly's service user when this carrier has enabled the autonomy policy.
+
+    Both headless callers ask this after their preflight and, when it answers,
+    act as Molly with the identity they resolved kept as
+    ``requested_by_user_id`` — intent, not authority. Otherwise an owner who
+    saved an automation in March lends her owner-level authority, unattended
+    and indefinitely, and a trigger's ``run_as_user_id`` or owner stand-in
+    does the same.
+
+    Returns ``None`` — meaning "act as the identity the caller resolved, as
+    before" — in two cases, and each is deliberate:
+
+    * **The pinned ``fleetmule-core`` has no identity service.** This lands
+      three merges before the pin bump reaches this repo, and nothing enforces
+      the order (the ``test`` job here is ``if: false``). ``ModuleNotFoundError``
+      only, so a module that *is* there and fails to import still raises.
+    * **The carrier has not enabled the policy**, so Molly holds no global
+      ``molly_agent`` role there. Acting as her on that carrier would give her
+      no permissions at all and break every automation the moment this
+      deploys, so the switch arrives per carrier, with the policy that grants
+      the role — not with the release. A membership she holds under any other
+      role does not count: the actor follows the role the identity service
+      grants.
+
+    **A lookup that fails raises** :class:`MollyActorUnresolved` rather than
+    joining those two. "Could not tell" is not "has not opted in": answering
+    with the caller's identity would widen authority on exactly the carriers
+    that turned the policy on to narrow it. It costs little availability — a
+    database that cannot answer this query is not one the run would have got
+    far on.
+
+    The caller's preflight still runs first either way, against the identity it
+    resolved: whether the automation has somebody with access to run for, and
+    whether the carrier has credit, do not change with who acts.
+    """
+    try:
+        from fleetmule_core.services.agent_identity_service import (  # noqa: PLC0415
+            MOLLY_SERVICE_ROLE,
+            get_molly_user,
+        )
+    except ModuleNotFoundError:
+        return None
+
+    try:
+        # A savepoint, so a failed lookup is bounded to itself. This is the
+        # run's own session, and on PostgreSQL one failed statement aborts the
+        # whole transaction; a runner recovering the session before it records
+        # the failure is not something this should depend on. SQLite stays
+        # usable after a failed statement, so the suite cannot tell the two
+        # apart — this only matters for real on PostgreSQL.
+        async with db.begin_nested():
+            molly = await get_molly_user(db)
+            if molly is None:
+                return None
+            # The global ``molly_agent`` role specifically, not any membership she
+            # holds: the identity service grants and revokes exactly that row, so
+            # it is the one that means "this carrier enabled the policy". A
+            # hand-written row under some other role must not make her the actor.
+            result = await db.execute(
+                select(UserCarrierRole)
+                .join(CarrierRole, CarrierRole.id == UserCarrierRole.carrier_role_id)
+                .where(
+                    UserCarrierRole.user_id == molly.id,
+                    UserCarrierRole.carrier_id == carrier_id,
+                    CarrierRole.name == MOLLY_SERVICE_ROLE,
+                    CarrierRole.carrier_id.is_(None),
+                )
+            )
+            if result.first() is None:
+                return None
+    except Exception as exc:
+        logger.error(
+            "headless_run_molly_actor_lookup_failed",
+            carrier_id=carrier_id,
+            exc_info=True,
+        )
+        raise MollyActorUnresolved(
+            "Could not determine which identity this run acts as, so it did not run."
+        ) from exc
+
+    logger.info("headless_run_acting_as_molly", carrier_id=carrier_id, user_id=molly.id)
+    return molly
+
+
 async def preflight_headless_run(
     db: AsyncSession,
     *,
@@ -193,6 +298,89 @@ async def preflight_headless_run(
             )
 
     return user
+
+
+#: What :func:`pause_refusal` answers when it could not tell whether Molly is
+#: paused — the one refusal a caller may offer to retry.
+PAUSE_CHECK_FAILED = "Could not check whether Molly is paused for this carrier"
+
+
+async def pause_refusal(db: AsyncSession, client_id: int) -> str | None:
+    """Why Molly may not work unattended for *client_id* now, or ``None``.
+
+    The first half of a sentence, for the caller to finish with what it did
+    not do. Every unattended surface asks this one question, so none can grow
+    its own answer. A check that fails refuses too: going ahead would run Molly
+    straight through a pause, while refusing costs one run with the reason on
+    it. The check has its own savepoint, because on PostgreSQL a failed
+    statement would otherwise abort the transaction the refusal is written in.
+    """
+    try:
+        async with db.begin_nested():
+            policy = await paused_policy(db, client_id)
+    except Exception:
+        logger.error(
+            "headless_run_pause_check_failed", carrier_id=client_id, exc_info=True
+        )
+        return PAUSE_CHECK_FAILED
+    if policy is None:
+        return None
+    reason = f" ({policy.pause_reason})" if policy.pause_reason else ""
+    return f"Molly is paused for this carrier{reason}"
+
+
+def _worked(run: ScheduledTaskRun) -> bool:
+    """Whether a worker started *run*.
+
+    Whatever closes a run nobody ran records no start, or — a trigger that could
+    not queue it, a cooldown that coalesced it away, a runner that never found
+    it, a pause — one instant as both its start and its finish, which a run that
+    actually ran never has. fleetmule-core's activity feed tells the two apart
+    the same way.
+    """
+    return run.started_at is not None and run.started_at != run.finished_at
+
+
+async def close_run_while_paused(
+    db: AsyncSession, run: ScheduledTaskRun, *, client_id: int
+) -> bool:
+    """Close *run* before it starts if Molly is paused for its carrier.
+
+    Returns ``True`` when it closed the run, and the caller stops there. Both
+    headless runners ask this before they mark a run ``running``, so a paused
+    Molly calls no model, spends no credit, books no usage row and delivers
+    nothing. What still reaches here is a run queued before the pause landed,
+    one started by hand during it, or one the dispatcher created when its own
+    check could not answer: the scheduler holds her due automations and the
+    dispatcher skips her event triggers while she is paused.
+
+    The run is closed ``failed`` with a message saying why, so the automations
+    page shows when it was refused. One nobody ran (:func:`_worked`), even one
+    already closed, is closed the way the dispatcher closes a run a cooldown
+    coalesced away — this instant as its start and its finish — so the
+    activity feed leaves it out as work nobody did. One a worker had started —
+    reclaimed from a killed worker, or a failed run redelivered — keeps the
+    times it recorded, because that work happened; only running it again is
+    refused.
+    """
+    refusal = await pause_refusal(db, client_id)
+    if refusal is None:
+        return False
+
+    now = datetime.now(UTC)
+    run.status = RunStatus.failed
+    if _worked(run):
+        run.finished_at = run.finished_at or now
+        run.error_message = f"{refusal}, so it was not run again."
+    else:
+        run.started_at = now
+        run.finished_at = now
+        run.duration_ms = 0
+        run.error_message = f"{refusal}, so this run did not go ahead."
+    db.add(run)
+    await db.commit()
+    logger.info("headless_run_closed_while_paused", carrier_id=client_id, run_id=run.id)
+    return True
 
 
 def build_headless_deps(
@@ -269,6 +457,17 @@ _DELEGATION_SENTINELS = (
     "[SUB_AGENT_QUOTA",
 )
 
+# A run that asked for something a person has to approve has finished its work:
+# the proposal *is* the report, and it says the action is awaiting approval
+# rather than claiming it done. A corrective turn would only make it retry the
+# request or say otherwise. "awaiting approval" is the wording the agents are
+# taught; "waiting for approval" is how a model says it unprompted.
+_AWAITING_APPROVAL_PHRASES = (
+    "awaiting approval",
+    "waiting for approval",
+    "[pending_approval:",
+)
+
 _CORRECTIVE_MESSAGE = (
     "There is no human in this conversation and nobody can reply. Do not ask "
     "questions or offer options. Proceed with reasonable assumptions (state "
@@ -287,14 +486,17 @@ def _looks_interactive(text: str) -> bool:
 
     True when it is empty or very short, ends with a question mark, contains a
     phrase that solicits a reply, or is mostly a delegation sentinel rather
-    than a finished report.
+    than a finished report. False for a report that says an action is waiting
+    for approval, whatever else it contains.
     """
     stripped = (text or "").strip()
     if len(stripped) < _MIN_REPORT_LENGTH:
         return True
+    lowered = stripped.lower()
+    if any(phrase in lowered for phrase in _AWAITING_APPROVAL_PHRASES):
+        return False
     if stripped.endswith("?"):
         return True
-    lowered = stripped.lower()
     if any(phrase in lowered for phrase in _INTERACTIVE_PHRASES):
         return True
     if any(sentinel in stripped for sentinel in _DELEGATION_SENTINELS):

@@ -185,6 +185,47 @@ async def _execute_background_agent_async(job_id: str):
                 return
             conv_client_id = conversation.client_id
 
+            # A paused Molly starts no job: every change it made would be
+            # refused, so running it would only spend credit to say so. Asked
+            # before the model is built, however the job came to be queued.
+            from src.workers.headless_run import (  # noqa: PLC0415
+                PAUSE_CHECK_FAILED,
+                pause_refusal,
+            )
+
+            refusal = await pause_refusal(db, client_id)
+            if refusal is not None:
+                # A job reclaimed from a worker that died may have done part of
+                # its work, so it is not said never to have started. Asking
+                # again is offered only when the check itself failed: while she
+                # is paused, another job would be refused the same way.
+                consequence = (
+                    "it was not run again"
+                    if status == STATUS_RUNNING
+                    else "it did not start"
+                )
+                error_message = f"{refusal}, so {consequence}."
+                await _deliver_outcome(
+                    db,
+                    job,
+                    conv_client_id=conv_client_id,
+                    outcome=None,
+                    error_message=error_message,
+                    model_spec=None,
+                    retryable=refusal == PAUSE_CHECK_FAILED,
+                )
+                await update_job(
+                    redis,
+                    job_id,
+                    status=STATUS_FAILED,
+                    finished_at=datetime.now(UTC).isoformat(),
+                    error=error_message,
+                )
+                logger.info(
+                    "bg_agent_closed_while_paused", job_id=job_id, client_id=client_id
+                )
+                return
+
             outcome = None
             error_message: str | None = None
             # Whether re-running this job unchanged could plausibly do better.

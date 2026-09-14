@@ -184,6 +184,11 @@ async def _execute_automation_async(task_id: int, run_id: int):
 
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
+        # A run started over starts clean. A failed attempt's finish and message
+        # would otherwise stay on it, and on a success read as that failure.
+        run.finished_at = None
+        run.duration_ms = None
+        run.error_message = None
         db.add(run)
         await db.commit()
 

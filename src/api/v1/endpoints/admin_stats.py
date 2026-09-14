@@ -31,6 +31,7 @@ from sqlalchemy import distinct, func
 from sqlmodel import col, select
 
 from src.api.deps import AsyncSessionDep, SuperAdminUser
+from src.deps.rbac import not_service_account
 from src.schemas.admin_stats import (
     AdminHierarchyResponse,
     CarrierActivityItem,
@@ -89,7 +90,8 @@ async def _activity_counts(
             UserCarrierRole.carrier_id,
             func.count(distinct(UserCarrierRole.user_id)).label("cnt"),
         )
-        .where(col(UserCarrierRole.carrier_id).in_(carrier_ids))
+        .join(User, User.id == UserCarrierRole.user_id)
+        .where(col(UserCarrierRole.carrier_id).in_(carrier_ids), not_service_account())
         .group_by(UserCarrierRole.carrier_id)
     )
 
@@ -120,7 +122,11 @@ async def get_admin_hierarchy(
     carrier set. Balances come from ``UserBillingAccount`` and are mapped to
     users directly and to carriers via ``owner_id``.
     """
-    users = (await db.execute(select(User))).scalars().all()
+    # Service accounts are left out here as in the member counts below, so a
+    # carrier's member count equals the membership edges it is listed with.
+    users = (
+        (await db.execute(select(User).where(not_service_account()))).scalars().all()
+    )
 
     carriers = (
         (await db.execute(select(Client).where(Client.deleted_at.is_(None))))
@@ -137,11 +143,15 @@ async def get_admin_hierarchy(
                 CarrierRole.name,
             )
             .join(CarrierRole, UserCarrierRole.carrier_role_id == CarrierRole.id)
+            .join(User, User.id == UserCarrierRole.user_id)
             # Scope membership edges to the surviving (non-soft-deleted)
             # carrier set — otherwise a membership row for a soft-deleted
             # carrier would leak in even though the carrier itself is
             # excluded above.
-            .where(col(UserCarrierRole.carrier_id).in_(carrier_ids))
+            .where(
+                col(UserCarrierRole.carrier_id).in_(carrier_ids),
+                not_service_account(),
+            )
         )
     ).all()
 

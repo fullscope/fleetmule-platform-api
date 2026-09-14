@@ -23,7 +23,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
-from src.workers.run_failure import record_run_failure
+from src.workers.run_failure import fail_unexecuted_run, record_run_failure
 
 logger = structlog.get_logger()
 
@@ -66,70 +66,19 @@ def execute_event_handler(self, task_id: int, run_id: int, event_id: int) -> Non
     if self.request.retries < _VISIBILITY_RETRIES:
         raise self.retry(countdown=_VISIBILITY_DELAY_SECONDS)
 
-    # Out of retries. The rows may have landed since the last attempt — the
-    # relay commits after it enqueues, and a slow commit is exactly the case
-    # these retries exist for — so the run is very likely there now, sitting
-    # ``pending`` with nothing left that will ever execute it. Nothing else
-    # would: ``reap_zombie_runs`` filters ``status = 'running'``, and the event
-    # is already marked published so there is no second dispatch. Left alone it
-    # is an invisible unexecuted run rather than a legible failed one.
+    # Out of retries. The run is very likely there by now, pending with nothing
+    # left that will ever execute it, and ``fail_unexecuted_run`` says why it
+    # is closed rather than left.
     run_async(
-        _fail_unexecuted(
-            task_id,
-            run_id,
-            event_id,
-            f"The run row was not visible after "
-            f"{_VISIBILITY_RETRIES} attempts over "
-            f"{_VISIBILITY_RETRIES * _VISIBILITY_DELAY_SECONDS}s.",
+        fail_unexecuted_run(
+            runner="event_handler",
+            task_id=task_id,
+            run_id=run_id,
+            event_id=event_id,
+            retries=_VISIBILITY_RETRIES,
+            delay_seconds=_VISIBILITY_DELAY_SECONDS,
         )
     )
-
-
-async def _fail_unexecuted(
-    task_id: int, run_id: int, event_id: int, reason: str
-) -> None:
-    """Mark a run that was never executed as failed, if it is there by now.
-
-    Best effort by design: the row genuinely may not exist, and this is the
-    last thing that runs before the message is gone either way. Anything raised
-    here would replace a legible failed run with an unhandled worker error, so
-    it is logged and swallowed.
-    """
-    from fleetmule_core.models.scheduled_task import (  # noqa: PLC0415
-        RunStatus,
-        ScheduledTaskRun,
-    )
-
-    try:
-        async with get_async_db() as db:
-            run = await db.get(ScheduledTaskRun, run_id)
-            if run is None:
-                logger.error(
-                    "event_handler_run_never_appeared",
-                    task_id=task_id,
-                    run_id=run_id,
-                    event_id=event_id,
-                )
-                return
-            if run.status is not RunStatus.pending:
-                # Somebody took it between the last attempt and now, which is
-                # the good outcome and needs nothing.
-                return
-            now = datetime.now(UTC)
-            run.status = RunStatus.failed
-            run.error_message = reason
-            run.started_at = run.started_at or now
-            run.finished_at = now
-            db.add(run)
-            await db.commit()
-            logger.warning(
-                "event_handler_run_abandoned",
-                task_id=task_id,
-                run_id=run_id,
-                event_id=event_id,
-            )
-    except Exception:
-        logger.exception("event_handler_abandon_failed", task_id=task_id, run_id=run_id)
 
 
 async def _execute(task_id: int, run_id: int, event_id: int) -> bool:
