@@ -105,6 +105,23 @@ requires_approval_surfaces_core = pytest.mark.skipif(
 )
 
 
+#: Whether the installed ``fleetmule-core`` carries the portal-login service —
+#: the vault door behind the single-use setup page and the Telegram prompt.
+#: Same shape, same module and same reason as the three above, and derived here
+#: rather than imported from ``src.api.v1.api`` (which computes the identical
+#: check to decide the mount). Importing it would put that module ahead of
+#: ``src.core.security`` and ``src.db.models`` in this file's import order,
+#: which is load-bearing: doing so fails an OAuth rate-limit test that passes
+#: either way when its file is run alone.
+PORTAL_LOGIN_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.portal_login_service") is not None
+)
+requires_portal_login_core = pytest.mark.skipif(
+    not PORTAL_LOGIN_IN_CORE,
+    reason="fleetmule-core pin predates the portal-login service",
+)
+
+
 @pytest.fixture(scope="session")
 def test_settings():
     old_env = dict(os.environ)
