@@ -104,6 +104,22 @@ requires_approval_surfaces_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the agent approval surfaces",
 )
 
+#: Whether it also carries Molly's per-user digest, which ships no earlier than
+#: the activity feed it reports from. ``src/api/agent_action.py`` keys the digest
+#: routes and beat on the same check; delete it with the pin bump past that
+#: release.
+AGENT_DIGEST_IN_CORE = APPROVAL_SURFACES_IN_CORE and all(
+    importlib.util.find_spec(module) is not None
+    for module in (
+        "fleetmule_core.services.agent_activity_service",
+        "fleetmule_core.services.agent_digest",
+    )
+)
+requires_agent_digest_core = pytest.mark.skipif(
+    not AGENT_DIGEST_IN_CORE,
+    reason="fleetmule-core pin predates Molly's digest",
+)
+
 
 @pytest.fixture(scope="session")
 def test_settings():

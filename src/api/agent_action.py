@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 __all__ = [
     "AGENT_ACTIONS_IN_CORE",
     "AGENT_ACTIVITY_IN_CORE",
+    "AGENT_DIGEST_IN_CORE",
     "APPROVAL_SURFACES_IN_CORE",
     "AGENT_ACTION_KEY",
     "NO_SIDE_EFFECT",
@@ -76,6 +77,14 @@ AGENT_ACTIVITY_IN_CORE = (
     APPROVAL_SURFACES_IN_CORE
     and importlib.util.find_spec("fleetmule_core.services.agent_activity_service")
     is not None
+)
+
+#: Whether it also carries Molly's per-user digest, which ships no earlier than
+#: the feed it reports from. Until then the digest routes are not mounted and its
+#: hourly beat is not scheduled.
+AGENT_DIGEST_IN_CORE = (
+    AGENT_ACTIVITY_IN_CORE
+    and importlib.util.find_spec("fleetmule_core.services.agent_digest") is not None
 )
 
 #: The OpenAPI operation extension carrying the declaration.

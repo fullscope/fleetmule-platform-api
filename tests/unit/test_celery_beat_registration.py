@@ -67,6 +67,23 @@ def test_the_domain_event_relay_is_schedulable(app):
     assert entry["schedule"] == 15.0
 
 
+def test_the_digest_pass_is_schedulable(app):
+    """Beat is the digest's only trigger, and the hour it runs on has to come
+    from a wall clock: a float interval is reset by every deploy, and this
+    service ships more than once a day."""
+    from celery.schedules import crontab  # noqa: PLC0415
+
+    from src.api.agent_action import AGENT_DIGEST_IN_CORE  # noqa: PLC0415
+
+    entry = app.conf.beat_schedule.get("send-agent-digests")
+    if not AGENT_DIGEST_IN_CORE:
+        assert entry is None, "scheduled at a pin that cannot run it"
+        return
+    assert entry["task"] in app.tasks
+    assert isinstance(entry["schedule"], crontab)
+    assert entry["schedule"].minute == {5}
+
+
 def test_quest_sites_daily_and_monthly_are_schedulable(app):
     daily = app.conf.beat_schedule["sync-quest-sites-daily"]
     monthly = app.conf.beat_schedule["sync-quest-sites-full-monthly"]

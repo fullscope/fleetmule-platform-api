@@ -83,6 +83,11 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "reject_agent_action",
         "undo_agent_action",
         "record_agent_action_feedback",
+        # a person's own digest — reading it records the click-through it
+        # exists to measure, so a tool call would count as somebody opening
+        # theirs. The preferences beside it are tagged: saying when a digest
+        # arrives is a setting, not a reading of one.
+        "get_agent_digest",
     }
 )
 
@@ -102,6 +107,7 @@ _PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
     "reject_agent_action": "fleetmule_core.services.agent_actions",
     "undo_agent_action": "fleetmule_core.services.agent_actions",
     "record_agent_action_feedback": "fleetmule_core.services.agent_actions",
+    "get_agent_digest": "fleetmule_core.services.agent_digest",
 }
 
 

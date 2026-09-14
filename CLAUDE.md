@@ -44,7 +44,8 @@ there, and both fail silently when broken:
   broker.** Nothing raises, nothing retries, and no metric moves — it simply
   never runs until something subscribes. `APP_AGENT_QUEUE_NAME` (default
   `celery`) is what moves the agent families — `AGENT_TASK_GLOBS`:
-  `agent_runner`, `background_agent`, `autopilot`, `agent_actions` — onto a dedicated queue, and
+  `agent_runner`, `background_agent`, `autopilot`, `agent_actions`,
+  `agent_digests` — onto a dedicated queue, and
   it stays on the default until a worker consuming `agents` is actually running
   in that environment. Setting it is a deploy-time change, not a code change,
   and the value is stripped and rejected when blank for the same reason: a
@@ -57,8 +58,8 @@ there, and both fail silently when broken:
   agent runs included — a reaper behind the wedge it clears is useless. Work
   that sits *inside* a glob but must not follow it is listed by exact name in
   `AGENT_QUEUE_EXCEPTIONS` (exact names beat globs in Celery's router), the same
-  device the permit sweepers, the permit-health orchestrator and the two
-  agent-action sweeps use.
+  device the permit sweepers, the permit-health orchestrator, the two
+  agent-action sweeps and the digest pass use.
   `tests/workers/test_agent_queue_routing.py` and `test_permit_sweeper_routing.py`
   hold both rules.
 
@@ -471,8 +472,11 @@ decision on a proposal past its deadline before anything records the lapse —
 approving it would answer 410. Nor does the feed show anyone what their own
 routes hide: no tasks without `tasks.view`, and without `tasks.delete` only the
 Molly tasks they created or are assigned to; no inbox triage without
-`autopilot.view`; no runs without `automations.view` — core's `Visibility`,
-which no read defaults. Each page and summary names what that left out in
+`autopilot.view`; no runs without `automations.view` — core's
+`reader_visibility`, which the digest reads too, or on a core without it the
+router's copy of that rule, which `test_agent_activity_adapter.py` holds equal
+to core's; either builds a `Visibility` no read defaults. Each page and summary
+names what that left out in
 `hidden`, so an empty feed is not read as Molly having done nothing. The
 activity log marks Molly's entries with `performed_by_agent`: the ones written
 under her name with no user behind them — `audit_service.record_agent`'s,
@@ -485,6 +489,37 @@ items validates each one again, without the context the service accounts
 arrive in. Her actor name and `users.is_service` are looked up rather than
 imported, so the log still boots on a core that predates them, and marks
 nothing as hers there.
+
+Molly's per-user digest is fleetmule-core's `agent_digest`, run from here.
+Nothing is built or sent until `APP_AGENT_DIGESTS_ENABLED` is on — off by
+default, because on, everyone who may approve Molly's requests is emailed a
+digest daily unless they chose otherwise. The carrier-wide daily brief is
+unchanged by it: the digest replaces that brief only for the people who get
+one, and today that is the approvers alone.
+`tasks/agent_digests.send_agent_digests` is an hourly beat at minute five on the
+default queue (`AGENT_QUEUE_EXCEPTIONS`): core builds and records every digest
+due that hour — the row goes in before anything is sent, and its unique index
+keeps each digest to one, so the Redis lock around the pass only saves work —
+and the pass delivers each as a `molly_digest` notification, in the app and by
+email or Telegram as the person's preferences say. With `APP_DIGEST_LLM_POLISH`
+on, each goes instead to `polish_agent_digest`, which `AGENT_TASK_GLOBS` routes
+to `APP_AGENT_QUEUE_NAME`, so turn it on only where a worker consumes that
+queue. It rewrites the list into a few sentences through
+`build_unattended_run_model` and the scheduled-run output guard, then refuses a
+question mark or a reply-seeking phrase wherever it sits, `[SUB_AGENT_` or
+`[ERROR:`, and anything longer than a summary; a refusal, a failed model call, a
+carrier out of credit, or a digest too near `POLISH_GRACE` for a rewrite to
+land in time sends the list. A digest still pending after `POLISH_GRACE` is sent
+as its list by the next pass, and core's row lock means that and a rewrite
+never both send. `/users/me/digest-preferences` is tagged `agent:user_prefs`
+like the notification preferences: a `PUT` changes only the fields it names, a
+null returns one to its default, and naming none is a 422. The digest itself,
+`GET /users/me/agent-digests/{id}`, is untagged, because opening it records its
+click-through (`opened_at`), and it answers 404 to anyone but its reader, and to
+a reader no longer at its carrier; the socket sends `agent.digest.ready` to that
+reader alone. None of it is mounted or scheduled at a core pin without the
+digest (`AGENT_DIGEST_IN_CORE`), and the conftest marker is
+`requires_agent_digest_core`.
 
 Both headless runners — `agent_runner` and `event_agent_runner` — act as Molly's
 service user instead of the identity they resolved (the creator, a trigger's
