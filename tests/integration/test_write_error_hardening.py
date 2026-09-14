@@ -39,6 +39,7 @@ from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
 from httpx import AsyncClient
+from sqlalchemy.exc import IntegrityError
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
@@ -235,7 +236,9 @@ class TestCreateTaskErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to create task" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to create task"
 
     @pytest.mark.asyncio
     async def test_create_task_happy_path(
@@ -299,7 +302,9 @@ class TestCompleteTaskErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to complete task" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to complete task"
 
 
 # ---------------------------------------------------------------------------
@@ -340,7 +345,9 @@ class TestCreateDocumentErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to create document" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to create document"
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +731,9 @@ class TestDeleteTaskErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to delete task" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to delete task"
 
 
 # ---------------------------------------------------------------------------
@@ -762,7 +771,9 @@ class TestCreateSubtaskErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to create subtask" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to create subtask"
 
 
 # ---------------------------------------------------------------------------
@@ -807,7 +818,9 @@ class TestDeleteDocumentErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to delete document" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to delete document"
 
 
 # ---------------------------------------------------------------------------
@@ -847,7 +860,9 @@ class TestCreateCredentialErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to create credential" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to create credential"
 
 
 # ---------------------------------------------------------------------------
@@ -886,7 +901,9 @@ class TestCreatePermitErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to create permit" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to create permit"
 
 
 # ---------------------------------------------------------------------------
@@ -1033,3 +1050,122 @@ class TestCreatePMScheduleErrorHardening:
         body = response.json()
         assert "detail" in body
         assert "Failed to create PM schedule" in body["detail"]
+
+
+# ---------------------------------------------------------------------------
+# The 500 body itself — a clean JSON error that says nothing about the row
+# ---------------------------------------------------------------------------
+
+
+class TestErrorDetailDoesNotLeakStatementText:
+    """A handled 500 must not hand the caller the statement that failed.
+
+    Every handler above turns an unexpected exception into a 500 with a
+    ``detail``. Building that ``detail`` from ``str(exc)`` is the natural way to
+    write it and is a data leak: ``DB_ENGINE_OPTIONS`` never sets
+    ``hide_parameters``, so SQLAlchemy renders the SQL *and its bound values*
+    into ``str`` — a driver's name and email on ``create_driver``, a portal
+    password on ``create_credential``. ``logger.exception(..., error=str(exc))``
+    already keeps all of it for operators, so the response costs nothing by
+    being generic.
+
+    The exception is built the way SQLAlchemy builds one rather than as a
+    hand-written string, because the rendering is the thing under test: a test
+    asserting against a string it wrote itself would pass over a change in how
+    SQLAlchemy formats errors.
+
+    Two entry points, not all eighteen: the assertion is about the shape every
+    one of these handlers shares, and these are the two carrying the worst
+    payloads. The other sixteen are held by their own hardening cases, which
+    now compare ``detail`` for **equality** — asserting the prefix with ``in``
+    passes a handler that has gone back to ``f"...: {exc}"``, which is why the
+    cases covering handlers still on that pattern were left as they are rather
+    than tightened into a failure.
+    """
+
+    @staticmethod
+    def _db_error(statement: str, params: tuple) -> IntegrityError:
+        return IntegrityError(statement, params, Exception("UNIQUE constraint failed"))
+
+    @staticmethod
+    def _assert_clean(detail: str, prefix: str, secrets: tuple[str, ...]) -> None:
+        assert detail.startswith(prefix), detail
+        assert "[SQL:" not in detail, detail
+        assert "[parameters:" not in detail, detail
+        for secret in secrets:
+            assert secret not in detail, f"{secret!r} reached the response body"
+
+    @pytest.mark.asyncio
+    async def test_create_credential_500_carries_no_password(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_leak_credential@example.com")
+        carrier = await _make_carrier(db)
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        exc = self._db_error(
+            "INSERT INTO client_credentials (client_id, username, password) "
+            "VALUES (?, ?, ?)",
+            (carrier.id, "portal-user", "hunter2-portal-password"),
+        )
+        with patch(
+            "src.api.v1.endpoints.credentials.link_credential_to_permit_config",
+            new_callable=AsyncMock,
+            side_effect=exc,
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/credentials/",
+                json={
+                    "portal_name": "Example Portal",
+                    "username": "portal-user",
+                    "password": "hunter2-portal-password",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        self._assert_clean(
+            response.json()["detail"],
+            "Failed to create credential",
+            ("hunter2-portal-password", "client_credentials"),
+        )
+
+    @pytest.mark.asyncio
+    async def test_create_driver_500_carries_no_driver_pii(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ) -> None:
+        user = await _make_user(db, "harden_leak_driver@example.com")
+        carrier = await _make_carrier(db)
+        await _give_access(db, user, carrier)
+        token = _token(user)
+
+        exc = self._db_error(
+            "INSERT INTO drivers (first_name, last_name, email) VALUES (?, ?, ?)",
+            ("Jane", "Doe", "jane.doe@example.com"),
+        )
+        with patch(
+            "src.api.v1.endpoints.drivers.driver_service.create_driver",
+            new_callable=AsyncMock,
+            side_effect=exc,
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/drivers/",
+                json={
+                    "first_name": "Jane",
+                    "last_name": "Doe",
+                    "email": "jane.doe@example.com",
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+        assert response.status_code == 500
+        self._assert_clean(
+            response.json()["detail"],
+            "Failed to create driver",
+            ("jane.doe@example.com", "INSERT INTO drivers"),
+        )

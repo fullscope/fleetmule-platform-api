@@ -9,6 +9,7 @@ from fleetmule_core.constants.required_documents import (
     global_applies_to,
     is_global_doc_type,
 )
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.document import (
@@ -560,77 +561,95 @@ async def create_document(
     client: ClientDep,
 ) -> Any:
     """Record a document upload in the database."""
-    _reject_global_type_for_entity_upload(
-        document_in.entity_type, document_in.document_type
-    )
+    try:
+        _reject_global_type_for_entity_upload(
+            document_in.entity_type, document_in.document_type
+        )
 
-    # Create document record
-    document = EntityDocument(client_id=client.id, **document_in.model_dump())
-    await document.save(db)
+        # Create document record
+        document = EntityDocument(client_id=client.id, **document_in.model_dump())
+        await document.save(db)
 
-    # In-app notification for document upload (skip for eSign template docs)
-    _doc_type_lower = (document_in.document_type or "").lower()
-    if not _doc_type_lower.startswith("esign"):
-        try:
-            from fleetmule_core.services.notification_service import (
-                notify_document_uploaded,
-            )
+        # In-app notification for document upload (skip for eSign template docs)
+        _doc_type_lower = (document_in.document_type or "").lower()
+        if not _doc_type_lower.startswith("esign"):
+            try:
+                from fleetmule_core.services.notification_service import (
+                    notify_document_uploaded,
+                )
 
-            _et_str = (
-                document_in.entity_type.value
-                if hasattr(document_in.entity_type, "value")
-                else str(document_in.entity_type)
-            )
-            await notify_document_uploaded(
-                client_id=client.id,
-                entity_type=_et_str,
-                entity_id=document_in.entity_id,
-                entity_name=await _resolve_entity_display_name(
-                    db, _et_str, document_in.entity_id
-                ),
-                doc_name=document_in.document_type or "Document",
-                db=db,
-            )
-        except Exception:
-            logger.exception(
-                "document_uploaded_notification_failed",
-                client_id=client.id,
-            )
+                _et_str = (
+                    document_in.entity_type.value
+                    if hasattr(document_in.entity_type, "value")
+                    else str(document_in.entity_type)
+                )
+                await notify_document_uploaded(
+                    client_id=client.id,
+                    entity_type=_et_str,
+                    entity_id=document_in.entity_id,
+                    entity_name=await _resolve_entity_display_name(
+                        db, _et_str, document_in.entity_id
+                    ),
+                    doc_name=document_in.document_type or "Document",
+                    db=db,
+                )
+            except Exception:
+                logger.exception(
+                    "document_uploaded_notification_failed",
+                    client_id=client.id,
+                )
 
-        # Auto-close any open AI task tracking this document (best-effort).
-        try:
-            from fleetmule_core.services.task_autoclose_service import (
-                maybe_autoclose_for_entity,
-            )
+            # Auto-close any open AI task tracking this document (best-effort).
+            try:
+                from fleetmule_core.services.task_autoclose_service import (
+                    maybe_autoclose_for_entity,
+                )
 
-            await maybe_autoclose_for_entity(
-                db,
-                client_id=client.id,
-                entity_type=_et_str,
-                entity_id=document_in.entity_id,
-                signal=f"document:{(document_in.document_type or '').strip()}",
-            )
-        except Exception:
-            logger.exception(
-                "document_create_task_autoclose_failed",
-                client_id=client.id,
-            )
+                await maybe_autoclose_for_entity(
+                    db,
+                    client_id=client.id,
+                    entity_type=_et_str,
+                    entity_id=document_in.entity_id,
+                    signal=f"document:{(document_in.document_type or '').strip()}",
+                )
+            except Exception:
+                logger.exception(
+                    "document_create_task_autoclose_failed",
+                    client_id=client.id,
+                )
 
-    # Trigger OCR (async)
-    # ocr_service.process_document.delay(document.id)
+        # Trigger OCR (async)
+        # ocr_service.process_document.delay(document.id)
 
-    # Opportunistic compliance rescan so a newly-recorded document that
-    # satisfies a required-document check resolves any stale "missing"/expiry
-    # alert promptly instead of waiting for an unrelated trigger (SUP-55).
-    _dispatch_compliance_rescan(client.id)
+        # Opportunistic compliance rescan so a newly-recorded document that
+        # satisfies a required-document check resolves any stale "missing"/expiry
+        # alert promptly instead of waiting for an unrelated trigger (SUP-55).
+        _dispatch_compliance_rescan(client.id)
 
-    # Reload with files relationship to avoid MissingGreenlet on serialization
-    result = await db.exec(
-        select(EntityDocument)
-        .where(EntityDocument.id == document.id)
-        .options(selectinload(EntityDocument.files))
-    )
-    return result.one()
+        # Reload with files relationship to avoid MissingGreenlet on serialization
+        result = await db.exec(
+            select(EntityDocument)
+            .where(EntityDocument.id == document.id)
+            .options(selectinload(EntityDocument.files))
+        )
+        return result.one()
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_document_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create document",
+        ) from exc
 
 
 @router.post(
@@ -1394,19 +1413,37 @@ async def delete_document(
     document: DocumentDep,
 ) -> None:
     """Hard delete the document record and its associated EntityDocumentFile rows."""
-    await document.delete(db)
-    logger.info(
-        "document_deleted",
-        document_id=document.id,
-        user_id=current_user.id,
-        client_id=client.id,
-    )
+    try:
+        await document.delete(db)
+        logger.info(
+            "document_deleted",
+            document_id=document.id,
+            user_id=current_user.id,
+            client_id=client.id,
+        )
 
-    # Opportunistic compliance rescan: deleting a document can re-trigger a
-    # "missing document" alert (or leave a stale expiry alert dangling) —
-    # nothing previously re-ran generate_client_alerts() after a delete, so
-    # deleted documents' alerts sat unresolved indefinitely (SUP-94).
-    _dispatch_compliance_rescan(client.id)
+        # Opportunistic compliance rescan: deleting a document can re-trigger a
+        # "missing document" alert (or leave a stale expiry alert dangling) —
+        # nothing previously re-ran generate_client_alerts() after a delete, so
+        # deleted documents' alerts sat unresolved indefinitely (SUP-94).
+        _dispatch_compliance_rescan(client.id)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "delete_document_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete document",
+        ) from exc
 
 
 @router.patch(
