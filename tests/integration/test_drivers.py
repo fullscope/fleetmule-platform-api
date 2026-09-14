@@ -25,7 +25,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     assign_carrier_role,
     auto_assign_carrier_owner,
 )
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.security import get_password_hash
@@ -227,6 +227,115 @@ class TestDriversListEndpoint:
         assert resp_desc.status_code == 200
         desc_numbers = [d["license_number"] for d in resp_desc.json()["items"]]
         assert desc_numbers == ["C300", "B200", "A100"]
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_name_orders_alphabetically(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """sort_by=name orders by first then last name, ignoring case."""
+        test_client = Client(
+            name="Sort Drivers By Name Test",
+            usdot_number="2929293",
+            driver_count=4,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        # Created out of order; lowercase "bravo" sorts after uppercase "Alpha"
+        # only when case is ignored.
+        for i, (first_name, last_name) in enumerate(
+            [
+                ("bravo", "Young"),
+                ("Alpha", "Zulu"),
+                ("Alpha", "adams"),
+                ("Charlie", "Brown"),
+            ]
+        ):
+            driver = Driver(
+                client_id=test_client.id,
+                first_name=first_name,
+                last_name=last_name,
+                email=f"name-sort-{i}@example.com",
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            )
+            await driver.save(db)
+
+        def names(resp: Response) -> list[str]:
+            return [f"{d['first_name']} {d['last_name']}" for d in resp.json()["items"]]
+
+        resp_asc = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"sort_by": "name", "sort_order": "asc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp_asc.status_code == 200
+        assert names(resp_asc) == [
+            "Alpha adams",
+            "Alpha Zulu",
+            "bravo Young",
+            "Charlie Brown",
+        ]
+
+        resp_desc = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/",
+            params={"sort_by": "name", "sort_order": "desc"},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp_desc.status_code == 200
+        assert names(resp_desc) == [
+            "Charlie Brown",
+            "bravo Young",
+            "Alpha Zulu",
+            "Alpha adams",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_name_same_name_stable_across_pages(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Drivers sharing a name page in id order, so none repeats or goes missing."""
+        test_client = Client(
+            name="Sort Drivers Same Name Test",
+            usdot_number="2929294",
+            driver_count=3,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        driver_ids = []
+        for i in range(3):
+            driver = Driver(
+                client_id=test_client.id,
+                first_name="Sam",
+                last_name="Lee",
+                email=f"same-name-{i}@example.com",
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            )
+            await driver.save(db)
+            driver_ids.append(driver.id)
+
+        seen_ids = []
+        for page in (1, 2, 3):
+            resp = await client.get(
+                f"/api/v1/carriers/{test_client.id}/drivers/",
+                params={
+                    "sort_by": "name",
+                    "sort_order": "asc",
+                    "page": page,
+                    "size": 1,
+                },
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert resp.status_code == 200
+            seen_ids.extend(d["id"] for d in resp.json()["items"])
+
+        assert seen_ids == sorted(driver_ids)
 
     @pytest.mark.asyncio
     async def test_list_drivers_co_driver_resolves_current_vehicle(

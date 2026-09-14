@@ -51,7 +51,8 @@ def apply_sorting(
         stmt: SQLAlchemy select statement.
         sort_params: SortParams with sort_by and sort_order fields.
         allowed_columns: Mapping of param name -> SQLAlchemy column,
-            e.g. {"created_at": Driver.created_at}.
+            e.g. {"created_at": Driver.created_at}. A tuple of columns
+            orders by each in turn, all in the requested direction.
         default_column: Column to sort by if sort_by is None or not in
             allowed_columns.
 
@@ -66,9 +67,10 @@ def apply_sorting(
         column = default_column
 
     if column is not None:
+        columns = column if isinstance(column, tuple) else (column,)
         if sort_params.sort_order == "asc":
-            stmt = stmt.order_by(column.asc())
+            stmt = stmt.order_by(*(c.asc() for c in columns))
         else:
-            stmt = stmt.order_by(column.desc())
+            stmt = stmt.order_by(*(c.desc() for c in columns))
 
     return stmt

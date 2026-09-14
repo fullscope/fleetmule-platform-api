@@ -8,6 +8,7 @@ from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_service, fleet_service
+from sqlalchemy import func
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
@@ -83,6 +84,13 @@ async def list_drivers(
         sort,
         allowed_columns={
             "created_at": Driver.created_at,
+            # Name as displayed ("First Last"), case-insensitive; id keeps
+            # drivers sharing a name in a stable order across pages.
+            "name": (
+                func.lower(Driver.first_name),
+                func.lower(Driver.last_name),
+                Driver.id,
+            ),
             "first_name": Driver.first_name,
             "last_name": Driver.last_name,
             "lifecycle_stage": Driver.lifecycle_stage,
