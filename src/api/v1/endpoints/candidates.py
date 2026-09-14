@@ -524,14 +524,32 @@ async def create_candidate(
     client: ClientDep,
 ) -> Any:
     """Create a new candidate."""
-    data = candidate_in.model_dump()
-    await resolve_recruiter_assignment(db, client.id, data)
-    return await hiring_service.create_candidate(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        data=data,
-    )
+    try:
+        data = candidate_in.model_dump()
+        await resolve_recruiter_assignment(db, client.id, data)
+        return await hiring_service.create_candidate(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            data=data,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_candidate_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create candidate",
+        ) from exc
 
 
 # ──────────────────────────────────────────────
@@ -962,6 +980,19 @@ async def archive_candidate(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "archive_candidate_failed",
+            client_id=candidate.client_id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete candidate",
+        ) from exc
 
 
 @router.post(
@@ -5199,11 +5230,19 @@ async def regenerate_psp_pdf(
     from fleetmule_core.services.psp_service.pdf import build_psp_pdf
     from fleetmule_core.services.screening_report_service import attach_screening_report
 
-    if candidate.psp_raw_response is None:
-        raise HTTPException(
-            status_code=400,
-            detail="No stored PSP response — re-run PSP to generate a fresh report.",
-        )
+    # Which FMCSA payload to render from. A PSP run started through Molly
+    # before the raw response was persisted has none, and refusing those was
+    # the bug 940e715d fixed: the summary counts and driver identity are enough
+    # for a report, and the detail tables simply render empty. Refuse only when
+    # no PSP has ever been run — then there is nothing to report at all.
+    raw_response = candidate.psp_raw_response
+    if raw_response is None:
+        if not candidate.psp_status and not candidate.psp_order_id:
+            raise HTTPException(
+                status_code=400,
+                detail="No PSP check on record — run PSP to generate a report.",
+            )
+        raw_response = {}
 
     order = PspOrderResult(
         status=candidate.psp_status or "",
@@ -5213,7 +5252,7 @@ async def regenerate_psp_pdf(
         violation_count=candidate.psp_violation_count,
         crash_count=candidate.psp_crash_count,
         oos_rate=candidate.psp_oos_rate,
-        raw=candidate.psp_raw_response,
+        raw=raw_response,
         auth_code=None,
     )
 
@@ -5225,7 +5264,7 @@ async def regenerate_psp_pdf(
         _PSP_REPORT_EXPIRY_HOURS = 120
         from fleetmule_core.services.psp_service.fmcsa_provider import extract_auth_code
 
-        auth_code = extract_auth_code(candidate.psp_raw_response)
+        auth_code = extract_auth_code(raw_response)
         if auth_code and candidate.psp_ordered_at:
             ordered_at = candidate.psp_ordered_at
             # SQLite returns naive datetimes; treat them as UTC.
@@ -5262,7 +5301,7 @@ async def regenerate_psp_pdf(
         # Fallback: build from the stored JSON response.
         if not pdf_bytes:
             pdf_bytes = await asyncio.to_thread(
-                build_psp_pdf, candidate, candidate.psp_raw_response, order
+                build_psp_pdf, candidate, raw_response, order
             )
 
         filename = f"PSP_{candidate.last_name or 'driver'}_{candidate.psp_order_id or 'unknown'}.pdf"
@@ -5604,6 +5643,20 @@ async def complete_step_manually(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Access denied"
         ) from None
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception(
+            "complete_step_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            step=body.step,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to complete step",
+        ) from exc
 
 
 @router.post(

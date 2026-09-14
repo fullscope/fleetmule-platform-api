@@ -751,7 +751,10 @@ class TestGetVehicleDetailErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "unexpected serialization failure" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to load vehicle"
+        assert "unexpected serialization failure" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -1161,7 +1164,10 @@ class TestCreateVehicleErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "DB constraint violation" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to create vehicle"
+        assert "DB constraint violation" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -1255,7 +1261,10 @@ class TestUpdateVehicleErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "unexpected DB error" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to update vehicle"
+        assert "unexpected DB error" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------

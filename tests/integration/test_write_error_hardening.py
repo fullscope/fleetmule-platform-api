@@ -165,7 +165,9 @@ class TestCreateCandidateErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to create candidate" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to create candidate"
 
     @pytest.mark.asyncio
     async def test_create_candidate_happy_path(
@@ -493,7 +495,9 @@ class TestArchiveCandidateErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to delete candidate" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to delete candidate"
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +534,9 @@ class TestCompleteStepErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to complete step" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to complete step"
 
 
 # ---------------------------------------------------------------------------

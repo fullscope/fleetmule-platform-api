@@ -138,7 +138,9 @@ class TestListDriversErrorHardening:
         assert response.status_code == 500
         body = response.json()
         assert "detail" in body
-        assert "Failed to load drivers" in body["detail"]
+        # Equality, not ``in``: a handler that goes back to
+        # ``detail=f"...: {exc}"`` still contains the prefix.
+        assert body["detail"] == "Failed to load drivers"
 
 
 class TestGetCredentialErrorHardening:
