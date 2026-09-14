@@ -169,6 +169,7 @@ from src.schemas.driver import (
     DriverCreate,
     DriverRead,
     DriverUpdate,
+    PossibleDuplicateRead,
     ScreeningRunResult,
 )
 from src.schemas.driver_application import (
@@ -185,7 +186,7 @@ from src.schemas.driver_application import (
     UnemploymentPeriodCreate,
     ViolationCreate,
 )
-from src.services import attribution_read
+from src.services import attribution_read, duplicate_read
 from src.settings.settings import get_settings
 from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
@@ -848,6 +849,27 @@ async def get_candidate_readiness(
     return await candidate_readiness_service.build_for_candidate(
         db, candidate=candidate
     )
+
+
+@router.get(
+    "/{candidate_id}/possible-duplicates",
+    response_model=list[PossibleDuplicateRead],
+    dependencies=[Depends(require_carrier_permission("hiring.view"))],
+    operation_id="list_candidate_possible_duplicates",
+)
+async def list_candidate_possible_duplicates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    candidate: DriverDep,
+) -> Any:
+    """Other live records at this carrier that look like the same person.
+
+    Empty for almost every candidate.  A non-empty answer means this person's
+    history is split across two rows — documents, PEV and the application are
+    each keyed to one row id, so one of the two profiles will look partly
+    empty.  Reading this merges nothing.
+    """
+    return await duplicate_read.list_possible_duplicates(db, candidate)
 
 
 @router.get(

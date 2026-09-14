@@ -2021,3 +2021,109 @@ class TestUpdateDriverErrorHardening:
         data = response.json()
         assert "detail" in data
         assert "integrity constraint violated" in data["detail"]
+
+
+class TestDriverPossibleDuplicates:
+    """Test GET /api/v1/carriers/{client_id}/drivers/{driver_id}/possible-duplicates"""
+
+    async def _setup_client_with_membership(
+        self, db: AsyncSession, user: User, usdot: str, name: str
+    ) -> Client:
+        test_client = Client(
+            name=name,
+            usdot_number=usdot,
+            driver_count=0,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        membership = UserClientMembership(
+            user_id=user.id,
+            client_id=test_client.id,
+            access_scope="full",
+        )
+        await membership.save(db)
+        await auto_assign_carrier_owner(db, user=user, carrier=test_client)
+        return test_client
+
+    async def _create_driver(
+        self, db: AsyncSession, client_id: int, email: str, **overrides
+    ) -> Driver:
+        fields: dict = {
+            "first_name": "Amir",
+            "last_name": "Acosta",
+            "status": "active",
+            "driver_type": "company",
+            "lifecycle_stage": LifecycleStage.active,
+        }
+        fields.update(overrides)
+        driver = Driver(client_id=client_id, email=email, **fields)
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    async def test_returns_the_other_live_record_holding_the_history(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The split this warns about: one person, two records, half the data each."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD111111", "Possible Duplicates"
+        )
+        restored = await self._create_driver(db, test_client.id, "amir@example.com")
+        twin = await self._create_driver(
+            db,
+            test_client.id,
+            "Amir@example.com",
+            lifecycle_stage=LifecycleStage.onboarding,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{restored.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert [d["id"] for d in data] == [twin.id]
+        assert data[0]["match_reasons"] == ["email"]
+        assert data[0]["lifecycle_stage"] == "onboarding"
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_for_a_driver_with_no_twin(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD222222", "Possible Duplicates Alone"
+        )
+        alone = await self._create_driver(db, test_client.id, "alone@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{alone.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []
+
+    @pytest.mark.asyncio
+    async def test_archived_twin_is_not_warned_about(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A duplicate the carrier already put away is not a split to act on."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD333333", "Possible Duplicates Archived"
+        )
+        live = await self._create_driver(db, test_client.id, "arch@example.com")
+        await self._create_driver(
+            db,
+            test_client.id,
+            "arch@example.com",
+            archived_at=datetime.now(UTC),
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{live.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == []
