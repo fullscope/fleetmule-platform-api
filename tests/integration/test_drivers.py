@@ -2105,6 +2105,33 @@ class TestDriverPossibleDuplicates:
         assert response.json() == []
 
     @pytest.mark.asyncio
+    async def test_requires_drivers_view_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier membership alone is not enough — the gate is drivers.view."""
+        test_client = await self._setup_client_with_membership(
+            db, admin_user, "PD444444", "Possible Duplicates RBAC"
+        )
+        membership = UserClientMembership(
+            user_id=test_user.id, client_id=test_client.id, access_scope="full"
+        )
+        await membership.save(db)
+        driver = await self._create_driver(db, test_client.id, "rbac@example.com")
+
+        response = await client.get(
+            f"/api/v1/carriers/{test_client.id}/drivers/{driver.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert response.status_code == 403
+
+    @pytest.mark.asyncio
     async def test_archived_twin_is_not_warned_about(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
