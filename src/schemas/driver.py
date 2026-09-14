@@ -1,5 +1,7 @@
 """Driver schemas — re-exported from fleetmule-core."""
 
+from datetime import datetime
+
 from fleetmule_core.schemas.driver import (  # noqa: F401
     CandidateListItem,
     CDLScanResult,
@@ -9,7 +11,7 @@ from fleetmule_core.schemas.driver import (  # noqa: F401
     DriverTerminateRequest,
     DriverUpdate,
 )
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from src.schemas.application_question import (
     CandidateQuestionAnswerRead,
@@ -42,3 +44,25 @@ class DriverDetailRead(DriverRead):
     question_answers: list[CandidateQuestionAnswerRead] = Field(default_factory=list)
     #: Where they came from. Null when the apply link carried no tags.
     referral: CandidateReferralRead | None = None
+
+
+class PossibleDuplicateRead(BaseModel):
+    """Another live record at this carrier that looks like the same person.
+
+    Surfaced on the driver/candidate profile so a carrier can see that a
+    person's history is split across two rows.  Nothing is merged — documents,
+    PEV and the application stay where they are; this only says where the
+    other half is.
+    """
+
+    id: int
+    first_name: str
+    last_name: str
+    email: str | None = None
+    license_number: str | None = None
+    lifecycle_stage: str | None = None
+    status: str | None = None
+    created_at: datetime | None = None
+    #: Stable keys explaining the match: ``email``, ``license_number``,
+    #: ``name_and_dob``.
+    match_reasons: list[str] = Field(default_factory=list)
