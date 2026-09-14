@@ -169,7 +169,12 @@ class TestSafetyEventPollSkipsWebhookRegistered:
             db,
             carrier,
             webhook_id=None,
-            last_sync_at=datetime.now() - timedelta(minutes=5),  # noqa: DTZ005
+            # Naive *UTC*, which is what SQLite gives back from a
+            # DateTime(timezone=True) column — not naive local. Using
+            # ``datetime.now()`` made the elapsed time the machine's UTC offset
+            # plus five minutes, so this passed on a UTC runner and dispatched
+            # a sync on any developer west of it.
+            last_sync_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=5),
             sync_interval_minutes=60,
         )
 

@@ -130,9 +130,7 @@ class TestGeneratedManifestCarriesTheUserPrefsTools:
         assert not unusable, f"generator rejected operations: {unusable}"
         return {e["operation_id"]: e for e in manifest["tools"]}
 
-    def test_the_domain_holds_exactly_these_operations(
-        self, manifest_entries
-    ) -> None:
+    def test_the_domain_holds_exactly_these_operations(self, manifest_entries) -> None:
         emitted = {
             oid
             for oid, entry in manifest_entries.items()

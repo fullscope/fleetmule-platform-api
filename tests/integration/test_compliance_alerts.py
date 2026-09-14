@@ -8,6 +8,7 @@ import pytest_asyncio
 from fleetmule_core.constants.required_documents import resolve_effective_required_types
 from fleetmule_core.models.carrier import (
     CDL_CATEGORY,
+    DOC_CATEGORY_PREFIX,
     Alert,
     AlertSeverity,
     AlertStatus,
@@ -25,6 +26,8 @@ from fleetmule_core.models.driver import (
     VehicleStatus,
 )
 from fleetmule_core.services.compliance_service import (
+    EXPIRY_ALERT_WINDOW_DAYS,
+    EXPIRY_CRITICAL_THRESHOLD_DAYS,
     _auto_resolve_stale_alerts,
     _check_cdl_expiry,
     _check_document_expiry,
@@ -33,7 +36,7 @@ from fleetmule_core.services.compliance_service import (
     generate_client_alerts,
 )
 from sqlalchemy.ext.asyncio import AsyncEngine
-from sqlmodel import select
+from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 # ---------------------------------------------------------------------------
@@ -340,7 +343,7 @@ class TestCheckCdlExpiry:
     async def test_critical_when_expiring_soon(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880007")
-        expiry = datetime.now(UTC) + timedelta(days=15)
+        expiry = datetime.now(UTC) + timedelta(days=EXPIRY_CRITICAL_THRESHOLD_DAYS)
         driver = await _make_driver(
             db,
             carrier.id,
@@ -365,7 +368,7 @@ class TestCheckCdlExpiry:
     async def test_warning_when_expiring_moderately(self, sqlmodel_db: AsyncSession):
         db = sqlmodel_db
         carrier = await _make_carrier(db, "8880008")
-        expiry = datetime.now(UTC) + timedelta(days=60)
+        expiry = datetime.now(UTC) + timedelta(days=EXPIRY_ALERT_WINDOW_DAYS - 5)
         driver = await _make_driver(
             db,
             carrier.id,
@@ -529,7 +532,8 @@ class TestCheckDocumentExpiry:
             "driver",
             driver.id,
             "Medical Card",
-            expiry_date=datetime.now(UTC) + timedelta(days=60),
+            expiry_date=datetime.now(UTC)
+            + timedelta(days=EXPIRY_ALERT_WINDOW_DAYS - 5),
         )
 
         new_count, _ = await _check_document_expiry(
@@ -564,7 +568,8 @@ class TestCheckDocumentExpiry:
             "driver",
             driver.id,
             "Medical Card",
-            expiry_date=datetime.now(UTC) + timedelta(days=15),
+            expiry_date=datetime.now(UTC)
+            + timedelta(days=EXPIRY_CRITICAL_THRESHOLD_DAYS),
         )
 
         new_count, _ = await _check_document_expiry(
@@ -641,7 +646,8 @@ class TestCheckDocumentExpiry:
             "driver",
             driver.id,
             "Medical Card",
-            expiry_date=datetime.now(UTC) + timedelta(days=15),
+            expiry_date=datetime.now(UTC)
+            + timedelta(days=EXPIRY_CRITICAL_THRESHOLD_DAYS),
             status=DocumentStatus.rejected,
         )
 
@@ -678,7 +684,8 @@ class TestCheckDocumentExpiry:
             "vehicle",
             vehicle.id,
             "Annual vehicle inspection certificate",
-            expiry_date=datetime.now(UTC) + timedelta(days=20),
+            expiry_date=datetime.now(UTC)
+            + timedelta(days=EXPIRY_CRITICAL_THRESHOLD_DAYS),
         )
 
         new_count, _ = await _check_document_expiry(
@@ -713,7 +720,8 @@ class TestCheckDocumentExpiry:
             "driver",
             driver.id,
             "CDL Front",
-            expiry_date=datetime.now(UTC) + timedelta(days=45),
+            expiry_date=datetime.now(UTC)
+            + timedelta(days=EXPIRY_ALERT_WINDOW_DAYS - 5),
             status=DocumentStatus.pending_review,
         )
 
@@ -769,7 +777,16 @@ class TestCheckDocumentExpiry:
 
         vehicles: list[Vehicle] = []
         resolved = await _auto_resolve_stale_alerts(
-            db, carrier.id, carrier, [driver], vehicles
+            # No VehicleAssignment rows anywhere in this module, so no driver is
+            # assigned. The argument only decides whether an
+            # ``unassigned_vehicle`` alert resolves; the alerts here are
+            # document ones.
+            db,
+            carrier.id,
+            carrier,
+            [driver],
+            vehicles,
+            set(),
         )
         await db.flush()
 
@@ -817,7 +834,16 @@ class TestCheckDocumentExpiry:
 
         vehicles: list[Vehicle] = []
         resolved = await _auto_resolve_stale_alerts(
-            db, carrier.id, carrier, [driver], vehicles
+            # No VehicleAssignment rows anywhere in this module, so no driver is
+            # assigned. The argument only decides whether an
+            # ``unassigned_vehicle`` alert resolves; the alerts here are
+            # document ones.
+            db,
+            carrier.id,
+            carrier,
+            [driver],
+            vehicles,
+            set(),
         )
         await db.flush()
 
@@ -865,7 +891,16 @@ class TestCheckDocumentExpiry:
 
         vehicles: list[Vehicle] = []
         resolved = await _auto_resolve_stale_alerts(
-            db, carrier.id, carrier, [driver], vehicles
+            # No VehicleAssignment rows anywhere in this module, so no driver is
+            # assigned. The argument only decides whether an
+            # ``unassigned_vehicle`` alert resolves; the alerts here are
+            # document ones.
+            db,
+            carrier.id,
+            carrier,
+            [driver],
+            vehicles,
+            set(),
         )
         await db.flush()
 
@@ -906,7 +941,8 @@ class TestCheckDocumentExpiry:
             "driver",
             driver.id,
             "Medical card",
-            expiry_date=datetime.now(UTC) + timedelta(days=15),
+            expiry_date=datetime.now(UTC)
+            + timedelta(days=EXPIRY_CRITICAL_THRESHOLD_DAYS),
             status=DocumentStatus.valid,
         )
         await db.flush()
@@ -991,6 +1027,10 @@ class TestGenerateClientAlerts:
                 Alert.status == AlertStatus.active,
                 Alert.entity_type == "driver",
                 Alert.entity_id == driver.id,
+                # Document alerts only. A scan of an active driver with no
+                # vehicle also raises an ``unassigned_vehicle`` alert on the
+                # same driver, which these counts are not about.
+                col(Alert.category).startswith(DOC_CATEGORY_PREFIX),
             )
         )
         driver_alerts = list(alerts_result.all())
@@ -1037,6 +1077,10 @@ class TestGenerateClientAlerts:
                 Alert.status == AlertStatus.active,
                 Alert.entity_type == "driver",
                 Alert.entity_id == driver.id,
+                # Document alerts only. A scan of an active driver with no
+                # vehicle also raises an ``unassigned_vehicle`` alert on the
+                # same driver, which these counts are not about.
+                col(Alert.category).startswith(DOC_CATEGORY_PREFIX),
             )
         )
         driver_alerts = list(alerts_result.all())
@@ -1095,6 +1139,10 @@ class TestGenerateClientAlerts:
                 Alert.status == AlertStatus.active,
                 Alert.entity_type == "driver",
                 Alert.entity_id == driver.id,
+                # Document alerts only. A scan of an active driver with no
+                # vehicle also raises an ``unassigned_vehicle`` alert on the
+                # same driver, which these counts are not about.
+                col(Alert.category).startswith(DOC_CATEGORY_PREFIX),
             )
         )
         driver_alerts = list(driver_alerts_result.all())
