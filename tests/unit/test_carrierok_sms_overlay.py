@@ -50,6 +50,12 @@ def _full_profile() -> dict:
         "iss_value": "45",
         "iss_recommendation": "PASS",
         "iss_recommendation_reason": "Sufficient Data",
+        "inspections_vehicle_out_of_service_pct": "0.24",
+        "natl_avg_oos_vehicle": "0.2226",
+        "oos_alert_vehicle": True,
+        "inspections_driver_out_of_service_pct": "0.009",
+        "natl_avg_oos_driver": "0.0667",
+        "oos_alert_driver": False,
         "basic_measure_unsafe_driving": "0.84",
         "basic_percentile_unsafe_driving": 0.72,
         "intervention_threshold_unsafe_driving": 0.65,
@@ -115,6 +121,11 @@ async def test_overlay_merges_iss_and_marks_source_mixed() -> None:
     assert out.carrier_overview.iss_score == "45"
     assert out.carrier_overview.iss_recommendation == "PASS"
     assert out.carrier_overview.iss_recommendation_reason == "Sufficient Data"
+    assert out.inspections_vehicle_oos_rate == 24.0
+    assert out.vehicle_oos_above_average is True
+    assert out.inspections_driver_oos_rate == pytest.approx(0.9)
+    assert out.driver_oos_above_average is False
+    assert out.carrier_overview.vehicle_oos_rate_national_average == "22.3"
     crash = next(i for i in out.basic_scores if i.category_key == "crash_indicator")
     assert crash.percentile == 88.0
     assert crash.exceeds_threshold is True
@@ -142,6 +153,56 @@ async def test_overlay_creates_overview_when_missing() -> None:
     assert out.carrier_overview is not None
     assert out.carrier_overview.iss_score == "45"
     assert out.carrier_overview.iss_recommendation == "PASS"
+
+
+@pytest.mark.asyncio
+async def test_overlay_preserves_existing_oos_when_snapshot_has_none() -> None:
+    response = _response(
+        inspections_vehicle_oos_rate=15.5,
+        inspections_driver_oos_rate=8.3,
+        vehicle_oos_above_average=False,
+    )
+    snap = parse_profile_item({"dot_number": "3452424", "iss_value": "60"})
+    with (
+        patch(f"{SERVICE}.is_carrierok_enabled", return_value=True),
+        patch(
+            f"{SERVICE}.get_snapshot_record",
+            new_callable=AsyncMock,
+            return_value=object(),
+        ),
+        patch(f"{SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+        patch(f"{SERVICE}.snapshot_from_record", return_value=snap),
+    ):
+        out = await _with_carrierok_sms_overlay(AsyncMock(), "3452424", response)
+
+    assert out.inspections_vehicle_oos_rate == 15.5
+    assert out.inspections_driver_oos_rate == 8.3
+    assert out.vehicle_oos_above_average is False
+    assert out.carrier_overview is not None
+    assert out.carrier_overview.iss_score == "60"
+
+
+@pytest.mark.asyncio
+async def test_overlay_driver_sub_one_percent_stays_sub_one_percent() -> None:
+    """0.009 decimal → 0.9%. Must not become 90% anywhere on the response."""
+    response = _response(inspections_driver_oos_rate=5.0)
+    snap = parse_profile_item(_full_profile())
+    with (
+        patch(f"{SERVICE}.is_carrierok_enabled", return_value=True),
+        patch(
+            f"{SERVICE}.get_snapshot_record",
+            new_callable=AsyncMock,
+            return_value=object(),
+        ),
+        patch(f"{SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+        patch(f"{SERVICE}.snapshot_from_record", return_value=snap),
+    ):
+        out = await _with_carrierok_sms_overlay(AsyncMock(), "3452424", response)
+
+    assert out.inspections_driver_oos_rate == pytest.approx(0.9)
+    assert out.inspections_driver_oos_rate < 1.5
+    assert out.driver_oos_above_average is False
+    assert out.driver_oos_national_average == pytest.approx(6.67)
 
 
 def test_invalidate_basics_caches_drops_both_dots() -> None:

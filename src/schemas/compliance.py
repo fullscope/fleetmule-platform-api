@@ -141,6 +141,7 @@ class CarrierSafetyOverview(BaseModel):
     out_of_service_date: str | None = None
     driver_oos_rate_national_average: str | None = None
     vehicle_oos_rate_national_average: str | None = None
+    hazmat_oos_rate_national_average: str | None = None
     iss_recommendation: str | None = None
     iss_recommendation_reason: str | None = None
 
@@ -150,6 +151,13 @@ class ComplianceBasicsResponse(BaseModel):
     inspections_total: int | None = None
     inspections_vehicle_oos_rate: float | None = None
     inspections_driver_oos_rate: float | None = None
+    inspections_hazmat_oos_rate: float | None = None
+    vehicle_oos_national_average: float | None = None
+    driver_oos_national_average: float | None = None
+    hazmat_oos_national_average: float | None = None
+    vehicle_oos_above_average: bool | None = None
+    driver_oos_above_average: bool | None = None
+    hazmat_oos_above_average: bool | None = None
     crashes_total: int | None = None
     crashes_fatal: int | None = None
     crashes_injury: int | None = None

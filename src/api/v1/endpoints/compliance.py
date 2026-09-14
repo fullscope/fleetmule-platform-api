@@ -165,7 +165,7 @@ async def _with_carrierok_sms_overlay(
     dot: str,
     response: ComplianceBasicsResponse,
 ) -> ComplianceBasicsResponse:
-    """Overlay cached CarrierOK measures/percentiles/ISS; enqueue a lazy refresh.
+    """Overlay cached CarrierOK measures/percentiles/ISS/OOS; enqueue a lazy refresh.
 
     Peer group, inspections, and violations on ``basic_scores`` are unchanged.
     The in-process FMCSA cache is *not* mutated — overlay is applied per request
@@ -176,6 +176,7 @@ async def _with_carrierok_sms_overlay(
         get_snapshot_record,
         is_carrierok_enabled,
         overlay_carrierok_basics,
+        overlay_carrierok_oos,
         snapshot_from_record,
     )
 
@@ -189,24 +190,30 @@ async def _with_carrierok_sms_overlay(
         return response
 
     overlaid_scores = overlay_carrierok_basics(response.basic_scores, parsed)
+    oos_update = overlay_carrierok_oos(parsed)
+    overview_oos = oos_update.get("overview")
+    oos_fields = {key: value for key, value in oos_update.items() if key != "overview"}
     overview = response.carrier_overview
-    iss_update: dict[str, str | None] = {}
+    overview_update: dict[str, str | None] = {}
     if parsed.iss_value is not None:
-        iss_update["iss_score"] = parsed.iss_value
+        overview_update["iss_score"] = parsed.iss_value
     if parsed.iss_recommendation is not None:
-        iss_update["iss_recommendation"] = parsed.iss_recommendation
+        overview_update["iss_recommendation"] = parsed.iss_recommendation
     if parsed.iss_recommendation_reason is not None:
-        iss_update["iss_recommendation_reason"] = parsed.iss_recommendation_reason
-    if overview is None and iss_update:
-        overview = CarrierSafetyOverview(**iss_update)
-    elif overview is not None and iss_update:
-        overview = overview.model_copy(update=iss_update)
+        overview_update["iss_recommendation_reason"] = parsed.iss_recommendation_reason
+    if isinstance(overview_oos, dict):
+        overview_update.update(overview_oos)
+    if overview is None and overview_update:
+        overview = CarrierSafetyOverview(**overview_update)
+    elif overview is not None and overview_update:
+        overview = overview.model_copy(update=overview_update)
     return response.model_copy(
         update={
             "basic_scores": overlaid_scores,
             "carrier_overview": overview,
             "source": "mixed",
             "sms_snapshot_date": parsed.snapshot_date,
+            **oos_fields,
         }
     )
 
