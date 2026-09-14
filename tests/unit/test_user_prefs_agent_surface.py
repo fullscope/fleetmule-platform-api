@@ -53,6 +53,12 @@ USER_PREFS_OPERATIONS: dict[str, tuple[str, str]] = {
         "PUT",
         "/api/v1/users/me/inbox-channel-notifications",
     ),
+    # The Molly digest's own two, tagged agent:user_prefs beside the rest. The
+    # fleetmule-agents side keeps the matching pins — its prompt names every
+    # tool, and carrier_guard has to exempt the route or the tool refuses for
+    # want of a carrier it does not need.
+    "get_digest_preferences": ("GET", "/api/v1/users/me/digest-preferences"),
+    "update_digest_preferences": ("PUT", "/api/v1/users/me/digest-preferences"),
 }
 
 
@@ -124,7 +130,7 @@ class TestGeneratedManifestCarriesTheUserPrefsTools:
         assert not unusable, f"generator rejected operations: {unusable}"
         return {e["operation_id"]: e for e in manifest["tools"]}
 
-    def test_the_domain_holds_exactly_these_five_operations(
+    def test_the_domain_holds_exactly_these_operations(
         self, manifest_entries
     ) -> None:
         emitted = {
