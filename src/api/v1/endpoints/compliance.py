@@ -140,6 +140,26 @@ def _get_fresh_basics_cache(dot: str, now: float) -> ComplianceBasicsResponse | 
     return cached.data
 
 
+def invalidate_basics_caches(*dot_numbers: str) -> None:
+    """Drop in-process BASIC / SMS Output / SearchMule caches for these USDOTs."""
+    from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
+        clear_sms_output_cache,
+    )
+    from fleetmule_core.integrations.searchmule import (
+        clear_basics_percentiles_cache,
+    )
+
+    seen: set[str] = set()
+    for raw in dot_numbers:
+        dot = (raw or "").strip()
+        if not dot or dot in seen:
+            continue
+        seen.add(dot)
+        _basics_cache.pop(dot, None)
+        clear_sms_output_cache(dot)
+        clear_basics_percentiles_cache(dot)
+
+
 async def _with_carrierok_sms_overlay(
     db: AsyncSession,
     dot: str,
@@ -159,10 +179,11 @@ async def _with_carrierok_sms_overlay(
         snapshot_from_record,
     )
 
-    record = await get_snapshot_record(db, dot)
-    await enqueue_refresh_if_needed(db, dot, record)
     if not is_carrierok_enabled():
         return response
+
+    record = await get_snapshot_record(db, dot)
+    await enqueue_refresh_if_needed(db, dot, record)
     parsed = snapshot_from_record(record)
     if parsed is None:
         return response
@@ -176,7 +197,9 @@ async def _with_carrierok_sms_overlay(
         iss_update["iss_recommendation"] = parsed.iss_recommendation
     if parsed.iss_recommendation_reason is not None:
         iss_update["iss_recommendation_reason"] = parsed.iss_recommendation_reason
-    if overview is not None and iss_update:
+    if overview is None and iss_update:
+        overview = CarrierSafetyOverview(**iss_update)
+    elif overview is not None and iss_update:
         overview = overview.model_copy(update=iss_update)
     return response.model_copy(
         update={
@@ -818,26 +841,28 @@ async def get_basic_percentiles(
         snapshot_from_record,
     )
 
-    record = await get_snapshot_record(db, client.usdot_number)
-    await enqueue_refresh_if_needed(db, client.usdot_number, record)
-    parsed = snapshot_from_record(record)
-    if parsed is not None and is_carrierok_enabled():
-        cok_result = basics_percentiles_from_snapshot(parsed)
-        return ComplianceBasicsPercentilesResponse(
-            basics=[
-                BasicPercentileScore(
-                    category=item.label,
-                    category_key=item.category_key,
-                    percentile=item.percentile,
-                    threshold=item.threshold,
-                    exceeds_threshold=item.exceeds_threshold,
+    if is_carrierok_enabled():
+        record = await get_snapshot_record(db, client.usdot_number)
+        await enqueue_refresh_if_needed(db, client.usdot_number, record)
+        parsed = snapshot_from_record(record)
+        if parsed is not None:
+            cok_result = basics_percentiles_from_snapshot(parsed)
+            if cok_result.basics:
+                return ComplianceBasicsPercentilesResponse(
+                    basics=[
+                        BasicPercentileScore(
+                            category=item.label,
+                            category_key=item.category_key,
+                            percentile=item.percentile,
+                            threshold=item.threshold,
+                            exceeds_threshold=item.exceeds_threshold,
+                        )
+                        for item in cok_result.basics
+                    ],
+                    source=cok_result.source,
+                    snapshot_month=cok_result.snapshot_month,
+                    available=True,
                 )
-                for item in cok_result.basics
-            ],
-            source=cok_result.source,
-            snapshot_month=cok_result.snapshot_month,
-            available=bool(cok_result.basics),
-        )
 
     result = await fetch_basics_percentiles(client.usdot_number)
     if result is None or not result.basics:
@@ -911,6 +936,7 @@ async def predict_basic_scores(
             months_ahead=months_ahead,
             total_power_units=pu,
             mcs150_mileage=mileage,
+            dot_number=client.usdot_number,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -971,7 +997,10 @@ async def get_basics_by_vin(
     snap_date = datetime.now(UTC).date()
     try:
         rows = await compute_basic_impacts_by_vin(
-            db, client_id=client.id, snap_date=snap_date
+            db,
+            client_id=client.id,
+            snap_date=snap_date,
+            dot_number=client.usdot_number,
         )
     except Exception as exc:
         logger.error(
@@ -2310,23 +2339,16 @@ async def sync_compliance_data(
     basics_result: dict | None = None
     try:
         # Drop in-process basics + SMS Output + SearchMule caches so next GET recomputes.
-        _basics_cache.pop(client.usdot_number, None)
-        from fleetmule_core.integrations.fmcsa.fmcsa_sms_output_service import (
-            clear_sms_output_cache,
-        )
-        from fleetmule_core.integrations.searchmule import (
-            clear_basics_percentiles_cache,
-        )
-
-        clear_sms_output_cache(client.usdot_number)
-        clear_basics_percentiles_cache(client.usdot_number)
+        invalidate_basics_caches(client.usdot_number)
         from fleetmule_core.services.carrierok_sms_service import (
             enqueue_refresh_if_needed,
             get_snapshot_record,
+            is_carrierok_enabled,
         )
 
-        cok_record = await get_snapshot_record(db, client.usdot_number)
-        await enqueue_refresh_if_needed(db, client.usdot_number, cok_record)
+        if is_carrierok_enabled():
+            cok_record = await get_snapshot_record(db, client.usdot_number)
+            await enqueue_refresh_if_needed(db, client.usdot_number, cok_record)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )
