@@ -156,6 +156,7 @@ class ComplianceBasicsResponse(BaseModel):
     crashes_tow: int | None = None
     carrier_overview: CarrierSafetyOverview | None = None
     source: Literal["fmcsa", "socrata_sms", "computed", "mixed"] | None = None
+    sms_snapshot_date: str | None = None
 
 
 class BasicPercentileScore(BaseModel):

@@ -159,7 +159,7 @@ async def _with_carrierok_sms_overlay(
     )
 
     record = await get_snapshot_record(db, dot)
-    enqueue_refresh_if_needed(dot, record)
+    await enqueue_refresh_if_needed(db, dot, record)
     if not is_carrierok_enabled():
         return response
     parsed = snapshot_from_record(record)
@@ -168,19 +168,21 @@ async def _with_carrierok_sms_overlay(
 
     overlaid_scores = overlay_carrierok_basics(response.basic_scores, parsed)
     overview = response.carrier_overview
-    if overview is not None and parsed.iss_value:
-        overview = overview.model_copy(
-            update={
-                "iss_score": parsed.iss_value,
-                "iss_recommendation": parsed.iss_recommendation,
-                "iss_recommendation_reason": parsed.iss_recommendation_reason,
-            }
-        )
+    iss_update: dict[str, str | None] = {}
+    if parsed.iss_value is not None:
+        iss_update["iss_score"] = parsed.iss_value
+    if parsed.iss_recommendation is not None:
+        iss_update["iss_recommendation"] = parsed.iss_recommendation
+    if parsed.iss_recommendation_reason is not None:
+        iss_update["iss_recommendation_reason"] = parsed.iss_recommendation_reason
+    if overview is not None and iss_update:
+        overview = overview.model_copy(update=iss_update)
     return response.model_copy(
         update={
             "basic_scores": overlaid_scores,
             "carrier_overview": overview,
-            "source": "mixed" if response.source else "mixed",
+            "source": "mixed",
+            "sms_snapshot_date": parsed.snapshot_date,
         }
     )
 
@@ -813,7 +815,7 @@ async def get_basic_percentiles(
     )
 
     record = await get_snapshot_record(db, client.usdot_number)
-    enqueue_refresh_if_needed(client.usdot_number, record)
+    await enqueue_refresh_if_needed(db, client.usdot_number, record)
     parsed = snapshot_from_record(record)
     if parsed is not None and is_carrierok_enabled():
         cok_result = basics_percentiles_from_snapshot(parsed)
@@ -2311,7 +2313,7 @@ async def sync_compliance_data(
         )
 
         cok_record = await get_snapshot_record(db, client.usdot_number)
-        enqueue_refresh_if_needed(client.usdot_number, cok_record)
+        await enqueue_refresh_if_needed(db, client.usdot_number, cok_record)
         get_fmcsa_service().cache = type(get_fmcsa_service().cache)(
             ttl_seconds=get_fmcsa_service().cache.ttl
         )

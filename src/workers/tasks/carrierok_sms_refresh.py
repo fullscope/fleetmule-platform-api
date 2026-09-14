@@ -1,7 +1,7 @@
 """Celery task: refresh one DOT from CarrierOK ``GET /v2/profile``.
 
-Never a fleet sweep. Invoked lazily when compliance views a carrier whose
-snapshot is missing or older than ``APP_CARRIEROK__REFRESH_AFTER_HOURS``.
+Invoked lazily when compliance views a carrier whose snapshot is missing or
+older than ``APP_CARRIEROK__REFRESH_AFTER_HOURS``. Never a fleet sweep.
 """
 
 from __future__ import annotations
@@ -13,7 +13,8 @@ from fleetmule_core.services.carrierok_sms_service.cache import (
     get_snapshot_record,
     is_carrierok_enabled,
     mark_fetch_started,
-    should_refresh,
+    snapshot_is_fresh,
+    store_negative_result,
     store_snapshot,
 )
 
@@ -34,7 +35,6 @@ logger = structlog.get_logger(__name__)
     retry_jitter=True,
 )
 def refresh_carrierok_sms(self, dot_number: str) -> dict:
-    """Fetch and persist one CarrierOK profile. Safe to call concurrently."""
     try:
         return run_async(_refresh(dot_number))
     except CarrierOkError as exc:
@@ -63,14 +63,14 @@ async def _refresh(dot_number: str) -> dict:
 
     async with get_async_db() as db:
         record = await get_snapshot_record(db, dot)
-        if not should_refresh(record):
+        if snapshot_is_fresh(record):
             return {"ok": True, "dot": dot, "skipped": True, "reason": "fresh"}
 
         await mark_fetch_started(db, dot)
         try:
             fetched = await fetch_profile(dot)
             if fetched is None:
-                await clear_fetch_started(db, dot)
+                await store_negative_result(db, dot)
                 return {"ok": False, "dot": dot, "reason": "not_found"}
             await store_snapshot(
                 db,
@@ -83,6 +83,17 @@ async def _refresh(dot_number: str) -> dict:
                 "dot": dot,
                 "snapshot_date": fetched.snapshot.snapshot_date,
             }
+        except CarrierOkError as exc:
+            if exc.status_code == 402:
+                await store_negative_result(db, dot)
+                logger.error(
+                    "carrierok_sms_refresh_billing",
+                    dot=dot,
+                    error=str(exc),
+                )
+                return {"ok": False, "dot": dot, "reason": "billing"}
+            await clear_fetch_started(db, dot)
+            raise
         except Exception:
             await clear_fetch_started(db, dot)
             raise
