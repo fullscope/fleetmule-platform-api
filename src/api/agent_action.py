@@ -25,17 +25,26 @@ always held for approval — when none fits.
 from __future__ import annotations
 
 import importlib.util
+from typing import TYPE_CHECKING
 
 from fleetmule_core.settings import get_settings as get_core_settings
 
+if TYPE_CHECKING:
+    from fleetmule_core.services.agent_policy.service import ResolvedAgentPolicy
+    from sqlalchemy.ext.asyncio import AsyncSession
+
 __all__ = [
     "AGENT_ACTIONS_IN_CORE",
+    "AGENT_ACTIVITY_IN_CORE",
+    "AGENT_DIGEST_IN_CORE",
     "APPROVAL_SURFACES_IN_CORE",
     "AGENT_ACTION_KEY",
     "NO_SIDE_EFFECT",
     "agent_action",
     "declared_action",
     "governed_carriers",
+    "paused_policy",
+    "pause_in_force",
     "policy_in_force",
 ]
 
@@ -59,6 +68,23 @@ APPROVAL_SURFACES_IN_CORE = (
     AGENT_ACTIONS_IN_CORE
     and importlib.util.find_spec("fleetmule_core.services.agent_actions.events")
     is not None
+)
+
+#: Whether it also carries the activity feed — what Molly did, read from every
+#: table her work is written to — which ships no earlier than the approval
+#: surfaces. Until then ``/agent-activity`` is not mounted.
+AGENT_ACTIVITY_IN_CORE = (
+    APPROVAL_SURFACES_IN_CORE
+    and importlib.util.find_spec("fleetmule_core.services.agent_activity_service")
+    is not None
+)
+
+#: Whether it also carries Molly's per-user digest, which ships no earlier than
+#: the feed it reports from. Until then the digest routes are not mounted and its
+#: hourly beat is not scheduled.
+AGENT_DIGEST_IN_CORE = (
+    AGENT_ACTIVITY_IN_CORE
+    and importlib.util.find_spec("fleetmule_core.services.agent_digest") is not None
 )
 
 #: The OpenAPI operation extension carrying the declaration.
@@ -103,3 +129,32 @@ def policy_in_force(carrier_id: int, enabled: bool) -> bool:
     changes nothing she does.
     """
     return enabled and carrier_id in governed_carriers()
+
+
+def pause_in_force(carrier_id: int, paused: bool) -> bool:
+    """Whether a pause holds Molly back for a carrier right now.
+
+    Wherever agent actions are switched on for it, whether or not the policy is
+    enabled: fm-core's ``decide()`` asks about the pause before it asks whether
+    the policy is on, so a paused carrier's governed writes are refused either
+    way, and a run started regardless could change nothing.
+    """
+    return paused and carrier_id in governed_carriers()
+
+
+async def paused_policy(
+    db: AsyncSession, carrier_id: int
+) -> ResolvedAgentPolicy | None:
+    """The carrier's policy when a pause holds Molly back, or ``None``.
+
+    See :func:`pause_in_force`. Its settings half comes first, so a carrier
+    agent actions are not switched on for is answered without a query.
+    """
+    if carrier_id not in governed_carriers():
+        return None
+    from fleetmule_core.services.agent_policy.service import (  # noqa: PLC0415
+        resolve_policy,
+    )
+
+    policy = await resolve_policy(db, carrier_id)
+    return policy if pause_in_force(carrier_id, policy.paused) else None

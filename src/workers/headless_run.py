@@ -36,15 +36,22 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import structlog
 from fleetmule_core.models.carrier_role import CarrierRole
-from fleetmule_core.models.scheduled_task import ScheduledTask
+from fleetmule_core.models.scheduled_task import (
+    RunStatus,
+    ScheduledTask,
+    ScheduledTaskRun,
+)
 from fleetmule_core.models.user import User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+
+from src.api.agent_action import paused_policy
 
 logger = structlog.get_logger()
 
@@ -291,6 +298,89 @@ async def preflight_headless_run(
             )
 
     return user
+
+
+#: What :func:`pause_refusal` answers when it could not tell whether Molly is
+#: paused — the one refusal a caller may offer to retry.
+PAUSE_CHECK_FAILED = "Could not check whether Molly is paused for this carrier"
+
+
+async def pause_refusal(db: AsyncSession, client_id: int) -> str | None:
+    """Why Molly may not work unattended for *client_id* now, or ``None``.
+
+    The first half of a sentence, for the caller to finish with what it did
+    not do. Every unattended surface asks this one question, so none can grow
+    its own answer. A check that fails refuses too: going ahead would run Molly
+    straight through a pause, while refusing costs one run with the reason on
+    it. The check has its own savepoint, because on PostgreSQL a failed
+    statement would otherwise abort the transaction the refusal is written in.
+    """
+    try:
+        async with db.begin_nested():
+            policy = await paused_policy(db, client_id)
+    except Exception:
+        logger.error(
+            "headless_run_pause_check_failed", carrier_id=client_id, exc_info=True
+        )
+        return PAUSE_CHECK_FAILED
+    if policy is None:
+        return None
+    reason = f" ({policy.pause_reason})" if policy.pause_reason else ""
+    return f"Molly is paused for this carrier{reason}"
+
+
+def _worked(run: ScheduledTaskRun) -> bool:
+    """Whether a worker started *run*.
+
+    Whatever closes a run nobody ran records no start, or — a trigger that could
+    not queue it, a cooldown that coalesced it away, a runner that never found
+    it, a pause — one instant as both its start and its finish, which a run that
+    actually ran never has. fleetmule-core's activity feed tells the two apart
+    the same way.
+    """
+    return run.started_at is not None and run.started_at != run.finished_at
+
+
+async def close_run_while_paused(
+    db: AsyncSession, run: ScheduledTaskRun, *, client_id: int
+) -> bool:
+    """Close *run* before it starts if Molly is paused for its carrier.
+
+    Returns ``True`` when it closed the run, and the caller stops there. Both
+    headless runners ask this before they mark a run ``running``, so a paused
+    Molly calls no model, spends no credit, books no usage row and delivers
+    nothing. What still reaches here is a run queued before the pause landed,
+    one started by hand during it, or one the dispatcher created when its own
+    check could not answer: the scheduler holds her due automations and the
+    dispatcher skips her event triggers while she is paused.
+
+    The run is closed ``failed`` with a message saying why, so the automations
+    page shows when it was refused. One nobody ran (:func:`_worked`), even one
+    already closed, is closed the way the dispatcher closes a run a cooldown
+    coalesced away — this instant as its start and its finish — so the
+    activity feed leaves it out as work nobody did. One a worker had started —
+    reclaimed from a killed worker, or a failed run redelivered — keeps the
+    times it recorded, because that work happened; only running it again is
+    refused.
+    """
+    refusal = await pause_refusal(db, client_id)
+    if refusal is None:
+        return False
+
+    now = datetime.now(UTC)
+    run.status = RunStatus.failed
+    if _worked(run):
+        run.finished_at = run.finished_at or now
+        run.error_message = f"{refusal}, so it was not run again."
+    else:
+        run.started_at = now
+        run.finished_at = now
+        run.duration_ms = 0
+        run.error_message = f"{refusal}, so this run did not go ahead."
+    db.add(run)
+    await db.commit()
+    logger.info("headless_run_closed_while_paused", carrier_id=client_id, run_id=run.id)
+    return True
 
 
 def build_headless_deps(

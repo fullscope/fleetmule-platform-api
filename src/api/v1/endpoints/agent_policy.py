@@ -118,9 +118,9 @@ async def get_agent_policy(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """Read-only: Molly's autonomy policy for this carrier. Report its levels,
-    pause, shadow mode and caps as limits in force only when ``in_force`` is
-    true; otherwise they are recorded but not applied. Use
+    """Read-only: Molly's autonomy policy for this carrier. Its levels, shadow
+    mode and caps apply only when ``in_force`` is true, and a pause whenever
+    ``agent_actions_on`` is; otherwise they are recorded, not applied. Use
     ``effective_autonomy``, not ``autonomy``. Molly cannot change any of it —
     that needs someone who manages her settings, usually the owner or an admin;
     say so rather than offering to.
@@ -276,11 +276,20 @@ async def pause_agent_policy(
 ) -> Any:
     """Pause Molly for this carrier, keeping the policy intact.
 
-    Where the policy is in force (``in_force``), a paused policy refuses every
-    write it governs — ``decide()`` answers ``policy_paused`` — so Molly's
-    writes stop; elsewhere the pause is recorded and reported and stops nothing.
-    Either way her carrier role is kept, so an automation here still runs with
-    her narrow role instead of falling back to its author's.
+    Wherever agent actions are switched on for this carrier
+    (``agent_actions_on``) — even while the policy is disabled, since
+    ``decide()`` asks about the pause first — a pause refuses every write the
+    gate governs (``policy_paused``); her scheduled AI Agent automations
+    (``cron_agent``) wait, neither run nor skipped, and one run by hand is
+    closed without starting; the triggers that would wake her for an event are
+    skipped; and a background job she was handed does not start — until she is
+    resumed. Elsewhere the pause is recorded and reported and holds nothing.
+    Anything a person approves, before the pause or during it, still runs, and
+    so does a change held for quiet hours. Inbox Autopilot, the deterministic
+    event handlers and every other scheduled automation — the daily brief and
+    proactive follow-ups among them — are not governed by it. Pausing leaves
+    her carrier role as it is, so resuming needs no second step, and where the
+    policy is enabled an automation never falls back to running as its author.
 
     Distinct from ``enabled = false``: the configuration and her carrier
     membership both survive, so resuming is one click rather than a settings

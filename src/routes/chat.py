@@ -1472,6 +1472,60 @@ def _build_streaming_response(
             )
         )
 
+    async def _emit_credential_prompt(payload: dict[str, Any]) -> str:
+        """Push a ``data-credential-prompt`` chunk carrying a setup link.
+
+        Web chat has no bot layer to step in front of the model for one
+        message, so the single-use link *is* this surface's answer: the
+        password is typed into a page instead of into the conversation, and
+        never crosses the chat transport at all.
+
+        Returns the line the agent relays. Always transient and never persisted
+        onto the assistant message: a bearer capability to set this carrier's
+        portal password must not survive in a conversation anyone reloads —
+        unlike the file and action cards beside it, which are meant to.
+
+        A malformed payload is refused rather than dropped: every other emitter
+        here logs and returns, because losing a card costs a render. Losing
+        this one costs the person the only way they had to answer, while the
+        model tells them they were asked.
+        """
+        setup_url = payload.get("setup_url") if isinstance(payload, dict) else None
+        portal = payload.get("portal") if isinstance(payload, dict) else None
+        if not isinstance(setup_url, str) or not isinstance(portal, str) or not portal:
+            logger.warning(
+                "chat_credential_prompt_invalid_payload",
+                conversation_id=str(conversation_id),
+                keys=sorted(str(k) for k in payload)
+                if isinstance(payload, dict)
+                else [],
+            )
+            return (
+                "[ERROR:PROMPT_FAILED] I couldn't put a secure prompt in front "
+                "of them. Ask them to add the login under Settings → "
+                "Credentials."
+            )
+        await queue.put(
+            _encode_ui_message_chunk(
+                {
+                    "type": "data-credential-prompt",
+                    "data": {
+                        "portal": portal,
+                        "setup_url": setup_url,
+                        "fields": [str(f) for f in (payload.get("fields") or []) if f],
+                        "expires_at": payload.get("expires_at"),
+                    },
+                    "transient": True,
+                }
+            )
+        )
+        return (
+            f"I've put a secure {portal} sign-in form in this chat — it opens "
+            "once, expires shortly, and what they type goes straight to the "
+            "vault. I never see it. Tell them to use that rather than typing "
+            "it here."
+        )
+
     async def _emit_guide_card(payload: dict[str, Any]) -> None:
         """Push a Vercel AI v5 ``data-guide`` chunk for an interactive guide.
 
@@ -1627,6 +1681,19 @@ def _build_streaming_response(
         and getattr(run.platform_deps, "action_card_callback", None) is None
     ):
         run.platform_deps.action_card_callback = _emit_action_card
+
+    # Lets ``start_portal_login_setup`` collect a portal password without it
+    # entering the conversation: the link goes down the stream and the person
+    # types into a page. ``credential_prompt_callback`` postdates the currently
+    # pinned ``fleetmule-agents`` tag — same ``hasattr`` guard and
+    # only-fill-when-unset rule as ``action_card_callback`` above. Without it
+    # the tool is filtered off this surface entirely rather than offered and
+    # then failed.
+    if (
+        hasattr(run.platform_deps, "credential_prompt_callback")
+        and getattr(run.platform_deps, "credential_prompt_callback", None) is None
+    ):
+        run.platform_deps.credential_prompt_callback = _emit_credential_prompt
 
     # Lets the orchestrator hand a long job to the background worker instead
     # of making the user wait for it. Wired only with a known user and a

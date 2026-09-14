@@ -48,12 +48,16 @@ _AGENT_TASKS = (
     # on the default queue in ``_STAYS_PUT`` below.
     "src.workers.tasks.event_agent_runner.execute_event_agent",
     "src.workers.tasks.background_agent.execute_background_agent",
+    # The digest's rewrite into prose: a model call, unlike the pass that
+    # queues it, which stays put below.
+    "src.workers.tasks.agent_digests.polish_agent_digest",
 )
 
 #: Imported before the registry is read, so a name below that no longer exists
 #: fails loudly instead of being absent for a boring reason.
 _TASK_MODULES = (
     "src.workers.tasks.agent_runner",
+    "src.workers.tasks.agent_digests",
     "src.workers.tasks.background_agent",
     "src.workers.tasks.automation_runner",
     "src.workers.tasks.scheduler",
@@ -84,6 +88,9 @@ _STAYS_PUT = (
     # milliseconds. The agent queue exists to keep long model runs away from
     # timer-driven work, not to collect everything the assistant touches.
     "src.workers.tasks.event_handler_runner.execute_event_handler",
+    # The digest pass reads and notifies on the hour people expect it; behind a
+    # queue of agent runs, their morning digest would arrive at lunch.
+    "src.workers.tasks.agent_digests.send_agent_digests",
 )
 
 #: Every name above that must resolve to a real task today. A routing assertion

@@ -2751,3 +2751,104 @@ class TestRecordRoadTestResultFormPdf:
         assert resp.status_code == 200
         mock_generate.assert_called_once()
         assert mock_generate.call_args.kwargs["license_number"] == "DL777777"
+
+
+# ---------------------------------------------------------------------------
+# GET /{candidate_id}/possible-duplicates
+# ---------------------------------------------------------------------------
+
+
+class TestCandidatePossibleDuplicates:
+    """The candidates twin of the drivers route, behind hiring.view."""
+
+    async def _make_candidate(
+        self, db: AsyncSession, client_id: int, **overrides
+    ) -> Driver:
+        fields: dict = {
+            "first_name": "Amir",
+            "last_name": "Acosta",
+            "email": "amir@example.com",
+            "lifecycle_stage": LifecycleStage.onboarding,
+        }
+        fields.update(overrides)
+        driver = Driver(client_id=client_id, **fields)
+        await driver.save(db)
+        return driver
+
+    @pytest.mark.asyncio
+    async def test_returns_the_other_live_record(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10001")
+        candidate = await self._make_candidate(db, c.id)
+        twin = await self._make_candidate(
+            db, c.id, email="Amir@example.com", lifecycle_stage=LifecycleStage.active
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [d["id"] for d in data] == [twin.id]
+        assert data[0]["match_reasons"] == ["email"]
+        assert data[0]["lifecycle_stage"] == "active"
+
+    @pytest.mark.asyncio
+    async def test_returns_empty_when_there_is_no_twin(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10002")
+        candidate = await self._make_candidate(db, c.id, email="alone@example.com")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200
+        assert resp.json() == []
+
+    @pytest.mark.asyncio
+    async def test_requires_hiring_view_permission(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        test_user: User,
+        test_token: str,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Carrier membership alone is not enough — the gate is hiring.view."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="PDC10003")
+        membership = UserClientMembership(
+            user_id=test_user.id, client_id=c.id, access_scope="full"
+        )
+        await membership.save(db)
+        candidate = await self._make_candidate(db, c.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {test_token}"},
+        )
+
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_other_carriers_candidate_is_not_reachable(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Scoping is the dependency's job; assert it holds for this route too."""
+        mine = await _make_client_with_membership_app(db, admin_user, usdot="PDC10004")
+        theirs = Client(name="Someone Else", usdot_number="PDC10005")
+        await theirs.save(db)
+        stranger = await self._make_candidate(db, theirs.id)
+
+        resp = await client.get(
+            f"/api/v1/carriers/{mine.id}/candidates/{stranger.id}/possible-duplicates",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404

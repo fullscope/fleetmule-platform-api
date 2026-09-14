@@ -19,6 +19,11 @@ router = APIRouter()
 # ``carrier_id``, so the same visibility rule applies to it.
 _CHANNELS = [e.value for e in UcEventType] + [e.value for e in AgentEventType]
 
+#: Channels whose events are one person's: each reaches the user its payload
+#: names in ``user_id``, and nobody else at the carrier. A digest is that
+#: person's alone, down to which records it lists.
+_PERSONAL_CHANNELS = frozenset({AgentEventType.DIGEST_READY.value})
+
 
 async def _resolve_ws_user(
     websocket: WebSocket, token: str
@@ -69,6 +74,9 @@ def _event_visible_to(
     data: dict,
     member_carrier_ids: set[int],
     include_null: bool,
+    *,
+    channel: str,
+    user_id: int,
 ) -> bool:
     """Apply UcScope-style visibility to a UC pub/sub event payload.
 
@@ -81,11 +89,15 @@ def _event_visible_to(
             * ``carrier_id`` is non-null → visible iff in membership.
             * ``carrier_id`` is null (platform primary inbox event) →
               visible iff ``include_null``.
+        - An event on a channel in :data:`_PERSONAL_CHANNELS` must also name
+          this user in ``user_id``; carrier membership alone is not enough.
 
     Under this policy admins/super_admins do NOT receive events for
     carriers they have no ``user_carrier_roles`` row in; only their
     member carriers plus the platform primary inbox.
     """
+    if channel in _PERSONAL_CHANNELS and data.get("user_id") != user_id:
+        return False
     event_audience = data.get("audience_carrier_ids")
     if isinstance(event_audience, list):
         if not event_audience:
@@ -153,15 +165,21 @@ async def inbox_ws(websocket: WebSocket):
                 # primary inbox events (carrier_id=None) are restricted
                 # to ``include_null=True`` (admin/super_admin).  See
                 # ``_event_visible_to`` for the full rules.
-                if not _event_visible_to(data, member_carrier_ids, include_null):
+                channel = (
+                    msg["channel"]
+                    if isinstance(msg["channel"], str)
+                    else msg["channel"].decode()
+                )
+                if not _event_visible_to(
+                    data,
+                    member_carrier_ids,
+                    include_null,
+                    channel=channel,
+                    user_id=user.id,
+                ):
                     continue
 
-                event = {
-                    "event": msg["channel"]
-                    if isinstance(msg["channel"], str)
-                    else msg["channel"].decode(),
-                    "data": data,
-                }
+                event = {"event": channel, "data": data}
                 await websocket.send_json(event)
         except WebSocketDisconnect:
             pass

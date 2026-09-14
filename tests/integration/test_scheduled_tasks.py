@@ -2,13 +2,16 @@
 
 import importlib.util
 from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
 from fleetmule_core.models.scheduled_task import (
+    RunStatus,
     ScheduledTask,
+    ScheduledTaskRun,
     ScheduledTaskStatus,
     ScheduledTaskType,
 )
@@ -781,6 +784,82 @@ class TestScheduledTaskTrigger:
         assert data["status"] == "pending"
         assert data["scheduled_task_id"] == task_id
         assert data["client_id"] == carrier.id
+
+    @pytest.mark.asyncio
+    async def test_a_run_that_could_not_be_queued_is_closed_not_left_pending(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Nothing would ever execute it, and ``pending`` reads as still to come.
+
+        The response's ``error_message`` is not asserted: the read schema
+        replaces every run's message with a generic one.
+        """
+        carrier = await _make_carrier(db, "1235004")
+        await _add_membership(db, admin_user, carrier)
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Unqueued Trigger Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        task_id = create_resp.json()["id"]
+
+        from src.workers.tasks.automation_runner import execute_automation
+
+        with patch.object(
+            execute_automation, "delay", side_effect=ConnectionError("broker down")
+        ):
+            response = await client.post(
+                f"/api/v1/carriers/{carrier.id}/scheduled-tasks/{task_id}/trigger",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+
+        assert response.status_code == 201
+        data = response.json()
+        assert data["status"] == "failed"
+        assert data["started_at"] is not None
+        assert data["started_at"] == data["finished_at"]
+        run = await db.get(ScheduledTaskRun, data["id"])
+        await db.refresh(run)
+        assert run.status is RunStatus.failed
+
+    @pytest.mark.asyncio
+    async def test_a_run_a_runner_already_took_is_not_closed(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """A publish can raise after the broker took the message, and by the time
+        the route closes the run a runner may be working it."""
+        from fleetmule_core.models.scheduled_task import TriggeredBy
+
+        from src.workers.run_failure import close_unqueued_run
+
+        carrier = await _make_carrier(db, "1235005")
+        await _add_membership(db, admin_user, carrier)
+        create_resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/scheduled-tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={
+                "name": "Already Taken Task",
+                "task_type": "compliance_scan",
+                "interval_minutes": 1440,
+            },
+        )
+        run = ScheduledTaskRun(
+            scheduled_task_id=create_resp.json()["id"],
+            client_id=carrier.id,
+            status=RunStatus.running,
+            started_at=datetime.now(UTC),
+            triggered_by=TriggeredBy.manual,
+        )
+        await run.save(db)
+
+        await close_unqueued_run(db, run)
+
+        assert run.status is RunStatus.running
+        assert (run.error_message, run.finished_at) == (None, None)
 
     @pytest.mark.asyncio
     async def test_trigger_nonexistent_task_returns_404(

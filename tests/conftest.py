@@ -80,6 +80,22 @@ requires_agent_policy_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the agent autonomy policy",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
+#: is what writes ``ResolvedAgentPolicy.autonomy_lowered``. The schema reads
+#: that field through a ``getattr`` fallback so the endpoint keeps working at an
+#: older pin — and a fallback that answers for a *renamed* field answers ``{}``
+#: for ever with nothing failing. Keyed on the release having shipped rather
+#: than on the attribute a test reads, so once it has, a rename breaks the test
+#: instead of skipping it. Delete it with the pin bump past that release.
+TRUST_LOOP_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy.trust_loop")
+    is not None
+)
+requires_trust_loop_core = pytest.mark.skipif(
+    not TRUST_LOOP_IN_CORE,
+    reason="fleetmule-core pin predates the autonomy trust loop",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries agent actions — the table, the
 #: gate and the approvals — which ship in the release after the policy. The same
 #: reasoning as above, and ``src/api/agent_action.py`` keys the app's own
@@ -102,6 +118,39 @@ APPROVAL_SURFACES_IN_CORE = AGENT_ACTIONS_IN_CORE and (
 requires_approval_surfaces_core = pytest.mark.skipif(
     not APPROVAL_SURFACES_IN_CORE,
     reason="fleetmule-core pin predates the agent approval surfaces",
+)
+
+#: Whether it also carries Molly's per-user digest, which ships no earlier than
+#: the activity feed it reports from. ``src/api/agent_action.py`` keys the digest
+#: routes and beat on the same check; delete it with the pin bump past that
+#: release.
+AGENT_DIGEST_IN_CORE = APPROVAL_SURFACES_IN_CORE and all(
+    importlib.util.find_spec(module) is not None
+    for module in (
+        "fleetmule_core.services.agent_activity_service",
+        "fleetmule_core.services.agent_digest",
+    )
+)
+requires_agent_digest_core = pytest.mark.skipif(
+    not AGENT_DIGEST_IN_CORE,
+    reason="fleetmule-core pin predates Molly's digest",
+)
+
+
+#: Whether the installed ``fleetmule-core`` carries the portal-login service —
+#: the vault door behind the single-use setup page and the Telegram prompt.
+#: Same shape, same module and same reason as the three above, and derived here
+#: rather than imported from ``src.api.v1.api`` (which computes the identical
+#: check to decide the mount). Importing it would put that module ahead of
+#: ``src.core.security`` and ``src.db.models`` in this file's import order,
+#: which is load-bearing: doing so fails an OAuth rate-limit test that passes
+#: either way when its file is run alone.
+PORTAL_LOGIN_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.portal_login_service") is not None
+)
+requires_portal_login_core = pytest.mark.skipif(
+    not PORTAL_LOGIN_IN_CORE,
+    reason="fleetmule-core pin predates the portal-login service",
 )
 
 

@@ -8,6 +8,7 @@ from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_service, fleet_service
+from sqlalchemy import func
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
@@ -27,9 +28,10 @@ from src.schemas.driver import (
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
+    PossibleDuplicateRead,
 )
 from src.schemas.vehicle import VehicleAssignmentRead
-from src.services import attribution_read
+from src.services import attribution_read, duplicate_read
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
@@ -83,6 +85,13 @@ async def list_drivers(
         sort,
         allowed_columns={
             "created_at": Driver.created_at,
+            # Name as displayed ("First Last"), case-insensitive; id keeps
+            # drivers sharing a name in a stable order across pages.
+            "name": (
+                func.lower(Driver.first_name),
+                func.lower(Driver.last_name),
+                Driver.id,
+            ),
             "first_name": Driver.first_name,
             "last_name": Driver.last_name,
             "lifecycle_stage": Driver.lifecycle_stage,
@@ -151,6 +160,27 @@ async def get_driver(
     detail.question_answers = await attribution_read.load_question_answers(db, driver)
     detail.referral = await attribution_read.build_referral_read(db, driver)
     return detail
+
+
+@router.get(
+    "/{driver_id}/possible-duplicates",
+    response_model=list[PossibleDuplicateRead],
+    dependencies=[Depends(require_carrier_permission("drivers.view"))],
+    operation_id="list_driver_possible_duplicates",
+)
+async def list_driver_possible_duplicates(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    driver: DriverDep,
+) -> Any:
+    """Other live records at this carrier that look like the same person.
+
+    Empty for almost every driver.  A non-empty answer means this person's
+    history is split across two rows — documents, PEV and the application are
+    each keyed to one row id, so one of the two profiles will look partly
+    empty.  Reading this merges nothing.
+    """
+    return await duplicate_read.list_possible_duplicates(db, driver)
 
 
 @router.get(

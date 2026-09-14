@@ -195,7 +195,7 @@ async def _get_carrier_by_public_token(db: AsyncSession, carrier_token: str) -> 
 
 @router.get("/apply/config", response_model=PublicApplyConfig)
 async def get_public_apply_config() -> Any:
-    """Which application flow the universal link should open.
+    """Where the legacy universal link forwards to — the driver portal origin.
 
     Declared before ``/apply/start/{carrier_token}`` — and it does not clash
     with ``/apply/{token}`` because that route is registered later — but the
@@ -207,7 +207,6 @@ async def get_public_apply_config() -> Any:
     """
     settings = get_settings()
     return PublicApplyConfig(
-        driver_portal_apply_enabled=settings.DRIVER_PORTAL_APPLY_ENABLED,
         driver_portal_base_url=settings.DRIVER_PORTAL_BASE_URL.rstrip("/"),
     )
 
