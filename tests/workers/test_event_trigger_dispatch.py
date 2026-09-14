@@ -1,6 +1,6 @@
 """Matching a domain event to the triggers that asked for it.
 
-Four gates, and the tests that matter are the ones about *not* dispatching. A
+Five gates, and the tests that matter are the ones about *not* dispatching. A
 relay that fired every trigger on every event would still look correct on the
 happy path and would wake an agent for every notification the platform sends.
 
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import itertools
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -274,6 +274,146 @@ class TestTheCarriersGate:
             )
             == 1
         )
+
+
+class TestMollyPaused:
+    """While the autonomy policy holds Molly paused, no event wakes her.
+
+    Skipped here rather than only refused by the runner, because a run the
+    runner then closed would already count against the trigger's daily cap. The
+    deterministic handlers are not her autonomous work, so they keep going.
+    """
+
+    _CHECK = "src.services.event_trigger_dispatch.paused_policy"
+
+    async def test_a_trigger_that_wakes_her_creates_no_run_and_a_handler_still_does(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        await _trigger(db, carrier, mode="llm", handler=None)
+        handler = await _trigger(db, carrier)
+        event = await _event(db, carrier)
+
+        with patch(self._CHECK, new_callable=AsyncMock, return_value=MagicMock()):
+            dispatches = await dispatch_event(
+                db, event, redis=_redis(), carrier_settings=carrier.settings
+            )
+
+        assert [d.task_id for d in dispatches] == [handler.id]
+        runs_for = (await db.exec(select(ScheduledTaskRun.scheduled_task_id))).all()
+        assert set(runs_for) == {handler.id}
+
+    async def test_a_skipped_event_does_not_spend_the_daily_cap(self, db: AsyncSession):
+        """The reason this gate sits here, and not only in the runner."""
+        carrier = await _carrier(db)
+        await _trigger(db, carrier, mode="llm", handler=None, max_runs_per_day=1)
+
+        while_paused = await _event(db, carrier, entity_id=1)
+        with patch(self._CHECK, new_callable=AsyncMock, return_value=MagicMock()):
+            assert (
+                await dispatch_event(
+                    db, while_paused, redis=_redis(), carrier_settings=carrier.settings
+                )
+                == []
+            )
+
+        once_resumed = await _event(db, carrier, entity_id=2)
+        with patch(self._CHECK, new_callable=AsyncMock, return_value=None):
+            dispatches = await dispatch_event(
+                db, once_resumed, redis=_redis(), carrier_settings=carrier.settings
+            )
+        assert len(dispatches) == 1
+
+    async def test_she_is_asked_once_per_event_however_many_triggers_would_wake_her(
+        self, db: AsyncSession
+    ):
+        carrier = await _carrier(db)
+        for _ in range(2):
+            await _trigger(db, carrier, mode="llm", handler=None)
+        event = await _event(db, carrier)
+
+        with patch(self._CHECK, new_callable=AsyncMock, return_value=None) as asked:
+            dispatches = await dispatch_event(
+                db, event, redis=_redis(), carrier_settings=carrier.settings
+            )
+
+        assert len(dispatches) == 2
+        asked.assert_awaited_once_with(db, carrier.id)
+
+    async def test_nothing_that_would_not_wake_her_asks(self, db: AsyncSession):
+        """A handler never asks, nor does a trigger the carrier's gate refused."""
+        carrier = await _carrier(db)
+        await _trigger(db, carrier)
+        await _trigger(
+            db,
+            carrier,
+            mode="llm",
+            handler=None,
+            catalog_key="screening_verdict_summary",
+        )
+        event = await _event(db, carrier)
+
+        with patch(self._CHECK, new_callable=AsyncMock) as asked:
+            dispatches = await dispatch_event(
+                db, event, redis=_redis(), carrier_settings=carrier.settings
+            )
+
+        assert len(dispatches) == 1
+        asked.assert_not_awaited()
+
+    async def test_a_check_that_fails_dispatches_and_leaves_the_runner_to_refuse(
+        self, db: AsyncSession
+    ):
+        """Failing open, because the runner asks again before it starts anything.
+
+        Failing closed would drop this event for the trigger for good. The
+        savepoint that keeps the failure from aborting the relay's transaction
+        on PostgreSQL is not something SQLite can show: it stays usable after a
+        failed statement either way.
+        """
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier, mode="llm", handler=None)
+        event = await _event(db, carrier)
+
+        with patch(
+            self._CHECK,
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("policy lookup failed"),
+        ):
+            dispatches = await dispatch_event(
+                db, event, redis=_redis(), carrier_settings=carrier.settings
+            )
+
+        assert [d.task_id for d in dispatches] == [task.id]
+
+    async def test_what_a_failed_check_wrote_goes_with_it(self, db: AsyncSession):
+        """The savepoint, pinned the one way SQLite can show it: a check that
+        writes and then fails takes its write with it, rather than leaving it in
+        the relay's transaction to commit with the batch."""
+        carrier = await _carrier(db)
+        task = await _trigger(db, carrier, mode="llm", handler=None)
+        event = await _event(db, carrier)
+
+        async def _writes_then_fails(session: AsyncSession, _carrier_id: int):
+            session.add(
+                Carrier(
+                    name="Left behind",
+                    usdot_number=str(next(_usdot)),
+                    driver_count=0,
+                    vehicle_count=0,
+                )
+            )
+            await session.flush()
+            raise RuntimeError("policy lookup failed")
+
+        with patch(self._CHECK, new_callable=AsyncMock, side_effect=_writes_then_fails):
+            dispatches = await dispatch_event(
+                db, event, redis=_redis(), carrier_settings=carrier.settings
+            )
+
+        assert [d.task_id for d in dispatches] == [task.id]
+        left = await db.exec(select(Carrier).where(Carrier.name == "Left behind"))
+        assert left.all() == []
 
 
 class TestTheDailyCap:

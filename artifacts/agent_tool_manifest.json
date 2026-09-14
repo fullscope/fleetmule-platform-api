@@ -7673,17 +7673,6 @@
       "operation_id": "create_task",
       "parameters_json_schema": {
         "properties": {
-          "ai_dedup_key": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Ai Dedup Key"
-          },
           "assignee_ids": {
             "items": {
               "type": "integer"
@@ -7695,16 +7684,6 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "created_source": {
-            "default": "human",
-            "description": "Who created the task — a human user or an automated AI agent.",
-            "enum": [
-              "human",
-              "ai_agent"
-            ],
-            "title": "TaskCreatedSource",
-            "type": "string"
           },
           "description": {
             "anyOf": [
@@ -7795,28 +7774,6 @@
             ],
             "title": "TaskPriority",
             "type": "string"
-          },
-          "source_conversation_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Conversation Id"
-          },
-          "source_message_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Source Message Id"
           },
           "status": {
             "default": "todo",
@@ -11168,6 +11125,8 @@
       "parameters_json_schema": {
         "properties": {
           "action_id": {
+            "maximum": 2147483647,
+            "minimum": 1,
             "title": "Action Id",
             "type": "integer",
             "x-param-in": "path"
@@ -11243,7 +11202,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/agent-policy",
-      "summary": "Read-only: Molly's autonomy policy for this carrier. Report its levels, pause, shadow mode and caps as limits in force only when ``in_force`` is true; otherwise they are recorded but not applied. Use ``effective_autonomy``, not ``autonomy``. Molly cannot change any of it — that needs someone who manages her settings, usually the owner or an admin; say so rather than offering to."
+      "summary": "Read-only: Molly's autonomy policy for this carrier. Its levels, shadow mode and caps apply only when ``in_force`` is true, and a pause whenever ``agent_actions_on`` is; otherwise they are recorded, not applied. Use ``effective_autonomy``, not ``autonomy``. Molly cannot change any of it — that needs someone who manages her settings, usually the owner or an admin; say so rather than offering to."
     },
     {
       "agent_domains": [
@@ -16458,6 +16417,8 @@
           "entity_id": {
             "anyOf": [
               {
+                "maximum": 2147483647,
+                "minimum": 1,
                 "type": "integer"
               },
               {
@@ -16471,6 +16432,7 @@
             "anyOf": [
               {
                 "maxLength": 50,
+                "pattern": "^[a-z][a-z0-9_]*$",
                 "type": "string"
               },
               {
@@ -30499,7 +30461,7 @@
       },
       "path": "/api/v1/carriers/{client_id}/scheduled-tasks/{scheduled_task_id}/trigger",
       "risk_tier": "b",
-      "summary": "Runs a scheduled task now, outside its schedule. Four types always refuse and must not be retried: proactive_followup, daily_brief and compliance_reminder return 403 (outbound messages, each managed from its own settings page); event_agent returns 422 (its runs are about a specific event; a manual one has none). Otherwise returns the created run (status=pending); poll list_scheduled_task_runs."
+      "summary": "Runs a scheduled task now. Four types always refuse and must not be retried: proactive_followup, daily_brief and compliance_reminder return 403 (outbound messages managed from their own settings pages); event_agent returns 422 (a run is about a specific event; a manual one has none). Otherwise returns the run: pending, or failed if dispatch raised; check list_scheduled_task_runs before retrying."
     },
     {
       "action_type": "other",

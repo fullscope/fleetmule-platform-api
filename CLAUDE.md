@@ -103,10 +103,11 @@ runs, so behind them it would be delivering the events that wake the next runs
 from behind the last ones.
 
 It feeds `services/event_trigger_dispatch.py`, which turns one event into runs
-for the carrier's `event_agent` subscriptions. Four gates, cheapest first:
+for the carrier's `event_agent` subscriptions. Five gates, cheapest first:
 match (type, entity, source, payload conditions) → the carrier's
-`assistant.event_agents_enabled` → a daily cap → a Redis cooldown keyed on the
-*entity*, not the event. Only the last step is a guarantee: the run row's
+`assistant.event_agents_enabled` → for a trigger that wakes the orchestrator,
+whether Molly is paused (see below) → a daily cap → a Redis cooldown keyed on
+the *entity*, not the event. Only the last step is a guarantee: the run row's
 `uq_run_per_task_event` is what makes a redelivery a no-op, and everything
 above it only makes refusing cheaper. Redis being absent or broken dispatches
 rather than refuses — the index still holds, so an outage costs coalescing and
@@ -356,8 +357,10 @@ fleetmule-core's `APP_AGENT_ACTIONS_ENABLED` on, the carrier allowlisted. Anywhe
 else its levels, pause, shadow mode and caps change nothing she does, and
 `enabled` stays the one live control, through the membership grant
 `agent_runner` reads. `AgentPolicyRead.in_force` is computed from the same
-function, the GET's docstring tells the model to report limits as in force only
-when it is true, and `/pause` says the same to a reader.
+function, and the GET's docstring tells the model to report limits as in force
+only when it is true. The pause is the exception: `agent_actions_on` says where
+it would hold, which is on any carrier agent actions are switched on for, even
+while the policy is disabled — as both the GET and `/pause` tell their readers.
 
 Her service account is kept out of every surface built for people, and each
 kind needs its own guard: lists and counts filter with `not_service_account()`
@@ -454,6 +457,35 @@ built at a pin that predates the policy's taxonomy carries each write's
 all of it is live and the committed manifest carries `risk_tier` on every
 write entry.
 
+`agent_activity.read_router` (`/carriers/{client_id}/agent-activity`, and
+`/summary` for the counts) is the "Molly did this" feed: tagged `agent:tasks`,
+and reads only. What counts as one item is fleetmule-core's
+`agent_activity_service`, which arrives in a core release after the approval
+surfaces; until the pin moves, `AGENT_ACTIVITY_IN_CORE` leaves the router
+unmounted and `tests/integration/test_agent_activity.py` skips, while
+`tests/unit/test_agent_activity_adapter.py` runs the router against a stand-in
+service so this repo's half still runs at the pin. The router adds what the
+reader may do about each agent action — `null` on every other kind — through
+the same `action_affordances` the agent-action routes use, which offers no
+decision on a proposal past its deadline before anything records the lapse —
+approving it would answer 410. Nor does the feed show anyone what their own
+routes hide: no tasks without `tasks.view`, and without `tasks.delete` only the
+Molly tasks they created or are assigned to; no inbox triage without
+`autopilot.view`; no runs without `automations.view` — core's `Visibility`,
+which no read defaults. Each page and summary names what that left out in
+`hidden`, so an empty feed is not read as Molly having done nothing. The
+activity log marks Molly's entries with `performed_by_agent`: the ones written
+under her name with no user behind them — `audit_service.record_agent`'s,
+which also carry `agent_action_id`, and the task sweeps' — and the ones her
+service account wrote while an unattended run acted as her, which read under
+her name rather than her account's address. Both are computed on
+`ActivityLogRead`, so the browser never matches on the actor's name; the
+validator keeps a flag already set, because building `ActivityLogPage` from the
+items validates each one again, without the context the service accounts
+arrive in. Her actor name and `users.is_service` are looked up rather than
+imported, so the log still boots on a core that predates them, and marks
+nothing as hers there.
+
 Both headless runners — `agent_runner` and `event_agent_runner` — act as Molly's
 service user instead of the identity they resolved (the creator, a trigger's
 `run_as_user_id`, or the owner stand-in) **only on a carrier where she holds
@@ -464,6 +496,43 @@ tools send back and what the bot-auth middleware turns into the JWT, so setting
 `deps.user` alone would change the label and not the authority. The resolved
 identity is recorded as `metadata.requested_by_user_id`; delivery targeting and
 usage attribution do not change.
+
+Wherever agent actions are switched on for a carrier — enabled or not, because
+fm-core's `decide()` asks about the pause before it asks whether the policy is
+on — a pause holds Molly's unattended runs as well as refusing her writes
+(`pause_in_force()`, beside `policy_in_force()`). The workers decide that from
+the same `APP_AGENT_ACTIONS_ENABLED` and `APP_AGENT_ACTIONS_CARRIER_ALLOWLIST`
+the API reads, so their environment has to carry the same values: without
+them a pause still refuses her writes at the API, but her runs start anyway.
+`poll_due_tasks` leaves a due `cron_agent` task due — no run row, `next_run_at`
+untouched — so it runs once when she is resumed, and a one-time automation is
+not spent while she is stopped. A held task comes back every pass, where it is
+counted in the pass's `held` rather than logged on its own; a pass with nothing
+else to run logs that at debug. A check that fails holds its carrier too,
+inside its own savepoint so the rest of the pass still dispatches.
+`event_trigger_dispatch` skips a trigger
+that wakes the orchestrator rather than holding it: an event is not replayed
+later, and a run created only to be refused would still count against the
+trigger's daily cap. Both headless runners then ask
+`headless_run.close_run_while_paused` before they mark a run running. It closes
+one queued before the pause or started by hand during it — `failed`, finished
+then, with no usage row — and closes it too when the check itself fails. A run
+nobody ran — no start, or one instant as its start and its finish, which is how
+every close of an unworked run leaves it — takes this instant as both; one a
+worker had started keeps the times it recorded, and only running it again is
+refused. `background_agent` asks the
+same `headless_run.pause_refusal` before it builds a job's model, and posts the
+refusal into the conversation instead of a result. Elsewhere a pause is
+recorded and holds nothing, like every other limit the policy keeps; the
+switched-on half of the check (`paused_policy()`, `src/api/agent_action.py`)
+reads settings alone, so a carrier nothing governs costs no query. Anything a
+person approves, before the pause or during it, still runs, and so does a
+change held for quiet hours: nothing that executes an agent action asks about
+the pause. Inbox Autopilot is
+not governed by it — it has its own switches, described above — and neither are
+the deterministic event handlers, which `assistant.event_agents_enabled`
+switches, nor any scheduled automation but `cron_agent`: the daily brief and
+proactive follow-ups keep their own settings.
 
 Service accounts (`users.is_service`, today only Molly) are refused at **every
 route that issues a credential** — password login and its 2FA step, the Google

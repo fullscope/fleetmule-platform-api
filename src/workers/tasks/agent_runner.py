@@ -19,6 +19,7 @@ from src.workers.celery_app import app
 from src.workers.headless_run import (
     HeadlessPreflightError,
     build_headless_deps,
+    close_run_while_paused,
     preflight_headless_run,
     resolve_molly_actor,
     run_headless_orchestrator,
@@ -223,8 +224,21 @@ async def _execute_cron_agent_async(task_id: int, run_id: int):
                 run_id=run_id,
             )
 
+        # ── Molly paused for this carrier ───────────────────────────────────
+        # Asked before the run is marked running, so a paused Molly spends
+        # nothing, books no usage row and delivers nothing. The scheduler holds
+        # her due runs while she is paused; this is one queued just before the
+        # pause, or started by hand during it.
+        if await close_run_while_paused(db, run, client_id=task.client_id):
+            return
+
         run.status = RunStatus.running
         run.started_at = datetime.now(UTC)
+        # A run started over starts clean. A failed attempt's finish and message
+        # would otherwise stay on it, and on a success read as that failure.
+        run.finished_at = None
+        run.duration_ms = None
+        run.error_message = None
         db.add(run)
         await db.commit()
 
@@ -394,7 +408,7 @@ async def _record_usage_and_deliver(
 ) -> None:
     """Book the run's usage row, then deliver its output — both durably.
 
-    Usage is recorded for every finished run, success or not: a failed run
+    Usage is recorded for every run that started, success or not: a failed run
     that books no row is invisible to per-carrier failure counts, the same
     reason the chat surfaces write a zero-token row on their error paths.
     Delivery still happens only on success — the one-shot guard guarantees
