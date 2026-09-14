@@ -575,6 +575,47 @@ not governed by it — it has its own switches, described above — and neither 
 the deterministic event handlers, which `assistant.event_agents_enabled`
 switches, nor any scheduled automation but `cron_agent`: the daily brief and
 proactive follow-ups keep their own settings.
+### Portal logins — the one value that must never reach a model
+
+A carrier's state-permit-portal password is the one piece of its data Molly may
+talk about and must never see. She opens a short-lived single-use setup through
+a Tier-1 tool in `fleetmule-agents`, and the *surface* collects the secret out
+of band: the Telegram bot steps in front of the model for one message, and web
+chat streams a `data-credential-prompt` carrying a link to
+`/api/v1/public/portal-login/{token}` — `src/api/v1/endpoints/public_portal_login.py`,
+this repo's half. Both end in `portal_login_service.submit_secrets`, which is
+the only door into the vault from either.
+
+Three things here are load-bearing:
+
+- **The public router is deliberately untagged**, because its request body
+  carries the password. `tests/unit/test_agent_credential_exposure.py` is what
+  makes that structural rather than remembered: it sweeps every agent-tagged
+  route's body, response and params for `ClientCredential`'s own secret columns
+  *and* for names that merely read as a secret, so the next credential route
+  anyone tags turns CI red without them having heard of that file. It carries
+  its own proof that it bites, driven through the real `get_credential` route.
+  The vocabulary comes from `fleetmule_core.constants.credential_secrets` — the
+  same set `fleetmule-agents` runs over the shipped manifest, so the two sides
+  of the boundary cannot drift apart.
+- **The failure wording is a security decision.** Every token that does not
+  *resolve* — expired, used, cancelled, never-existed, past the attempt cap, or
+  belonging to a deleted carrier — answers one 404 with one message: a distinct
+  code would confirm to somebody holding a guessed string that the token was
+  real. A 422 is the opposite case and says more, because the token already
+  resolved: the attempt that reaches the cap says so there, rather than leaving
+  the caller to find out on a retry whose one outcome is the 404.
+- **`resolve_permit_credential` is half of a pair.** `src/services/permit_credential_service.py`
+  reads the row the portal signs in with; `portal_login_service.writable_credential`
+  in core picks the row a rotation writes. Neither repo can call the other's, so
+  `tests/unit/test_portal_login_resolution_agrees.py` is the seam — if the two
+  ever pick differently, a rotation writes one row while the portal keeps using
+  another and the login silently stays broken. The one deliberate divergence (a
+  blank seeded shell) is asserted there too, so a reader does not find it later
+  and read it as the bug.
+
+Mounted behind `_PORTAL_LOGIN_IN_CORE` in `api.py`, the same pin-window shape as
+the agent policy above; `tests/conftest.py` carries `requires_portal_login_core`.
 
 Service accounts (`users.is_service`, today only Molly) are refused at **every
 route that issues a credential** — password login and its 2FA step, the Google
