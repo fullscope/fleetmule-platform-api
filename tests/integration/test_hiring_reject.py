@@ -40,6 +40,9 @@ async def _make_carrier_with_membership(
         usdot_number=usdot,
         driver_count=0,
         vehicle_count=0,
+        # Resending an application sends the carrier's apply link, which has to
+        # be live for the endpoint to accept the request.
+        public_application_enabled=True,
     )
     await carrier.save(db)
     membership = UserClientMembership(
