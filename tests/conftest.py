@@ -80,6 +80,22 @@ requires_agent_policy_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the agent autonomy policy",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
+#: is what writes ``ResolvedAgentPolicy.autonomy_lowered``. The schema reads
+#: that field through a ``getattr`` fallback so the endpoint keeps working at an
+#: older pin — and a fallback that answers for a *renamed* field answers ``{}``
+#: for ever with nothing failing. Keyed on the release having shipped rather
+#: than on the attribute a test reads, so once it has, a rename breaks the test
+#: instead of skipping it. Delete it with the pin bump past that release.
+TRUST_LOOP_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.agent_policy.trust_loop")
+    is not None
+)
+requires_trust_loop_core = pytest.mark.skipif(
+    not TRUST_LOOP_IN_CORE,
+    reason="fleetmule-core pin predates the autonomy trust loop",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries agent actions — the table, the
 #: gate and the approvals — which ship in the release after the policy. The same
 #: reasoning as above, and ``src/api/agent_action.py`` keys the app's own

@@ -288,6 +288,49 @@ class TestTheGate:
         assert await Task.find(db, task.id) is not None
 
     @pytest.mark.asyncio
+    async def test_a_paused_carrier_refuses_a_bot_write_at_the_door(
+        self, client: AsyncClient, db: AsyncSession, govern
+    ):
+        """The kill switch end to end, over real HTTP with the bot key.
+
+        Every other test of the pause patches ``paused_policy``, calls
+        fm-core's ``decide()`` directly, or reads only the flags the GET
+        reports, so none of them pins that a request arriving at the API while
+        a carrier is stopped is actually refused — which is the only form of
+        the claim anybody cares about.
+        """
+        carrier, owner = await _setup(db, govern, "AA100200")
+        policy = (
+            await db.exec(
+                select(CarrierAgentPolicy).where(
+                    CarrierAgentPolicy.carrier_id == carrier.id
+                )
+            )
+        ).one()
+        policy.paused_at = datetime.now(UTC)
+        policy.pause_reason = "Audit week"
+        await policy.save(db)
+
+        response = await client.post(
+            _tasks(carrier), headers=_as_bot(owner), json={"title": "While stopped"}
+        )
+
+        assert response.status_code == 403, response.text
+        detail = response.json()["detail"]
+        # The code and status are what a `deny` override answers too, so the
+        # reason is the only part that pins *the pause* as what refused.
+        assert (detail["code"], detail["reason"]) == (
+            "AGENT_POLICY_DENIED",
+            "policy_paused",
+        )
+        assert "Audit week" in detail["message"], "the operator's reason reaches them"
+        # A refusal records nothing: there is no proposal to approve later.
+        assert await _rows(db, carrier) == []
+        assert (
+            await db.exec(select(Task).where(Task.client_id == carrier.id))
+        ).all() == []
+
+    @pytest.mark.asyncio
     async def test_a_repeat_of_a_held_write_gets_the_held_row_once_allowed(
         self, client: AsyncClient, db: AsyncSession, govern
     ):
