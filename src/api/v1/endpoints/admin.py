@@ -148,12 +148,14 @@ async def create_user(
     # user id so it's ready when they later become a carrier-owner and subscribe.
     if user_in.role == SystemRoleEnum.user and (
         user_in.custom_price_cents is not None
+        or user_in.custom_quarterly_price_cents is not None
         or user_in.custom_annual_price_cents is not None
     ):
         await subscription_service.set_custom_price(
             db,
             user.id,
             monthly_cents=user_in.custom_price_cents,
+            quarterly_cents=user_in.custom_quarterly_price_cents,
             annual_cents=user_in.custom_annual_price_cents,
             updated_by=current_user.id,
         )

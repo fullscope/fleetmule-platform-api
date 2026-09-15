@@ -32,6 +32,7 @@ class UserAdminCreate(SQLModel):
     # for role ``user`` (a future carrier-owner / "client").  Ignored for other
     # roles.  ``None`` / 0 for an interval means it isn't offered.
     custom_price_cents: int | None = None
+    custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
 
 
