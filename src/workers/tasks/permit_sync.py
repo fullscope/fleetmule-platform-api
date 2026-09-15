@@ -427,10 +427,15 @@ async def _sync_inventory(
         portal_vins = [v for v in portal_vins if v]  # strip empty
 
         # Batch: all in-service carrier vehicles whose VIN is in the portal
-        # list. Scoped the same way ``_persist_portal_inventory`` and
-        # ``permit_enrollment_service`` scope the fleet — an archived or
-        # inactive unit is not one the carrier runs, so a portal row naming it
-        # is a leftover enrollment, not a permit we should keep refreshing.
+        # list. "In service" is ``_persist_portal_inventory``'s scope and
+        # ``permit_enrollment_service._in_service_tractor_scope`` minus that
+        # helper's ``type == tractor`` clause — an archived or inactive unit is
+        # not one the carrier runs, so a portal row naming it is a leftover
+        # enrollment, not a permit we should keep refreshing, but a portal that
+        # lists trailers is listing units we really do hold permits for.
+        # Dropping the type clause cannot reopen the disagreement described in
+        # ``_persist_portal_inventory``: a trailer never appears in the
+        # tractor-only fleet dict the reverse count is built from.
         v_stmt = select(Vehicle).where(
             Vehicle.client_id == carrier_id,
             Vehicle.archived_at.is_(None),
@@ -769,12 +774,16 @@ async def _persist_portal_inventory(
 
     # 6. Build local-vehicle lookups (VIN first, unit number as fallback)
     #
-    # Only in-service units are matchable, which is the same population
-    # ``permit_enrollment_service`` counts as the fleet. Matching an archived or
-    # inactive vehicle made the two halves of the permits screen disagree: the
-    # portal row was reported "in fleet", while the reverse count
-    # (``fleet_tractors_missing``) had already excluded that vehicle — and it
-    # minted a ``VehiclePermit`` for a truck the carrier had retired.
+    # Only in-service units are matchable: the archived/status half of
+    # ``permit_enrollment_service._in_service_tractor_scope``, without that
+    # helper's ``type == tractor`` clause, so a portal that lists trailers
+    # still matches them. Matching an archived or inactive vehicle made the two
+    # halves of the permits screen disagree: the portal row was reported
+    # "in fleet", while the reverse count (``fleet_tractors_missing``) had
+    # already excluded that vehicle — and it minted a ``VehiclePermit`` for a
+    # truck the carrier had retired. Keeping trailers matchable cannot
+    # reintroduce that disagreement, since that count is built from tractors
+    # alone and a trailer is never one of the units it looks for.
     v_result = await db.execute(
         select(Vehicle).where(
             Vehicle.client_id == carrier_id,
