@@ -2014,7 +2014,10 @@ class TestCreateDriverErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "unexpected DB failure" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to create driver"
+        assert "unexpected DB failure" not in data["detail"]
 
 
 # ---------------------------------------------------------------------------
@@ -2129,7 +2132,10 @@ class TestUpdateDriverErrorHardening:
         assert response.status_code == 500
         data = response.json()
         assert "detail" in data
-        assert "integrity constraint violated" in data["detail"]
+        # Exact, and deliberately not the exception's own text: ``str(exc)``
+        # on a database error carries the statement and its bound parameters.
+        assert data["detail"] == "Failed to update driver"
+        assert "integrity constraint violated" not in data["detail"]
 
 
 class TestDriverPossibleDuplicates:

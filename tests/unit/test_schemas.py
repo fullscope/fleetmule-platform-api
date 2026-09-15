@@ -159,7 +159,10 @@ class TestPresignedUrlRequestContentType:
     @pytest.mark.parametrize(
         "content_type",
         [
-            "text/html",
+            # "text/html" is deliberately NOT here: 848f32cb admits it for
+            # entity documents (portal print-outs of MVR and Clearinghouse
+            # results) and keeps it safe by refusing an inline disposition in
+            # ``download_document_file`` — see ``is_inline_unsafe``.
             "application/javascript",
             "text/javascript",
             "application/x-php",
@@ -175,3 +178,14 @@ class TestPresignedUrlRequestContentType:
         """Unsafe MIME types must raise a validation error."""
         with pytest.raises(ValidationError, match="Unsupported content type"):
             PresignedUrlRequest(**{**_PRESIGNED_BASE, "content_type": content_type})
+
+    def test_html_is_accepted_but_never_servable_inline(self):
+        """The pair that makes admitting HTML safe, asserted together.
+
+        Accepting it is only defensible while the download path refuses to hand
+        it back inline; a change to either half alone is the hole.
+        """
+        from src.utils.filenames import is_inline_unsafe
+
+        PresignedUrlRequest(**{**_PRESIGNED_BASE, "content_type": "text/html"})
+        assert is_inline_unsafe("text/html")

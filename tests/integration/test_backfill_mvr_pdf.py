@@ -261,7 +261,9 @@ class TestBackfillMvrPdf:
             )
 
         assert resp.status_code == 502
-        assert "TazWorks report not available" in resp.json()["detail"]
+        # The provider's display name is branding (TazWorks → MVRCheck.com in
+        # e2572632); what this test is about is the refusal.
+        assert "report not available" in resp.json()["detail"]
 
     @pytest.mark.asyncio
     async def test_backfill_without_carrier_permission_returns_403(

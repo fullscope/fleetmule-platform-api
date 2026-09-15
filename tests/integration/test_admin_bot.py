@@ -462,13 +462,18 @@ class TestAdminBotGroupCheckEndpoint:
         assert data["read_all_messages"] is True
 
     @pytest.mark.asyncio
-    async def test_groups_check_read_all_messages_false_when_not_set(
+    async def test_groups_check_read_all_messages_on_when_not_set(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
     ):
-        """Allowed group whose client has no telegram_bot settings → read_all_messages: False."""
+        """A connected group with no telegram_bot settings reads every message.
+
+        fleetmule-core ``691aef7`` made this the default: a carrier that
+        connected a group wants Molly listening in it, and having to find a
+        setting first was the common support question.
+        """
         fleet_client = await _make_client_with_membership(
             db, admin_user, usdot="9003002"
         )
@@ -489,7 +494,7 @@ class TestAdminBotGroupCheckEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["allowed"] is True
-        assert data["read_all_messages"] is False
+        assert data["read_all_messages"] is True
 
     @pytest.mark.asyncio
     async def test_groups_check_read_all_messages_false_on_unknown_group(

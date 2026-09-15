@@ -324,10 +324,17 @@ class TestRunAutomationSuccess:
 
 
 class TestRunAutomationPaymentRetry:
-    """Payment failure with a backup card triggers a second run() call."""
+    """A carrier has one permit card, so a payment failure is final."""
 
-    async def test_payment_failure_retries_with_backup_card_and_succeeds(self, db):
-        """When primary card fails with 'payment' error and a backup exists, retry succeeds."""
+    async def test_payment_failure_does_not_retry_with_one_card(self, db):
+        """The backup-card retry cannot fire: `dda53381` moved card resolution to
+        ``card_service.assigned_permit_card_for_carrier``, which returns the
+        carrier's single assigned card, so ``len(cards) > 1`` in the retry guard
+        is never true — the resolver's own docstring says so.
+
+        Pinned as the failure it now is, rather than deleted, so re-introducing
+        a multi-card pool has a test that visibly contradicts it.
+        """
         carrier = await _create_carrier(db, usdot="8999003")
         vehicle = await _create_vehicle(db, carrier.id)
         permit = await _create_permit(db, carrier.id, vehicle.id)
@@ -377,13 +384,13 @@ class TestRunAutomationPaymentRetry:
             result = await _run_automation(permit_id)
 
         updated = await db.get(VehiclePermit, permit_id)
-        assert updated.status == PermitStatus.completed, (
-            f"Expected completed, got {updated.status}"
+        assert updated.status == PermitStatus.failed, (
+            f"Expected failed, got {updated.status}"
         )
-        assert updated.permit_number == "PA-RETRY-001"
-        mock_failure_task.assert_not_called()
-        assert result["success"] is True
-        assert mock_automation.run.call_count == 2
+        assert result["success"] is False
+        # Run once, with the one card there is — no second attempt.
+        assert mock_automation.run.call_count == 1
+        mock_failure_task.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

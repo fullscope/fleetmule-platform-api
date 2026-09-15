@@ -9,8 +9,13 @@ Medical-card assertions (dot_medical_expiration / medical_card_status):
   - Driver with a Medical-card document → expiry date + status surfaced.
   - Driver with NO such document → both fields null (application date NOT used).
   - Driver with MULTIPLE medical-card docs → latest expiry wins.
-  - document_type match is case-insensitive ("Medical Card" == "medical card").
+  - document_type match is case-insensitive ("Medical Card" == "medical card")
+    and tolerates surrounding whitespace, the way fm-core's compliance scan
+    matches it.
   - A non-medical document is ignored.
+  - A REJECTED medical card is ignored, even when it is the newest one. The
+    compliance alerts exclude rejected documents, so a column that counts them
+    tells the Drivers table the opposite of what the alerts say.
 
 Screening-field assertions:
   - drug_test_status / clearinghouse_status / mvr_status surface on list items.
@@ -20,7 +25,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.document import EntityDocument, EntityType
+from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.models.driver import (
     ClearinghouseStatus,
     Driver,
@@ -85,6 +90,9 @@ async def _attach_medical_card_document(
     expiry: date | None,
     *,
     document_type: str = "Medical card",
+    # The model's own default, so the existing cases keep exercising a
+    # pending-review document — which the list must still count.
+    status: DocumentStatus = DocumentStatus.pending_review,
 ) -> EntityDocument:
     """Create an EntityDocument of the given document_type for the driver."""
     expiry_dt = (
@@ -96,6 +104,7 @@ async def _attach_medical_card_document(
         entity_id=driver.id,
         document_type=document_type,
         expiry_date=expiry_dt,
+        status=status,
     )
     await doc.save(db)
     return doc
@@ -304,6 +313,114 @@ class TestDriverListMedicalDocumentSource:
         item = resp.json()["items"][0]
         # The later expiry must win.
         assert item["dot_medical_expiration"] == newer_expiry.isoformat()
+        assert item["medical_card_status"] == "valid"
+
+    @pytest.mark.asyncio
+    async def test_rejected_medical_card_is_ignored(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A rejected Medical card is not a Medical card.
+
+        It keeps its ``expiry_date``, so nothing about the row says it should
+        not count — only ``status`` does. fm-core's compliance scan excludes
+        rejected documents everywhere it reads Medical-card expiry, so a driver
+        whose only card was rejected is flagged there; this column has to agree.
+        """
+        carrier = await _make_carrier(db, usdot="8830010")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="rej")
+        await _attach_medical_card_document(
+            db,
+            carrier,
+            driver,
+            date.today() + timedelta(days=365),
+            status=DocumentStatus.rejected,
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] is None
+        assert item["medical_card_status"] is None
+
+    @pytest.mark.asyncio
+    async def test_rejected_card_does_not_outrank_the_accepted_one(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The rejected document is the newest, so ``max(expiry_date)`` picks it
+        unless the status filter removes it first.
+
+        Without that filter this driver reads as covered for another year on
+        the strength of a card somebody rejected — the reassuring answer, which
+        is the one nobody goes back to check. The accepted card expiring inside
+        the warning window is the true state.
+        """
+        carrier = await _make_carrier(db, usdot="8830011")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="rejnew")
+        accepted_expiry = date.today() + timedelta(days=10)
+        await _attach_medical_card_document(
+            db, carrier, driver, accepted_expiry, status=DocumentStatus.valid
+        )
+        await _attach_medical_card_document(
+            db,
+            carrier,
+            driver,
+            date.today() + timedelta(days=365),
+            status=DocumentStatus.rejected,
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] == accepted_expiry.isoformat()
+        assert item["medical_card_status"] == "expiring_soon"
+
+    @pytest.mark.asyncio
+    async def test_document_type_match_tolerates_surrounding_whitespace(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """``"Medical card "`` is what fm-core's scan matches, via ``trim``.
+
+        Lowercasing alone misses it, so the alerts would see the document and
+        this column would not.
+        """
+        carrier = await _make_carrier(db, usdot="8830012")
+        await _give_access(db, admin_user, carrier)
+
+        driver = await _make_active_driver(db, carrier, suffix="ws")
+        future_expiry = date.today() + timedelta(days=90)
+        await _attach_medical_card_document(
+            db, carrier, driver, future_expiry, document_type=" Medical card "
+        )
+
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/drivers/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert resp.status_code == 200
+        item = resp.json()["items"][0]
+        assert item["dot_medical_expiration"] == future_expiry.isoformat()
         assert item["medical_card_status"] == "valid"
 
     @pytest.mark.asyncio

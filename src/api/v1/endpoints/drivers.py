@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import structlog
@@ -6,9 +6,11 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, 
 from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
+from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_service, fleet_service
 from sqlalchemy import func
+from sqlmodel import select
 
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
@@ -24,14 +26,20 @@ from src.schemas.driver import (
     CDLScanResult,
     DriverCreate,
     DriverDetailRead,
-    DriverListItem,
     DriverRead,
     DriverTerminateRequest,
     DriverUpdate,
     PossibleDuplicateRead,
 )
+from src.schemas.driver_list import (
+    DriverListItemExtended,
+    _derive_medical_card_status,
+)
 from src.schemas.vehicle import VehicleAssignmentRead
 from src.services import attribution_read, duplicate_read
+from src.services.termination_followup_service import (
+    create_termination_followup_tasks,
+)
 from src.utils.recruiter import resolve_recruiter_assignment
 
 logger = structlog.get_logger()
@@ -41,7 +49,11 @@ router = APIRouter()
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
 
-@router.get("/", response_model=FleetPage[DriverListItem], operation_id="list_drivers")
+@router.get(
+    "/",
+    response_model=FleetPage[DriverListItemExtended],
+    operation_id="list_drivers",
+)
 async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -63,6 +75,14 @@ async def list_drivers(
     Pass ``archived_only=true`` to return only archived drivers, or
     ``include_archived=true`` to return all drivers regardless of archive status.
     Pass ``recruiter_user_id`` to filter to drivers assigned to that recruiter.
+
+    Response items include:
+    - ``dot_medical_expiration`` — DOT medical card expiry, from the driver's
+      uploaded Medical-card document and nowhere else
+    - ``medical_card_status`` — ``valid`` / ``expiring_soon`` / ``expired`` / null
+    - ``drug_test_status`` — pre-employment drug test status
+    - ``clearinghouse_status`` — FMCSA Clearinghouse query status
+    - ``mvr_status`` — provider-agnostic MVR screening status
     """
     from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
 
@@ -109,9 +129,70 @@ async def list_drivers(
     async def transform(items: list) -> list:
         driver_dicts = [d.model_dump() for d in items]
         enriched = await fleet_service.enrich_drivers_with_vehicle(db, driver_dicts)
-        return [DriverListItem.model_validate(d) for d in enriched]
 
-    return await paginate(db, stmt, transformer=transform)
+        # One grouped query for the whole page, not one per driver. The ids
+        # come from the carrier-scoped query above, so filtering on them adds
+        # no cross-tenant reach.
+        driver_ids = [d["id"] for d in enriched]
+        medical_map: dict[int, date] = {}
+        if driver_ids:
+            med_stmt = (
+                select(
+                    EntityDocument.entity_id,
+                    func.max(EntityDocument.expiry_date).label("max_expiry"),
+                )
+                .where(
+                    EntityDocument.entity_type == EntityType.driver,
+                    EntityDocument.entity_id.in_(driver_ids),  # type: ignore[union-attr]
+                    # Spelled the way fm-core's compliance scan spells it, not
+                    # the way this query used to: ``lower(trim(...))`` against
+                    # the same literal, and rejected documents excluded. A
+                    # driver whose Medical card was rejected still carries its
+                    # future ``expiry_date``, so without the status filter this
+                    # column reads "valid" for a driver the compliance alerts
+                    # are flagging — two screens disagreeing about one driver,
+                    # with this one the reassuring answer.
+                    func.lower(func.trim(EntityDocument.document_type))
+                    == "medical card",
+                    EntityDocument.status != DocumentStatus.rejected,
+                    EntityDocument.expiry_date.isnot(None),  # type: ignore[union-attr]
+                )
+                .group_by(EntityDocument.entity_id)
+            )
+            for row in (await db.exec(med_stmt)).all():
+                # A timezone-aware datetime in the column, a plain date in the
+                # comparison _derive_medical_card_status makes against today.
+                raw = row.max_expiry
+                medical_map[row.entity_id] = raw.date() if hasattr(raw, "date") else raw
+
+        for d in enriched:
+            # Only the Medical-card document decides this. There is a
+            # dot_medical_expiration on driver_applications too, and falling
+            # back to it would report a date nobody has a document for.
+            expiry = medical_map.get(d["id"])
+            d["dot_medical_expiration"] = expiry
+            d["medical_card_status"] = _derive_medical_card_status(expiry)
+        return [DriverListItemExtended.model_validate(d) for d in enriched]
+
+    try:
+        return await paginate(db, stmt, transformer=transform)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "list_drivers_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load drivers",
+        ) from exc
 
 
 @router.post(
@@ -129,14 +210,32 @@ async def create_driver(
     client: ClientDep,
 ) -> Any:
     """Create a new driver under this client."""
-    data = driver_in.model_dump()
-    await resolve_recruiter_assignment(db, client.id, data)
-    return await driver_service.create_driver(
-        db,
-        actor=current_user,
-        client_id=client.id,
-        data=data,
-    )
+    try:
+        data = driver_in.model_dump()
+        await resolve_recruiter_assignment(db, client.id, data)
+        return await driver_service.create_driver(
+            db,
+            actor=current_user,
+            client_id=client.id,
+            data=data,
+        )
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_driver_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create driver",
+        ) from exc
 
 
 @router.get("/{driver_id}", response_model=DriverDetailRead, operation_id="get_driver")
@@ -214,84 +313,102 @@ async def update_driver(
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Update a driver."""
-    from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
-
-    from src.services.unifiedchat_service.driver_contact_sync import (
-        driver_contact_fields_changed,
-        sync_driver_to_contact,
-    )
-    from src.workers.tasks.agent_work_sweep import sync_carrier_agent_work
-    from src.workers.tasks.driver_post_save import (
-        relink_fmcsa_inspections,
-        run_compliance_scan,
-    )
-
-    data = driver_in.model_dump(exclude_unset=True)
-    await resolve_recruiter_assignment(db, driver.client_id, data)
-
-    if "is_reviewed" in data:
-        if data["is_reviewed"]:
-            data["reviewed_at"] = datetime.now(UTC)
-            data["reviewed_by"] = current_user.email
-        else:
-            data["reviewed_at"] = None
-            data["reviewed_by"] = None
-            data["next_review_date"] = None
-            data["review_frequency"] = None
-
-    compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
-    cdl_changed = bool(CDL_FIELDS & data.keys())
-
-    result = await driver_service.update_driver(
-        db,
-        actor=current_user,
-        driver=driver,
-        data=data,
-        defer_side_effects=True,
-    )
-
-    # Dispatch heavy post-save work to Celery background tasks.
-    # Wrapped in try/except so a Redis outage doesn't turn a successful
-    # driver save into a 500 — the scheduled compliance beat task will
-    # catch up on the next run.
     try:
-        if compliance_changed:
-            run_compliance_scan.delay(driver.client_id)
-        if cdl_changed:
-            relink_fmcsa_inspections.delay(driver.client_id)
-        # Any edit can clear or create a blockage — a licence number filled in
-        # unblocks the MVR, a consent withdrawn blocks it again — so this is
-        # not gated on the compliance/CDL field sets above. It is a no-op for
-        # carriers that have not switched agent tasks on, and the daily sweep
-        # is the backstop when this dispatch fails.
-        #
-        # Scoped to the driver that was edited. Without the id this reconciles
-        # every candidate on the carrier, on every PATCH — so a bulk import
-        # queues one full-carrier pass per updated row, each under a 120s
-        # limit, for an edit that can only have changed one person's blockage.
-        sync_carrier_agent_work.delay(driver.client_id, driver_id=driver.id)
-    except Exception:
-        logger.warning(
-            "driver_post_save_dispatch_failed",
-            driver_id=driver.id,
-            client_id=driver.client_id,
-            exc_info=True,
+        from fleetmule_core.services.driver_service import CDL_FIELDS, COMPLIANCE_FIELDS
+
+        from src.services.unifiedchat_service.driver_contact_sync import (
+            driver_contact_fields_changed,
+            sync_driver_to_contact,
+        )
+        from src.workers.tasks.agent_work_sweep import sync_carrier_agent_work
+        from src.workers.tasks.driver_post_save import (
+            relink_fmcsa_inspections,
+            run_compliance_scan,
         )
 
-    # Mirror name/email/phone edits into the linked UnifiedChat contact so
-    # the inbox stays in sync. Failures here must not break the driver save.
-    if driver_contact_fields_changed(data.keys()):
+        data = driver_in.model_dump(exclude_unset=True)
+        await resolve_recruiter_assignment(db, driver.client_id, data)
+
+        if "is_reviewed" in data:
+            if data["is_reviewed"]:
+                data["reviewed_at"] = datetime.now(UTC)
+                data["reviewed_by"] = current_user.email
+            else:
+                data["reviewed_at"] = None
+                data["reviewed_by"] = None
+                data["next_review_date"] = None
+                data["review_frequency"] = None
+
+        compliance_changed = bool(COMPLIANCE_FIELDS & data.keys())
+        cdl_changed = bool(CDL_FIELDS & data.keys())
+
+        result = await driver_service.update_driver(
+            db,
+            actor=current_user,
+            driver=driver,
+            data=data,
+            defer_side_effects=True,
+        )
+
+        # Dispatch heavy post-save work to Celery background tasks.
+        # Wrapped in try/except so a Redis outage doesn't turn a successful
+        # driver save into a 500 — the scheduled compliance beat task will
+        # catch up on the next run.
         try:
-            await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
+            if compliance_changed:
+                run_compliance_scan.delay(driver.client_id)
+            if cdl_changed:
+                relink_fmcsa_inspections.delay(driver.client_id)
+            # Any edit can clear or create a blockage — a licence number filled in
+            # unblocks the MVR, a consent withdrawn blocks it again — so this is
+            # not gated on the compliance/CDL field sets above. It is a no-op for
+            # carriers that have not switched agent tasks on, and the daily sweep
+            # is the backstop when this dispatch fails.
+            #
+            # Scoped to the driver that was edited. Without the id this reconciles
+            # every candidate on the carrier, on every PATCH — so a bulk import
+            # queues one full-carrier pass per updated row, each under a 120s
+            # limit, for an edit that can only have changed one person's blockage.
+            sync_carrier_agent_work.delay(driver.client_id, driver_id=driver.id)
         except Exception:
             logger.warning(
-                "driver_contact_sync_failed",
+                "driver_post_save_dispatch_failed",
                 driver_id=driver.id,
                 client_id=driver.client_id,
                 exc_info=True,
             )
 
-    return result
+        # Mirror name/email/phone edits into the linked UnifiedChat contact so
+        # the inbox stays in sync. Failures here must not break the driver save.
+        if driver_contact_fields_changed(data.keys()):
+            try:
+                await sync_driver_to_contact(db, driver=result, dispatcher=dispatcher)
+            except Exception:
+                logger.warning(
+                    "driver_contact_sync_failed",
+                    driver_id=driver.id,
+                    client_id=driver.client_id,
+                    exc_info=True,
+                )
+
+        return result
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_driver_failed",
+            driver_id=driver.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update driver",
+        ) from exc
 
 
 @router.post(
@@ -482,9 +599,14 @@ async def terminate_driver(
 ) -> Any:
     """Terminate a driver: update status/lifecycle, end active vehicle assignments,
     optionally send insurance emails and/or a driver-facing termination email, and
-    log activity."""
+    log activity.
+
+    Also opens the two closeout tasks a termination always needs — AP/final pay
+    and insurance removal. Both are idempotent, so terminating twice does not
+    open them twice.
+    """
     try:
-        return await driver_service.terminate_driver(
+        result = await driver_service.terminate_driver(
             db,
             actor=current_user,
             client_id=client.id,
@@ -498,6 +620,25 @@ async def terminate_driver(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+
+    # Non-fatal: the driver is already terminated by here, and failing the
+    # request over a follow-up task would leave the caller unable to tell which
+    # half happened.
+    try:
+        await create_termination_followup_tasks(
+            db,
+            driver=driver,
+            actor_id=current_user.id,
+        )
+    except Exception:
+        logger.warning(
+            "termination_followup_tasks_failed",
+            driver_id=driver.id,
+            client_id=client.id,
+            exc_info=True,
+        )
+
+    return result
 
 
 @router.post(

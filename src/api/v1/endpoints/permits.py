@@ -3,6 +3,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
+from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.irp_data import VehicleIrpData
 from fleetmule_core.models.permit import PermitStatus, PermitType, VehiclePermit
 from sqlalchemy import func
@@ -125,35 +126,53 @@ async def create_permit(
     twice. Read ``list_permit_runs`` first, and prefer ``get_permit_document``
     when the vehicle is already on the portal — that one refuses a duplicate.
     """
-    data = permit_in.model_dump()
-    data["client_id"] = client.id
-    # vehicle_id from path takes precedence
-    data["vehicle_id"] = vehicle_id
+    try:
+        data = permit_in.model_dump()
+        data["client_id"] = client.id
+        # vehicle_id from path takes precedence
+        data["vehicle_id"] = vehicle_id
 
-    permit = VehiclePermit(**data)
-    await permit.save(db)
-    logger.info(
-        "permit_created",
-        permit_id=permit.id,
-        client_id=client.id,
-        vehicle_id=vehicle_id,
-        permit_type=permit.permit_type,
-        user_id=current_user.id,
-    )
-
-    # IRP permits use document extraction, not portal automation — skip auto-trigger
-    if permit.permit_type != PermitType.irp:
-        from src.workers.celery_app import app as celery_app
-
-        permit.status = PermitStatus.triggered
+        permit = VehiclePermit(**data)
         await permit.save(db)
-        celery_app.send_task(
-            "src.workers.tasks.permit_automation.run_permit_automation",
-            args=[permit.id],
-            queue="permits",
+        logger.info(
+            "permit_created",
+            permit_id=permit.id,
+            client_id=client.id,
+            vehicle_id=vehicle_id,
+            permit_type=permit.permit_type,
+            user_id=current_user.id,
         )
 
-    return permit
+        # IRP permits use document extraction, not portal automation — skip auto-trigger
+        if permit.permit_type != PermitType.irp:
+            from src.workers.celery_app import app as celery_app
+
+            permit.status = PermitStatus.triggered
+            await permit.save(db)
+            celery_app.send_task(
+                "src.workers.tasks.permit_automation.run_permit_automation",
+                args=[permit.id],
+                queue="permits",
+            )
+
+        return permit
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_permit_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create permit",
+        ) from exc
 
 
 @router.patch(

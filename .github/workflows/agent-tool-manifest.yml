@@ -188,10 +188,35 @@ jobs:
             uv version --bump patch --no-sync
             NEW_VERSION=$(uv version --short)
 
+            # `uv version` does not know about __init__.py, so without this the
+            # package's own __version__ keeps the previous number until the next
+            # hand-written chore PR happens to rewrite it — which is most of the
+            # time, since these bot releases outnumber those. Anyone reading
+            # `fleetmule_agents.__version__` to find out what is installed then
+            # gets an answer that is wrong by one or more releases.
+            python3 - "$NEW_VERSION" <<'PY'
+          import pathlib, re, sys
+
+          version = sys.argv[1]
+          path = pathlib.Path("src/fleetmule_agents/__init__.py")
+          source = path.read_text()
+          patched, count = re.subn(
+              r'^__version__ = "[^"]*"$',
+              f'__version__ = "{version}"',
+              source,
+              count=1,
+              flags=re.M,
+          )
+          if count != 1:
+              sys.exit(f"__version__ assignment not found in {path}; refusing to release")
+          path.write_text(patched)
+          print(f"__version__ set to {version}")
+          PY
+
             ENTRY_COUNT=$(python3 -c "import json; print(len(json.load(open('${AGENTS_DEST}'))['tools']))")
             COMMIT_SHA="${GITHUB_SHA::8}"
 
-            git add "$AGENTS_DEST" pyproject.toml uv.lock
+            git add "$AGENTS_DEST" pyproject.toml uv.lock src/fleetmule_agents/__init__.py
             git commit -m "$(cat <<EOF
           🔧 chore: sync agent tool manifest (${ENTRY_COUNT} tools) and release v${NEW_VERSION}
 
