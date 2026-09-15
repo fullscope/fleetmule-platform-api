@@ -22,7 +22,6 @@ from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.driver import Driver, Vehicle
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
-from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import or_, select
@@ -115,7 +114,12 @@ def _driver_search_conditions(term: str) -> list[ColumnElement[bool]]:
     same question differently.
     """
     pattern = _ilike_pattern(term)
-    full_name = func.concat(Driver.first_name, " ", Driver.last_name)
+    # ``||`` rather than ``concat()``: both dialects render it, while ``concat``
+    # is a PostgreSQL function SQLite has no equivalent of, so every palette
+    # search test raised "no such function: concat" against the in-memory
+    # engine. The two agree here because both columns are ``nullable=False`` —
+    # ``||`` yields NULL on a NULL operand where ``concat`` treats it as empty.
+    full_name = Driver.first_name + " " + Driver.last_name
     conditions: list[ColumnElement[bool]] = [
         Driver.first_name.ilike(pattern),
         Driver.last_name.ilike(pattern),

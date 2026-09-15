@@ -75,6 +75,7 @@ from src.schemas.compliance import (
     CsaTrendResponse,
     DocumentSlotCountsRead,
     DocumentStatusSummary,
+    InspectionCsaImpact,
     InspectionDriverAssign,
     InspectionKpiStats,
     InspectionRead,
@@ -87,6 +88,7 @@ from src.schemas.compliance import (
     SyncStatusRead,
     VinBasicImpactItem,
     ViolationRead,
+    ViolationWithBasic,
 )
 
 logger = structlog.get_logger(__name__)
@@ -1824,6 +1826,94 @@ async def get_inspection_violations(
     )
     result = await db.exec(stmt.offset(offset).limit(limit))
     return result.all()
+
+
+@router.get(
+    "/inspections/{inspection_id}/csa-impact",
+    response_model=InspectionCsaImpact,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_inspection_csa_impact",
+)
+async def get_inspection_csa_impact(
+    inspection_id: int,
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+) -> Any:
+    """Which BASIC categories one inspection affects, and by how much.
+
+    The linked driver and vehicle, every violation with its BASIC category and
+    out-of-service flag, and the distinct BASICs touched — what the inspection
+    detail sheet shows under "CSA impact".
+    """
+    stmt = (
+        select(
+            FmcsaInspection,
+            Driver.first_name,
+            Driver.last_name,
+            Vehicle.unit_number,
+        )
+        .outerjoin(Driver, FmcsaInspection.driver_id == Driver.id)
+        .outerjoin(Vehicle, FmcsaInspection.vehicle_id == Vehicle.id)
+        .where(
+            FmcsaInspection.id == inspection_id,
+            FmcsaInspection.client_id == client.id,
+        )
+    )
+    row = (await db.execute(stmt)).one_or_none()
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Inspection not found"
+        )
+    insp, first_name, last_name, unit_number = row
+
+    viol_result = await db.exec(
+        select(FmcsaViolation).where(FmcsaViolation.inspection_id == inspection_id)
+    )
+    violations = viol_result.all()
+
+    is_manual = bool(insp.raw_payload and insp.raw_payload.get("source") == "manual")
+
+    viol_items: list[ViolationWithBasic] = [
+        ViolationWithBasic(
+            id=v.id,
+            violation_code=v.violation_code,
+            violation_description=v.violation_description,
+            violation_type=v.violation_type,
+            oos_status=v.oos_status,
+            basic_category=v.basic_category,
+            severity=v.severity,
+            citation_number=v.citation_number,
+            unit_number=v.unit_number,
+        )
+        for v in violations
+    ]
+
+    affected_basics = sorted({v.basic_category for v in viol_items if v.basic_category})
+    oos_count = sum(1 for v in viol_items if v.oos_status)
+
+    # Blank names are as absent as missing ones: the join returns "" for a
+    # driver row with empty columns, and " ".strip() would make that an empty
+    # string the sheet renders as a driver with no name rather than no driver.
+    driver_name = f"{first_name or ''} {last_name or ''}".strip() or None
+
+    return InspectionCsaImpact(
+        inspection_id=insp.id,
+        inspection_date=insp.inspection_date,
+        report_number=insp.report_number,
+        state=insp.state,
+        oos_driver=insp.oos_driver,
+        oos_vehicle=insp.oos_vehicle,
+        driver_id=insp.driver_id,
+        driver_name=driver_name,
+        vehicle_id=insp.vehicle_id,
+        vehicle_unit_number=unit_number,
+        violations=viol_items,
+        affected_basics=affected_basics,
+        has_oos_violation=oos_count > 0,
+        oos_violation_count=oos_count,
+        is_manual=is_manual,
+    )
 
 
 @router.get(

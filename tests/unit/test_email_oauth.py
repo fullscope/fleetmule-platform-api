@@ -516,15 +516,33 @@ class TestPasswordFallback:
 
     def test_disconnect_keeps_the_carrier_forwarding_address(self):
         """It is derived from the carrier and routes mail forwarded *to* the
-        platform, so it outlives any mailbox the carrier connects."""
-        inbox = _connected_inbox()
-        uid = ensure_email_carrier_uid(inbox)
+        platform, so it outlives any mailbox the carrier connects.
 
-        clear_email_mailbox(inbox)
+        The base address is patched rather than read from settings:
+        ``build_forwarding_address`` returns ``""`` when
+        ``APP_UNIFIEDCHAT__AGENTMAIL__INBOXES`` is unset, so without this the
+        assertion passes or fails on the environment's configuration instead of
+        on what ``clear_email_mailbox`` keeps.
+        """
+        from unittest.mock import patch as _patch
 
-        cfg = get_channel_config(inbox, CHANNEL_EMAIL)
-        assert cfg["carrier_uid"] == uid
-        assert cfg["forwarding_address"]
+        from src.services.unifiedchat_service import inbox_channels
+
+        with _patch.object(
+            inbox_channels,
+            "_base_agentmail_address",
+            return_value="fleetmule.support@agentmail.to",
+        ):
+            inbox = _connected_inbox()
+            uid = ensure_email_carrier_uid(inbox)
+            before = get_channel_config(inbox, CHANNEL_EMAIL)["forwarding_address"]
+            assert before, "the fixture produced no address; this proves nothing"
+
+            clear_email_mailbox(inbox)
+
+            cfg = get_channel_config(inbox, CHANNEL_EMAIL)
+            assert cfg["carrier_uid"] == uid
+            assert cfg["forwarding_address"] == before
 
 
 class TestCallbackOrigin:

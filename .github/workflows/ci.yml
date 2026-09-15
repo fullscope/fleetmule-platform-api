@@ -69,7 +69,16 @@ jobs:
 
   test:
     name: Test
-    if: false # temporarily disabled — remove this line to re-enable
+    # Disabled for one more release, and the condition is exact: the four
+    # `test_list_drivers_search_by_date_of_birth` /
+    # `test_list_drivers_search_by_unmatched_date_of_birth` cases in
+    # tests/integration/test_drivers.py fail on SQLite against the pinned
+    # fleetmule-core, whose driver search still builds the full name with
+    # `func.concat`. They pass against the core branch that replaces it with
+    # `||`. Remove this line in the commit that moves the `fleetmule-core` pin;
+    # `pytest tests/integration/test_drivers.py -k date_of_birth` going green
+    # locally is the signal that it can go.
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 15
 

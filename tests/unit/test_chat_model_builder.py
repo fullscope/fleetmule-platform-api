@@ -15,6 +15,7 @@ from __future__ import annotations
 import pytest
 from fleetmule_agents import AgentsConfig, configure
 from fleetmule_agents.core.config import _current_config
+from fleetmule_agents.core.deadline import DeadlineModel
 from fleetmule_agents.core.model_factory import ModelFactoryError, _build_single_model
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.google import GoogleModel
@@ -52,33 +53,43 @@ def _configure_agents():
 # ---------------------------------------------------------------------------
 
 
+def _provider_model(spec: str):
+    """The provider leg inside what ``_build_pydantic_model`` returns.
+
+    Every leg is wrapped in ``DeadlineModel`` — a ``WrapperModel`` that caps the
+    whole request on a wall clock — so the provider class is one ``.wrapped``
+    down. Asserted here as well as unwrapped, because losing the wrapper would
+    silently remove the only bound on a hung provider call.
+    """
+    model = _build_pydantic_model(spec)
+    assert isinstance(model, DeadlineModel), f"{spec} came back unwrapped: {model!r}"
+    return model.wrapped
+
+
 class TestBuildPydanticModel:
     """_build_pydantic_model dispatches to the right pydantic-ai Model class."""
 
     def test_google_spec_returns_google_model(self):
         """google-gla:gemini-2.5-flash must produce a GoogleModel instance."""
-        model = _build_pydantic_model("google-gla:gemini-2.5-flash")
-        assert isinstance(model, GoogleModel)
+        assert isinstance(_provider_model("google-gla:gemini-2.5-flash"), GoogleModel)
 
     def test_anthropic_spec_returns_anthropic_model(self):
         """anthropic:claude-sonnet-4-5 must produce an AnthropicModel instance."""
-        model = _build_pydantic_model("anthropic:claude-sonnet-4-5")
-        assert isinstance(model, AnthropicModel)
+        assert isinstance(
+            _provider_model("anthropic:claude-sonnet-4-5"), AnthropicModel
+        )
 
     def test_openai_spec_returns_openai_model(self):
         """openai:gpt-5 must produce an OpenAIChatModel instance."""
-        model = _build_pydantic_model("openai:gpt-5")
-        assert isinstance(model, OpenAIChatModel)
+        assert isinstance(_provider_model("openai:gpt-5"), OpenAIChatModel)
 
     def test_openai_o3_returns_openai_model(self):
         """openai:o3 is a newly-added spec and must resolve."""
-        model = _build_pydantic_model("openai:o3")
-        assert isinstance(model, OpenAIChatModel)
+        assert isinstance(_provider_model("openai:o3"), OpenAIChatModel)
 
     def test_openai_o4_mini_returns_openai_model(self):
         """openai:o4-mini is a newly-added spec and must resolve."""
-        model = _build_pydantic_model("openai:o4-mini")
-        assert isinstance(model, OpenAIChatModel)
+        assert isinstance(_provider_model("openai:o4-mini"), OpenAIChatModel)
 
     def test_invalid_spec_raises_value_error(self):
         """A spec without 'provider:' prefix must raise ValueError."""

@@ -2,7 +2,7 @@ import asyncio
 from datetime import UTC, date, datetime
 
 import structlog
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import (
@@ -326,6 +326,7 @@ async def list_vehicles(
 @router.post(
     "/",
     response_model=VehicleRead,
+    status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_carrier_permission("fleet.manage"))],
     operation_id="create_vehicle",
     openapi_extra=agent_action("other"),
@@ -337,17 +338,32 @@ async def create_vehicle(
     vehicle_in: VehicleCreate,
 ):
     """Create a new vehicle."""
-    if vehicle_in.has_chains:
-        _require_chains_enabled(client)
     try:
+        if vehicle_in.has_chains:
+            _require_chains_enabled(client)
         return await fleet_service.create_vehicle(
             db,
             actor=current_user,
             client_id=client.id,
             data=vehicle_in.model_dump(),
         )
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "create_vehicle_failed",
+            client_id=client.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to create vehicle",
+        ) from exc
 
 
 @router.get(
@@ -454,8 +470,25 @@ async def get_vehicle_detail(
     db: AsyncSessionDep,
 ):
     """Get detailed information for a specific vehicle."""
-    response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
-    return VehicleRead.model_validate(response_data)
+    try:
+        response_data = await fleet_service.get_vehicle_with_current_driver(db, vehicle)
+        return VehicleRead.model_validate(response_data)
+    except HTTPException:
+        raise
+    except DomainValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except Exception as exc:
+        logger.exception(
+            "get_vehicle_detail_failed",
+            vehicle_id=vehicle.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to load vehicle",
+        ) from exc
 
 
 @router.patch(
@@ -512,8 +545,21 @@ async def update_vehicle(
             vehicle=vehicle,
             data=data,
         )
+    except HTTPException:
+        raise
     except DomainValidationError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "update_vehicle_failed",
+            vehicle_id=vehicle.id,
+            user_id=current_user.id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to update vehicle",
+        ) from exc
 
 
 @router.post(

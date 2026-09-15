@@ -171,7 +171,11 @@ class TestRequestHutVehicleList:
         assert fetch.status == PermitFetchStatus.failed
         assert fetch.failure_summary
         assert fetch.failure_summary["category"] == "portal_rejected"
-        assert fetch.error_message == fetch.failure_summary["title"]
+        # PERM-LEAK-02 split these on purpose: ``failure_summary`` is the
+        # public view a carrier sees and ``error_message`` the internal one,
+        # so the title must NOT be the internal text.
+        assert fetch.error_message
+        assert fetch.failure_summary["title"] != fetch.error_message
 
     async def test_no_config_marks_failed(self, db):
         carrier = await _create_carrier(db, "HUT00003")
@@ -337,7 +341,11 @@ class TestSweepStaleHutRequests:
         assert stale.status == PermitFetchStatus.failed
         assert stale.failure_summary
         assert stale.failure_summary["category"] == "portal_timeout"
-        assert stale.error_message == stale.failure_summary["title"]
+        # PERM-LEAK-02 split these on purpose: ``failure_summary`` is the
+        # public view a carrier sees and ``error_message`` the internal one,
+        # so the title must NOT be the internal text.
+        assert stale.error_message
+        assert stale.failure_summary["title"] != stale.error_message
         assert fresh.status == PermitFetchStatus.in_progress
         assert other.status == PermitFetchStatus.in_progress
 
