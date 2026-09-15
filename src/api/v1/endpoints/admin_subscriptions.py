@@ -108,9 +108,10 @@ def _monthly_mrr_cents(
 ) -> int:
     """Current monthly recurring revenue for a client (0 unless actively billing).
 
-    Normalizes an annual plan to a monthly figure so MRR is comparable across
-    intervals.  Uses the client's *active* (period-aware) discount for a standard
-    tier and the absolute custom price for a custom subscription.
+    Normalizes a longer cadence to a monthly figure (quarterly ÷ 3, annual ÷ 12)
+    so MRR is comparable across intervals.  Uses the client's *active*
+    (period-aware) discount for a standard tier and the absolute custom price for
+    a custom subscription.
     """
     if sub is None or str(sub.status) != str(SubscriptionStatus.active):
         return 0
@@ -123,9 +124,7 @@ def _monthly_mrr_cents(
         )
     else:
         return 0
-    if interval == SubscriptionInterval.year:
-        return amount // 12
-    return amount
+    return amount // subscription_service.months_per_interval(interval)
 
 
 def _client_filters(
@@ -171,6 +170,7 @@ def _client_filters(
         filters.append(
             or_(
                 ClientDiscount.custom_price_cents.is_not(None),
+                ClientDiscount.custom_quarterly_price_cents.is_not(None),
                 ClientDiscount.custom_annual_price_cents.is_not(None),
             )
         )
@@ -339,13 +339,18 @@ async def list_subscription_clients(
                     tier, active_discount
                 ),
                 custom_price_cents=pricing.custom_price_cents if pricing else None,
+                custom_quarterly_price_cents=(
+                    pricing.custom_quarterly_price_cents if pricing else None
+                ),
                 custom_annual_price_cents=(
                     pricing.custom_annual_price_cents if pricing else None
                 ),
                 has_custom_price=bool(
                     pricing
                     and (
-                        pricing.custom_price_cents or pricing.custom_annual_price_cents
+                        pricing.custom_price_cents
+                        or pricing.custom_quarterly_price_cents
+                        or pricing.custom_annual_price_cents
                     )
                 ),
                 min_balance_cents=subscription_service.client_min_balance_cents(
@@ -487,13 +492,26 @@ def _custom_price_for_sub(
     return subscription_service.custom_price_for_interval(row, sub.billing_interval)
 
 
+# The ``ClientConfigUpdate`` / ``ClientCustomPriceUpdate`` field carrying each
+# cadence's custom price, so the "what is this save doing to the interval they
+# are billed on" checks below read one mapping instead of three branches.
+_CUSTOM_PRICE_FIELD = {
+    SubscriptionInterval.month: "custom_price_cents",
+    SubscriptionInterval.quarter: "custom_quarterly_price_cents",
+    SubscriptionInterval.year: "custom_annual_price_cents",
+}
+
+
 def _incoming_custom_price(
     sub: CarrierSubscription | None, body: ClientConfigUpdate | ClientCustomPriceUpdate
 ) -> int | None:
     """The custom price this save sets for the interval *sub* is billed on."""
-    if sub is not None and sub.billing_interval == SubscriptionInterval.year:
-        return body.custom_annual_price_cents
-    return body.custom_price_cents
+    interval = (
+        SubscriptionInterval(sub.billing_interval)
+        if sub is not None
+        else SubscriptionInterval.month
+    )
+    return getattr(body, _CUSTOM_PRICE_FIELD[interval])
 
 
 def _clears_active_custom_interval(
@@ -503,7 +521,8 @@ def _clears_active_custom_interval(
     is billed on — the trigger to cancel that subscription.
 
     Scoped to the subscription's own ``billing_interval``: zeroing the monthly
-    custom price only cancels a client who is on the monthly custom plan.  A
+    custom price only cancels a client who is on the monthly custom plan, and
+    leaves a quarterly or annual one untouched.  A
     client on a standard tier is never cancelled by this — they aren't billed on
     the custom price, so clearing it only withdraws the offer.
     """
@@ -517,7 +536,7 @@ def _effective_custom_price_body(
 ) -> ClientConfigUpdate:
     """Resolve ``body``'s custom-price fields against what is already stored.
 
-    ``ClientConfigUpdate.custom_price_cents``/``custom_annual_price_cents``
+    ``ClientConfigUpdate``'s three ``custom_*_price_cents`` fields
     default to ``None`` so a partial body (say, only ``min_balance_cents``)
     still validates — but ``None`` is also the "clear this interval's offer"
     value, which for a client billed on it triggers an immediate cancel +
@@ -525,18 +544,13 @@ def _effective_custom_price_body(
     a field the caller *explicitly* sent — including an explicit ``null`` or
     ``0`` — may mean "clear it". ``model_fields_set`` is what tells the two
     apart (a raw ``model_dump()`` cannot). ``ClientCustomPriceUpdate`` sidesteps
-    this by making both fields required, so it needs no such patch.
+    this by making all three fields required, so it needs no such patch.
     """
     unset_updates: dict[str, int | None] = {}
     fields_set = body.model_fields_set
-    if "custom_price_cents" not in fields_set:
-        unset_updates["custom_price_cents"] = (
-            existing.custom_price_cents if existing else None
-        )
-    if "custom_annual_price_cents" not in fields_set:
-        unset_updates["custom_annual_price_cents"] = (
-            existing.custom_annual_price_cents if existing else None
-        )
+    for field in _CUSTOM_PRICE_FIELD.values():
+        if field not in fields_set:
+            unset_updates[field] = getattr(existing, field) if existing else None
     return body.model_copy(update=unset_updates) if unset_updates else body
 
 
@@ -683,6 +697,9 @@ def _config_read(user: User, row: ClientDiscount | None) -> ClientConfigRead:
         discount_start_at=row.discount_start_at if row else None,
         discount_end_at=row.discount_end_at if row else None,
         custom_price_cents=row.custom_price_cents if row else None,
+        custom_quarterly_price_cents=(
+            row.custom_quarterly_price_cents if row else None
+        ),
         custom_annual_price_cents=row.custom_annual_price_cents if row else None,
         free_use_start_at=row.free_use_start_at if row else None,
         free_use_end_at=row.free_use_end_at if row else None,
@@ -735,7 +752,7 @@ async def set_client_config(
       period is refunded to their card, and they're notified to choose a new
       plan.  They can't be left on a price that no longer exists.
     * Clearing a custom price a client is **not** billed on (they're on a tier,
-      or on the other interval) only withdraws the offer — nothing is cancelled.
+      or on another interval) only withdraws the offer — nothing is cancelled.
 
     Stripe is touched only when *this save changes the stored amount* for their
     interval — re-saving the drawer, or editing an unrelated field while an old
@@ -750,7 +767,7 @@ async def set_client_config(
     limit just as an omitted ``free_use_*`` clears a free-use grant.  The drawer
     always sends the client's complete config; a partial body will drop terms.
 
-    ``custom_price_cents``/``custom_annual_price_cents`` are the one exception:
+    The three ``custom_*_price_cents`` fields are the one exception:
     omitting one means "leave that interval's custom price as it is", never
     "clear it" — clearing the interval a live custom subscription is billed on
     cancels + refunds it, and a partial body (e.g. one that only touches
@@ -805,6 +822,7 @@ async def set_client_config(
         db,
         user_id,
         monthly_cents=body.custom_price_cents,
+        quarterly_cents=body.custom_quarterly_price_cents,
         annual_cents=body.custom_annual_price_cents,
         updated_by=current_user.id,
     )
@@ -878,6 +896,7 @@ async def set_client_config(
             "user_id": user_id,
             "discount_cents": row.discount_cents,
             "custom_price_cents": row.custom_price_cents,
+            "custom_quarterly_price_cents": row.custom_quarterly_price_cents,
             "custom_annual_price_cents": row.custom_annual_price_cents,
             "free_use_start_at": (
                 row.free_use_start_at.isoformat() if row.free_use_start_at else None
@@ -919,7 +938,7 @@ async def set_client_config(
 
 
 # ---------------------------------------------------------------------------
-# Per-client custom price (absolute negotiated monthly / annual price)
+# Per-client custom price (absolute negotiated monthly / quarterly / annual)
 # ---------------------------------------------------------------------------
 @router.get(
     "/subscription/clients/{user_id}/custom-price",
@@ -930,13 +949,14 @@ async def get_client_custom_price(
     current_user: SuperAdminUser,
     user_id: int = Path(...),
 ) -> Any:
-    """Return the per-client custom monthly/annual price (null if unset)."""
+    """Return the per-client custom monthly/quarterly/annual price (null if unset)."""
     row = await subscription_service.get_custom_price(db, user_id)
     if row is None:
         return ClientCustomPriceRead(user_id=user_id)
     return ClientCustomPriceRead(
         user_id=row.user_id,
         custom_price_cents=row.custom_price_cents,
+        custom_quarterly_price_cents=row.custom_quarterly_price_cents,
         custom_annual_price_cents=row.custom_annual_price_cents,
         updated_by=row.updated_by,
         updated_at=row.updated_at,
@@ -1003,6 +1023,7 @@ async def set_client_custom_price(
         db,
         user_id,
         monthly_cents=body.custom_price_cents,
+        quarterly_cents=body.custom_quarterly_price_cents,
         annual_cents=body.custom_annual_price_cents,
         updated_by=current_user.id,
     )
@@ -1037,6 +1058,7 @@ async def set_client_custom_price(
         metadata={
             "user_id": user_id,
             "custom_price_cents": row.custom_price_cents,
+            "custom_quarterly_price_cents": row.custom_quarterly_price_cents,
             "custom_annual_price_cents": row.custom_annual_price_cents,
         },
     )
@@ -1046,6 +1068,7 @@ async def set_client_custom_price(
         user_id=current_user.id,
         target_user_id=user_id,
         custom_price_cents=row.custom_price_cents,
+        custom_quarterly_price_cents=row.custom_quarterly_price_cents,
         custom_annual_price_cents=row.custom_annual_price_cents,
         canceled_subscription=canceled_subscription,
         repriced_subscription=repriced_subscription,
@@ -1054,6 +1077,7 @@ async def set_client_custom_price(
     return ClientCustomPriceRead(
         user_id=row.user_id,
         custom_price_cents=row.custom_price_cents,
+        custom_quarterly_price_cents=row.custom_quarterly_price_cents,
         custom_annual_price_cents=row.custom_annual_price_cents,
         updated_by=row.updated_by,
         updated_at=row.updated_at,
