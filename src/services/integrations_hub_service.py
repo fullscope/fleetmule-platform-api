@@ -21,14 +21,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from fleetmule_core.integrations.accusource.credentials import (
-    accusource_credentials_configured,
-)
 from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
     get_socrata_service,
-)
-from fleetmule_core.integrations.medstop.credentials import (
-    medstop_credentials_configured,
 )
 from fleetmule_core.integrations.quest_esp.credentials import (
     QuestEspCredentialsError,
@@ -39,6 +33,7 @@ from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
+    IntegrationProvider,
     IntegrationStatus,
     TelematicsProvider,
 )
@@ -47,6 +42,11 @@ from fleetmule_core.models.permit import PermitType
 from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.services import motive_credential_service
 from fleetmule_core.services.provider_defaults import resolve_default_providers
+from fleetmule_core.services.screening_credential_service import (
+    SCREENING_SPECS,
+    load_screening_integration,
+    missing_fields,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select
 
@@ -250,42 +250,108 @@ async def _mvrcheck_status(carrier_settings: dict | None) -> HubConnectorStatus:
     return HubConnectorStatus(key="mvrcheck", status="not_connected", meta=meta)
 
 
+async def _screening_vendor_status(
+    db: AsyncSession,
+    client_id: int,
+    carrier_settings: dict | None,
+    *,
+    key: str,
+    provider: IntegrationProvider,
+    selection_value: str,
+    roles: tuple[str, ...],
+) -> HubConnectorStatus:
+    """Status for one carrier-configured screening vendor.
+
+    **Credential state and vendor selection are separate facts.** These
+    producers used to return ``not_connected`` whenever the vendor was not the
+    carrier's active choice in ``default_providers``, which made "credentials
+    saved but another vendor is selected" indistinguishable from "nothing
+    configured" — so a carrier who entered AccuSource credentials and then
+    switched their MVR vendor saw the card flip back to "Connect", as though
+    the credentials had been discarded. Selection stays in ``meta.selected_for``
+    for the section summary to render; the status reports whether this vendor
+    is usable.
+    """
+    selection = _screening_selection(carrier_settings)
+    selected_for = [r for r in roles if selection.get(r) == selection_value]
+    meta: dict = {"selected_for": selected_for}
+    spec = SCREENING_SPECS[provider]
+
+    integration = await load_screening_integration(db, client_id, provider)
+    if integration is None:
+        # Selected but unconfigured is a live problem — orders for that role
+        # will fail — so it stays actionable. Merely unselected is not.
+        if selected_for:
+            return HubConnectorStatus(
+                key=key,
+                status="needs_attention",
+                detail=(
+                    f"{spec.label} is selected for "
+                    f"{', '.join(selected_for)} but has no credentials yet"
+                ),
+                meta=meta,
+            )
+        return HubConnectorStatus(key=key, status="not_connected", meta=meta)
+
+    gaps = missing_fields(integration)
+    if gaps:
+        labels = [
+            (spec.field_by_name(name).label if spec.field_by_name(name) else name)
+            for name in gaps
+        ]
+        return HubConnectorStatus(
+            key=key,
+            status="needs_attention",
+            detail=f"{spec.label} is missing: {', '.join(labels)}",
+            meta=meta,
+        )
+
+    if integration.status == IntegrationStatus.error:
+        return HubConnectorStatus(
+            key=key,
+            status="needs_attention",
+            detail=integration.last_sync_error or f"{spec.label} reported an error",
+            meta=meta,
+        )
+
+    return HubConnectorStatus(key=key, status="connected", meta=meta)
+
+
 async def _accusource_status(
     db: AsyncSession, client_id: int, carrier_settings: dict | None
 ) -> HubConnectorStatus:
-    """AccuSource — carrier-vaulted OAuth, never auto-connected."""
-    selection = _screening_selection(carrier_settings)
-    selected_for = [k for k in ("mvr", "drug_test") if selection.get(k) == "accusource"]
-    meta = {"selected_for": selected_for}
-
-    if not selected_for:
-        return HubConnectorStatus(key="accusource", status="not_connected", meta=meta)
-
-    configured = await accusource_credentials_configured(db, client_id)
-    if configured:
-        return HubConnectorStatus(key="accusource", status="connected", meta=meta)
-    return HubConnectorStatus(
+    """AccuSource — per-carrier OAuth app, never auto-connected."""
+    return await _screening_vendor_status(
+        db,
+        client_id,
+        carrier_settings,
         key="accusource",
-        status="needs_attention",
-        detail=(
-            "No AccuSource credentials for this carrier. Add a Client ID and "
-            "Client Secret under Settings → Integrations → Credentials."
-        ),
-        meta=meta,
+        provider=IntegrationProvider.accusource,
+        selection_value="accusource",
+        roles=("mvr", "drug_test"),
     )
 
 
 async def _quest_status(
     db: AsyncSession, client_id: int, carrier_settings: dict | None
 ) -> HubConnectorStatus:
-    """Quest ESP — needs both platform TPA login and this carrier's vault
-    LabAccount/unit codes, so it is never auto-connected."""
-    selection = _screening_selection(carrier_settings)
-    selected_for = [k for k in ("mvr", "drug_test") if selection.get(k) == "quest"]
-    meta = {"selected_for": selected_for}
+    """Quest ESP — platform TPA login plus this carrier's lab account.
 
-    if not selected_for:
-        return HubConnectorStatus(key="quest", status="not_connected", meta=meta)
+    The platform half is checked first: when ``APP_QUEST_ESP__*`` is unset,
+    no carrier's configuration can make Quest work, and saying so is more
+    useful than telling the carrier their own setup is incomplete.
+    """
+    status_ = await _screening_vendor_status(
+        db,
+        client_id,
+        carrier_settings,
+        key="quest",
+        provider=IntegrationProvider.quest,
+        selection_value="quest",
+        roles=("mvr", "drug_test"),
+    )
+    if status_.status != "connected":
+        return status_
 
     try:
         await resolve_quest_esp_credentials(db, client_id)
@@ -294,30 +360,23 @@ async def _quest_status(
             key="quest",
             status="needs_attention",
             detail=exc.suggested_action or str(exc),
-            meta=meta,
+            meta=status_.meta,
         )
-    return HubConnectorStatus(key="quest", status="connected", meta=meta)
+    return status_
 
 
 async def _medstop_status(
     db: AsyncSession, client_id: int, carrier_settings: dict | None
 ) -> HubConnectorStatus:
-    """MedStop — carrier-vaulted login, never auto-connected."""
-    selection = _screening_selection(carrier_settings)
-    selected_for = [k for k in ("drug_test",) if selection.get(k) == "medstop"]
-    meta = {"selected_for": selected_for}
-
-    if not selected_for:
-        return HubConnectorStatus(key="medstop", status="not_connected", meta=meta)
-
-    configured = await medstop_credentials_configured(db, client_id)
-    if configured:
-        return HubConnectorStatus(key="medstop", status="connected", meta=meta)
-    return HubConnectorStatus(
+    """MedStop — per-carrier portal login, never auto-connected."""
+    return await _screening_vendor_status(
+        db,
+        client_id,
+        carrier_settings,
         key="medstop",
-        status="needs_attention",
-        detail="MedStop credentials are not configured for this carrier",
-        meta=meta,
+        provider=IntegrationProvider.medstop,
+        selection_value="medstop",
+        roles=("drug_test",),
     )
 
 

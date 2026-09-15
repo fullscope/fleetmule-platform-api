@@ -5,11 +5,13 @@ Route: GET /api/v1/carriers/{client_id}/integrations/hub-status
 """
 
 import pytest
+from fleetmule_core.db.encryption import get_encryption_service
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_integration import (
     CarrierIntegration,
+    IntegrationProvider,
     IntegrationRegion,
     IntegrationStatus,
     TelematicsProvider,
@@ -59,6 +61,29 @@ async def _make_carrier(
     await carrier.save(db)
     await give_carrier_access(db, user, carrier)
     return carrier
+
+
+async def _connect_screening(
+    db: AsyncSession,
+    client_id: int,
+    provider: IntegrationProvider,
+    *,
+    settings: dict,
+    secret: str | None = None,
+):
+    """Create a screening integration row the way the PUT route would."""
+    from fleetmule_core.models.carrier_integration import CarrierIntegration
+
+    row = CarrierIntegration(
+        client_id=client_id,
+        provider=provider,
+        api_token_encrypted=(
+            get_encryption_service().encrypt(secret) if secret else None
+        ),
+        settings=settings,
+    )
+    await row.save(db)
+    return row
 
 
 class TestIntegrationsHubEndpointAuth:
@@ -151,6 +176,8 @@ class TestIntegrationsHubEndpointEmptyCarrier:
         # defaults, so they're "selected" even with no explicit carrier
         # settings; with the platform env unset both need attention.
         assert connectors["mvrcheck"]["status"] == "needs_attention"
+        # medstop is the product-default drug-test provider, so an absent row
+        # is a live problem rather than merely "not connected".
         assert connectors["medstop"]["status"] == "needs_attention"
         assert connectors["accusource"]["status"] == "not_connected"
         assert connectors["quest"]["status"] == "not_connected"
@@ -255,14 +282,13 @@ class TestIntegrationsHubEndpointFullyConnected:
             "default_providers": {"mvr": "disabled", "drug_test": "medstop"}
         }
         await carrier.save(db)
-        medstop_cred = ClientCredential(
-            client_id=carrier.id,
-            portal_name="medstop_drug_test_portal",
-            username="medstop-user",
-            password="medstop-pass",
-            status=CredentialStatus.verified,
+        await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.medstop,
+            settings={"medstop_username": "medstop-user"},
+            secret="medstop-pass",
         )
-        await medstop_cred.save(db)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
@@ -410,7 +436,7 @@ class TestIntegrationsHubEndpointAutoConnectedAmendment:
         assert connectors["mvrcheck"]["meta"]["selected_for"] == []
 
     @pytest.mark.asyncio
-    async def test_get_hub_status_accusource_vault_unselected_is_not_connected(
+    async def test_get_hub_status_accusource_configured_but_unselected_is_connected(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -422,14 +448,13 @@ class TestIntegrationsHubEndpointAutoConnectedAmendment:
             "default_providers": {"mvr": "tazworks", "drug_test": "medstop"}
         }
         await carrier.save(db)
-        credential = ClientCredential(
-            client_id=carrier.id,
-            portal_name="accusource",
-            username="vault-id",
-            password="vault-secret",
-            status=CredentialStatus.verified,
+        await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.accusource,
+            settings={"accusource_client_id": "the-id"},
+            secret="the-secret",
         )
-        await credential.save(db)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
@@ -438,11 +463,15 @@ class TestIntegrationsHubEndpointAutoConnectedAmendment:
 
         assert response.status_code == 200
         connectors = {c["key"]: c for c in response.json()["connectors"]}
-        assert connectors["accusource"]["status"] == "not_connected"
+        # Credential state and vendor selection are separate facts. This used
+        # to report "not_connected" purely because another vendor was selected
+        # for MVR, which read as though the carrier's saved credentials had
+        # been discarded.
+        assert connectors["accusource"]["status"] == "connected"
         assert connectors["accusource"]["meta"]["selected_for"] == []
 
     @pytest.mark.asyncio
-    async def test_get_hub_status_accusource_vault_selected_is_connected(
+    async def test_get_hub_status_accusource_configured_and_selected_is_connected(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -452,14 +481,13 @@ class TestIntegrationsHubEndpointAutoConnectedAmendment:
         carrier = await _make_carrier(db, admin_user, usdot="9700003")
         carrier.settings = {"default_providers": {"mvr": "accusource"}}
         await carrier.save(db)
-        credential = ClientCredential(
-            client_id=carrier.id,
-            portal_name="accusource",
-            username="vault-id",
-            password="vault-secret",
-            status=CredentialStatus.verified,
+        await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.accusource,
+            settings={"accusource_client_id": "the-id"},
+            secret="the-secret",
         )
-        await credential.save(db)
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
@@ -489,10 +517,9 @@ class TestIntegrationsHubEndpointDegradation:
         async def _boom(*args, **kwargs):
             raise RuntimeError("boom")
 
-        # "medstop" is the product-default drug-test provider, so it's
-        # selected (and this check runs) even with no explicit carrier
-        # settings — see resolve_default_providers.
-        monkeypatch.setattr(hub_service, "medstop_credentials_configured", _boom)
+        # Every screening producer loads its row through this one helper, so
+        # blowing it up stands in for any lookup failure.
+        monkeypatch.setattr(hub_service, "load_screening_integration", _boom)
 
         carrier = await _make_carrier(db, admin_user, usdot="9500001")
 
@@ -504,7 +531,8 @@ class TestIntegrationsHubEndpointDegradation:
         assert response.status_code == 200
         connectors = {c["key"]: c for c in response.json()["connectors"]}
 
-        assert connectors["medstop"]["status"] == "unknown"
+        for key in ("medstop", "accusource", "quest"):
+            assert connectors[key]["status"] == "unknown"
         # Every other key is unaffected and still present exactly once.
         assert sorted(connectors.keys()) == sorted(HUB_CONNECTOR_KEYS)
         assert connectors["samsara"]["status"] == "not_connected"
