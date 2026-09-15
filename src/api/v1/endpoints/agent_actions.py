@@ -17,9 +17,10 @@ A request whose route enforces no permission is decided only by an
 replays the held request as the approver.
 """
 
-from typing import Any
+from datetime import UTC, datetime
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from fleetmule_core.models.agent_action import (
     AgentAction,
     AgentActionStatus,
@@ -60,11 +61,47 @@ me_router = APIRouter()
 
 _VIEW = Depends(require_carrier_permission("agent.view"))
 
+#: The largest id PostgreSQL's INTEGER columns hold. An id past it is refused up
+#: front: bound as a parameter it would fail the request with a 500, where the
+#: caller needs to hear the id is wrong.
+MAX_RECORD_ID = 2**31 - 1
 
-async def _affordances(
+#: How a record's type is spelled: a snake_case name, as the policy middleware
+#: records one from a route's ``*_id`` path parameter. Anything else names no
+#: record, and a NUL in it would fail the listing on PostgreSQL with a 500.
+ENTITY_TYPE_PATTERN = r"^[a-z][a-z0-9_]*$"
+
+#: An agent action's id in a path, refused where no row can have it.
+ActionId = Annotated[int, Path(ge=1, le=MAX_RECORD_ID)]
+
+
+def _past_its_deadline(action: AgentAction) -> bool:
+    """Whether *action*'s deadline has passed, the sweep having recorded it or not.
+
+    The rule the service refuses a decision on — approve answers 410 — which
+    holds from the deadline itself, while the row can still say ``proposed``.
+    fleetmule-core keeps it in the private ``_is_past_expiry``
+    (``services/agent_actions/service.py``), so it is restated here.
+    """
+    expires_at = action.expires_at
+    if expires_at is None:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    return expires_at <= datetime.now(UTC)
+
+
+async def action_affordances(
     db: AsyncSession, action: AgentAction, user: User
 ) -> dict[str, bool]:
-    decidable = action.status is AgentActionStatus.proposed
+    """What *user* may do about *action* now, by the rules its write routes enforce.
+
+    The activity feed asks this too, so a button there cannot offer what the
+    route behind it refuses.
+    """
+    decidable = action.status is AgentActionStatus.proposed and not (
+        _past_its_deadline(action)
+    )
     undoable = executor_for(action).can_undo(action)
     # The decide rule is asked only of a proposal; the undo rule is asked once
     # and serves both undo and feedback. They differ: the person who asked may
@@ -90,7 +127,9 @@ async def _locked(db: AsyncSession, carrier_id: int, action_id: int) -> AgentAct
 
 
 async def _read(db: AsyncSession, action: AgentAction, user: User) -> AgentActionRead:
-    return AgentActionRead.from_model(action, **await _affordances(db, action, user))
+    return AgentActionRead.from_model(
+        action, **await action_affordances(db, action, user)
+    )
 
 
 @read_router.get(
@@ -105,8 +144,8 @@ async def list_agent_actions(
     client: ClientDep,
     status_filter: AgentActionStatus | None = Query(None, alias="status"),
     source_kind: AgentSourceKind | None = Query(None),
-    entity_type: str | None = Query(None, max_length=50),
-    entity_id: int | None = Query(None),
+    entity_type: str | None = Query(None, max_length=50, pattern=ENTITY_TYPE_PATTERN),
+    entity_id: int | None = Query(None, ge=1, le=MAX_RECORD_ID),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
 ) -> Any:
@@ -131,7 +170,9 @@ async def list_agent_actions(
         )
     ).all()
     items = [
-        AgentActionListItem.from_model(row, **await _affordances(db, row, current_user))
+        AgentActionListItem.from_model(
+            row, **await action_affordances(db, row, current_user)
+        )
         for row in rows[:limit]
     ]
     return AgentActionPage(
@@ -146,7 +187,7 @@ async def list_agent_actions(
     operation_id="get_agent_action",
 )
 async def get_agent_action(
-    action_id: int,
+    action_id: ActionId,
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
@@ -213,7 +254,7 @@ async def _decide(
     operation_id="approve_agent_action",
 )
 async def approve_agent_action(
-    action_id: int,
+    action_id: ActionId,
     request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -242,7 +283,7 @@ async def approve_agent_action(
     operation_id="reject_agent_action",
 )
 async def reject_agent_action(
-    action_id: int,
+    action_id: ActionId,
     request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -267,7 +308,7 @@ async def reject_agent_action(
     operation_id="undo_agent_action",
 )
 async def undo_agent_action(
-    action_id: int,
+    action_id: ActionId,
     request: Request,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -323,7 +364,7 @@ async def undo_agent_action(
     operation_id="record_agent_action_feedback",
 )
 async def record_agent_action_feedback(
-    action_id: int,
+    action_id: ActionId,
     body: AgentActionFeedbackCreate,
     db: AsyncSessionDep,
     current_user: CurrentUser,
@@ -399,7 +440,7 @@ if APPROVAL_SURFACES_IN_CORE:
         items = [
             AgentApprovalItem(
                 **AgentActionListItem.fields_from(
-                    row, **await _affordances(db, row, current_user)
+                    row, **await action_affordances(db, row, current_user)
                 ),
                 carrier_name=names.get(row.client_id),
             )

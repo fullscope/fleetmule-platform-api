@@ -2,7 +2,11 @@ import importlib.util
 
 from fastapi import APIRouter, Depends
 
-from src.api.agent_action import AGENT_ACTIONS_IN_CORE
+from src.api.agent_action import (
+    AGENT_ACTIONS_IN_CORE,
+    AGENT_ACTIVITY_IN_CORE,
+    AGENT_DIGEST_IN_CORE,
+)
 from src.api.v1.endpoints import (
     activity_log,
     admin,
@@ -115,6 +119,19 @@ if _AGENT_POLICY_IN_CORE:
     from src.api.v1.endpoints import agent_policy  # noqa: E402
 if AGENT_ACTIONS_IN_CORE:
     from src.api.v1.endpoints import agent_actions  # noqa: E402
+if AGENT_ACTIVITY_IN_CORE:
+    from src.api.v1.endpoints import agent_activity  # noqa: E402
+if AGENT_DIGEST_IN_CORE:
+    from src.api.v1.endpoints import agent_digests  # noqa: E402
+
+
+#: Same three-merge window, same reasoning, for the single-use page a portal
+#: sign-in is typed into.
+_PORTAL_LOGIN_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.portal_login_service") is not None
+)
+if _PORTAL_LOGIN_IN_CORE:
+    from src.api.v1.endpoints import public_portal_login  # noqa: E402
 
 api_router = APIRouter()
 
@@ -506,6 +523,15 @@ if AGENT_ACTIONS_IN_CORE:
         prefix="/users",
         tags=["users", "agent-actions"],
     )
+# agent-activity: what Molly did, read from every record of it. Reads only, and
+# tagged like the agent-action listing beside it; doing anything about an item
+# is left to the untagged agent-actions and agent-policy write routers above.
+if AGENT_ACTIVITY_IN_CORE:
+    api_router.include_router(
+        agent_activity.read_router,
+        prefix="/carriers/{client_id}/agent-activity",
+        tags=["molly", "agent-activity", "agent:tasks"],
+    )
 # permits: fleet manages vehicle permits
 api_router.include_router(
     permits.router,
@@ -726,6 +752,20 @@ api_router.include_router(
     prefix="/users/me/inbox-channel-notifications",
     tags=["notifications", "agent:user_prefs"],
 )
+# Molly's digest: when a person gets theirs is one more of their own settings,
+# tagged like those above for the same reason. The digest itself is untagged —
+# opening it records the person's click-through, which a tool must not.
+if AGENT_DIGEST_IN_CORE:
+    api_router.include_router(
+        agent_digests.preferences_router,
+        prefix="/users/me/digest-preferences",
+        tags=["notifications", "agent:user_prefs"],
+    )
+    api_router.include_router(
+        agent_digests.me_router,
+        prefix="/users/me/agent-digests",
+        tags=["molly", "agent-digests"],
+    )
 
 # Molly memories (user-scoped, personal AI preferences)
 api_router.include_router(
@@ -752,6 +792,14 @@ api_router.include_router(public.router, prefix="/public", tags=["public"])
 api_router.include_router(
     public_binder.router, prefix="/public/binder", tags=["public"]
 )
+# The single-use page a state permit portal sign-in is typed into.
+# Unauthenticated by design — the setup token IS the credential, it works once
+# and expires in minutes. Deliberately no `agent:*` tag: the request body
+# carries the password this whole feature exists to keep away from a model.
+if _PORTAL_LOGIN_IN_CORE:
+    api_router.include_router(
+        public_portal_login.router, prefix="/public/portal-login", tags=["public"]
+    )
 api_router.include_router(webhooks.router, prefix="/webhooks", tags=["webhooks"])
 # Motive webhooks — HMAC-SHA1, no agent tag (not an MCP tool).
 api_router.include_router(

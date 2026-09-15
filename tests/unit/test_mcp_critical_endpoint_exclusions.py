@@ -83,6 +83,20 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "reject_agent_action",
         "undo_agent_action",
         "record_agent_action_feedback",
+        # a person's own digest — reading it records the click-through it
+        # exists to measure, so a tool call would count as somebody opening
+        # theirs. The preferences beside it are tagged: saying when a digest
+        # arrives is a setting, not a reading of one.
+        "get_agent_digest",
+        # portal login setup — the public, single-use page a state permit
+        # portal password is typed into. The POST body *is* a password, which
+        # is the one value Molly may arrange and must never see; the GET is
+        # here beside it because a tag on either would put the pair on the
+        # agent surface. Unauthenticated by design (the token is the
+        # credential), so an agent tag would also hand her a route with no
+        # carrier scope of its own.
+        "get_portal_login_setup",
+        "submit_portal_login_setup",
     }
 )
 
@@ -102,6 +116,9 @@ _PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
     "reject_agent_action": "fleetmule_core.services.agent_actions",
     "undo_agent_action": "fleetmule_core.services.agent_actions",
     "record_agent_action_feedback": "fleetmule_core.services.agent_actions",
+    "get_agent_digest": "fleetmule_core.services.agent_digest",
+    "get_portal_login_setup": "fleetmule_core.services.portal_login_service",
+    "submit_portal_login_setup": "fleetmule_core.services.portal_login_service",
 }
 
 

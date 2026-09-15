@@ -40,7 +40,7 @@ from src.schemas.task import (
     TaskAttachmentRecordRequest,
     TaskBulkStatusRequest,
     TaskBulkStatusResponse,
-    TaskCreate,
+    TaskCreateRequest,
     TaskDetailRead,
     TaskRead,
     TaskUpdate,
@@ -326,7 +326,7 @@ async def create_task(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    task_in: TaskCreate,
+    task_in: TaskCreateRequest,
 ) -> Any:
     """Create a new task under this client."""
     await _assert_dispute_link_owned(

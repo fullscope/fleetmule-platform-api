@@ -1,12 +1,32 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
+from fleetmule_core.models.user import User
+from sqlmodel import col, select
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
 from src.schemas.activity_log import ActivityLogPage, ActivityLogRead
 
 router = APIRouter()
+
+
+async def _service_account_ids(db: AsyncSession, user_ids: set[int]) -> frozenset[int]:
+    """Which of *user_ids* are service accounts — today only Molly.
+
+    Her unattended runs act as her own user, so what they change is audited
+    under her id rather than through ``audit_service.record_agent``. One query
+    for the page, and none on a fleetmule-core that predates the column, where
+    no service account exists.
+    """
+    column = getattr(User, "is_service", None)
+    if column is None or not user_ids:
+        return frozenset()
+    rows = await db.exec(
+        select(User.id).where(col(User.id).in_(user_ids), column.is_(True))
+    )
+    return frozenset(rows.all())
 
 
 @router.get(
@@ -41,8 +61,13 @@ async def list_activity_log(
         limit=size,
         offset=(page - 1) * size,
     )
+    context = {
+        "service_account_ids": await _service_account_ids(
+            db, {item.actor_user_id for item in items if item.actor_user_id}
+        )
+    }
     return ActivityLogPage(
-        items=[ActivityLogRead.model_validate(item) for item in items],
+        items=[ActivityLogRead.model_validate(item, context=context) for item in items],
         total=total,
         page=page,
         size=size,

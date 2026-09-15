@@ -278,7 +278,9 @@ class TestEmailService:
             application_token="app-token-123",
         )
 
-        result = service.send_application_link(driver, "Test Company")
+        result = service.send_application_link(
+            driver, "Test Company", "https://driver.fleetmule.com/apply/carrier-tok"
+        )
         assert result is not None
 
     def test_send_application_reminder_mock(self):
@@ -301,7 +303,9 @@ class TestEmailService:
             application_token="app-token-456",
         )
 
-        result = service.send_application_reminder(driver, "Test Company")
+        result = service.send_application_reminder(
+            driver, "Test Company", "https://driver.fleetmule.com/apply/carrier-tok"
+        )
         assert result is not None
 
     def test_send_consent_request_mock(self):

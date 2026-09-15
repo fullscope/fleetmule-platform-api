@@ -26,11 +26,29 @@ from fleetmule_core.models.agent_policy import (
     AgentCapability,
 )
 from fleetmule_core.services.agent_policy.service import ResolvedAgentPolicy
+from fleetmule_core.services.agent_policy.taxonomy import (
+    CAPABILITY_FOR_ACTION,
+    is_tier_b,
+)
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from src.api.agent_action import policy_in_force
+from src.api.agent_action import governed_carriers, policy_in_force
 
 _HHMM_HELP = "expected 24-hour HH:MM, e.g. '22:00'"
+
+#: Capabilities holding an action that may ever run unattended. Every action in
+#: the others is Tier B and waits for a person at any level, so a surface that
+#: offers ``autonomous`` for one offers a setting that changes nothing. Derived
+#: from the taxonomy rather than listed, so a new action moves it.
+_AUTONOMOUS_CAPABILITIES: tuple[str, ...] = tuple(
+    sorted(
+        {
+            capability.value
+            for action, capability in CAPABILITY_FOR_ACTION.items()
+            if not is_tier_b(action)
+        }
+    )
+)
 
 #: Fields where an explicit ``null`` is a value: it clears the map or the
 #: window, or lifts the daily credit ceiling. Every other field is NOT NULL.
@@ -93,9 +111,17 @@ class AgentPolicyRead(BaseModel):
 
     ``effective_autonomy`` is the level that applies; ``autonomy`` is what was
     configured, and ``capped`` names each capability held lower than configured
-    and the switch holding it. ``is_default`` is true when no policy has ever
+    and the switch holding it. ``autonomy_lowered`` names each capability the
+    trust loop lowered after repeat corrections — with when and how many — and
+    that is still on the rung it left; one the carrier has since raised again is
+    not in it. It cannot tell that rung apart from the same level set by hand:
+    raise a lowered capability and then set it back to approval yourself and it
+    reads as lowered, with the loop's original date. Nothing records who last
+    wrote ``autonomy``, so a surface attributing a level to Molly has to carry
+    that caveat until something does. ``is_default`` is true when no policy has ever
     been saved, so every value is the shipped one. ``in_force`` is true only
-    where the policy decides what Molly does.
+    where the policy decides what Molly does. ``agent_actions_on`` is true where
+    a pause would hold her back, even while the policy is disabled.
     """
 
     # OpenAPI publishes the docstring above with the tagged GET, so it is
@@ -118,12 +144,26 @@ class AgentPolicyRead(BaseModel):
     approval_ttl_days: int
     demote_after_overrides: int
     demote_window_days: int
+    #: ``{capability: {"at": ISO 8601, "corrections": n}}`` for the demotions
+    #: that still stand. Empty on a core that predates the trust loop, where no
+    #: level moves by itself.
+    autonomy_lowered: dict = Field(default_factory=dict)
     is_default: bool
 
     #: Whether any of this decides what Molly does right now: agent actions are
     #: switched on for this carrier and the policy is enabled. False means it is
     #: recorded and reported only — see ``src/api/agent_action.py``.
     in_force: bool
+
+    #: Whether agent actions are switched on for this carrier. Where they are, a
+    #: pause holds her back whether or not the policy is enabled, because
+    #: fm-core's ``decide()`` asks about the pause first — so a surface can say
+    #: what pausing would do before anyone presses it.
+    agent_actions_on: bool
+
+    #: Capabilities where ``autonomous`` can let an action run unattended. In
+    #: every other capability each action waits for a person at any level.
+    autonomous_capabilities: list[str]
 
     @classmethod
     def from_resolved(cls, resolved: ResolvedAgentPolicy) -> AgentPolicyRead:
@@ -146,8 +186,18 @@ class AgentPolicyRead(BaseModel):
             approval_ttl_days=resolved.approval_ttl_days,
             demote_after_overrides=resolved.demote_after_overrides,
             demote_window_days=resolved.demote_window_days,
+            # getattr: the pinned core may predate the trust loop. Keys are
+            # capabilities there and strings here, like every other map above.
+            autonomy_lowered={
+                capability.value: dict(entry)
+                for capability, entry in (
+                    getattr(resolved, "autonomy_lowered", None) or {}
+                ).items()
+            },
             is_default=resolved.is_default,
             in_force=policy_in_force(resolved.carrier_id, resolved.enabled),
+            agent_actions_on=resolved.carrier_id in governed_carriers(),
+            autonomous_capabilities=list(_AUTONOMOUS_CAPABILITIES),
         )
 
 
