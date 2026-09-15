@@ -23,6 +23,7 @@ from fleetmule_core.integrations.s3 import get_s3_service
 from fleetmule_core.integrations.stripe import get_stripe_service
 from fleetmule_core.models.carrier import Carrier
 from fleetmule_core.models.subscription import (
+    ClientDiscount,
     SubscriptionInterval,
     SubscriptionPayment,
     SubscriptionStatus,
@@ -62,6 +63,20 @@ BillingManagerDep = Annotated[User, Depends(require_billing_manager)]
 # Platform subscription terms (linked from the acceptance checkbox).
 TERMS_URL = "https://fleetmule.com/terms"
 
+# Which ``SubscriptionTier`` column memoizes the Stripe Price for each cadence.
+_TIER_PRICE_ID_FIELD = {
+    SubscriptionInterval.month: "stripe_price_id",
+    SubscriptionInterval.quarter: "quarterly_stripe_price_id",
+    SubscriptionInterval.year: "annual_stripe_price_id",
+}
+
+# Cadence wording for the "not available on this plan" 409.
+_INTERVAL_LABEL = {
+    SubscriptionInterval.month: "Monthly",
+    SubscriptionInterval.quarter: "Quarterly",
+    SubscriptionInterval.year: "Annual",
+}
+
 
 def _tier_read(tier: SubscriptionTier | None) -> SubscriptionTierRead | None:
     if tier is None:
@@ -72,10 +87,38 @@ def _tier_read(tier: SubscriptionTier | None) -> SubscriptionTierRead | None:
         name=tier.name,
         max_trucks=tier.max_trucks,
         price_cents=tier.price_cents,
+        quarterly_price_cents=tier.quarterly_price_cents,
         annual_price_cents=tier.annual_price_cents,
         is_enterprise=tier.is_enterprise,
         is_active=tier.is_active,
     )
+
+
+def _available_intervals(
+    pricing: ClientDiscount | None, tiers: list[SubscriptionTier]
+) -> list[str]:
+    """Cadences this owner can actually buy something on, shortest period first.
+
+    The union of the intervals their negotiated custom price covers and the ones
+    at least one active standard tier is priced on — the plan picker shows a
+    cadence only when *something* on the page can be bought at it.  Monthly is
+    kept as a floor so a catalog that is somehow priced at nothing still renders
+    a picker rather than an empty control.
+    """
+    active = [t for t in tiers if t.is_active]
+    offered = set(subscription_service.custom_price_intervals(pricing)) | set(
+        subscription_service.tier_intervals(active)
+    )
+    offered.add(SubscriptionInterval.month)
+    return [
+        str(interval)
+        for interval in (
+            SubscriptionInterval.month,
+            SubscriptionInterval.quarter,
+            SubscriptionInterval.year,
+        )
+        if interval in offered
+    ]
 
 
 def _require_stripe() -> Any:
@@ -183,10 +226,14 @@ async def get_subscription(
         base_price_cents=base_price,
         effective_price_cents=effective,
         custom_price_cents=pricing.custom_price_cents if pricing else None,
+        custom_quarterly_price_cents=(
+            pricing.custom_quarterly_price_cents if pricing else None
+        ),
         custom_annual_price_cents=(
             pricing.custom_annual_price_cents if pricing else None
         ),
         is_custom_price=sub.is_custom_price,
+        available_intervals=_available_intervals(pricing, tiers),
         scheduled_change=scheduled,
         free_use=FreeUsePeriod(
             active=subscription_service.free_use_active(pricing),
@@ -225,7 +272,9 @@ async def create_checkout(
         )
 
     interval = payload.billing_interval
-    is_annual = interval == "year"
+    interval_enum = SubscriptionInterval(interval)
+    # A flat per-month discount covers the whole period of a longer cadence.
+    discount_months = subscription_service.months_per_interval(interval_enum)
 
     svc = _require_stripe()
     account = await balance_service.get_or_create_account(db, owner)
@@ -274,10 +323,9 @@ async def create_checkout(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="Could not set up the plan price",
                 ) from exc
-            if is_annual:
-                pricing.custom_annual_stripe_price_id = price_id
-            else:
-                pricing.custom_stripe_price_id = price_id
+            subscription_service.set_custom_stripe_price_id(
+                pricing, interval_enum, price_id
+            )
             await pricing.save(db)
     else:
         # --- Standard tier -----------------------------------------------------
@@ -289,16 +337,19 @@ async def create_checkout(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Enterprise plans are custom — please contact sales.",
             )
-        unit_amount_cents = tier.annual_price_cents if is_annual else tier.price_cents
+        unit_amount_cents = subscription_service.list_price_cents(tier, interval_enum)
         if unit_amount_cents <= 0:
+            # A tier priced at 0 for a cadence is simply not sold on it — which
+            # is how every tier reads on quarterly until a super-admin prices it.
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail="Annual billing isn't available for this plan.",
+                detail=f"{_INTERVAL_LABEL[interval_enum]} billing isn't available "
+                "for this plan.",
             )
 
         # Ensure a recurring Stripe Price exists for this tier + interval
-        # (memoized on the tier's matching monthly/annual price column).
-        price_id = tier.annual_stripe_price_id if is_annual else tier.stripe_price_id
+        # (memoized on the tier's matching per-interval price column).
+        price_id = getattr(tier, _TIER_PRICE_ID_FIELD[interval_enum])
         if not price_id:
             try:
                 price_id = await asyncio.to_thread(
@@ -313,14 +364,12 @@ async def create_checkout(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="Could not set up the plan price",
                 ) from exc
-            if is_annual:
-                tier.annual_stripe_price_id = price_id
-            else:
-                tier.stripe_price_id = price_id
+            setattr(tier, _TIER_PRICE_ID_FIELD[interval_enum], price_id)
             await tier.save(db)
 
         # Apply the per-client discount as a Stripe coupon on the subscription.
-        # The discount is a flat per-month amount, so annual gets 12× off.
+        # The discount is a flat per-month amount, so a longer cadence gets the
+        # whole period off it (× 3 quarterly, × 12 annually).
         # ``get_discount_cents`` is period-aware, so an out-of-window discount
         # resolves to 0 (no coupon).
         discount_cents = await subscription_service.get_discount_cents(db, owner.id)
@@ -329,7 +378,7 @@ async def create_checkout(
             try:
                 coupon_id = await asyncio.to_thread(
                     svc.ensure_coupon,
-                    amount_off_cents=discount_cents * (12 if is_annual else 1),
+                    amount_off_cents=discount_cents * discount_months,
                 )
             except Exception:  # noqa: BLE001
                 logger.warning("subscription_coupon_create_failed", user_id=owner.id)
@@ -391,7 +440,7 @@ async def create_checkout(
         existing.discount_synced_cents = (
             None if payload.custom else applied_discount_cents
         )
-        existing.billing_interval = SubscriptionInterval(interval)
+        existing.billing_interval = interval_enum
         existing.cancel_at_period_end = False
         existing.scheduled_tier_id = None
         existing.scheduled_change_at = None
@@ -419,9 +468,7 @@ async def create_checkout(
     # subscribed, canceled, and comes back has already paid for that window, and
     # their old free-use dates would otherwise re-bill a whole period.
     first_subscribe = existing is None or existing.started_at is None
-    discount_total_cents = (
-        applied_discount_cents * (12 if is_annual else 1) if coupon_id else 0
-    )
+    discount_total_cents = applied_discount_cents * discount_months if coupon_id else 0
     net_amount_cents = max(0, unit_amount_cents - discount_total_cents)
     lapsed_at = (
         subscription_service.free_use_until(
@@ -433,7 +480,7 @@ async def create_checkout(
     catchup_cents = subscription_service.lapsed_use_charge_cents(
         lapsed_at,
         unit_amount_cents=net_amount_cents,
-        interval=SubscriptionInterval(interval),
+        interval=interval_enum,
     )
     if catchup_cents:
         metadata["catchup_cents"] = str(catchup_cents)

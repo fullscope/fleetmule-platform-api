@@ -149,7 +149,7 @@ async def _resolve_subscription_for_invoice(
 async def _tier_by_price_id(
     db: AsyncSession, price_id: str | None
 ) -> SubscriptionTier | None:
-    """Find the tier billed at *price_id*, matching either interval's Stripe Price."""
+    """Find the tier billed at *price_id*, matching any interval's Stripe Price."""
     if not price_id:
         return None
     return (
@@ -157,6 +157,7 @@ async def _tier_by_price_id(
             select(SubscriptionTier).where(
                 or_(
                     SubscriptionTier.stripe_price_id == price_id,
+                    SubscriptionTier.quarterly_stripe_price_id == price_id,
                     SubscriptionTier.annual_stripe_price_id == price_id,
                 )
             )
@@ -168,15 +169,19 @@ def _interval_for_price_id(
     tier: SubscriptionTier | None, price_id: str | None
 ) -> SubscriptionInterval:
     """Which billing interval *price_id* corresponds to on *tier* (default month)."""
-    if tier is not None and price_id and tier.annual_stripe_price_id == price_id:
+    if tier is None or not price_id:
+        return SubscriptionInterval.month
+    if tier.annual_stripe_price_id == price_id:
         return SubscriptionInterval.year
+    if tier.quarterly_stripe_price_id == price_id:
+        return SubscriptionInterval.quarter
     return SubscriptionInterval.month
 
 
 async def _is_client_custom_price_id(
     db: AsyncSession, user_id: int, price_id: str | None
 ) -> bool:
-    """Whether *price_id* is this client's negotiated custom Stripe Price (either
+    """Whether *price_id* is this client's negotiated custom Stripe Price (on any
     interval).  Used to authoritatively label a paid invoice as the custom plan."""
     if not price_id:
         return False
@@ -185,6 +190,7 @@ async def _is_client_custom_price_id(
         return False
     return price_id in (
         row.custom_stripe_price_id,
+        row.custom_quarterly_stripe_price_id,
         row.custom_annual_stripe_price_id,
     )
 
@@ -245,7 +251,7 @@ async def _handle_checkout_completed(db: AsyncSession, session: Any) -> None:
         sub.is_custom_price = False
         sub.tier_id = tier_id
     interval = metadata.get("billing_interval")
-    if interval in ("month", "year"):
+    if interval in ("month", "quarter", "year"):
         sub.billing_interval = SubscriptionInterval(interval)
     sub.status = SubscriptionStatus.active
     if sub.started_at is None:
