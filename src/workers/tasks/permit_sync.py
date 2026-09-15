@@ -323,7 +323,7 @@ async def _sync_inventory(
 ) -> dict:
     """Load config + credentials, instantiate client, list vehicles, upsert records."""
     from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
-    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
     from fleetmule_core.models.permit import PermitStatus, VehiclePermit
     from sqlalchemy import func
     from sqlmodel import select
@@ -426,9 +426,15 @@ async def _sync_inventory(
         portal_vins = [(pv.get("VIN") or "").strip().upper() for pv in portal_vehicles]
         portal_vins = [v for v in portal_vins if v]  # strip empty
 
-        # Batch: all carrier vehicles whose VIN is in the portal list
+        # Batch: all in-service carrier vehicles whose VIN is in the portal
+        # list. Scoped the same way ``_persist_portal_inventory`` and
+        # ``permit_enrollment_service`` scope the fleet — an archived or
+        # inactive unit is not one the carrier runs, so a portal row naming it
+        # is a leftover enrollment, not a permit we should keep refreshing.
         v_stmt = select(Vehicle).where(
             Vehicle.client_id == carrier_id,
+            Vehicle.archived_at.is_(None),
+            Vehicle.status == VehicleStatus.active,
             func.upper(func.trim(Vehicle.vin)).in_(portal_vins),
         )
         v_result = await db.execute(v_stmt)
@@ -729,7 +735,7 @@ async def _persist_portal_inventory(
     Shared by the synchronous ``list_vehicles()`` fetch and the asynchronous NY
     HUT CSV ingestion, which differ only in where ``raw_vehicles`` comes from.
     """
-    from fleetmule_core.models.driver import Vehicle
+    from fleetmule_core.models.driver import Vehicle, VehicleStatus
     from fleetmule_core.models.permit import (
         PermitFetchStatus,
         PermitPortalVehicle,
@@ -762,7 +768,20 @@ async def _persist_portal_inventory(
     await _save_fetch(db, fetch)
 
     # 6. Build local-vehicle lookups (VIN first, unit number as fallback)
-    v_result = await db.execute(select(Vehicle).where(Vehicle.client_id == carrier_id))
+    #
+    # Only in-service units are matchable, which is the same population
+    # ``permit_enrollment_service`` counts as the fleet. Matching an archived or
+    # inactive vehicle made the two halves of the permits screen disagree: the
+    # portal row was reported "in fleet", while the reverse count
+    # (``fleet_tractors_missing``) had already excluded that vehicle — and it
+    # minted a ``VehiclePermit`` for a truck the carrier had retired.
+    v_result = await db.execute(
+        select(Vehicle).where(
+            Vehicle.client_id == carrier_id,
+            Vehicle.archived_at.is_(None),
+            Vehicle.status == VehicleStatus.active,
+        )
+    )
     local_vehicles = v_result.scalars().all()
     by_vin = {
         v.vin.strip().upper(): v for v in local_vehicles if v.vin and v.vin.strip()

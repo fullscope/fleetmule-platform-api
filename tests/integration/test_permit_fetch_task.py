@@ -26,7 +26,7 @@ from fleetmule_core.integrations.permits.http_base import PermitFailureSummary
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier_permit_config import CarrierPermitConfig
 from fleetmule_core.models.credential import ClientCredential
-from fleetmule_core.models.driver import Vehicle
+from fleetmule_core.models.driver import Vehicle, VehicleStatus
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
@@ -272,6 +272,122 @@ class TestFetchFullInventorySuccess:
         assert result["total"] == 1
         assert result["matched"] == 1
         assert portal_client.doc_calls == [(MATCH_VIN, "T-1")]
+
+    @pytest.mark.parametrize(
+        ("status", "archived"),
+        [
+            (VehicleStatus.inactive, False),
+            (VehicleStatus.maintenance, False),
+            (VehicleStatus.out_of_service, False),
+            (VehicleStatus.active, True),
+        ],
+        ids=["inactive", "maintenance", "out-of-service", "archived"],
+    )
+    async def test_a_unit_that_is_not_in_service_is_not_a_match(
+        self, db, status, archived
+    ):
+        """The portal still lists the truck; the fleet no longer runs it.
+
+        Matching it anyway reported the row "in fleet" on a screen whose other
+        number (``fleet_tractors_missing``) had already excluded that vehicle,
+        and minted a synced ``VehiclePermit`` for a truck the carrier retired.
+        """
+        carrier = await _create_carrier(db, f"FT10{int(archived)}{status.value[:3]}")
+        await _create_config_and_credential(db, carrier.id)
+        vehicle = Vehicle(
+            client_id=carrier.id,
+            unit_number="T-1",
+            type="tractor",
+            vin=MATCH_VIN,
+            status=status,
+            archived_at=datetime.now(UTC) if archived else None,
+        )
+        await vehicle.save(db)
+        fetch = await _create_fetch(db, carrier.id)
+
+        portal_client = _FakePortalClient(
+            vehicles=[{"VIN": MATCH_VIN, "UnitNumber": "T-1"}]
+        )
+
+        from src.workers.tasks.permit_sync import _fetch_full_inventory
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=portal_client),
+            patch(_PATCH_GET_BROWSER, return_value=None),
+            patch(
+                _PATCH_ATTACH,
+                new_callable=AsyncMock,
+                return_value=SimpleNamespace(id=1),
+            ) as mock_attach,
+        ):
+            result = await _fetch_full_inventory(
+                fetch.id, carrier.id, "kentucky", user_id=None
+            )
+
+        # Still snapshotted — the portal really does list it, and hiding that
+        # would lose the only signal that a retired unit is still enrolled.
+        assert result["total"] == 1
+        assert result["matched"] == 0
+
+        row = (
+            (
+                await db.execute(
+                    select(PermitPortalVehicle).where(
+                        PermitPortalVehicle.fetch_id == fetch.id
+                    )
+                )
+            )
+            .scalars()
+            .one()
+        )
+        assert row.is_matched is False
+        assert row.matched_vehicle_id is None
+
+        # No permit row, and no document fetched for a unit nobody drives.
+        permits = (
+            (
+                await db.execute(
+                    select(VehiclePermit).where(VehiclePermit.client_id == carrier.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert permits == []
+        mock_attach.assert_not_awaited()
+        assert portal_client.doc_calls == []
+
+    async def test_an_in_service_unit_still_matches_by_unit_number(self, db):
+        # The status filter narrows *which* vehicles are candidates; it must not
+        # disturb the VIN-then-unit-number fallback itself.
+        carrier = await _create_carrier(db, "FT000004")
+        await _create_config_and_credential(db, carrier.id)
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="T-9", type="tractor", vin=None
+        )
+        await vehicle.save(db)
+        fetch = await _create_fetch(db, carrier.id)
+
+        portal_client = _FakePortalClient(vehicles=[{"UnitNumber": "t-9"}])
+
+        from src.workers.tasks.permit_sync import _fetch_full_inventory
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=portal_client),
+            patch(_PATCH_GET_BROWSER, return_value=None),
+            patch(
+                _PATCH_ATTACH,
+                new_callable=AsyncMock,
+                return_value=SimpleNamespace(id=1),
+            ),
+        ):
+            result = await _fetch_full_inventory(
+                fetch.id, carrier.id, "kentucky", user_id=None
+            )
+
+        assert result["matched"] == 1
 
 
 class TestFetchFullInventoryFailure:

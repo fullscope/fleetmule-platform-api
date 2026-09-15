@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
-from fleetmule_core.models.driver import Vehicle, VehicleType
+from fleetmule_core.models.driver import Vehicle, VehicleStatus, VehicleType
 from fleetmule_core.models.permit import (
     PermitFetchStatus,
     PermitInventoryFetch,
@@ -48,9 +48,11 @@ async def _vehicle(
     vin: str,
     vtype: VehicleType = VehicleType.tractor,
     archived_at=None,
+    status: VehicleStatus = VehicleStatus.active,
 ):
     v = Vehicle(
         client_id=carrier.id,
+        status=status,
         unit_number=unit,
         vin=vin,
         type=vtype,
@@ -126,6 +128,30 @@ async def test_trailers_and_archived_units_are_not_counted(db: AsyncSession):
     assert total == 0
 
 
+@pytest.mark.parametrize(
+    "status",
+    [VehicleStatus.inactive, VehicleStatus.maintenance, VehicleStatus.out_of_service],
+)
+@pytest.mark.asyncio
+async def test_units_that_are_not_in_service_are_not_counted(
+    db: AsyncSession, status: VehicleStatus
+):
+    """Non-archived is not the same as running.
+
+    A yard full of ``inactive`` tractors is what turned a 20-truck fleet into
+    "426 of 446 not in portal" on the permits screen, and had the nightly sweep
+    offer to buy permits for every one of them.
+    """
+    carrier = await _carrier(db, usdot=f"PIA0100{status.value[:2]}")
+    await _vehicle(db, carrier, unit="PARKED", vin="9" * 17, status=status)
+    await _vehicle(db, carrier, unit="RUNNING", vin="A" * 16 + "1")
+
+    missing, total = await missing_tractors(db, carrier.id, PermitType.kentucky)
+
+    assert [v.unit_number for v in missing] == ["RUNNING"]
+    assert total == 1
+
+
 @pytest.mark.asyncio
 async def test_no_snapshot_means_every_tractor_is_missing(db: AsyncSession):
     """Nothing has established that any unit is enrolled, so all of them are."""
@@ -196,6 +222,25 @@ async def test_a_carrier_with_no_gap_is_left_alone(db: AsyncSession):
     assert result == {"missing": 0, "enrolled": 0, "notified": False}
     dispatch.assert_not_called()
     notify.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_alert_names_the_carrier_it_is_about(db: AsyncSession):
+    # The sweep runs per carrier and fans out to Telegram and email, where
+    # nothing else on screen says whose 426 units these are.
+    carrier = await _carrier(db, usdot="PIA00011")
+    carrier.name = "Blue Ridge Freight"
+    await carrier.save(db)
+    fetch = await _fetch(db, carrier)
+    await _vehicle(db, carrier, unit="501", vin="D" * 17)
+
+    with patch(DISPATCH), patch(NOTIFY) as notify:
+        notify.return_value = []
+        await audit_after_fetch(db, fetch=fetch, portal_label="Kentucky KYU")
+
+    assert notify.await_args.kwargs["title"] == (
+        "1 unit(s) missing from Kentucky KYU — Blue Ridge Freight"
+    )
 
 
 @pytest.mark.asyncio

@@ -175,6 +175,9 @@ async def audit_after_fetch(db, *, fetch, portal_label: str) -> dict:
             permit_type=str(permit_type),
             portal_label=portal_label,
             missing_count=len(missing),
+            # The alert fans out to Telegram and email, where nothing else on
+            # screen says which carrier the count belongs to.
+            carrier_name=getattr(carrier, "name", None),
             fetch_id=fetch.id,
             unit_summary=summarize_units(missing),
             enrolled_count=enrolled if auto_enrolled else None,
