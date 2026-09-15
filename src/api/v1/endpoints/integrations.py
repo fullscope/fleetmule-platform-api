@@ -496,9 +496,8 @@ async def validate_integration(
                     valid=False,
                     error="quickmanage_client_id missing from integration settings",
                 )
-            valid = await get_quickmanage_service().validate_credentials(
-                qm_client_id, token
-            )
+            async with get_quickmanage_service() as quickmanage_svc:
+                valid = await quickmanage_svc.validate_credentials(qm_client_id, token)
         else:
             samsara_svc = get_samsara_service()
             # Scope-aware validation: probe all 3 required scopes
@@ -644,10 +643,13 @@ async def trigger_sync(
             }
 
         if integration.provider == TelematicsProvider.quickmanage:
-            quickmanage_svc = get_quickmanage_service()
-            result = await quickmanage_sync_service.sync_fleet(
-                db, integration, quickmanage_svc, encryption_svc
-            )
+            # ``async with`` so the service's connection pool is closed when
+            # the sync ends — it holds one client across the whole hydration
+            # fan-out rather than opening one per record.
+            async with get_quickmanage_service() as quickmanage_svc:
+                result = await quickmanage_sync_service.sync_fleet(
+                    db, integration, quickmanage_svc, encryption_svc
+                )
             logger.info(
                 "integration_sync_triggered",
                 integration_id=integration.id,

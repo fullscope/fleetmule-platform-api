@@ -169,7 +169,13 @@ class TestSafetyEventPollSkipsWebhookRegistered:
             db,
             carrier,
             webhook_id=None,
-            last_sync_at=datetime.now() - timedelta(minutes=5),  # noqa: DTZ005
+            # What SQLite hands back for a value written as aware UTC: the
+            # same instant with tzinfo stripped. ``datetime.now()`` would be
+            # local wall time, making the assertion below pass only where the
+            # machine's UTC offset is >= 0.
+            last_sync_at=(datetime.now(UTC) - timedelta(minutes=5)).replace(
+                tzinfo=None
+            ),
             sync_interval_minutes=60,
         )
 
