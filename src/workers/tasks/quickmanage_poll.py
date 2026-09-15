@@ -43,7 +43,14 @@ async def _poll() -> None:
 
         for integration in integrations:
             if integration.last_sync_at is not None:
-                elapsed = (now - integration.last_sync_at).total_seconds()
+                last_sync_at = integration.last_sync_at
+                # SQLite (tests) hands back naive datetimes from
+                # DateTime(timezone=True) columns the way Postgres does —
+                # treat a naive value as UTC (the only timezone ever written
+                # here) so the comparison below never raises TypeError.
+                if last_sync_at.tzinfo is None:
+                    last_sync_at = last_sync_at.replace(tzinfo=UTC)
+                elapsed = (now - last_sync_at).total_seconds()
                 interval_seconds = integration.sync_interval_minutes * 60
                 if elapsed < interval_seconds:
                     skipped += 1
