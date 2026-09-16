@@ -708,6 +708,35 @@ class TestApplicationEditEndpoint:
         assert "first_name" in act.metadata_["changes"]
 
     @pytest.mark.asyncio
+    async def test_patch_application_persists_emergency_contact_name(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """PATCH persists emergency_contact_name and echoes it back (ENG-769)."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="APP100006")
+        driver, app = await _make_candidate_with_application(db, c.id)
+
+        resp = await client.patch(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"emergency_contact_name": "Bob Driver"},
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["emergency_contact_name"] == "Bob Driver"
+
+        get_resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{driver.id}/application",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert get_resp.status_code == 200
+        assert get_resp.json()["emergency_contact_name"] == "Bob Driver"
+
+    @pytest.mark.asyncio
     async def test_patch_application_requires_permission(
         self,
         client: AsyncClient,

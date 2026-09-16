@@ -2,6 +2,7 @@
 
 from src.services.esign_auto_fill_catalog import (
     AUTO_FILL_ENTRIES,
+    AUTO_FILL_LABEL_SYNONYMS,
     VALID_AUTO_FILL_KEYS,
     format_auto_fill_prompt_section,
     infer_auto_fill_from_text,
@@ -14,8 +15,9 @@ from src.services.esign_auto_fill_catalog import (
 class TestAutoFillCatalog:
     def test_entry_count_matches_ui_groups(self) -> None:
         # Keep in sync with fleetmule-platform-web autoFillGroups.ts option count.
-        assert len(AUTO_FILL_ENTRIES) == 49
-        assert len(VALID_AUTO_FILL_KEYS) == 49
+        # ENG-769 added "Emergency Contact Name" (driver.emergencyContactName).
+        assert len(AUTO_FILL_ENTRIES) == 50
+        assert len(VALID_AUTO_FILL_KEYS) == 50
 
     def test_prompt_lists_ui_labels(self) -> None:
         section = format_auto_fill_prompt_section()
@@ -68,4 +70,26 @@ class TestAutoFillCatalog:
                 field_id="mc_number",
             )
             == "company.mc_number"
+        )
+
+    def test_emergency_contact_name_key_is_valid(self) -> None:
+        # ENG-769: a NAME slot, not the pre-existing PHONE/EMAIL slot.
+        assert "driver.emergencyContactName" in VALID_AUTO_FILL_KEYS
+        assert sanitize_auto_fill_key("driver.emergencyContactName") == (
+            "driver.emergencyContactName"
+        )
+
+    def test_emergency_contact_name_synonym_resolves_to_the_name_key(self) -> None:
+        assert AUTO_FILL_LABEL_SYNONYMS["emergency contact name"] == (
+            "driver.emergencyContactName"
+        )
+        assert infer_auto_fill_from_text("Emergency Contact Name") == (
+            "driver.emergencyContactName"
+        )
+
+    def test_emergency_contact_phone_synonym_is_unchanged(self) -> None:
+        # Only the NAME synonym was repointed; the phone synonym still maps
+        # to the pre-existing phone-number slot.
+        assert AUTO_FILL_LABEL_SYNONYMS["emergency contact phone"] == (
+            "driver.emergencyContact"
         )
