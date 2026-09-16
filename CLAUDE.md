@@ -173,7 +173,7 @@ All resources are scoped to a `client_id` (carrier/company). `ClientDep` depende
 
 UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, include_null)` tuple. `carrier_ids` is the explicit `user_carrier_roles` membership list (same as every other carrier dep — no admin bypass). `include_null` is `True` only for `super_admin`/`admin`, granting them visibility of `carrier_id IS NULL` rows in `uc_contacts`, `uc_conversations`, `uc_inboxes`, `uc_messages`, and `uc_attachments` (the platform primary inbox). Non-admins never see NULL-carrier rows.
 
-Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
+Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
 
 ### Request Flow
 
@@ -686,7 +686,7 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Session uses `expire_on_commit=False` — objects remain usable after commit
 
 ### Endpoints
-- Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep`, `AsyncSessionDep`
+- Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep` (driver routes) / `CandidateDep` (candidate routes), `AsyncSessionDep`
 - `CurrentUser` checks `is_active` — use it for all authenticated endpoints
 - `CurrentAnyUser` skips active check — avoid unless specifically needed
 - Carrier-tier permission gates: `dependencies=[Depends(require_carrier_permission("domain.action"))]`

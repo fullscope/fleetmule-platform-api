@@ -2944,3 +2944,43 @@ class TestCandidatePossibleDuplicates:
         )
 
         assert resp.status_code == 404
+
+
+class TestCandidateRouteActsOnItsPathRecord:
+    """A candidate route acts on the ``{candidate_id}`` in its path."""
+
+    @pytest.mark.asyncio
+    async def test_a_driver_id_query_does_not_redirect_the_route(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The dependency used to accept ``driver_id`` as well and preferred it
+        to the path, so ``?driver_id=`` moved a candidate route onto another
+        record in the same carrier."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="CPR10001")
+        addressed = await _make_candidate(db, c.id, first_name="Addressed")
+        other = await _make_candidate(db, c.id, first_name="Other")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/{addressed.id}",
+            params={"driver_id": other.id},
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["id"] == addressed.id
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_candidate_is_named_as_a_candidate(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """Candidate and driver routes share one lookup, which answered "Driver
+        not found" on both — the wrong record for a model reading the detail."""
+        c = await _make_client_with_membership_app(db, admin_user, usdot="CPR10002")
+
+        resp = await client.get(
+            f"/api/v1/carriers/{c.id}/candidates/999999",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Candidate not found"

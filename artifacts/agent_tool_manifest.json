@@ -296,15 +296,8 @@
             "type": "object"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -324,18 +317,6 @@
             "title": "CollectionName",
             "type": "string",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -448,15 +429,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "carrier_name": {
@@ -475,18 +449,6 @@
             "minLength": 1,
             "title": "Dot",
             "type": "string"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -635,15 +597,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -655,18 +610,6 @@
             "default": false,
             "title": "Create In Datatruck",
             "type": "boolean"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -733,33 +676,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -860,33 +784,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -988,18 +893,6 @@
       "operation_id": "annual_review_driver",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -1028,15 +921,8 @@
             "title": "Corrective Action Details"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "driver_qualification": {
@@ -1108,33 +994,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -1175,33 +1042,14 @@
       "operation_id": "archive_driver",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -1243,33 +1091,14 @@
       "operation_id": "archive_driver_post",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -1626,33 +1455,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -1693,33 +1503,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -1911,33 +1702,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -2026,15 +1798,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -2046,18 +1811,6 @@
             "default": "",
             "title": "Comment",
             "type": "string"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -2206,33 +1959,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -2273,33 +2007,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -2430,33 +2145,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -4863,33 +4559,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -6467,33 +6144,14 @@
             "type": "string"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "employee_display": {
             "default": "",
@@ -8487,15 +8145,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -8515,18 +8166,6 @@
             "title": "CollectionName",
             "type": "string",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "entry_id": {
             "title": "Entry Id",
@@ -10674,33 +10313,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -10995,33 +10615,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -11060,33 +10661,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -11419,33 +11001,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -11690,33 +11253,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -11755,33 +11299,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -11820,33 +11345,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -12037,33 +11543,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -12156,33 +11643,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -12227,33 +11695,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -12628,33 +12077,14 @@
       "operation_id": "get_driver",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -13181,33 +12611,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -13959,33 +13370,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -14030,33 +13422,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -14100,33 +13473,14 @@
             "type": "string"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "employee": {
             "anyOf": [
@@ -14272,33 +13626,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -14747,33 +14082,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -14812,33 +14128,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -14877,33 +14174,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -14943,33 +14221,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -17207,33 +16466,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -18610,33 +17850,14 @@
       "operation_id": "list_driver_possible_duplicates",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -18798,33 +18019,14 @@
       "operation_id": "list_driver_vehicle_assignments",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -19844,33 +19046,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -20612,33 +19795,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "employer_id": {
             "minLength": 1,
@@ -21613,33 +20777,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -23753,33 +22898,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -24071,33 +23197,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -24389,33 +23496,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -24465,33 +23553,14 @@
             "type": "string"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "employee_display": {
             "default": "",
@@ -24802,33 +23871,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -24869,33 +23919,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -24936,33 +23967,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -25358,33 +24370,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -25467,33 +24460,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -25556,33 +24530,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -25721,15 +24676,8 @@
             "type": "boolean"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "cdl_number": {
@@ -25758,18 +24706,6 @@
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "driver_signature": {
             "anyOf": [
@@ -26082,33 +25018,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "driver_signature": {
             "anyOf": [
@@ -26476,33 +25393,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -26543,33 +25441,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -26609,33 +25488,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -26737,15 +25597,8 @@
             "type": "string"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "city": {
@@ -26761,18 +25614,6 @@
             "default": "US",
             "title": "Country",
             "type": "string"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "email": {
             "default": "",
@@ -26938,33 +25779,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -27950,33 +26772,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28065,33 +26868,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28132,33 +26916,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28199,33 +26964,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28439,15 +27185,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -28465,18 +27204,6 @@
               }
             ],
             "title": "Clinic Name"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28533,15 +27260,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -28552,18 +27272,6 @@
           "collection_site_link_id": {
             "title": "Collection Site Link Id",
             "type": "string"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28852,33 +27560,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -28935,33 +27624,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -29097,33 +27767,14 @@
             "type": "string"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -29255,33 +27906,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -29347,33 +27979,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -29457,33 +28070,14 @@
       "operation_id": "send_driver_documents_to_telegram",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -29588,33 +28182,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -29876,15 +28451,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -29902,18 +28470,6 @@
               }
             ],
             "title": "Custom Message"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -30369,33 +28925,14 @@
       "operation_id": "terminate_driver",
       "parameters_json_schema": {
         "properties": {
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "env": {
@@ -30464,33 +29001,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -30584,33 +29102,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -30934,33 +29433,14 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -31374,15 +29854,8 @@
             ]
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -31441,18 +29914,6 @@
               }
             ],
             "title": "Date Of Hire"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "driver_type": {
             "anyOf": [
@@ -31897,15 +30358,8 @@
             "title": "Can Obtain Dd214"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "city": {
@@ -32048,18 +30502,6 @@
               }
             ],
             "title": "Dot Violations Details"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "driving_school_address": {
             "anyOf": [
@@ -33287,15 +31729,8 @@
             "type": "object"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -33315,18 +31750,6 @@
             "title": "CollectionName",
             "type": "string",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "entry_id": {
             "title": "Entry Id",
@@ -35386,18 +33809,6 @@
               }
             ]
           },
-          "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Candidate Id",
-            "x-param-in": "query"
-          },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
@@ -35456,15 +33867,8 @@
             "title": "Date Of Hire"
           },
           "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Driver Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "driver_type": {
@@ -40266,15 +38670,8 @@
       "parameters_json_schema": {
         "properties": {
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
@@ -40287,18 +38684,6 @@
             "maxLength": 2,
             "title": "Country",
             "type": "string"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -40565,33 +38950,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
@@ -40659,33 +39025,14 @@
             "title": "Body"
           },
           "candidate_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
             "title": "Candidate Id",
+            "type": "integer",
             "x-param-in": "path"
           },
           "client_id": {
             "title": "Client Id",
             "type": "integer",
             "x-param-in": "path"
-          },
-          "driver_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Driver Id",
-            "x-param-in": "query"
           },
           "env": {
             "anyOf": [
