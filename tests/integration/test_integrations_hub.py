@@ -514,12 +514,12 @@ class TestIntegrationsHubEndpointDegradation:
     ):
         import src.services.integrations_hub_service as hub_service
 
-        async def _boom(*args, **kwargs):
+        # Every screening producer reaches its verdict through this one
+        # helper, so blowing it up stands in for any per-connector failure.
+        def _boom(*args, **kwargs):
             raise RuntimeError("boom")
 
-        # Every screening producer loads its row through this one helper, so
-        # blowing it up stands in for any lookup failure.
-        monkeypatch.setattr(hub_service, "load_screening_integration", _boom)
+        monkeypatch.setattr(hub_service, "_screening_vendor_status", _boom)
 
         carrier = await _make_carrier(db, admin_user, usdot="9500001")
 
@@ -567,3 +567,115 @@ class TestIntegrationsHubEndpointRouteShadowing:
 
         assert response.status_code != 422
         assert response.status_code == 200
+
+
+class TestIntegrationsHubScreeningBranches:
+    """The `_screening_vendor_status` branches the other tests don't reach."""
+
+    @pytest.mark.asyncio
+    async def test_row_present_but_incomplete_names_the_missing_field(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="9600001")
+        await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.accusource,
+            settings={"accusource_client_id": "AS-ID"},
+            secret=None,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        connectors = {c["key"]: c for c in response.json()["connectors"]}
+        assert connectors["accusource"]["status"] == "needs_attention"
+        # The field's human label, not its spec name.
+        assert "Client Secret" in connectors["accusource"]["detail"]
+
+    @pytest.mark.asyncio
+    async def test_error_status_surfaces_the_stored_message(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="9600002")
+        row = await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.medstop,
+            settings={"medstop_username": "a@b.com"},
+            secret="pw",
+        )
+        row.status = IntegrationStatus.error
+        row.last_sync_error = "MedStop rejected these credentials."
+        await row.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        connectors = {c["key"]: c for c in response.json()["connectors"]}
+        assert connectors["medstop"]["status"] == "needs_attention"
+        assert connectors["medstop"]["detail"] == "MedStop rejected these credentials."
+
+    @pytest.mark.asyncio
+    async def test_a_paused_row_is_not_reported_as_connected(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """``inactive`` is filtered out of the row load, like telematics does."""
+        carrier = await _make_carrier(db, admin_user, usdot="9600003")
+        row = await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.accusource,
+            settings={"accusource_client_id": "AS-ID"},
+            secret="S",
+        )
+        row.status = IntegrationStatus.inactive
+        await row.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        connectors = {c["key"]: c for c in response.json()["connectors"]}
+        assert connectors["accusource"]["status"] == "needs_attention"
+        assert "paused" in connectors["accusource"]["detail"]
+
+    @pytest.mark.asyncio
+    async def test_quest_reports_the_platform_half_before_the_carrier_half(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        test_settings,
+        monkeypatch,
+    ):
+        """When APP_QUEST_ESP__* is unset, the carrier's own setup is not the problem."""
+        monkeypatch.setattr(test_settings.quest_esp, "USERNAME", "")
+        monkeypatch.setattr(test_settings.quest_esp, "PASSWORD", "")
+
+        carrier = await _make_carrier(db, admin_user, usdot="9600004")
+        carrier.settings = {"default_providers": {"drug_test": "quest"}}
+        await carrier.save(db)
+        # Carrier half incomplete too — the platform message must still win.
+        await _connect_screening(
+            db,
+            carrier.id,
+            IntegrationProvider.quest,
+            settings={"quest_lab_account": "30092575"},
+            secret=None,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/hub-status",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        connectors = {c["key"]: c for c in response.json()["connectors"]}
+        assert connectors["quest"]["status"] == "needs_attention"
+        assert "not configured on this platform" in connectors["quest"]["detail"]

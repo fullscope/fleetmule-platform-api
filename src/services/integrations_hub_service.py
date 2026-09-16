@@ -24,10 +24,6 @@ import structlog
 from fleetmule_core.integrations.fmcsa.fmcsa_socrata_service import (
     get_socrata_service,
 )
-from fleetmule_core.integrations.quest_esp.credentials import (
-    QuestEspCredentialsError,
-    resolve_quest_esp_credentials,
-)
 from fleetmule_core.models.bot_allowed_dm import BotAllowedDM
 from fleetmule_core.models.bot_allowed_group import BotAllowedGroup
 from fleetmule_core.models.carrier import Carrier
@@ -44,7 +40,6 @@ from fleetmule_core.services import motive_credential_service
 from fleetmule_core.services.provider_defaults import resolve_default_providers
 from fleetmule_core.services.screening_credential_service import (
     SCREENING_SPECS,
-    load_screening_integration,
     missing_fields,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -250,14 +245,12 @@ async def _mvrcheck_status(carrier_settings: dict | None) -> HubConnectorStatus:
     return HubConnectorStatus(key="mvrcheck", status="not_connected", meta=meta)
 
 
-async def _screening_vendor_status(
-    db: AsyncSession,
-    client_id: int,
+def _screening_vendor_status(
     carrier_settings: dict | None,
+    integration: CarrierIntegration | None,
     *,
     key: str,
     provider: IntegrationProvider,
-    selection_value: str,
     roles: tuple[str, ...],
 ) -> HubConnectorStatus:
     """Status for one carrier-configured screening vendor.
@@ -273,11 +266,13 @@ async def _screening_vendor_status(
     is usable.
     """
     selection = _screening_selection(carrier_settings)
-    selected_for = [r for r in roles if selection.get(r) == selection_value]
+    # The enum values are the spellings persisted in default_providers, so the
+    # selection key is the provider itself rather than a second parameter that
+    # can only ever disagree with it by mistake.
+    selected_for = [r for r in roles if selection.get(r) == provider.value]
     meta: dict = {"selected_for": selected_for}
     spec = SCREENING_SPECS[provider]
 
-    integration = await load_screening_integration(db, client_id, provider)
     if integration is None:
         # Selected but unconfigured is a live problem — orders for that role
         # will fail — so it stays actionable. Merely unselected is not.
@@ -292,6 +287,18 @@ async def _screening_vendor_status(
                 meta=meta,
             )
         return HubConnectorStatus(key=key, status="not_connected", meta=meta)
+
+    if integration.status == IntegrationStatus.inactive:
+        # The row map this reads is deliberately unfiltered, so paused rows
+        # arrive here. Reporting one as "connected" would say a switched-off
+        # vendor is usable; ``_generic_telematics_status`` says the same thing
+        # for the telematics family.
+        return HubConnectorStatus(
+            key=key,
+            status="needs_attention",
+            detail=f"{spec.label} is paused",
+            meta=meta,
+        )
 
     gaps = missing_fields(integration)
     if gaps:
@@ -318,64 +325,78 @@ async def _screening_vendor_status(
 
 
 async def _accusource_status(
-    db: AsyncSession, client_id: int, carrier_settings: dict | None
+    carrier_settings: dict | None, integration: CarrierIntegration | None
 ) -> HubConnectorStatus:
     """AccuSource — per-carrier OAuth app, never auto-connected."""
-    return await _screening_vendor_status(
-        db,
-        client_id,
+    return _screening_vendor_status(
         carrier_settings,
+        integration,
         key="accusource",
         provider=IntegrationProvider.accusource,
-        selection_value="accusource",
         roles=("mvr", "drug_test"),
     )
+
+
+def _quest_platform_configured() -> bool:
+    """Whether the platform-wide Quest TPA SOAP login is set.
+
+    Read from settings directly, the way ``_mvrcheck_status`` reads TazWorks,
+    rather than by calling the resolver: the resolver answers both halves at
+    once and this has to distinguish them.
+    """
+    cfg = getattr(get_settings(), "quest_esp", None)
+    if cfg is None:
+        return False
+    username = (getattr(cfg, "USERNAME", "") or "").strip()
+    password = getattr(cfg, "PASSWORD", "") or ""
+    if hasattr(password, "get_secret_value"):
+        password = password.get_secret_value()
+    return bool(username and str(password).strip())
 
 
 async def _quest_status(
-    db: AsyncSession, client_id: int, carrier_settings: dict | None
+    carrier_settings: dict | None, integration: CarrierIntegration | None
 ) -> HubConnectorStatus:
     """Quest ESP — platform TPA login plus this carrier's lab account.
 
-    The platform half is checked first: when ``APP_QUEST_ESP__*`` is unset,
-    no carrier's configuration can make Quest work, and saying so is more
-    useful than telling the carrier their own setup is incomplete.
+    The platform half is checked **first**: when ``APP_QUEST_ESP__*`` is unset
+    no carrier's configuration can make Quest work, so telling them their own
+    Lab Account is missing sends them to fix the wrong thing.
     """
-    status_ = await _screening_vendor_status(
-        db,
-        client_id,
-        carrier_settings,
-        key="quest",
-        provider=IntegrationProvider.quest,
-        selection_value="quest",
-        roles=("mvr", "drug_test"),
-    )
-    if status_.status != "connected":
-        return status_
+    selection = _screening_selection(carrier_settings)
+    selected_for = [
+        r for r in ("mvr", "drug_test") if selection.get(r) == IntegrationProvider.quest
+    ]
+    meta: dict = {"selected_for": selected_for}
 
-    try:
-        await resolve_quest_esp_credentials(db, client_id)
-    except QuestEspCredentialsError as exc:
+    if not _quest_platform_configured():
+        if integration is None and not selected_for:
+            return HubConnectorStatus(key="quest", status="not_connected", meta=meta)
         return HubConnectorStatus(
             key="quest",
             status="needs_attention",
-            detail=exc.suggested_action or str(exc),
-            meta=status_.meta,
+            detail="Quest ESP is not configured on this platform",
+            meta=meta,
         )
-    return status_
+
+    return _screening_vendor_status(
+        carrier_settings,
+        integration,
+        key="quest",
+        provider=IntegrationProvider.quest,
+        roles=("mvr", "drug_test"),
+    )
 
 
 async def _medstop_status(
-    db: AsyncSession, client_id: int, carrier_settings: dict | None
+    carrier_settings: dict | None, integration: CarrierIntegration | None
 ) -> HubConnectorStatus:
     """MedStop — per-carrier portal login, never auto-connected."""
-    return await _screening_vendor_status(
-        db,
-        client_id,
+    return _screening_vendor_status(
         carrier_settings,
+        integration,
         key="medstop",
         provider=IntegrationProvider.medstop,
-        selection_value="medstop",
         roles=("drug_test",),
     )
 
@@ -646,17 +667,35 @@ async def collect_hub_status(db: AsyncSession, client: Carrier) -> HubStatusRead
     connectors.append(
         await _safe("mvrcheck", lambda: _mvrcheck_status(client.settings))
     )
+    # These rows are already in ``integrations_by_provider`` — ``_load_integrations``
+    # selects every carrier_integrations row and is not provider-filtered — so
+    # passing them in saves three round-trips per hub request.
     connectors.append(
         await _safe(
             "accusource",
-            lambda: _accusource_status(db, client.id, client.settings),
+            lambda: _accusource_status(
+                client.settings,
+                integrations_by_provider.get(IntegrationProvider.accusource),
+            ),
         )
     )
     connectors.append(
-        await _safe("quest", lambda: _quest_status(db, client.id, client.settings))
+        await _safe(
+            "quest",
+            lambda: _quest_status(
+                client.settings,
+                integrations_by_provider.get(IntegrationProvider.quest),
+            ),
+        )
     )
     connectors.append(
-        await _safe("medstop", lambda: _medstop_status(db, client.id, client.settings))
+        await _safe(
+            "medstop",
+            lambda: _medstop_status(
+                client.settings,
+                integrations_by_provider.get(IntegrationProvider.medstop),
+            ),
+        )
     )
 
     permit_rows = await _load_permit_configs(db, client.id)

@@ -454,7 +454,12 @@ class TestValidate:
         import src.api.v1.endpoints.screening_integrations as mod
 
         async def _boom(*args, **kwargs):
-            raise RuntimeError("AccuSource said no")
+            # Stands in for an httpx error carrying a URL or a DB error
+            # carrying SQL — an exception whose text is not written for a
+            # carrier to read.
+            raise RuntimeError(
+                "connection refused to https://internal:5432/?pw=hunter2"
+            )
 
         monkeypatch.setattr(mod, "_validate_provider", _boom)
 
@@ -463,5 +468,305 @@ class TestValidate:
         )
 
         assert response.status_code == 200
+        body = response.json()
+        assert body["valid"] is False
+        # Summarised, not echoed: the raw text is logged, never returned.
+        assert "hunter2" not in response.text
+        assert "internal:5432" not in response.text
+        assert "Could not reach the provider" in body["error"]
+
+
+class TestCollectionPathSpellings:
+    @pytest.mark.asyncio
+    async def test_bare_path_lists_rather_than_422(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        """Without a "" route this falls through to telematics GET /{id}.
+
+        ``/integrations/screening`` matches ``GET /{integration_id}`` with
+        integration_id="screening", so a route *does* match and Starlette never
+        reaches its redirect-slashes fallback — the caller gets
+        "Input should be a valid integer" instead of the list.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="8700001")
+
+        bare = await client.get(
+            f"/api/v1/carriers/{carrier.id}/integrations/screening",
+            headers=_auth(admin_token),
+        )
+        slashed = await client.get(f"{_base(carrier.id)}/", headers=_auth(admin_token))
+
+        assert bare.status_code == 200, bare.text
+        assert bare.json() == slashed.json()
+
+
+class TestEmptyPayload:
+    @pytest.mark.asyncio
+    async def test_empty_values_does_not_create_a_row(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        """A junk row reports needs_attention forever and only DELETE undoes it."""
+        carrier = await _make_carrier(db, admin_user, usdot="8700002")
+
+        response = await client.put(
+            f"{_base(carrier.id)}/accusource",
+            headers=_auth(admin_token),
+            json={"values": {}},
+        )
+
+        assert response.status_code == 422
+        rows = (
+            await db.exec(
+                select(CarrierIntegration).where(
+                    CarrierIntegration.client_id == carrier.id
+                )
+            )
+        ).all()
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_all_blank_values_does_not_create_a_row(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8700003")
+
+        response = await client.put(
+            f"{_base(carrier.id)}/accusource",
+            headers=_auth(admin_token),
+            json={"values": {"client_id": "   ", "client_secret": ""}},
+        )
+
+        assert response.status_code == 422
+        after = await client.get(
+            f"{_base(carrier.id)}/accusource", headers=_auth(admin_token)
+        )
+        assert after.json()["connected"] is False
+
+
+class TestMedStopSessionInvalidation:
+    """A cached bearer session outlives the credentials that minted it.
+
+    ``MedStopSessionCache`` is process-wide, keyed by carrier, TTL 1800s, and
+    nothing but an expiry retry clears it — so without this a disconnected
+    carrier keeps making MedStop calls for half an hour, and a rotated password
+    does not take effect until the old session ages out.
+    """
+
+    def _spy(self, monkeypatch):
+        import src.api.v1.endpoints.screening_integrations as mod
+
+        seen: list[int] = []
+
+        class _Cache:
+            async def invalidate(self, client_id: int) -> None:
+                seen.append(client_id)
+
+        monkeypatch.setattr(
+            mod, "_invalidate_medstop_session", lambda cid: _Cache().invalidate(cid)
+        )
+        return seen
+
+    @pytest.mark.asyncio
+    async def test_disconnect_invalidates(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str, monkeypatch
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8700004")
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"username": "a@b.com", "password": "pw"}},
+        )
+        seen = self._spy(monkeypatch)
+
+        response = await client.delete(
+            f"{_base(carrier.id)}/medstop", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 204
+        assert seen == [carrier.id]
+
+    @pytest.mark.asyncio
+    async def test_password_rotation_invalidates(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str, monkeypatch
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8700005")
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"username": "a@b.com", "password": "old"}},
+        )
+        seen = self._spy(monkeypatch)
+
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"password": "new"}},
+        )
+
+        assert seen == [carrier.id]
+
+    @pytest.mark.asyncio
+    async def test_config_only_edit_does_not_invalidate(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str, monkeypatch
+    ):
+        """The session is still valid — only a new secret retires it."""
+        carrier = await _make_carrier(db, admin_user, usdot="8700006")
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"username": "a@b.com", "password": "pw"}},
+        )
+        seen = self._spy(monkeypatch)
+
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"username": "new@b.com"}},
+        )
+
+        assert seen == []
+
+
+class TestValidateRealBranches:
+    """Exercise the three provider branches, not a monkeypatched stand-in.
+
+    ``_validate_provider`` calls into core by name. Patching the dispatcher
+    itself — as the rejection test above must, to raise an arbitrary error —
+    leaves a signature drift in core shipping as a permanent ``valid=false``
+    that nothing here would catch.
+    """
+
+    @pytest.mark.asyncio
+    async def test_accusource_forces_a_real_token_fetch(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str, monkeypatch
+    ):
+        """A cached token must not make a rotated-away secret look valid."""
+        carrier = await _make_carrier(db, admin_user, usdot="8800001")
+        await client.put(
+            f"{_base(carrier.id)}/accusource",
+            headers=_auth(admin_token),
+            json={"values": {"client_id": "AS", "client_secret": "S"}},
+        )
+
+        calls: list[bool] = []
+
+        class _FakeClient:
+            async def get_access_token(self, *, force: bool = False) -> str:
+                calls.append(force)
+                return "tok"
+
+        import src.api.v1.endpoints.screening_integrations as mod
+
+        async def _fake_build(db_, client_id):
+            return _FakeClient()
+
+        monkeypatch.setattr(
+            "fleetmule_core.integrations.accusource.credentials"
+            ".build_accusource_client",
+            _fake_build,
+        )
+        assert mod is not None
+
+        response = await client.post(
+            f"{_base(carrier.id)}/accusource/validate", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
+        assert response.json()["valid"] is True
+        assert calls == [True]
+
+    @pytest.mark.asyncio
+    async def test_medstop_logs_in_with_the_stored_credentials(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str, monkeypatch
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8800002")
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"username": "a@b.com", "password": "pw"}},
+        )
+
+        seen: dict = {}
+
+        class _FakeMedStop:
+            async def login(self, username: str, password: str):
+                seen["args"] = (username, password)
+                return object()
+
+        monkeypatch.setattr(
+            "fleetmule_core.integrations.medstop.auth.get_medstop_client",
+            lambda: _FakeMedStop(),
+        )
+
+        response = await client.post(
+            f"{_base(carrier.id)}/medstop/validate", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
+        assert response.json()["valid"] is True
+        assert seen["args"] == ("a@b.com", "pw")
+
+    @pytest.mark.asyncio
+    async def test_medstop_rejection_is_summarised_not_echoed(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str, monkeypatch
+    ):
+        from fleetmule_core.integrations.medstop.client import MedStopLoginError
+        from fleetmule_core.integrations.medstop.failures import MedStopFailureSummary
+
+        carrier = await _make_carrier(db, admin_user, usdot="8800003")
+        await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"username": "a@b.com", "password": "pw"}},
+        )
+
+        class _FakeMedStop:
+            async def login(self, username: str, password: str):
+                raise MedStopLoginError(
+                    MedStopFailureSummary(
+                        title="MedStop login failed",
+                        detail="MedStop rejected these credentials.",
+                        category="invalid_credentials",
+                        suggested_action="Check the email and password.",
+                    )
+                )
+
+        monkeypatch.setattr(
+            "fleetmule_core.integrations.medstop.auth.get_medstop_client",
+            lambda: _FakeMedStop(),
+        )
+
+        response = await client.post(
+            f"{_base(carrier.id)}/medstop/validate", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
         assert response.json()["valid"] is False
-        assert "AccuSource said no" in response.json()["error"]
+        # The vendor's own curated sentence, not str(exc).
+        assert response.json()["error"] == "MedStop rejected these credentials."
+
+    @pytest.mark.asyncio
+    async def test_quest_resolves_both_halves(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        """Quest has no endpoint that echoes a lab account back.
+
+        Resolving proves the platform TPA login exists and this carrier's
+        config is complete, which is everything checkable short of an order.
+        """
+        carrier = await _make_carrier(db, admin_user, usdot="8800004")
+        await client.put(
+            f"{_base(carrier.id)}/quest",
+            headers=_auth(admin_token),
+            json={"values": {"lab_account": "30092575", "unit_codes": "65304N"}},
+        )
+
+        response = await client.post(
+            f"{_base(carrier.id)}/quest/validate", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
+        # Either outcome is valid data; what must not happen is a 500 or a raw
+        # exception string reaching the caller.
+        assert isinstance(response.json()["valid"], bool)
+        assert "Traceback" not in response.text

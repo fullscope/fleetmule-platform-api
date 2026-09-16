@@ -36,6 +36,7 @@ from fleetmule_core.services.screening_credential_service import (
     store_credentials,
 )
 from sqlalchemy.exc import IntegrityError
+from sqlmodel import select
 
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
 from src.deps.rbac import require_carrier_permission
@@ -68,6 +69,39 @@ def _resolve_provider(provider: str) -> IntegrationProvider:
             detail=f"'{provider}' is not a screening provider",
         )
     return resolved
+
+
+def _wrote_secret(spec, values: dict[str, Any]) -> bool:
+    """Whether this payload supplied a new value for the provider's secret."""
+    secret = spec.secret_field()
+    if secret is None:
+        return False
+    return bool(str(values.get(secret.name) or "").strip())
+
+
+async def _invalidate_medstop_session(client_id: int) -> None:
+    """Drop the carrier's cached MedStop bearer session.
+
+    ``MedStopSessionCache`` is a process-wide Redis cache keyed by carrier with
+    a 30-minute TTL, and nothing but an expiry retry clears it. Without this, a
+    disconnected carrier keeps making MedStop calls for up to half an hour, and
+    a rotated password does not take effect until the old session ages out.
+    This is the credential write path now, so it is the right place to do it.
+
+    Best-effort: Redis being unavailable must not fail a credential save that
+    already committed. The session expires on its own either way.
+    """
+    try:
+        from src.api.medstop.helpers import medstop_session_cache_from_settings
+        from src.settings.settings import get_settings
+
+        cache = medstop_session_cache_from_settings(get_settings())
+        if cache is not None:
+            await cache.invalidate(client_id)
+    except Exception as exc:  # noqa: BLE001 — cache eviction is not the write
+        logger.warning(
+            "medstop_session_invalidate_failed", client_id=client_id, error=str(exc)
+        )
 
 
 def _read_model(
@@ -136,6 +170,13 @@ async def list_screening_provider_specs(client: ClientDep) -> Any:
 
 
 @router.get(
+    "",
+    response_model=list[ScreeningIntegrationRead],
+    dependencies=[Depends(require_carrier_permission("integrations.view"))],
+    include_in_schema=False,
+    operation_id="list_screening_integrations_no_slash",
+)
+@router.get(
     "/",
     response_model=list[ScreeningIntegrationRead],
     dependencies=[Depends(require_carrier_permission("integrations.view"))],
@@ -145,12 +186,19 @@ async def list_screening_integrations(
     db: AsyncSessionDep,
     client: ClientDep,
 ) -> Any:
-    """Return every screening vendor's state for this carrier, connected or not."""
-    out = []
-    for provider in SCREENING_SPECS:
-        integration = await load_screening_integration(db, client.id, provider)
-        out.append(_read_model(provider, integration))
-    return out
+    """Return every screening vendor's state for this carrier, connected or not.
+
+    One select for all of them rather than one per provider — the answer is a
+    handful of rows on an indexed column, and the loop shape is how a
+    three-vendor list becomes a six-vendor N+1 later.
+    """
+    stmt = select(CarrierIntegration).where(
+        CarrierIntegration.client_id == client.id,
+        CarrierIntegration.provider.in_(tuple(SCREENING_SPECS)),
+        CarrierIntegration.status != IntegrationStatus.inactive,
+    )
+    rows = {r.provider: r for r in (await db.execute(stmt)).scalars().all()}
+    return [_read_model(provider, rows.get(provider)) for provider in SCREENING_SPECS]
 
 
 @router.get(
@@ -209,6 +257,20 @@ async def upsert_screening_integration(
             ),
         )
 
+    if not any(str(v or "").strip() for v in payload.values.values()):
+        # Without this, {"values": {}} creates a row with no secret and no
+        # settings, and the hub then reports needs_attention ("missing: Client
+        # ID, Client Secret") for a vendor the carrier may never have selected
+        # — where having no row at all was a quiet not_connected. Only DELETE
+        # undid it.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"No values supplied for {spec.label}. Send at least one of: "
+                f"{', '.join(f.name for f in spec.fields)}"
+            ),
+        )
+
     integration = await load_screening_integration(db, client.id, resolved)
     created = integration is None
     if integration is None:
@@ -238,6 +300,9 @@ async def upsert_screening_integration(
                 "Reload and try again."
             ),
         ) from None
+
+    if resolved is IntegrationProvider.medstop and _wrote_secret(spec, payload.values):
+        await _invalidate_medstop_session(client.id)
 
     logger.info(
         "screening_integration_saved",
@@ -275,6 +340,10 @@ async def delete_screening_integration(
         )
 
     await integration.delete(db)
+
+    if resolved is IntegrationProvider.medstop:
+        await _invalidate_medstop_session(client.id)
+
     logger.info(
         "screening_integration_deleted",
         client_id=client.id,
@@ -319,9 +388,42 @@ async def validate_screening_integration(
             "screening_validate_failed",
             client_id=client.id,
             provider=resolved.value,
+            error_type=type(exc).__name__,
             error=str(exc),
         )
-        return ScreeningValidateResult(valid=False, error=str(exc))
+        return ScreeningValidateResult(valid=False, error=_validation_error_text(exc))
+
+
+def _validation_error_text(exc: Exception) -> str:
+    """A message safe to show the carrier.
+
+    Only the credential and login errors carry a sentence written for a person.
+    Everything else reaching here — an httpx error carrying a URL, a database
+    error carrying SQL — would otherwise be echoed verbatim into the UI, so it
+    is logged in full above and summarised here.
+    """
+    from fleetmule_core.integrations.accusource.credentials import (
+        AccuSourceCredentialsError,
+    )
+    from fleetmule_core.integrations.medstop.client import (
+        MedStopApiError,
+        MedStopLoginError,
+    )
+    from fleetmule_core.integrations.medstop.credentials import MedStopCredentialsError
+    from fleetmule_core.integrations.quest_esp.credentials import (
+        QuestEspCredentialsError,
+    )
+
+    # Every MedStop error carries a MedStopFailureSummary whose ``detail`` is
+    # already written for a carrier to read.
+    if isinstance(exc, MedStopCredentialsError | MedStopLoginError | MedStopApiError):
+        return exc.summary.detail
+    if isinstance(exc, AccuSourceCredentialsError | QuestEspCredentialsError):
+        return exc.message
+
+    return (
+        "Could not reach the provider with these credentials. Check them and try again."
+    )
 
 
 async def _validate_provider(
