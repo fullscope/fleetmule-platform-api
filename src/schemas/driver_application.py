@@ -59,6 +59,9 @@ class PersonalInfoUpdate(BaseModel):
         default=None,
         description="Does the driver have legal right to work in the US?",
     )
+    emergency_contact_name: str | None = Field(
+        default=None, description="Name of the emergency contact", max_length=100
+    )
     emergency_contact_info: str | None = Field(
         default=None, description="Emergency contact phone number or email"
     )
@@ -800,6 +803,7 @@ class DriverApplicationRead(BaseModel):
     best_contact_time: str | None = None
     date_available: date | None = None
     legal_right_to_work: bool | None = None
+    emergency_contact_name: str | None = None
     emergency_contact_info: str | None = None
     emergency_contact_relationship: str | None = None
     # SSN — only last 4 digits are exposed to carriers
@@ -971,6 +975,7 @@ class DriverApplicationUpdate(BaseModel):
     best_contact_time: str | None = None
     date_available: date | None = None
     legal_right_to_work: bool | None = None
+    emergency_contact_name: str | None = Field(default=None, max_length=100)
     emergency_contact_info: str | None = None
     emergency_contact_relationship: str | None = Field(default=None, max_length=50)
 
