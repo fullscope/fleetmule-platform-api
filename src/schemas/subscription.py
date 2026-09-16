@@ -21,6 +21,8 @@ class SubscriptionTierRead(BaseModel):
     name: str
     max_trucks: int | None = None
     price_cents: int
+    # 0 = this tier isn't offered on that cadence (the plan picker drops it).
+    quarterly_price_cents: int = 0
     annual_price_cents: int = 0
     is_enterprise: bool = False
     is_active: bool = True
@@ -32,6 +34,7 @@ class SubscriptionTierInput(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     max_trucks: int | None = Field(default=None, ge=0)
     price_cents: int = Field(ge=0)
+    quarterly_price_cents: int = Field(default=0, ge=0)
     annual_price_cents: int = Field(default=0, ge=0)
     is_enterprise: bool = False
     is_active: bool = True
@@ -62,8 +65,8 @@ class FreeUsePeriod(BaseModel):
 class SubscriptionRead(BaseModel):
     status: str
     tier: SubscriptionTierRead | None = None
-    # Billing cadence the owner is on ("month" | "year"); drives the current-plan
-    # price label and which tier price is charged.
+    # Billing cadence the owner is on ("month" | "quarter" | "year"); drives the
+    # current-plan price label and which tier price is charged.
     billing_interval: str = "month"
     current_period_start: datetime | None = None
     current_period_end: datetime | None = None
@@ -85,8 +88,15 @@ class SubscriptionRead(BaseModel):
     # block shown above the standard tiers.  ``is_custom_price`` is true when the
     # current subscription is on the custom price (not a standard tier).
     custom_price_cents: int | None = None
+    custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
     is_custom_price: bool = False
+
+    # Cadences this owner may actually subscribe on, shortest first — the union
+    # of the intervals their custom price is set for and the ones at least one
+    # standard tier is priced on.  The plan picker offers exactly these, so a
+    # cadence nothing is priced for is never selectable.
+    available_intervals: list[str] = Field(default_factory=lambda: ["month"])
 
     scheduled_change: ScheduledChange | None = None
 
@@ -105,8 +115,9 @@ class CheckoutCreate(BaseModel):
     # For a custom-price checkout (``custom=True``) the tier is ignored; default
     # 0 keeps the field optional for that path.
     tier_id: int = 0
-    # Billing cadence to subscribe on; "year" charges the annual price.
-    billing_interval: Literal["month", "year"] = "month"
+    # Billing cadence to subscribe on; "quarter" charges the 3-month price and
+    # "year" the annual one.
+    billing_interval: Literal["month", "quarter", "year"] = "month"
     terms_accepted: bool = False
     # Subscribe on the client's negotiated custom price instead of a tier.
     custom: bool = False
@@ -172,6 +183,7 @@ class ClientDiscountUpdate(BaseModel):
 class ClientCustomPriceRead(BaseModel):
     user_id: int
     custom_price_cents: int | None = None
+    custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
     updated_by: int | None = None
     updated_at: datetime | None = None
@@ -187,14 +199,15 @@ class ClientCustomPriceRead(BaseModel):
 class ClientCustomPriceUpdate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    # Absolute custom monthly / annual price in cents.  ``null`` or 0 clears that
-    # interval's offer.
+    # Absolute custom monthly / quarterly / annual price in cents.  ``null`` or 0
+    # clears that interval's offer.
     #
-    # Both are **required** — this is a full replace, and clearing the interval a
-    # client is billed on now cancels + refunds their subscription, so an omitted
-    # key must not read as "clear".  A caller that means to clear one sends it
-    # explicitly as ``null``.
+    # All three are **required** — this is a full replace, and clearing the
+    # interval a client is billed on now cancels + refunds their subscription, so
+    # an omitted key must not read as "clear".  A caller that means to clear one
+    # sends it explicitly as ``null``.
     custom_price_cents: int | None = Field(..., ge=0)
+    custom_quarterly_price_cents: int | None = Field(..., ge=0)
     custom_annual_price_cents: int | None = Field(..., ge=0)
 
 
@@ -226,6 +239,7 @@ class AdminClientSubscriptionRead(BaseModel):
     base_price_cents: int = 0
     effective_price_cents: int = 0
     custom_price_cents: int | None = None
+    custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
     has_custom_price: bool = False
     # Negotiated prepaid-balance floor (cents, negative).  Null = this client
@@ -277,6 +291,7 @@ class ClientConfigRead(BaseModel):
     discount_start_at: datetime | None = None
     discount_end_at: datetime | None = None
     custom_price_cents: int | None = None
+    custom_quarterly_price_cents: int | None = None
     custom_annual_price_cents: int | None = None
     free_use_start_at: datetime | None = None
     free_use_end_at: datetime | None = None
@@ -307,6 +322,7 @@ class ClientConfigUpdate(BaseModel):
     discount_end_at: datetime | None = None
     # ``null``/0 clears that interval's custom price.
     custom_price_cents: int | None = Field(default=None, ge=0)
+    custom_quarterly_price_cents: int | None = Field(default=None, ge=0)
     custom_annual_price_cents: int | None = Field(default=None, ge=0)
     # Both null clears the free-use grant.
     free_use_start_at: datetime | None = None
