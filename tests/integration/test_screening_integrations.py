@@ -770,3 +770,96 @@ class TestValidateRealBranches:
         # exception string reaching the caller.
         assert isinstance(response.json()["valid"], bool)
         assert "Traceback" not in response.text
+
+
+class TestPausedRowIsManageable:
+    """An operator-paused row must stay reconnectable.
+
+    ``load_screening_integration`` excludes ``inactive`` by default so the
+    order-placing resolvers cannot use a switched-off vendor. This router is
+    the other side of that: it manages the row, so it has to see one. Without
+    ``include_inactive`` the upsert could not find the paused row, tried to
+    insert a second one, and hit ``uq_carrier_provider`` — a 409 saying the
+    vendor was already connected, against a GET that said it was not.
+    """
+
+    async def _paused_row(self, db, carrier_id: int) -> CarrierIntegration:
+        row = CarrierIntegration(
+            client_id=carrier_id,
+            provider=IntegrationProvider.medstop,
+            api_token_encrypted=get_encryption_service().encrypt("pw"),
+            settings={"medstop_username": "a@b.com"},
+            status=IntegrationStatus.inactive,
+        )
+        await row.save(db)
+        return row
+
+    @pytest.mark.asyncio
+    async def test_get_reports_the_row_rather_than_denying_it(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8900001")
+        await self._paused_row(db, carrier.id)
+
+        response = await client.get(
+            f"{_base(carrier.id)}/medstop", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["connected"] is True
+        assert body["status"] == "inactive"
+
+    @pytest.mark.asyncio
+    async def test_reconnecting_updates_rather_than_409ing(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8900002")
+        await self._paused_row(db, carrier.id)
+
+        response = await client.put(
+            f"{_base(carrier.id)}/medstop",
+            headers=_auth(admin_token),
+            json={"values": {"password": "new"}},
+        )
+
+        assert response.status_code == 200
+        rows = (
+            await db.exec(
+                select(CarrierIntegration).where(
+                    CarrierIntegration.client_id == carrier.id,
+                    CarrierIntegration.provider == IntegrationProvider.medstop,
+                )
+            )
+        ).all()
+        assert len(rows) == 1
+        # A complete save re-activates, the same as it clears last_sync_error.
+        assert rows[0].status == IntegrationStatus.active
+        assert get_encryption_service().decrypt(rows[0].api_token_encrypted) == "new"
+
+    @pytest.mark.asyncio
+    async def test_list_reports_the_paused_row_too(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        """The list and the detail route must not disagree about one row."""
+        carrier = await _make_carrier(db, admin_user, usdot="8900004")
+        await self._paused_row(db, carrier.id)
+
+        response = await client.get(f"{_base(carrier.id)}/", headers=_auth(admin_token))
+
+        by_provider = {r["provider"]: r for r in response.json()}
+        assert by_provider["medstop"]["connected"] is True
+        assert by_provider["medstop"]["status"] == "inactive"
+
+    @pytest.mark.asyncio
+    async def test_a_paused_row_can_be_disconnected(
+        self, client: AsyncClient, db, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="8900003")
+        await self._paused_row(db, carrier.id)
+
+        response = await client.delete(
+            f"{_base(carrier.id)}/medstop", headers=_auth(admin_token)
+        )
+
+        assert response.status_code == 204

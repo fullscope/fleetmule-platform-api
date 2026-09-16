@@ -192,10 +192,12 @@ async def list_screening_integrations(
     handful of rows on an indexed column, and the loop shape is how a
     three-vendor list becomes a six-vendor N+1 later.
     """
+    # Paused rows included, matching GET /{provider}: this is the management
+    # surface, and omitting one would report a paused vendor as never connected
+    # while the detail route reported it connected-and-paused.
     stmt = select(CarrierIntegration).where(
         CarrierIntegration.client_id == client.id,
         CarrierIntegration.provider.in_(tuple(SCREENING_SPECS)),
-        CarrierIntegration.status != IntegrationStatus.inactive,
     )
     rows = {r.provider: r for r in (await db.execute(stmt)).scalars().all()}
     return [_read_model(provider, rows.get(provider)) for provider in SCREENING_SPECS]
@@ -218,7 +220,15 @@ async def get_screening_integration(
     form needs in order to render, not a missing resource.
     """
     resolved = _resolve_provider(provider)
-    integration = await load_screening_integration(db, client.id, resolved)
+    # include_inactive: this router *manages* the row, so it has to see one an
+    # operator has paused. The exclusion exists to stop the order-placing
+    # resolvers using a switched-off vendor — hiding it here instead made a
+    # paused row unreconnectable, since the upsert could not find it and then
+    # collided with uq_carrier_provider on insert (409 "already connected",
+    # against a GET that reported not connected).
+    integration = await load_screening_integration(
+        db, client.id, resolved, include_inactive=True
+    )
     return _read_model(resolved, integration)
 
 
@@ -271,7 +281,9 @@ async def upsert_screening_integration(
             ),
         )
 
-    integration = await load_screening_integration(db, client.id, resolved)
+    integration = await load_screening_integration(
+        db, client.id, resolved, include_inactive=True
+    )
     created = integration is None
     if integration is None:
         integration = CarrierIntegration(
@@ -332,7 +344,9 @@ async def delete_screening_integration(
 ) -> None:
     """Disconnect a screening vendor by deleting its credentials."""
     resolved = _resolve_provider(provider)
-    integration = await load_screening_integration(db, client.id, resolved)
+    integration = await load_screening_integration(
+        db, client.id, resolved, include_inactive=True
+    )
     if integration is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -371,7 +385,9 @@ async def validate_screening_integration(
     CORS error with nothing to show the user.
     """
     resolved = _resolve_provider(provider)
-    integration = await load_screening_integration(db, client.id, resolved)
+    integration = await load_screening_integration(
+        db, client.id, resolved, include_inactive=True
+    )
     if integration is None or not credentials_complete(integration):
         missing = (
             ", ".join(missing_fields(integration)) if integration is not None else "all"
