@@ -795,11 +795,23 @@ async def _persist_portal_inventory(
     by_vin = {
         v.vin.strip().upper(): v for v in local_vehicles if v.vin and v.vin.strip()
     }
-    by_unit = {
-        v.unit_number.strip().upper(): v
-        for v in local_vehicles
-        if v.unit_number and v.unit_number.strip()
+    units: dict[str, list] = {}
+    for v in local_vehicles:
+        if v.unit_number and v.unit_number.strip():
+            units.setdefault(v.unit_number.strip().upper(), []).append(v)
+    by_unit = {unit: _pick_unit_match(candidates) for unit, candidates in units.items()}
+    by_unit = {unit: v for unit, v in by_unit.items() if v is not None}
+
+    # Vehicles some portal row names by VIN. The unit-number fallback must not
+    # hand one of these to a second row: that reported two portal units "in
+    # fleet" for one truck, so the screen's "in fleet" count ran ahead of the
+    # tractors the reverse count (``fleet_tractors_missing``) saw as enrolled.
+    vin_claimed = {
+        by_vin[norm["vin"].strip().upper()].id
+        for norm in map(_normalize_portal_vehicle, raw_vehicles)
+        if norm["vin"] and norm["vin"].strip().upper() in by_vin
     }
+    unit_claimed: set[int] = set()
 
     p_result = await db.execute(
         select(VehiclePermit).where(
@@ -827,7 +839,20 @@ async def _persist_portal_inventory(
         if vin:
             vehicle = by_vin.get(vin.strip().upper())
         if vehicle is None and unit:
-            vehicle = by_unit.get(unit.strip().upper())
+            candidate = by_unit.get(unit.strip().upper())
+            # Unit numbers are the carrier's own labels and repeat across
+            # carriers' portals and fleets; a VIN is not. When both sides carry
+            # a VIN and they differ, these are two different trucks that happen
+            # to share a number — the direction of a false match is "we believe
+            # a truck is permitted when it is not".
+            if (
+                candidate is not None
+                and candidate.id not in vin_claimed
+                and candidate.id not in unit_claimed
+                and not (vin and candidate.vin and candidate.vin.strip())
+            ):
+                vehicle = candidate
+                unit_claimed.add(candidate.id)
 
         ppv = PermitPortalVehicle(
             fetch_id=fetch_id,
@@ -2596,6 +2621,20 @@ def _portal_label(permit_type: str) -> str:
     from src.services.permit_fetch_service import portal_label
 
     return portal_label(permit_type)
+
+
+def _pick_unit_match(candidates: list):
+    """The one in-service vehicle a shared unit number can safely mean, or None.
+
+    Carriers reuse numbers across tractors and trailers ("1029" the truck and
+    "1029" the trailer it pulls). The permit portals list power units, so a
+    tie is broken in the tractor's favour; a number still shared after that is
+    ambiguous, and guessing would match a portal unit to the wrong truck.
+    """
+    if len(candidates) == 1:
+        return candidates[0]
+    tractors = [v for v in candidates if v.type == "tractor"]
+    return tractors[0] if len(tractors) == 1 else None
 
 
 def _normalize_portal_vehicle(raw: dict) -> dict:

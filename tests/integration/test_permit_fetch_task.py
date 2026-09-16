@@ -389,6 +389,84 @@ class TestFetchFullInventorySuccess:
 
         assert result["matched"] == 1
 
+    async def _run_fetch(self, db, carrier_id, portal_rows):
+        fetch = await _create_fetch(db, carrier_id)
+        portal_client = _FakePortalClient(vehicles=portal_rows)
+
+        from src.workers.tasks.permit_sync import _fetch_full_inventory
+
+        with (
+            patch(_PATCH_DB, _db_ctx(db)),
+            patch(_PATCH_GET_CLIENT, return_value=portal_client),
+            patch(_PATCH_GET_BROWSER, return_value=None),
+            patch(
+                _PATCH_ATTACH,
+                new_callable=AsyncMock,
+                return_value=SimpleNamespace(id=1),
+            ),
+        ):
+            result = await _fetch_full_inventory(
+                fetch.id, carrier_id, "kentucky", user_id=None
+            )
+        rows = (
+            (
+                await db.execute(
+                    select(PermitPortalVehicle).where(
+                        PermitPortalVehicle.fetch_id == fetch.id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return result, {r.vin or r.unit_number: r for r in rows}
+
+    async def test_unit_number_does_not_override_a_different_vin(self, db):
+        # Same number, different truck: the portal's VIN is not the fleet's.
+        carrier = await _create_carrier(db, "FT000005")
+        await _create_config_and_credential(db, carrier.id)
+        await Vehicle(
+            client_id=carrier.id, unit_number="1029", type="tractor", vin=MATCH_VIN
+        ).save(db)
+
+        result, rows = await self._run_fetch(
+            db, carrier.id, [{"VIN": "4V4NC9EHXLN247358", "UnitNumber": "1029"}]
+        )
+
+        assert result["matched"] == 0
+        assert rows["4V4NC9EHXLN247358"].matched_vehicle_id is None
+
+    async def test_one_truck_is_not_matched_by_two_portal_rows(self, db):
+        # The unit-only row comes first so a first-come claim would take it.
+        carrier = await _create_carrier(db, "FT000006")
+        await _create_config_and_credential(db, carrier.id)
+        vehicle = Vehicle(
+            client_id=carrier.id, unit_number="T-1", type="tractor", vin=MATCH_VIN
+        )
+        await vehicle.save(db)
+
+        result, rows = await self._run_fetch(
+            db,
+            carrier.id,
+            [{"UnitNumber": "T-1"}, {"VIN": MATCH_VIN, "UnitNumber": "OTHER"}],
+        )
+
+        assert result["matched"] == 1
+        assert rows[MATCH_VIN].matched_vehicle_id == vehicle.id
+        assert rows["T-1"].matched_vehicle_id is None
+
+    async def test_shared_unit_number_prefers_the_tractor(self, db):
+        carrier = await _create_carrier(db, "FT000007")
+        await _create_config_and_credential(db, carrier.id)
+        tractor = Vehicle(client_id=carrier.id, unit_number="77", type="tractor")
+        await tractor.save(db)
+        await Vehicle(client_id=carrier.id, unit_number="77", type="trailer").save(db)
+
+        result, rows = await self._run_fetch(db, carrier.id, [{"UnitNumber": "77"}])
+
+        assert result["matched"] == 1
+        assert rows["77"].matched_vehicle_id == tractor.id
+
 
 class TestFetchFullInventoryFailure:
     async def test_no_active_config_marks_failed(self, db):
