@@ -83,6 +83,7 @@ from src.schemas.compliance import (
     InsuranceRecordRead,
     LinkingResultRead,
     ManualInspectionCreate,
+    OutOfServiceTier,
     SyncResponse,
     SyncStatusRead,
     VinBasicImpactItem,
@@ -190,25 +191,50 @@ async def _with_carrierok_sms_overlay(
 
     overlaid_scores = overlay_carrierok_basics(response.basic_scores, parsed)
     overview = response.carrier_overview
-    iss_update: dict[str, str | None] = {}
+    iss_update: dict[str, object] = {}
     if parsed.iss_value is not None:
         iss_update["iss_score"] = parsed.iss_value
     if parsed.iss_recommendation is not None:
         iss_update["iss_recommendation"] = parsed.iss_recommendation
     if parsed.iss_recommendation_reason is not None:
         iss_update["iss_recommendation_reason"] = parsed.iss_recommendation_reason
+    # The threshold is a published FMCSA constant, so it ships whenever the
+    # vendor gave us any ISS value at all — the UI needs it to draw the bar.
+    if parsed.iss_numeric is not None:
+        iss_update["iss_numeric"] = parsed.iss_numeric
+        iss_update["iss_threshold"] = parsed.iss_threshold
+        iss_update["iss_band"] = parsed.iss_band_key
+        iss_update["iss_band_label"] = parsed.iss_band_label
+        iss_update["iss_band_meaning"] = parsed.iss_band_meaning
+        iss_update["iss_exceeds_threshold"] = parsed.iss_exceeds_threshold
     if overview is None and iss_update:
         overview = CarrierSafetyOverview(**iss_update)
     elif overview is not None and iss_update:
         overview = overview.model_copy(update=iss_update)
-    return response.model_copy(
-        update={
-            "basic_scores": overlaid_scores,
-            "carrier_overview": overview,
-            "source": "mixed",
-            "sms_snapshot_date": parsed.snapshot_date,
-        }
-    )
+    oos_tiers = [
+        OutOfServiceTier(
+            tier_key=row.tier_key,
+            label=row.label,
+            rate=row.rate,
+            national_average=row.national_average,
+            above_national_average=row.above_national_average,
+            oos_count=row.oos_count,
+            inspection_count=row.inspection_count,
+        )
+        for row in parsed.oos.values()
+    ]
+
+    update: dict[str, object] = {
+        "basic_scores": overlaid_scores,
+        "carrier_overview": overview,
+        "source": "mixed",
+        "sms_snapshot_date": parsed.snapshot_date,
+    }
+    # Leave the FMCSA-derived tiers in place when CarrierOK reported none,
+    # rather than blanking a card that currently has data.
+    if oos_tiers:
+        update["oos_tiers"] = oos_tiers
+    return response.model_copy(update=update)
 
 
 # ---------- Alerts ----------

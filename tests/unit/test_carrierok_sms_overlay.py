@@ -236,3 +236,114 @@ async def test_percentiles_uses_carrierok_when_basics_present() -> None:
     assert out.snapshot_month == "2026-08-31"
     by_key = {row.category_key: row for row in out.basics}
     assert by_key["unsafe_driving"].percentile == 72.0
+
+
+# ---------------------------------------------------------------------------
+# ISS + out-of-service tiers reach the response schema
+# ---------------------------------------------------------------------------
+
+
+def _iss_oos_profile(**overrides: object) -> dict:
+    item = _full_profile()
+    item.update(
+        {
+            "iss_value": "99",
+            "iss_recommendation": "INSPECT",
+            "iss_recommendation_reason": "High-Risk Carrier",
+            "inspections_vehicle": "43",
+            "inspections_vehicle_out_of_service": "14",
+            "inspections_vehicle_out_of_service_pct": "0.326",
+            "natl_avg_oos_vehicle": "0.2226",
+            "oos_alert_vehicle": True,
+            "inspections_driver": "120",
+            "inspections_driver_out_of_service": "12",
+            "inspections_driver_out_of_service_pct": "0.1",
+            "natl_avg_oos_driver": "0.0667",
+            "oos_alert_driver": True,
+            "inspections_hazmat": "0",
+            "inspections_hazmat_out_of_service": "0",
+            "inspections_hazmat_out_of_service_pct": "0",
+            "natl_avg_oos_hazmat": "0.0444",
+            "oos_alert_hazmat": False,
+        }
+    )
+    item.update(overrides)
+    return item
+
+
+async def _overlay(item: dict, response: ComplianceBasicsResponse | None = None):
+    record = MagicMock(raw_payload=item)
+    with (
+        patch(f"{SERVICE}.is_carrierok_enabled", return_value=True),
+        patch(
+            f"{SERVICE}.get_snapshot_record",
+            new_callable=AsyncMock,
+            return_value=record,
+        ),
+        patch(f"{SERVICE}.enqueue_refresh_if_needed", new_callable=AsyncMock),
+        patch(
+            f"{SERVICE}.snapshot_from_record",
+            return_value=parse_profile_item(item),
+        ),
+    ):
+        return await _with_carrierok_sms_overlay(
+            AsyncMock(), "3452424", response or _response()
+        )
+
+
+@pytest.mark.asyncio
+async def test_overlay_puts_iss_band_and_threshold_on_the_overview() -> None:
+    out = await _overlay(_iss_oos_profile())
+    ov = out.carrier_overview
+    assert ov.iss_numeric == 99
+    assert ov.iss_threshold == 75
+    assert ov.iss_band == "inspect"
+    assert ov.iss_band_label == "Inspect"
+    assert ov.iss_exceeds_threshold is True
+    assert "weigh station" in ov.iss_band_meaning
+    # The raw vendor strings still ship alongside the derived fields.
+    assert ov.iss_score == "99"
+    assert ov.iss_recommendation_reason == "High-Risk Carrier"
+
+
+@pytest.mark.asyncio
+async def test_overlay_emits_oos_tiers_with_national_averages() -> None:
+    out = await _overlay(_iss_oos_profile())
+    by_key = {t.tier_key: t for t in out.oos_tiers}
+    assert set(by_key) == {"vehicle", "driver", "hazmat"}
+
+    assert by_key["vehicle"].rate == pytest.approx(32.6)
+    assert by_key["vehicle"].national_average == pytest.approx(22.26)
+    assert by_key["vehicle"].above_national_average is True
+    assert by_key["vehicle"].inspection_count == 43
+    assert by_key["vehicle"].oos_count == 14
+
+
+@pytest.mark.asyncio
+async def test_overlay_reports_no_rate_for_a_tier_never_inspected() -> None:
+    """0 inspections must not reach the client as a 0.0% out-of-service rate."""
+    hazmat = {t.tier_key: t for t in (await _overlay(_iss_oos_profile())).oos_tiers}[
+        "hazmat"
+    ]
+    assert hazmat.inspection_count == 0
+    assert hazmat.rate is None
+    assert hazmat.above_national_average is None
+    # The benchmark still ships so the card can say what the bar is.
+    assert hazmat.national_average == pytest.approx(4.44)
+
+
+@pytest.mark.asyncio
+async def test_overlay_without_iss_value_leaves_derived_fields_unset() -> None:
+    item = _iss_oos_profile()
+    del item["iss_value"]
+    ov = (await _overlay(item)).carrier_overview
+    assert ov.iss_numeric is None
+    assert ov.iss_band is None
+    assert ov.iss_exceeds_threshold is None
+
+
+@pytest.mark.asyncio
+async def test_overlay_leaves_oos_tiers_alone_when_vendor_reports_none() -> None:
+    """A profile with no OOS fields must not blank tiers already on the response."""
+    out = await _overlay(_full_profile())
+    assert out.oos_tiers == []

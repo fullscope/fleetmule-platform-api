@@ -144,6 +144,29 @@ class CarrierSafetyOverview(BaseModel):
     iss_recommendation: str | None = None
     iss_recommendation_reason: str | None = None
 
+    # ISS-CSA inspection value, 1–100 (FMCSA/Volpe ISS-CSA algorithm, Figure 1).
+    # A priority value, not a percentile — see docs/iss_algorithm.pdf.
+    iss_numeric: int | None = None
+    iss_threshold: int | None = None
+    iss_band: Literal["inspect", "optional", "pass"] | None = None
+    iss_band_label: str | None = None
+    iss_band_meaning: str | None = None
+    iss_exceeds_threshold: bool | None = None
+
+
+class OutOfServiceTier(BaseModel):
+    """One OOS tier (vehicle/driver/hazmat) against its own national average."""
+
+    tier_key: Literal["vehicle", "driver", "hazmat"]
+    label: str
+    rate: float | None = None
+    national_average: float | None = None
+    above_national_average: bool | None = None
+    oos_count: int | None = None
+    # The rate's denominator. 0 means never inspected in this tier, in which
+    # case `rate` is null rather than 0.0 — see fleetmule-core's mapping.
+    inspection_count: int | None = None
+
 
 class ComplianceBasicsResponse(BaseModel):
     basic_scores: list[BasicScoreItem] = []
@@ -157,6 +180,7 @@ class ComplianceBasicsResponse(BaseModel):
     carrier_overview: CarrierSafetyOverview | None = None
     source: Literal["fmcsa", "socrata_sms", "computed", "mixed"] | None = None
     sms_snapshot_date: str | None = None
+    oos_tiers: list[OutOfServiceTier] = []
 
 
 class BasicPercentileScore(BaseModel):
