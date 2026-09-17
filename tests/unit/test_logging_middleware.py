@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from fastapi import FastAPI, Request
 
 _MODULE = "src.middleware.logging_middleware"
 
@@ -653,3 +655,111 @@ class TestEveryTokenRouteIsRedacted:
         for prefix, flag in _CONDITIONALLY_MOUNTED.items():
             assert prefix in prefixes, prefix
             assert isinstance(getattr(api, flag), bool), flag
+
+
+class TestPathsLibrariesLogAreRedacted:
+    """uvicorn and slowapi log the request path again through loggers of their
+    own, past ``AccessLogMiddleware``: uvicorn's access line to stdout, slowapi's
+    rate-limit warning to Logfire as well.  Importing the app — which is how
+    ``setup_global_logging`` runs, here and in production — has to leave both
+    loggers redacting it."""
+
+    _LIBRARIES = ("uvicorn.access", "slowapi")
+
+    @pytest.fixture
+    def logged(self):
+        messages: list[str] = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                messages.append(record.getMessage())
+
+        capture = _Capture()
+        loggers = [logging.getLogger(name) for name in self._LIBRARIES]
+        levels = [logger.level for logger in loggers]
+        for logger in loggers:
+            logger.addHandler(capture)
+            logger.setLevel(logging.INFO)
+        yield messages
+        for logger, level in zip(loggers, levels, strict=True):
+            logger.removeHandler(capture)
+            logger.setLevel(level)
+
+    def test_importing_the_app_installs_the_filter_on_both(self):
+        import src.main  # noqa: F401
+        from src.middleware.logging_middleware import RedactLoggedPaths
+
+        for name in self._LIBRARIES:
+            filters = logging.getLogger(name).filters
+            assert any(isinstance(f, RedactLoggedPaths) for f in filters), name
+
+    async def test_a_rate_limited_signing_link_logs_no_token(self, logged):
+        from httpx import ASGITransport, AsyncClient
+        from slowapi import Limiter, _rate_limit_exceeded_handler
+        from slowapi.errors import RateLimitExceeded
+
+        import src.main  # noqa: F401
+
+        # ``Request`` is imported at module scope: with postponed annotations
+        # FastAPI resolves it from the module, and a local import would turn
+        # ``request`` into a required query parameter.
+        limiter = Limiter(key_func=lambda request: "203.0.113.9")
+        app = FastAPI()
+        app.state.limiter = limiter
+        app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+        @app.get("/api/v1/public/sign/{agreement_uuid}/{signer_token}/preview-pdf")
+        @limiter.limit("1/minute")
+        async def preview(
+            request: Request, agreement_uuid: str, signer_token: str
+        ) -> dict:
+            return {}
+
+        path = "/api/v1/public/sign/agr-1/SEKRET/preview-pdf"
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            assert (await client.get(path)).status_code == 200
+            assert (await client.get(path)).status_code == 429
+
+        assert [m for m in logged if "exceeded at endpoint" in m] == [
+            "ratelimit 1 per 1 minute (203.0.113.9) exceeded at endpoint: "
+            "/api/v1/public/sign/agr-1/<redacted>/preview-pdf"
+        ]
+
+    def test_the_uvicorn_access_line_logs_no_token_and_no_query(self, logged):
+        """Built the way uvicorn's h11 protocol logs a response."""
+        from uvicorn.protocols.utils import get_path_with_query_string
+
+        import src.main  # noqa: F401
+
+        scope = {
+            "path": "/api/v1/webhooks/motive/SEKRET",
+            "query_string": b"secret=SEKRET",
+        }
+        logging.getLogger("uvicorn.access").info(
+            '%s - "%s %s HTTP/%s" %d',
+            "203.0.113.9:4431",
+            "POST",
+            get_path_with_query_string(scope),
+            "1.1",
+            200,
+        )
+
+        assert logged == [
+            '203.0.113.9:4431 - "POST /api/v1/webhooks/motive/<redacted>?<redacted> '
+            'HTTP/1.1" 200'
+        ]
+
+    def test_an_ordinary_path_is_logged_as_it_is(self, logged):
+        import src.main  # noqa: F401
+
+        logging.getLogger("uvicorn.access").info(
+            '%s - "%s %s HTTP/%s" %d',
+            "203.0.113.9:4431",
+            "GET",
+            "/api/v1/drivers",
+            "1.1",
+            200,
+        )
+
+        assert logged == ['203.0.113.9:4431 - "GET /api/v1/drivers HTTP/1.1" 200']

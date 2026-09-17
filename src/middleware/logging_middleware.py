@@ -1,3 +1,4 @@
+import logging
 import time
 import uuid
 
@@ -74,6 +75,51 @@ def redact_path(path: str) -> str:
         return leading + "/".join(parts) + trailing
 
     return path
+
+
+class RedactLoggedPaths(logging.Filter):
+    """Redact a request path a library writes through its own logger.
+
+    ``AccessLogMiddleware`` redacts the path it logs, but two libraries log the
+    same path again: uvicorn's access line, which goes to stdout, and slowapi's
+    rate-limit warning, which also reaches Logfire.  Both pass the path as a
+    %-format argument, so every string argument that is a path goes through
+    :func:`redact_path` here.  Its query string is withheld as well — a webhook's
+    ``?secret=`` and an OAuth callback's ``code`` travel there, and the access
+    middleware never logs one.
+
+    Installed on the logger, not a handler, so every handler sees the redacted
+    record.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(_redact_logged_path(arg) for arg in record.args)
+        return True
+
+
+def _redact_logged_path(arg: object) -> object:
+    if not isinstance(arg, str) or not arg.startswith("/"):
+        return arg
+    path, query_mark, _ = arg.partition("?")
+    return redact_path(path) + (f"?{_REDACTED}" if query_mark else "")
+
+
+#: Loggers that write a request path of their own, outside AccessLogMiddleware.
+_PATH_LOGGING_LIBRARIES = ("uvicorn.access", "slowapi")
+_LOGGED_PATH_REDACTION = RedactLoggedPaths()
+
+
+def redact_library_paths() -> None:
+    """Install :class:`RedactLoggedPaths` on every library logger that logs a path.
+
+    Safe to call more than once: the filter is one shared instance, and
+    ``addFilter`` does not add it twice.  uvicorn configures its loggers before
+    it imports the app, and a later ``dictConfig`` replaces handlers but keeps
+    filters, so installing it during app start-up sticks.
+    """
+    for name in _PATH_LOGGING_LIBRARIES:
+        logging.getLogger(name).addFilter(_LOGGED_PATH_REDACTION)
 
 
 class RequestIDMiddleware:

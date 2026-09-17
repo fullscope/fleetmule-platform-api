@@ -6,6 +6,7 @@ from logging.handlers import RotatingFileHandler
 
 import structlog
 
+from src.middleware.logging_middleware import redact_library_paths
 from src.settings import settings
 
 
@@ -106,6 +107,11 @@ def setup_global_logging():
     root_logger.handlers.clear()
     root_logger.setLevel(numeric_level)
     root_logger.addHandler(stdout_handler)
+
+    # ── Paths that libraries log themselves ──
+    # AccessLogMiddleware redacts the credentials in a path it logs; uvicorn and
+    # slowapi log the same path again through loggers of their own.
+    redact_library_paths()
 
     # ── File handlers (optional) ──
     if settings.LOG_FILE_ENABLED:
