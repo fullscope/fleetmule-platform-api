@@ -728,6 +728,7 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
+- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
 
 ### Linting (Ruff)
 - Line length: 88, target: py312

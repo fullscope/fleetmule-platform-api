@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -465,3 +466,190 @@ class TestRedactPath:
             redact_path("/api/v1/public/binder/sekret/")
             == "/api/v1/public/binder/<redacted>/"
         )
+
+    def test_a_portal_login_grant_is_replaced(self):
+        """The grant sets a carrier's portal password, so a logged one is a
+        working way to do that until it is used or expires."""
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/portal-login/sekret")
+            == "/api/v1/public/portal-login/<redacted>"
+        )
+
+    def test_the_application_start_route_redacts_the_token_not_start(self):
+        """The longer prefix has to win, or ``start`` is redacted and the
+        carrier token beside it is logged."""
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/apply/start/sekret")
+            == "/api/v1/public/apply/start/<redacted>"
+        )
+
+    def test_a_webhook_token_is_replaced(self):
+        """A telematics webhook token never expires, and its route is hit on
+        every event the provider sends."""
+        from src.middleware.logging_middleware import redact_path
+
+        for provider in ("motive", "samsara"):
+            assert (
+                redact_path(f"/api/v1/webhooks/{provider}/sekret")
+                == f"/api/v1/webhooks/{provider}/<redacted>"
+            )
+
+
+def _api_routes() -> list[Any]:
+    from fastapi.routing import APIRoute
+
+    from src.main import app
+
+    return [route for route in app.routes if isinstance(route, APIRoute)]
+
+
+_PATH_PARAMETER = re.compile(r"\{([^}:]+)(?::[^}]*)?\}")
+
+#: Path parameters that are a bearer credential.  A name cannot say so on its
+#: own — ``token`` is one and ``template_key`` is not — so each is classified
+#: here.  Both lists are checked against the app's routes, so every name in them
+#: has to live on a router that is always mounted; one behind an ``_IN_CORE``
+#: flag needs the same treatment as ``_CONDITIONALLY_MOUNTED`` below.
+_CREDENTIAL_PARAMETERS = frozenset({"token", "carrier_token", "signer_token"})
+
+#: Path parameters named like a credential that are not one.
+_NOT_CREDENTIALS = frozenset({"template_key"})
+
+_CREDENTIAL_LIKE = re.compile(r"(token|secret|grant|code|key|password|signature)$")
+
+#: Rules whose routes are mounted only when the pinned fleetmule-core provides
+#: them, keyed by the flag in ``src.api.v1.api`` that decides it.  Against an
+#: older core the route is absent while its rule is still right to keep.
+_CONDITIONALLY_MOUNTED = {
+    ("api", "v1", "public", "portal-login"): "_PORTAL_LOGIN_IN_CORE"
+}
+
+
+def _stale_rules(route_paths: list[str], mounted: dict[str, bool]) -> list[str]:
+    """Rules matching none of ``route_paths``, apart from an unmounted one."""
+    from src.middleware.logging_middleware import _SECRET_PATH_SEGMENTS
+
+    segments = [path.strip("/").split("/") for path in route_paths]
+    return [
+        "/".join(prefix)
+        for prefix, _ in _SECRET_PATH_SEGMENTS
+        if mounted.get(_CONDITIONALLY_MOUNTED.get(prefix, ""), True)
+        and not any(tuple(parts[: len(prefix)]) == prefix for parts in segments)
+    ]
+
+
+class TestEveryTokenRouteIsRedacted:
+    """``_SECRET_PATH_SEGMENTS`` is a list kept by hand beside the routes it
+    protects, and a route added without an entry logs its credential with
+    nothing failing.  So these walk the app's own routes: a path parameter named
+    like a credential has to be classified, every credential must come out
+    redacted, nothing else may, and every entry must still match a route."""
+
+    def test_every_credential_like_parameter_is_classified(self):
+        names = {
+            name
+            for route in _api_routes()
+            for name in _PATH_PARAMETER.findall(route.path)
+        }
+        unclassified = (
+            {name for name in names if _CREDENTIAL_LIKE.search(name)}
+            - _CREDENTIAL_PARAMETERS
+            - _NOT_CREDENTIALS
+        )
+
+        assert not unclassified, (
+            f"path parameters named like a credential, classified as neither: "
+            f"{sorted(unclassified)}"
+        )
+        stale = (_CREDENTIAL_PARAMETERS | _NOT_CREDENTIALS) - names
+        assert not stale, f"classified parameters no route has: {sorted(stale)}"
+
+    def test_every_token_path_parameter_is_redacted(self):
+        from src.middleware.logging_middleware import redact_path
+
+        token_routes = [
+            route.path
+            for route in _api_routes()
+            if _CREDENTIAL_PARAMETERS & set(_PATH_PARAMETER.findall(route.path))
+        ]
+        assert token_routes, "no route with a credential path parameter was found"
+
+        leaked = []
+        for path in token_routes:
+            concrete = _PATH_PARAMETER.sub(
+                lambda m: "SEKRET" if m.group(1) in _CREDENTIAL_PARAMETERS else "1",
+                path,
+            )
+            if "SEKRET" in redact_path(concrete):
+                leaked.append(path)
+
+        assert not leaked, f"routes logging their token unredacted: {leaked}"
+
+    def test_nothing_but_a_credential_is_redacted(self):
+        """A rule redacting the wrong segment logs a static route as though a
+        token had been hit, which is the one thing redaction may not cost."""
+        from src.middleware.logging_middleware import redact_path
+
+        over_redacted = []
+        routes = _api_routes()
+        for route in routes:
+            template = route.path.strip("/").split("/")
+            concrete = [
+                f"v{i}" if _PATH_PARAMETER.fullmatch(segment) else segment
+                for i, segment in enumerate(template)
+            ]
+            logged = redact_path("/" + "/".join(concrete)).strip("/").split("/")
+            over_redacted += [
+                f"{route.path} at {template[i]!r}"
+                for i, segment in enumerate(logged)
+                if segment == "<redacted>"
+                and (
+                    (match := _PATH_PARAMETER.fullmatch(template[i])) is None
+                    or match.group(1) not in _CREDENTIAL_PARAMETERS
+                )
+            ]
+
+        assert routes, "no route was found to check"
+        assert not over_redacted, f"redacted, but not a credential: {over_redacted}"
+
+    def test_the_application_config_route_is_logged_as_it_is(self):
+        from src.middleware.logging_middleware import redact_path
+
+        assert (
+            redact_path("/api/v1/public/apply/config") == "/api/v1/public/apply/config"
+        )
+
+    def test_every_rule_still_names_a_route(self):
+        import src.api.v1.api as api
+
+        mounted = {flag: getattr(api, flag) for flag in _CONDITIONALLY_MOUNTED.values()}
+        stale = _stale_rules([route.path for route in _api_routes()], mounted)
+
+        assert not stale, f"redaction rules matching no route: {stale}"
+
+    def test_a_rule_for_an_unmounted_router_is_not_stale(self):
+        """Against a core without the portal-login service its routes are
+        absent, and the rule for them is still right to keep."""
+        paths = [
+            route.path
+            for route in _api_routes()
+            if not route.path.startswith("/api/v1/public/portal-login")
+        ]
+
+        assert _stale_rules(paths, {"_PORTAL_LOGIN_IN_CORE": False}) == []
+        assert _stale_rules(paths, {"_PORTAL_LOGIN_IN_CORE": True}) == [
+            "api/v1/public/portal-login"
+        ]
+
+    def test_every_conditional_rule_is_a_rule_and_its_flag_exists(self):
+        import src.api.v1.api as api
+        from src.middleware.logging_middleware import _SECRET_PATH_SEGMENTS
+
+        prefixes = {prefix for prefix, _ in _SECRET_PATH_SEGMENTS}
+        for prefix, flag in _CONDITIONALLY_MOUNTED.items():
+            assert prefix in prefixes, prefix
+            assert isinstance(getattr(api, flag), bool), flag
