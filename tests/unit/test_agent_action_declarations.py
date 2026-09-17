@@ -102,6 +102,7 @@ def test_the_declaration_reaches_the_openapi_schema() -> None:
     [
         ("run_mvr", "order_mvr"),
         ("order_tazworks_mvr", "order_mvr"),
+        ("order_starpoint_mvr", "order_mvr"),
         ("run_psp", "order_psp"),
         ("query_clearinghouse_check", "run_clearinghouse"),
         ("order_quest_drug_test", "order_drug_test"),

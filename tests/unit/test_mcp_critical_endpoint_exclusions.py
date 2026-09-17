@@ -28,6 +28,17 @@ CRITICAL_OPERATION_IDS: frozenset[str] = frozenset(
         "create_credential",
         "update_credential",
         "delete_credential",
+        # screening accounts — a carrier's own screening-vendor login
+        # (StarPoint MVR). The write routes are excluded; the read
+        # (get_screening_account) and the status card
+        # (get_screening_account_status) are deliberately NOT here — neither
+        # response carries a secret (``public_view()`` never returns
+        # ``password``/``password_encrypted``), and the status card is the one
+        # route in the router meant to carry ``agent:compliance``. See
+        # ``src/api/v1/endpoints/screening_accounts.py``.
+        "upsert_screening_account",
+        "delete_screening_account",
+        "test_screening_account_login",
         # carriers — tenant lifecycle, ownership + billing, membership grants.
         # Custom-role authoring (create_role / update_role / delete_role) is
         # deliberately NOT here — Molly is allowed to fully manage carrier
@@ -119,6 +130,11 @@ _PIN_WINDOW_OPERATION_IDS: dict[str, str] = {
     "get_agent_digest": "fleetmule_core.services.agent_digest",
     "get_portal_login_setup": "fleetmule_core.services.portal_login_service",
     "submit_portal_login_setup": "fleetmule_core.services.portal_login_service",
+    "upsert_screening_account": "fleetmule_core.services.screening_account_service",
+    "delete_screening_account": "fleetmule_core.services.screening_account_service",
+    "test_screening_account_login": (
+        "fleetmule_core.services.screening_account_service"
+    ),
 }
 
 
