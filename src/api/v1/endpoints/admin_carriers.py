@@ -15,6 +15,11 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from fleetmule_core.db.utils import escape_ilike
 from fleetmule_core.models.carrier import Carrier as Client
+from fleetmule_core.models.carrier import (
+    CarrierLifecycleStatus,
+    carrier_status,
+    carrier_status_clause,
+)
 from fleetmule_core.models.driver import (
     Driver,
     DriverStatus,
@@ -112,6 +117,7 @@ async def _build_admin_carrier_read_bulk(
             active_vehicle_count=vehicle_counts.get(c.id, 0),
             member_count=member_counts.get(c.id, 0),
             system_automations_pausable=system_automations_pausable(c),
+            status=carrier_status(c),
         )
         for c in carriers
     ]
@@ -139,14 +145,18 @@ async def list_all_carriers(
     current_user: SuperAdminUser,
     sort: SortParams = Depends(),
     search: str | None = Query(None, max_length=200),
+    lifecycle: CarrierLifecycleStatus = Query(
+        CarrierLifecycleStatus.active, alias="status"
+    ),
 ) -> Any:
     """List all carriers on the platform (super_admin only).
 
     Unlike the regular ``/carriers`` endpoint, this does NOT filter by
     carrier membership — super admins can see every carrier.
-    Supports full-text search on name and USDOT number.
+    Supports full-text search on name and USDOT number, and ``status``
+    (``active`` by default, ``archived`` or ``deleted``).
     """
-    stmt = select(Client).where(Client.deleted_at.is_(None))
+    stmt = select(Client).where(carrier_status_clause(lifecycle))
 
     if search:
         search_term = f"%{escape_ilike(search)}%"
@@ -170,7 +180,12 @@ async def list_all_carriers(
     async def transform(items: list) -> list:
         return await _build_admin_carrier_read_bulk(db, items)
 
-    log.info("admin_list_carriers", user_id=current_user.id, search=search)
+    log.info(
+        "admin_list_carriers",
+        user_id=current_user.id,
+        search=search,
+        status=lifecycle.value,
+    )
     return await paginate(db, stmt, transformer=transform)
 
 

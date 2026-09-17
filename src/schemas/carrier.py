@@ -13,7 +13,7 @@ support the new member-management endpoints.
 
 from datetime import datetime
 
-from fleetmule_core.models.carrier import AuthorityStatus
+from fleetmule_core.models.carrier import AuthorityStatus, CarrierLifecycleStatus
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlmodel import SQLModel
 
@@ -118,6 +118,9 @@ class AdminCarrierRead(CarrierRead):
     """Extended carrier schema for admin listing with member count."""
 
     member_count: int = 0
+    status: CarrierLifecycleStatus = CarrierLifecycleStatus.active
+    archived_at: datetime | None = None
+    deleted_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------

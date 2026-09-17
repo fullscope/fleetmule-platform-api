@@ -170,6 +170,65 @@ class TestCreateCarrier:
         assert get_resp.json()["id"] == carrier_id
 
     @pytest.mark.asyncio
+    async def test_create_carrier_duplicate_usdot_names_the_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """A USDOT collision returns 409 and says which number is taken."""
+        user = await _make_user(
+            db, email="dupdot@example.com", role=SystemRoleEnum.user
+        )
+        existing = await _make_carrier(db, name="Incumbent Carrier")
+        await db.commit()
+        token = _token_for(user)
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={"name": "Duplicate DOT", "usdot_number": existing.usdot_number},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "USDOT number" in detail
+        assert existing.usdot_number in detail
+        # The incumbent carrier is membership-scoped — never name it.
+        assert "Incumbent Carrier" not in detail
+
+    @pytest.mark.asyncio
+    async def test_create_carrier_duplicate_mc_names_the_field(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+    ):
+        """An MC collision returns 409 and points at the MC number, not USDOT."""
+        import uuid
+
+        user = await _make_user(db, email="dupmc@example.com", role=SystemRoleEnum.user)
+        existing = await _make_carrier(db, name="MC Incumbent")
+        existing.mc_number = "MC-654321"
+        await existing.save(db)
+        await db.commit()
+        token = _token_for(user)
+
+        response = await client.post(
+            "/api/v1/carriers/",
+            json={
+                "name": "Duplicate MC",
+                "usdot_number": uuid.uuid4().hex[:7],
+                "mc_number": "MC-654321",
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+        assert response.status_code == 409
+        detail = response.json()["detail"]
+        assert "MC number" in detail
+        assert "MC-654321" in detail
+        assert "USDOT" not in detail
+
+    @pytest.mark.asyncio
     async def test_create_carrier_unauthenticated_returns_401(
         self,
         client: AsyncClient,
