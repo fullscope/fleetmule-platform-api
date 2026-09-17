@@ -704,6 +704,34 @@ class TestTriggerIrpExtraction:
         assert [call["args"][0] for call in dispatched] == [document.id]
 
     @pytest.mark.asyncio
+    async def test_no_document_returns_400_without_writing_a_stub(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A refused extraction leaves no empty IRP record behind to read as data."""
+        carrier = await _create_carrier(db, admin_user, "9300013")
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-41")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == (
+            "No document is linked to this vehicle's IRP data. Pass document_id, "
+            "uploading the IRP document first if it is not on file."
+        )
+        read = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert read.status_code == 404
+
+    @pytest.mark.asyncio
     async def test_viewer_cannot_trigger_extraction(
         self,
         client: AsyncClient,

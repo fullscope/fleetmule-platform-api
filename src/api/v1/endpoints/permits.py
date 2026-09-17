@@ -547,6 +547,15 @@ async def trigger_irp_extraction(
     result = await db.execute(stmt)
     irp_data = result.scalars().first()
 
+    if document_id is None and (irp_data is None or irp_data.document_id is None):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "No document is linked to this vehicle's IRP data. Pass document_id, "
+                "uploading the IRP document first if it is not on file."
+            ),
+        )
+
     if irp_data is None:
         irp_data = VehicleIrpData(
             client_id=client.id,
@@ -557,12 +566,6 @@ async def trigger_irp_extraction(
     elif document_id is not None:
         irp_data.document_id = document_id
         await irp_data.save(db)
-
-    if irp_data.document_id is None:
-        raise HTTPException(
-            status_code=400,
-            detail="No document is linked to this IRP record. Upload a document first.",
-        )
 
     # Dispatch the Celery extraction task
     from src.workers.celery_app import app as celery_app
