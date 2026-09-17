@@ -540,7 +540,10 @@ async def _run_automation(permit_id: int) -> dict:
 
         # Load vehicle info
         vehicle = await db.get(Vehicle, permit.vehicle_id)
-        if not vehicle:
+        # Repeats the route's carrier check: a permit written before the route
+        # had one can still name another carrier's vehicle, whose VIN would go
+        # to a portal under this carrier's login.
+        if not vehicle or vehicle.client_id != permit.client_id:
             permit.status = PermitStatus.failed
             permit.error_message = "Vehicle not found"
             await permit.save(db)

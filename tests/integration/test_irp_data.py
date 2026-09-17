@@ -9,15 +9,21 @@ RBAC assertions:
     - permits.view:   viewer, fleet_manager, carrier_owner can read
     - permits.manage: fleet_manager, carrier_owner can update/extract
     - viewer cannot update or trigger extraction
+
+Worker tested:
+    run_irp_extraction reads only the carrier's own document
 """
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
+from fleetmule_core.models.document import EntityDocument, EntityType
 from fleetmule_core.models.driver import Vehicle
 from fleetmule_core.models.irp_data import VehicleIrpData
 from fleetmule_core.models.user import SystemRoleEnum, User
@@ -26,6 +32,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     auto_assign_carrier_owner,
 )
 from httpx import AsyncClient
+from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from src.core.security import create_access_token, get_password_hash
@@ -75,6 +82,19 @@ async def _create_vehicle(
     )
     await vehicle.save(db)
     return vehicle
+
+
+async def _create_document(
+    db: AsyncSession, client_id: int, vehicle_id: int
+) -> EntityDocument:
+    document = EntityDocument(
+        client_id=client_id,
+        entity_type=EntityType.vehicle,
+        entity_id=vehicle_id,
+        document_type="IRP Cab Card",
+    )
+    await document.save(db)
+    return document
 
 
 async def _create_irp_data(
@@ -422,6 +442,7 @@ class TestTriggerIrpExtraction:
         """POST /irp/extract with document_id creates a stub record when none exists."""
         carrier = await _create_carrier(db, admin_user, "9300002")
         vehicle = await _create_vehicle(db, carrier.id, "IRP-V-31")
+        document = await _create_document(db, carrier.id, vehicle.id)
 
         def fake_send_task(*args, **kwargs):
             pass
@@ -433,7 +454,7 @@ class TestTriggerIrpExtraction:
         # document_id is required — provide it as a query param
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
-            "?document_id=88",
+            f"?document_id={document.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 202
@@ -441,7 +462,7 @@ class TestTriggerIrpExtraction:
         assert data["vehicle_id"] == vehicle.id
         assert data["client_id"] == carrier.id
         assert data["id"] is not None
-        assert data["document_id"] == 88
+        assert data["document_id"] == document.id
 
     @pytest.mark.asyncio
     async def test_extract_with_document_id(
@@ -455,6 +476,7 @@ class TestTriggerIrpExtraction:
         """POST /irp/extract with document_id stores the document reference."""
         carrier = await _create_carrier(db, admin_user, "9300003")
         vehicle = await _create_vehicle(db, carrier.id, "IRP-V-32")
+        document = await _create_document(db, carrier.id, vehicle.id)
 
         def fake_send_task(*args, **kwargs):
             pass
@@ -463,16 +485,223 @@ class TestTriggerIrpExtraction:
 
         monkeypatch.setattr(celery_mod.app, "send_task", fake_send_task)
 
-        # Pass document_id=99 (doesn't exist in DB but endpoint accepts it
-        # and stores it on the stub record for the task to use later).
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
-            "?document_id=99",
+            f"?document_id={document.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert response.status_code == 202
         data = response.json()
-        assert data["document_id"] == 99
+        assert data["document_id"] == document.id
+
+    @pytest.mark.asyncio
+    async def test_refuses_another_carriers_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Another carrier's vehicle id is a 404, with no IRP row and no job."""
+        carrier = await _create_carrier(db, admin_user, "9300007")
+        own_vehicle = await _create_vehicle(db, carrier.id, "IRP-V-35")
+        document = await _create_document(db, carrier.id, own_vehicle.id)
+        other = Client(name="Other IRP Carrier", usdot_number="9300008")
+        await other.save(db)
+        foreign_vehicle = await _create_vehicle(db, other.id, "IRP-V-36")
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{foreign_vehicle.id}"
+            f"/irp/extract?document_id={document.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Vehicle not found"
+        rows = await db.execute(
+            select(VehicleIrpData).where(
+                VehicleIrpData.vehicle_id == foreign_vehicle.id
+            )
+        )
+        assert rows.scalars().all() == []
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_refuses_an_archived_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """An archived vehicle is a 400, with no IRP row and no job."""
+        carrier = await _create_carrier(db, admin_user, "9300014")
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-42")
+        document = await _create_document(db, carrier.id, vehicle.id)
+        vehicle.archived_at = datetime.now(UTC)
+        await vehicle.save(db)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
+            f"?document_id={document.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == "Vehicle is archived"
+        rows = await db.execute(
+            select(VehicleIrpData).where(VehicleIrpData.vehicle_id == vehicle.id)
+        )
+        assert rows.scalars().all() == []
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_refuses_another_carriers_document(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """Another carrier's document id is a 404, before any IRP row is written.
+
+        Extracting it would copy that carrier's registration into this one's
+        IRP record.
+        """
+        carrier = await _create_carrier(db, admin_user, "9300009")
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-37")
+        other = Client(name="Other IRP Carrier", usdot_number="9300010")
+        await other.save(db)
+        other_vehicle = await _create_vehicle(db, other.id, "IRP-V-38")
+        foreign_document = await _create_document(db, other.id, other_vehicle.id)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
+            f"?document_id={foreign_document.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Document not found"
+        rows = await db.execute(
+            select(VehicleIrpData).where(VehicleIrpData.vehicle_id == vehicle.id)
+        )
+        assert rows.scalars().all() == []
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_refuses_a_document_filed_under_another_vehicle(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """The carrier's own document is refused when it is filed under another
+        vehicle: extracting it copies that vehicle's registration into this
+        one's IRP record."""
+        carrier = await _create_carrier(db, admin_user, "9300015")
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-43")
+        sibling = await _create_vehicle(db, carrier.id, "IRP-V-44")
+        siblings_document = await _create_document(db, carrier.id, sibling.id)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(a)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
+            f"?document_id={siblings_document.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 400
+        assert response.json()["detail"] == (
+            f"Document {siblings_document.id} is filed under another record, not "
+            "this vehicle. Pass a document filed under this vehicle."
+        )
+        rows = await db.execute(
+            select(VehicleIrpData).where(VehicleIrpData.vehicle_id == vehicle.id)
+        )
+        assert rows.scalars().all() == []
+        assert dispatched == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("entity_type", "linked"),
+        [
+            pytest.param(EntityType.vehicle, False, id="unlinked"),
+            pytest.param(EntityType.carrier, True, id="filed_under_the_carrier"),
+        ],
+    )
+    async def test_accepts_a_document_not_filed_under_another_record(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+        entity_type: EntityType,
+        linked: bool,
+    ):
+        """An upload awaiting its link, or the carrier's own IRP registration,
+        describes no other record, so it may be read into the vehicle's."""
+        carrier = await _create_carrier(
+            db, admin_user, "9300016" if linked else "9300017"
+        )
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-45")
+        document = EntityDocument(
+            client_id=carrier.id,
+            entity_type=entity_type,
+            entity_id=carrier.id if linked else None,
+            document_type="IRP Registration",
+        )
+        await document.save(db)
+
+        dispatched: list = []
+        import src.workers.celery_app as celery_mod
+
+        monkeypatch.setattr(
+            celery_mod.app, "send_task", lambda *a, **kw: dispatched.append(kw)
+        )
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}/irp/extract"
+            f"?document_id={document.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 202, response.text
+        assert response.json()["document_id"] == document.id
+        assert [call["args"][0] for call in dispatched] == [document.id]
 
     @pytest.mark.asyncio
     async def test_viewer_cannot_trigger_extraction(
@@ -555,3 +784,95 @@ class TestTriggerIrpExtraction:
         assert task_args[0] == 77  # document_id from the pre-existing record
         assert task_args[1] == vehicle.id
         assert task_args[2] == carrier.id
+
+
+# ===========================================================================
+# Worker: _run_extraction
+# ===========================================================================
+
+
+class TestRunExtractionDocumentScope:
+    """The worker reads only the carrier's own document, whatever the row names."""
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_document_is_not_read(self, db: AsyncSession):
+        """A row written before the route checked the id still names it."""
+        from src.workers.tasks import irp_extraction
+
+        carrier = Client(name="IRP Worker Carrier", usdot_number="9300011")
+        await carrier.save(db)
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-39")
+        other = Client(name="Other IRP Worker Carrier", usdot_number="9300012")
+        await other.save(db)
+        other_vehicle = await _create_vehicle(db, other.id, "IRP-V-40")
+        foreign_document = await _create_document(db, other.id, other_vehicle.id)
+        await VehicleIrpData(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            document_id=foreign_document.id,
+        ).save(db)
+
+        @asynccontextmanager
+        async def fake_get_async_db():
+            yield db
+
+        with (
+            patch.object(irp_extraction, "get_async_db", fake_get_async_db),
+            patch.object(
+                irp_extraction, "_fetch_document_bytes", new_callable=AsyncMock
+            ) as fetch,
+            patch(
+                "fleetmule_core.services.irp_extraction_service.extract_irp_data",
+                new_callable=AsyncMock,
+            ) as extract,
+        ):
+            result = await irp_extraction._run_extraction(
+                foreign_document.id, vehicle.id, carrier.id
+            )
+
+        assert result == {"success": False, "error": "Document not found"}
+        fetch.assert_not_awaited()
+        extract.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_document_filed_under_another_vehicle_is_not_read(
+        self, db: AsyncSession
+    ):
+        """A row written before the route checked the vehicle still names it."""
+        from src.workers.tasks import irp_extraction
+
+        carrier = Client(name="IRP Worker Sibling Carrier", usdot_number="9300018")
+        await carrier.save(db)
+        vehicle = await _create_vehicle(db, carrier.id, "IRP-V-46")
+        sibling = await _create_vehicle(db, carrier.id, "IRP-V-47")
+        siblings_document = await _create_document(db, carrier.id, sibling.id)
+        await VehicleIrpData(
+            client_id=carrier.id,
+            vehicle_id=vehicle.id,
+            document_id=siblings_document.id,
+        ).save(db)
+
+        @asynccontextmanager
+        async def fake_get_async_db():
+            yield db
+
+        with (
+            patch.object(irp_extraction, "get_async_db", fake_get_async_db),
+            patch.object(
+                irp_extraction, "_fetch_document_bytes", new_callable=AsyncMock
+            ) as fetch,
+            patch(
+                "fleetmule_core.services.irp_extraction_service.extract_irp_data",
+                new_callable=AsyncMock,
+            ) as extract,
+        ):
+            result = await irp_extraction._run_extraction(
+                siblings_document.id, vehicle.id, carrier.id
+            )
+
+        assert result == {
+            "success": False,
+            "error": "Document is filed under another record",
+        }
+        fetch.assert_not_awaited()
+        extract.assert_not_awaited()
