@@ -706,6 +706,14 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
   should not be allowed, mark the fields that matter `required` instead; do not
   leave the route uncallable.
+- **Every `{placeholder}` in a tagged route's path is a declared parameter, and
+  no body field shares a parameter's name.** The manifest flattens body fields
+  over parameters, so a clash strips the parameter's location and the agent
+  tool files the value as a body field; an undeclared placeholder is never
+  offered at all. Either way the tool cannot fill the URL and answers every call
+  with an error before any request is sent, so
+  `generate_agent_tool_manifest.py` refuses to build. `{client_id}` is exempt:
+  `fleetmule-agents` fills it from the run's carrier.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
