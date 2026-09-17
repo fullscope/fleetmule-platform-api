@@ -629,21 +629,22 @@ class TestCompleteStarpointMvr:
         assert mock_ai_review.delay.call_count == 1
         mock_service.get_order_report_pdf.assert_awaited_once()
 
-    async def test_pdf_fetch_failure_is_non_fatal_and_still_completes(self):
-        """A report_ready order (Complete per the portal, but the PDF could
-        not be fetched/parsed) must never notify with ``passed=False`` — that
-        renders as "flagged", and no result was actually determined. Only the
-        poller's aged-out ``error`` path notifies with ``passed=False``."""
+    async def test_pdf_unavailable_leaves_the_driver_pending_for_retry(self):
+        """Complete per Search.aspx but the PDF could not be fetched this pass:
+        the driver stays ``pending`` (no ``mvr_completed_at``, no document)
+        so the poller's own SELECT retries it — a "report_ready" with nothing
+        on file would read as a finished step to candidate readiness. The
+        verdict is never derived: there is no report to derive it from."""
         from src.services.starpoint_mvr_completion import complete_starpoint_mvr
 
         driver = _mock_completion_driver()
+        driver.mvr_status = "pending"
         mock_service = MagicMock()
         mock_service.get_order_report_pdf = AsyncMock(return_value=None)
 
         with patch(
             "src.services.starpoint_mvr_completion.derive_mvr_verdict",
-            return_value=("report_ready", None),
-        ):
+        ) as mock_derive:
             await complete_starpoint_mvr(
                 _mock_completion_db(),
                 driver,
@@ -651,8 +652,12 @@ class TestCompleteStarpointMvr:
                 service=mock_service,
             )
 
-        assert driver.mvr_completed_at is not None
+        assert driver.mvr_completed_at is None
         assert driver.mvr_report_document_id is None
+        assert driver.mvr_status == "pending"
+        driver.save.assert_not_awaited()
+        mock_derive.assert_not_called()
+        mock_service.get_order_report_pdf.assert_awaited_once()
         # No notify_screening_complete import in the module at all any more —
         # the report_ready branch only logs. A regression reintroducing the
         # call would raise here (nothing left to patch it away with).

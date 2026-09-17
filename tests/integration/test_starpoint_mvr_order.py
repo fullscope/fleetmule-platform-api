@@ -522,7 +522,7 @@ class TestRefreshMvrStatusStarpoint:
         assert body["mvr_completed_at"] is None
 
     @pytest.mark.asyncio
-    async def test_refresh_complete_status_completes_candidate(
+    async def test_refresh_complete_status_without_pdf_stays_pending(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -530,6 +530,10 @@ class TestRefreshMvrStatusStarpoint:
         admin_token: str,
         monkeypatch,
     ):
+        """Complete per the portal but the PDF could not be fetched this pass:
+        the candidate is left ``pending`` for the poller / next refresh to
+        retry rather than completed with nothing on file (the attach + verdict
+        path is covered by the real-savepoint test below)."""
         carrier = await _make_carrier(db, admin_user, usdot="SPREFRESH02")
         candidate = await _make_candidate(db, carrier.id)
         candidate.mvr_provider = "starpoint"
@@ -553,9 +557,10 @@ class TestRefreshMvrStatusStarpoint:
 
         assert resp.status_code == 200, resp.text
         body = resp.json()
-        assert body["mvr_status"] == "clear"
-        assert body["mvr_result"] == "pass"
-        assert body["mvr_completed_at"] is not None
+        assert body["mvr_status"] == "pending"
+        assert body["mvr_result"] is None
+        assert body["mvr_completed_at"] is None
+        assert body["mvr_report_document_id"] is None
         # Never a durable report URL for StarPoint.
         assert body["mvr_report_url"] is None
 
