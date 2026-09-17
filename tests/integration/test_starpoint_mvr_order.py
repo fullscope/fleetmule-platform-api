@@ -489,6 +489,64 @@ def _patch_build_starpoint_mvr_service(monkeypatch, mock_service):
     )
 
 
+class TestRefreshStaleTazworksOrder:
+    """A pending MVRCheck.com order from before that service became
+    unavailable cannot be looked up any more. Seen live: the status call
+    answered 403 and this route answered 502 — a red failure with no way
+    out. A carrier that has moved on gets told what to do instead."""
+
+    @pytest.mark.asyncio
+    async def test_refresh_on_a_starpoint_carrier_is_a_409_with_guidance(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="SPSTALE01")
+        candidate = await _make_candidate(db, carrier.id)
+        candidate.mvr_provider = "tazworks"
+        candidate.mvr_order_id = "dbeed56c-0000-0000-0000-000000000000"
+        candidate.mvr_status = "pending"
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 409, resp.text
+        detail = resp.json()["detail"]
+        assert "MVRCheck.com" in detail
+        assert "re-run" in detail.lower()
+        # Nothing was touched — the stale order is still there to cancel.
+        await db.refresh(candidate)
+        assert candidate.mvr_status == "pending"
+        assert candidate.mvr_provider == "tazworks"
+
+    @pytest.mark.asyncio
+    async def test_refresh_on_a_disabled_carrier_is_a_409_too(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="SPSTALE02", mvr="disabled")
+        candidate = await _make_candidate(db, carrier.id)
+        candidate.mvr_provider = "tazworks"
+        candidate.mvr_order_id = "dbeed56c-0000-0000-0000-000000000001"
+        candidate.mvr_status = "pending"
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}/refresh-mvr",
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 409, resp.text
+
+
 class TestRefreshMvrStatusStarpoint:
     @pytest.mark.asyncio
     async def test_refresh_pending_status_leaves_candidate_untouched(
