@@ -337,8 +337,8 @@ class TestOrderStarpointMvrFailureModes:
             raise StarpointOperationError(
                 already_in_flight_failure(
                     reason=(
-                        "An MVR order for this driver is already in "
-                        "progress. Wait a moment and try again."
+                        "Another MVR order request for this driver "
+                        "is already in progress."
                     )
                 )
             )
