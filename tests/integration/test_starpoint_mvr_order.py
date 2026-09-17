@@ -257,7 +257,7 @@ class TestOrderStarpointMvr:
         assert body["balance_alert"] is None
 
     @pytest.mark.asyncio
-    async def test_order_refuses_when_starpoint_already_has_this_reference(
+    async def test_order_adopts_existing_starpoint_order_by_reference(
         self,
         client: AsyncClient,
         db: AsyncSession,
@@ -265,9 +265,9 @@ class TestOrderStarpointMvr:
         admin_token: str,
         monkeypatch,
     ):
-        """An order for ``FM-<driver_id>`` already on the portal is a
-        conflict, never a second paid order and never a silent reuse: the
-        operator must look at the portal before anyone re-orders."""
+        """An order for ``FM-<driver_id>`` already on the portal (name
+        cross-checked by the client) is adopted, never re-ordered: the
+        existing Referenceid is stamped so the report is fetched for free."""
         carrier = await _make_carrier(db, admin_user, usdot="SPORDER04")
         candidate = await _make_candidate(db, carrier.id)
         await _make_screening_account(db, carrier.id, admin_user.id)
@@ -279,10 +279,8 @@ class TestOrderStarpointMvr:
             headers=_auth(admin_token),
         )
 
-        assert resp.status_code == 409, resp.text
-        assert "555444" in resp.json()["detail"]
-        await db.refresh(candidate)
-        assert candidate.mvr_order_id is None  # nothing stamped, nothing charged
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["mvr_order_id"] == "555444"
 
 
 # ---------------------------------------------------------------------------
