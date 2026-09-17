@@ -3036,6 +3036,32 @@ async def refresh_mvr_status(
 
     provider = (candidate.mvr_provider or "").strip().lower()
 
+    if provider == "tazworks":
+        # Seen live (Sky Express, 2026-09-17): a pending MVRCheck.com order
+        # from before that service became unavailable can no longer be
+        # looked up — the status call answers 403 and this route answered
+        # 502, which the web renders as a red failure with no way out. Say
+        # what happened and what to do instead. The carrier's *current*
+        # provider is what they should re-order with; a carrier still set
+        # to tazworks gets the same guidance.
+        from fleetmule_core.models.carrier import Carrier as _Carrier
+        from fleetmule_core.services.provider_defaults import (
+            resolve_default_providers,
+        )
+
+        carrier = await _Carrier.find(db, candidate.client_id)
+        active = resolve_default_providers(carrier.settings if carrier else None)["mvr"]
+        if active != "tazworks":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This MVR order was placed with MVRCheck.com, which is "
+                    "temporarily unavailable, so its status can no longer be "
+                    "retrieved. Cancel the stale order on the MVR step and "
+                    "re-run the MVR with your current provider."
+                ),
+            )
+
     if provider == "starpoint":
         from fleetmule_core.integrations.starpoint.failures import (
             StarpointOperationError,
