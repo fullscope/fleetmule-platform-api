@@ -203,6 +203,7 @@ HUB_CONNECTOR_KEYS: list[str] = [
     "accusource",
     "quest",
     "medstop",
+    "starpoint",
     # Permit portals
     "permit_kentucky",
     "permit_oregon",

@@ -28,6 +28,8 @@ from fleetmule_core.services.billing import balance_service
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from tests.conftest import SCREENING_ACCOUNTS_IN_CORE
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -234,6 +236,14 @@ class TestDisabledMvrBlocksOrdering:
             ("post", "run-mvr"),
             ("post", "mvr/tazworks/order"),
             ("post", "mvr/accusource/order"),
+            pytest.param(
+                "post",
+                "mvr/starpoint/order",
+                marks=pytest.mark.skipif(
+                    not SCREENING_ACCOUNTS_IN_CORE,
+                    reason="fleetmule-core pin predates the StarPoint MVR provider",
+                ),
+            ),
             ("get", "mvr/accusource/prefill"),
         ],
     )
@@ -314,6 +324,34 @@ class TestDisabledMvrBlocksOrdering:
         )
 
         assert resp.status_code == 200
+
+
+@pytest.mark.skipif(
+    not SCREENING_ACCOUNTS_IN_CORE,
+    reason="fleetmule-core pin predates the StarPoint MVR provider",
+)
+class TestStarpointProviderMismatch:
+    """A carrier not set to StarPoint cannot order through the StarPoint route."""
+
+    @pytest.mark.asyncio
+    async def test_ordering_starpoint_when_carrier_uses_another_provider_is_rejected(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        carrier = await _make_carrier(
+            db, admin_user, usdot="SPMISMATCH", mvr="tazworks"
+        )
+        candidate = await _make_candidate(db, carrier.id)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{carrier.id}/candidates/{candidate.id}"
+            "/mvr/starpoint/order",
+            headers=_auth(admin_token),
+        )
+
+        assert resp.status_code == 400, resp.text
+        detail = _detail(resp)
+        assert "tazworks" in detail
+        assert "starpoint" in detail
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,9 @@
 import asyncio
+import functools
 import secrets
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from importlib.util import find_spec
 from typing import Any, Never
 
 import structlog
@@ -192,6 +194,22 @@ from src.utils.address import build_client_full_address
 from src.utils.filenames import is_inline_unsafe
 from src.utils.recruiter import resolve_recruiter_assignment
 
+# Pin-window guard (see api.py's _SCREENING_ACCOUNTS_IN_CORE): the StarPoint
+# package arrives with a later fleetmule-core release. Importing it
+# unconditionally inside a route body would 500 *every* provider's
+# ``run-mvr`` until the pin bump lands, so the exception type is resolved
+# once here and the ``except`` clauses below use a tuple that is empty when
+# the package is absent.
+_STARPOINT_IN_CORE = find_spec("fleetmule_core.integrations.starpoint") is not None
+if _STARPOINT_IN_CORE:
+    from fleetmule_core.integrations.starpoint.failures import (
+        StarpointOperationError as _StarpointOperationError,
+    )
+
+    _STARPOINT_ERRORS: tuple[type[Exception], ...] = (_StarpointOperationError,)
+else:  # pragma: no cover - exercised only at a pre-StarPoint core pin
+    _STARPOINT_ERRORS = ()
+
 # Pin-window guard: ``ACCUSOURCE_MESSAGE_PREFIX`` arrives with a later
 # fleetmule-core release than the tag pinned in pyproject.toml. Importing it
 # unconditionally would fail at module import and take the whole app down until
@@ -234,6 +252,81 @@ def _raise_domain_error(exc: DomainValidationError) -> Never:
     if "not configured" in msg:
         raise HTTPException(status_code=503, detail=msg) from exc
     raise HTTPException(status_code=400, detail=msg) from exc
+
+
+def _raise_starpoint_operation_error(exc: Exception) -> Never:
+    """Map a ``StarpointOperationError`` onto an HTTP response.
+
+    Mirrors ``screening_accounts.py``'s login-failure category handling for
+    the categories that can surface mid-order: a login hiccup, a rejected
+    wizard field, or the portal itself being unavailable.
+
+    The Redis-claim / <24h-reorder refusal (category ``already_in_flight``)
+    and the two "something may already exist on the portal" categories
+    (``already_ordered``, ``order_outcome_unknown``) all render as 409 — the
+    web client shows 409/429 as a warning, never a red "failed" toast, which
+    is what a double-tapped button or a retried request deserves. There is no
+    substring match on ``summary.detail`` for any of this any more: a caller
+    (``hiring_service.order_starpoint_mvr`` / ``run_mvr``) that wants 409 must
+    raise ``StarpointOperationError`` with the right category, not a
+    ``DomainValidationError`` whose message happens to say the right words.
+    """
+    summary = exc.summary
+    if summary.category == "login_cooldown":
+        retry_after = (summary.evidence or {}).get("retry_after_seconds")
+        headers = {"Retry-After": str(retry_after)} if retry_after else None
+        raise HTTPException(
+            status_code=429, detail=summary.detail, headers=headers
+        ) from exc
+    if summary.category in (
+        "invalid_credentials",
+        "validation_error",
+        "order_not_found",
+    ):
+        raise HTTPException(status_code=400, detail=summary.detail) from exc
+    if summary.category in (
+        "already_ordered",
+        "order_outcome_unknown",
+        "already_in_flight",
+    ):
+        # A conflict with an order that exists (or may exist) on the portal,
+        # or one this request refused to even ask the portal about — the
+        # operator must look before anyone re-orders; never a gateway error.
+        # suggested_action is folded into the detail (rather than dropped)
+        # since this response has no separate field for it.
+        detail = summary.detail
+        if summary.suggested_action:
+            detail = f"{detail} {summary.suggested_action}"
+        raise HTTPException(status_code=409, detail=detail) from exc
+    raise HTTPException(status_code=502, detail=summary.detail) from exc
+
+
+def _starpoint_redis_client() -> Any | None:
+    """Async Redis client for StarPoint's cookie cache / login-cooldown
+    breaker, or ``None`` when Redis is not configured — mirrors
+    ``screening_accounts.py``'s helper of the same shape. That module builds
+    a raw ``StarpointClient`` directly for a one-off test login;
+    ``build_starpoint_mvr_service`` wants the same async client for its own
+    cookie cache.
+
+    Bounded with a socket timeout so a broken Redis never turns an MVR order
+    into a hung request — the caller is responsible for ``aclose()``-ing the
+    returned client once the portal work it backs is done."""
+    settings = get_settings()
+    if not settings.REDIS_URL:
+        return None
+    from redis.asyncio import Redis
+
+    return Redis.from_url(
+        settings.REDIS_URL, socket_timeout=5, socket_connect_timeout=5
+    )
+
+
+def _starpoint_capsolver_api_key() -> str:
+    """StarPoint's CapSolver key lives in fm-api settings (per-deployment,
+    not per-carrier) — core cannot read it, so every caller of
+    ``build_starpoint_mvr_service`` passes it through explicitly."""
+    return get_settings().CAPSOLVER_API_KEY.get_secret_value().strip()
 
 
 async def _debit_screening(
@@ -2232,15 +2325,49 @@ async def run_mvr(
         _raise_domain_error(exc)
 
     mvr_provider = resolve_default_providers(client.settings)["mvr"]
-    return await _run_mvr_and_debit(
-        db,
-        current_user=current_user,
-        client=client,
-        candidate=candidate,
-        order_fn=hiring_service.run_mvr,
-        # AccuSource is vendor-billed; only TazWorks draws prepaid balance.
-        charge=(mvr_provider == "tazworks"),
-    )
+
+    if mvr_provider != "starpoint":
+        # AccuSource/TazWorks never touch Redis or the CapSolver key — both
+        # are StarPoint-only costs (the order claim / cookie cache /
+        # login-cooldown breaker, and the captcha solver), so no other
+        # provider should pay for a Redis connection or a settings read it
+        # never uses.
+        return await _run_mvr_and_debit(
+            db,
+            current_user=current_user,
+            client=client,
+            candidate=candidate,
+            order_fn=hiring_service.run_mvr,
+            # AccuSource/StarPoint are vendor-billed; only TazWorks draws
+            # prepaid balance.
+            charge=(mvr_provider == "tazworks"),
+        )
+
+    if not _STARPOINT_IN_CORE:
+        raise HTTPException(
+            status_code=503,
+            detail="Starpoint MVR ordering is not available on this deployment yet.",
+        )
+
+    starpoint_redis = _starpoint_redis_client()
+    try:
+        return await _run_mvr_and_debit(
+            db,
+            current_user=current_user,
+            client=client,
+            candidate=candidate,
+            order_fn=functools.partial(
+                hiring_service.run_mvr,
+                redis=starpoint_redis,
+                capsolver_api_key=_starpoint_capsolver_api_key(),
+            ),
+            charge=False,
+        )
+    except _STARPOINT_ERRORS as exc:
+        _raise_starpoint_operation_error(exc)
+    finally:
+        if starpoint_redis is not None:
+            await starpoint_redis.aclose()
 
 
 @router.post(
@@ -2267,6 +2394,64 @@ async def order_tazworks_mvr(
         candidate=candidate,
         order_fn=hiring_service.order_tazworks_mvr,
     )
+
+
+@router.post(
+    "/{candidate_id}/mvr/starpoint/order",
+    response_model=ScreeningRunResult,
+    dependencies=[Depends(require_carrier_permission("hiring.manage"))],
+    operation_id="order_starpoint_mvr",
+    openapi_extra=agent_action("order_mvr"),
+)
+async def order_starpoint_mvr(
+    db: AsyncSessionDep,
+    current_user: CurrentUser,
+    client: ClientDep,
+    candidate: DriverDep,
+) -> Any:
+    """Order an MVR through StarPoint Screening.
+
+    Requires carrier ``default_providers.mvr`` to be ``starpoint``.
+    Vendor-billed: StarPoint charges the carrier's own card on file at order
+    time — no Fleetmule prepaid debit, no ``ensure_can_charge`` gate — like
+    ``order_accusource_mvr``.
+
+    No request body: the applicant's name, date of birth, address and
+    driver's license all come from the driver record, and StarPoint's
+    years-of-history is fixed at 3 years (a product decision, not a carrier
+    setting).
+    """
+    if not _STARPOINT_IN_CORE:
+        # Advertised in the agent tool manifest at the current pin, so
+        # degrade cleanly rather than ModuleNotFoundError → 500.
+        raise HTTPException(
+            status_code=503,
+            detail="Starpoint MVR ordering is not available on this deployment yet.",
+        )
+
+    starpoint_redis = _starpoint_redis_client()
+    try:
+        return await _run_mvr_and_debit(
+            db,
+            current_user=current_user,
+            client=client,
+            candidate=candidate,
+            # Redis backs the order claim, the cookie cache and the
+            # login-cooldown breaker; the CapSolver key is per-deployment and
+            # unreachable from core. Without threading both through here the
+            # money path silently runs with none of the three.
+            order_fn=functools.partial(
+                hiring_service.order_starpoint_mvr,
+                redis=starpoint_redis,
+                capsolver_api_key=_starpoint_capsolver_api_key(),
+            ),
+            charge=False,
+        )
+    except _STARPOINT_ERRORS as exc:
+        _raise_starpoint_operation_error(exc)
+    finally:
+        if starpoint_redis is not None:
+            await starpoint_redis.aclose()
 
 
 @router.get(
@@ -2868,9 +3053,48 @@ async def refresh_mvr_status(
         # so the user-initiated poll can retry attaching the PDF.
         return candidate
 
+    provider = (candidate.mvr_provider or "").strip().lower()
+
+    if provider == "starpoint":
+        from fleetmule_core.integrations.starpoint.failures import (
+            StarpointOperationError,
+        )
+        from fleetmule_core.services.mvr_service.starpoint_provider import (
+            build_starpoint_mvr_service,
+        )
+        from fleetmule_core.services.screening_account_service import (
+            ScreeningAccountError,
+        )
+
+        from src.services.starpoint_mvr_completion import complete_starpoint_mvr
+
+        starpoint_redis = _starpoint_redis_client()
+        try:
+            try:
+                service = await build_starpoint_mvr_service(
+                    db,
+                    candidate.client_id,
+                    redis=starpoint_redis,
+                    capsolver_api_key=_starpoint_capsolver_api_key(),
+                )
+            except ScreeningAccountError as exc:
+                raise HTTPException(status_code=400, detail=exc.message) from exc
+
+            try:
+                status_row = await service.get_order_status(candidate.mvr_order_id)
+            except StarpointOperationError as exc:
+                _raise_starpoint_operation_error(exc)
+
+            await complete_starpoint_mvr(
+                db, candidate, status_row=status_row, service=service
+            )
+            return candidate
+        finally:
+            if starpoint_redis is not None:
+                await starpoint_redis.aclose()
+
     from fleetmule_core.services.mvr_service import get_mvr_service
 
-    provider = (candidate.mvr_provider or "").strip().lower()
     if provider == "accusource":
         from fleetmule_core.integrations.accusource import (
             AccuSourceCredentialsError,
@@ -5402,6 +5626,7 @@ async def backfill_mvr_pdf(
         return candidate
 
     provider = (candidate.mvr_provider or "").strip().lower()
+    starpoint_redis: Any | None = None
     if provider == "tazworks":
         mvr_service = get_tazworks_mvr_service()
         unavailable_detail = (
@@ -5417,61 +5642,131 @@ async def backfill_mvr_pdf(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         unavailable_detail = "AccuSource report not available yet — try again shortly."
         service_label = "AccuSource"
+    elif provider == "starpoint":
+        from fleetmule_core.services.mvr_service.starpoint_provider import (
+            build_starpoint_mvr_service,
+        )
+        from fleetmule_core.services.screening_account_service import (
+            ScreeningAccountError,
+        )
+
+        if candidate.mvr_status in (None, "pending"):
+            # The order has not been marked complete yet — StarPoint's own
+            # report view still returns the "STATE IS DOWN / DO NOT
+            # RE-ORDER" placeholder for anything short of Complete, and
+            # filing that as the driver's MVR report is exactly what this
+            # route exists to prevent. Wait for the poller or a manual
+            # refresh-mvr to resolve a real status before backfilling.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "StarPoint MVR report is not ready yet — do not "
+                    "re-order. Wait for the order to complete and try again."
+                ),
+            )
+
+        starpoint_redis = _starpoint_redis_client()
+        try:
+            mvr_service = await build_starpoint_mvr_service(
+                db,
+                client.id,
+                redis=starpoint_redis,
+                capsolver_api_key=_starpoint_capsolver_api_key(),
+            )
+        except ScreeningAccountError as exc:
+            raise HTTPException(status_code=400, detail=exc.message) from exc
+        unavailable_detail = "StarPoint report not available yet — try again shortly."
+        service_label = "StarPoint"
     else:
         raise HTTPException(
             status_code=400,
             detail=(
                 "Unknown or missing MVR provider on this order; cannot backfill PDF. "
-                "Expected 'tazworks' or 'accusource'."
+                "Expected 'tazworks', 'accusource' or 'starpoint'."
             ),
         )
 
     try:
-        pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
-    except Exception as exc:
-        logger.error(
-            "mvr_report_fetch_failed",
-            candidate_id=candidate.id,
-            provider=provider,
-            error=str(exc),
+        try:
+            pdf_bytes = await mvr_service.get_order_report_pdf(candidate.mvr_order_id)
+        except Exception as exc:
+            logger.error(
+                "mvr_report_fetch_failed",
+                candidate_id=candidate.id,
+                provider=provider,
+                error=str(exc),
+            )
+            raise HTTPException(
+                status_code=502,
+                detail=f"{service_label} MVR report service is unavailable. Please try again later.",
+            ) from None
+
+        if pdf_bytes is None:
+            raise HTTPException(status_code=502, detail=unavailable_detail)
+
+        if provider == "starpoint":
+            from fleetmule_core.integrations.starpoint.failures import (
+                StarpointOperationError,
+            )
+            from fleetmule_core.integrations.starpoint.parse import parse_mvr_pdf
+
+            try:
+                report = parse_mvr_pdf(pdf_bytes)
+            except StarpointOperationError as exc:
+                logger.error(
+                    "starpoint_backfill_pdf_parse_failed",
+                    candidate_id=candidate.id,
+                    order_id=candidate.mvr_order_id,
+                    exc_info=True,
+                )
+                raise HTTPException(
+                    status_code=400,
+                    detail=exc.summary.detail,
+                ) from exc
+
+            if report.is_pending_placeholder:
+                # "Complete" per Search.aspx but the report generator has not
+                # caught up — never file this as the driver's MVR report.
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "StarPoint MVR report is not ready yet — do not "
+                        "re-order. Try again shortly."
+                    ),
+                )
+
+        filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
+        _, doc_id = await attach_screening_report(
+            db,
+            candidate,
+            pdf_bytes,
+            document_type=MVR_REPORT_DOC_TYPE,
+            filename=filename,
+            uploaded_by_id=str(current_user.id),
         )
-        raise HTTPException(
-            status_code=502,
-            detail=f"{service_label} MVR report service is unavailable. Please try again later.",
-        ) from None
 
-    if pdf_bytes is None:
-        raise HTTPException(status_code=502, detail=unavailable_detail)
+        candidate.mvr_report_document_id = doc_id
+        await candidate.save(db)
 
-    filename = f"MVR_{candidate.last_name or 'driver'}_{candidate.mvr_order_id}.pdf"
-    _, doc_id = await attach_screening_report(
-        db,
-        candidate,
-        pdf_bytes,
-        document_type=MVR_REPORT_DOC_TYPE,
-        filename=filename,
-        uploaded_by_id=str(current_user.id),
-    )
+        activity = CandidateActivity(
+            driver_id=candidate.id,
+            type="mvr_pdf_backfilled",
+            description=(
+                f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
+            ),
+            metadata_={
+                "order_guid": candidate.mvr_order_id,
+                "document_id": doc_id,
+                "provider": provider,
+            },
+            actor_id=str(current_user.id),
+        )
+        await activity.save(db)
 
-    candidate.mvr_report_document_id = doc_id
-    await candidate.save(db)
-
-    activity = CandidateActivity(
-        driver_id=candidate.id,
-        type="mvr_pdf_backfilled",
-        description=(
-            f"MVR PDF backfilled by {current_user.first_name} {current_user.last_name}"
-        ),
-        metadata_={
-            "order_guid": candidate.mvr_order_id,
-            "document_id": doc_id,
-            "provider": provider,
-        },
-        actor_id=str(current_user.id),
-    )
-    await activity.save(db)
-
-    return candidate
+        return candidate
+    finally:
+        if starpoint_redis is not None:
+            await starpoint_redis.aclose()
 
 
 @router.post(

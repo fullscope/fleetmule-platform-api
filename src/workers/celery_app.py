@@ -229,6 +229,17 @@ app.conf.beat_schedule = {
         "task": "src.workers.tasks.autopilot.sweep_claim_deadlines",
         "schedule": 3600.0,
     },
+    # StarPoint MVR has no webhook — this poll *is* the completion path.
+    # Every 10 minutes: recon §1 says most states resolve instantly and a
+    # few are queued, so the first two hours (the task's own backoff, not
+    # this schedule) carry almost every completion. A float rather than a
+    # crontab: at 10 minutes, a deploy restarting beat's ephemeral clock
+    # costs one cycle, which is nothing — the wall-clock rule is for the
+    # daily jobs.
+    "poll-starpoint-mvr-orders": {
+        "task": "src.workers.tasks.starpoint_mvr_poll.poll_starpoint_mvr_orders",
+        "schedule": 600.0,
+    },
 }
 
 # The Clearinghouse consent poll drives a Login.gov browser login every run.
@@ -358,6 +369,9 @@ app.conf.include = [
     "src.workers.tasks.chains_chase",
     # Prompt evolution — daily telemetry analysis + proposal drafting
     "src.workers.tasks.prompt_evolution_pass",
+    # StarPoint MVR polling — pure httpx, no browser, so it stays on the
+    # default queue (never permits/clearinghouse — see the module docstring).
+    "src.workers.tasks.starpoint_mvr_poll",
 ]
 
 # Task-name globs whose work runs the agent stack. Kept as a named tuple rather

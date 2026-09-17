@@ -140,15 +140,33 @@ def _exposed_names(route: APIRoute) -> set[str]:
 
 
 def test_no_agent_route_touches_a_vault_secret_column(agent_routes) -> None:
-    """The concrete promise: these three names, on none of these routes."""
-    from fleetmule_core.constants.credential_secrets import CREDENTIAL_SECRET_FIELDS
+    """The concrete promise: these names, on none of these routes.
+
+    Widened to ``ALL_LOGIN_SECRET_FIELDS`` — ``CREDENTIAL_SECRET_FIELDS``
+    (``ClientCredential``) union ``SCREENING_ACCOUNT_SECRET_FIELDS``
+    (``CarrierScreeningAccount``, ticket 1) — via a ``getattr`` fallback
+    rather than a hard import: the module-level skip above only guards
+    ``credential_secrets`` existing at all, and that module already carries
+    ``CREDENTIAL_SECRET_FIELDS`` at a pin that predates ticket 1's screening
+    partition. Falling back to the old constant keeps this test running
+    (checking the smaller, still-correct set) in that window instead of
+    failing an import that has nothing to do with what changed here.
+    """
+    from fleetmule_core.constants import credential_secrets
+
+    # Pin-window shim — delete with the pin bump that carries
+    # ALL_LOGIN_SECRET_FIELDS (ticket 1's screening-account partition) and
+    # read the attribute directly.
+    secret_fields = getattr(
+        credential_secrets,
+        "ALL_LOGIN_SECRET_FIELDS",
+        credential_secrets.CREDENTIAL_SECRET_FIELDS,
+    )
 
     offenders = {
-        route.operation_id or route.path: sorted(
-            _exposed_names(route) & CREDENTIAL_SECRET_FIELDS
-        )
+        route.operation_id or route.path: sorted(_exposed_names(route) & secret_fields)
         for route in agent_routes
-        if _exposed_names(route) & CREDENTIAL_SECRET_FIELDS
+        if _exposed_names(route) & secret_fields
     }
     assert not offenders, (
         "agent-tagged routes exposing a portal-login secret: "
@@ -213,3 +231,49 @@ def test_the_gate_catches_a_credential_route(agent_routes) -> None:
         "password",
         "mfa_backup_codes",
     }
+
+
+def test_the_gate_catches_this_tickets_own_write_route(test_settings) -> None:  # noqa: ARG001 — ensures the test env is set
+    """Prove the widened sweep bites on ticket 4's own route, not just the
+    credential one above.
+
+    Driven through the real ``upsert_screening_account`` route, same shape as
+    ``test_the_gate_catches_a_credential_route``. Guarded independently of the
+    module-level skip: ``credential_secrets`` already exists at the pin this
+    repo carries (that skip does not fire), but
+    ``upsert_screening_account``'s router only mounts once the pin carries
+    ``fleetmule_core.services.screening_account_service`` — see
+    ``_SCREENING_ACCOUNTS_IN_CORE`` in ``src/api/v1/api.py``. This test fails
+    for real the moment the pin moves and ``agent:compliance`` is ever added
+    to that route.
+
+    ``test_settings`` is requested explicitly (mirroring the ``agent_routes``
+    fixture above) rather than relied on implicitly: this test does its own
+    ``from src.main import app`` instead of going through ``agent_routes``,
+    so without a direct dependency here it would only get a properly
+    env-configured app by accident of test ordering.
+    """
+    if (
+        importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+        is None
+    ):
+        pytest.skip(
+            "fleetmule-core pin predates screening_account_service; "
+            "upsert_screening_account is not mounted yet"
+        )
+
+    from fleetmule_core.constants.credential_secrets import ALL_LOGIN_SECRET_FIELDS
+
+    from src.main import app
+
+    route = next(
+        route
+        for route in app.routes
+        if isinstance(route, APIRoute)
+        and route.operation_id == "upsert_screening_account"
+    )
+    assert not _has_agent_tag(route), (
+        "upsert_screening_account has acquired an agent:* tag — that is the "
+        "finding, not a broken test"
+    )
+    assert _exposed_names(route) & ALL_LOGIN_SECRET_FIELDS == {"password"}
