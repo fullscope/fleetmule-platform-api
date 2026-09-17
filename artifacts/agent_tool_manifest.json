@@ -9699,11 +9699,17 @@
             "title": "Pm Schedule Id",
             "type": "integer",
             "x-param-in": "path"
+          },
+          "vehicle_id": {
+            "title": "Vehicle Id",
+            "type": "integer",
+            "x-param-in": "path"
           }
         },
         "required": [
           "client_id",
-          "pm_schedule_id"
+          "pm_schedule_id",
+          "vehicle_id"
         ],
         "type": "object"
       },
@@ -38503,11 +38509,17 @@
                 "type": "null"
               }
             ]
+          },
+          "vehicle_id": {
+            "title": "Vehicle Id",
+            "type": "integer",
+            "x-param-in": "path"
           }
         },
         "required": [
           "client_id",
-          "pm_schedule_id"
+          "pm_schedule_id",
+          "vehicle_id"
         ],
         "type": "object"
       },
