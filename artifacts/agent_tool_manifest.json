@@ -6769,7 +6769,8 @@
           },
           "vehicle_id": {
             "title": "Vehicle Id",
-            "type": "integer"
+            "type": "integer",
+            "x-param-in": "path"
           }
         },
         "required": [

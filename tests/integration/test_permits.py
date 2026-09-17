@@ -188,7 +188,6 @@ class TestPermitCreateEndpoint:
         vehicle = await _create_vehicle(db, carrier.id, "T-400")
 
         payload = {
-            "vehicle_id": vehicle.id,
             "permit_type": "oregon",
             "state_code": "OR",
             "notes": "Test permit",
@@ -208,6 +207,28 @@ class TestPermitCreateEndpoint:
         assert data["client_id"] == carrier.id
         assert data["vehicle_id"] == vehicle.id
         assert data["id"] is not None
+
+    @pytest.mark.asyncio
+    async def test_create_permit_ignores_a_vehicle_id_in_the_body(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A body still sending ``vehicle_id`` is accepted, and the path's is used."""
+        carrier = await _create_carrier(db, admin_user, "7200005")
+        vehicle = await _create_vehicle(db, carrier.id, "T-403")
+        other_vehicle = await _create_vehicle(db, carrier.id, "T-404")
+
+        response = await client.post(
+            f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"vehicle_id": other_vehicle.id, "permit_type": "oregon"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["vehicle_id"] == vehicle.id
 
     @pytest.mark.asyncio
     async def test_create_permit_requires_manage_permission(
@@ -277,7 +298,7 @@ class TestPermitCreateEndpoint:
         response = await client.post(
             f"/api/v1/carriers/{carrier.id}/permits/vehicles/{foreign_vehicle.id}",
             headers={"Authorization": f"Bearer {admin_token}"},
-            json={"vehicle_id": foreign_vehicle.id, "permit_type": "oregon"},
+            json={"permit_type": "oregon"},
         )
 
         assert response.status_code == 404

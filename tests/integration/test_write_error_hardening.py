@@ -892,10 +892,7 @@ class TestCreatePermitErrorHardening:
         ):
             response = await client.post(
                 f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}",
-                json={
-                    "vehicle_id": vehicle.id,
-                    "permit_type": "oregon",
-                },
+                json={"permit_type": "oregon"},
                 headers={"Authorization": f"Bearer {token}"},
             )
 

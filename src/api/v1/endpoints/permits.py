@@ -132,7 +132,6 @@ async def create_permit(
     try:
         data = permit_in.model_dump()
         data["client_id"] = client.id
-        # vehicle_id from path takes precedence
         data["vehicle_id"] = vehicle.id
 
         permit = VehiclePermit(**data)
