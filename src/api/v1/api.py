@@ -133,6 +133,15 @@ _PORTAL_LOGIN_IN_CORE = (
 if _PORTAL_LOGIN_IN_CORE:
     from src.api.v1.endpoints import public_portal_login  # noqa: E402
 
+#: Same three-merge window, same reasoning, for a carrier's own
+#: screening-vendor account (StarPoint MVR, tickets 1-3's core release).
+_SCREENING_ACCOUNTS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+    is not None
+)
+if _SCREENING_ACCOUNTS_IN_CORE:
+    from src.api.v1.endpoints import screening_accounts  # noqa: E402
+
 api_router = APIRouter()
 
 # ``agent:*`` tags classify routes for the Telegram bot's per-domain
@@ -462,6 +471,17 @@ api_router.include_router(
     prefix="/carriers/{client_id}/credentials",
     tags=["credentials"],
 )
+# screening_accounts: a carrier's own screening-vendor login (StarPoint MVR
+# today). Its own prefix rather than a path under /credentials — that
+# router's GET /{credential_id} takes an int path param and would 422 before
+# ever reaching a string ``provider`` segment here. No router-level agent:*
+# tag: only GET .../status opts in per-route (see that module's docstring).
+if _SCREENING_ACCOUNTS_IN_CORE:
+    api_router.include_router(
+        screening_accounts.router,
+        prefix="/carriers/{client_id}/screening-accounts",
+        tags=["screening-accounts"],
+    )
 # carrier memories: Molly-Carrier knowledge (carrier-scoped)
 api_router.include_router(
     carrier_memories.router,

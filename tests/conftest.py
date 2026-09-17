@@ -153,6 +153,21 @@ requires_portal_login_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the portal-login service",
 )
 
+#: Whether the installed ``fleetmule-core`` carries a carrier's own
+#: screening-vendor account vault (``CarrierScreeningAccount`` /
+#: ``screening_account_service`` — StarPoint MVR, tickets 1-3). Same shape as
+#: ``PORTAL_LOGIN_IN_CORE`` above, and ``src/api/v1/api.py`` /
+#: ``src/services/integrations_hub_service.py`` key their own mount/reporting
+#: on the identical check. Delete it with the pin bump past that release.
+SCREENING_ACCOUNTS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+    is not None
+)
+requires_screening_accounts_core = pytest.mark.skipif(
+    not SCREENING_ACCOUNTS_IN_CORE,
+    reason="fleetmule-core pin predates the screening-account vault",
+)
+
 
 @pytest.fixture(scope="session")
 def test_settings():
