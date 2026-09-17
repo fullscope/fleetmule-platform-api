@@ -677,6 +677,7 @@ class TestDriversGetEndpoint:
         )
 
         assert response.status_code == 404
+        assert response.json()["detail"] == "Driver not found"
 
 
 class TestDriversUpdateEndpoint:

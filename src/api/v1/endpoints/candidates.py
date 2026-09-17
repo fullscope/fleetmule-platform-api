@@ -81,9 +81,9 @@ from starlette.responses import JSONResponse, StreamingResponse
 from src.api.agent_action import NO_SIDE_EFFECT, agent_action
 from src.api.deps import (
     AsyncSessionDep,
+    CandidateDep,
     ClientDep,
     CurrentUser,
-    DriverDep,
     SettingsDep,
     get_uc_dispatcher,
 )
@@ -945,7 +945,7 @@ async def list_candidate_readiness(
 async def get_candidate_readiness(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Why one candidate is stuck: reasons with an owner and a next action — never guess.
 
@@ -969,7 +969,7 @@ async def get_candidate_readiness(
 async def list_candidate_possible_duplicates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Other live records at this carrier that look like the same person.
 
@@ -987,7 +987,7 @@ async def list_candidate_possible_duplicates(
 async def get_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get candidate detail."""
     activities = await hiring_service.get_candidate_activities(db, candidate.id)
@@ -1014,7 +1014,7 @@ async def update_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     candidate_in: DriverUpdate,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     dispatcher=Depends(get_uc_dispatcher),
 ) -> Any:
     """Update a candidate."""
@@ -1062,7 +1062,7 @@ async def update_candidate(
 async def archive_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> None:
     """Soft-delete: sets ``archived_at = utcnow()``."""
     try:
@@ -1099,10 +1099,9 @@ async def restore_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate_id: int,
+    candidate: CandidateDep,
 ) -> Any:
     """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
-    candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
     try:
         return await hiring_service.restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate
@@ -1127,7 +1126,7 @@ async def transfer_candidate(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: CandidateTransferRequest,
 ) -> Any:
     """Copy a candidate to another carrier and archive it here.
@@ -1195,7 +1194,7 @@ async def advance_stage(
     current_user: CurrentUser,
     stage_in: StageUpdate,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Advance candidate to next stage (with gating checks).
 
@@ -1284,7 +1283,7 @@ async def send_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: SendApplicationRequest | None = None,
 ) -> Any:
     """Send application link to candidate via email and/or SMS.
@@ -1372,7 +1371,7 @@ async def send_consents(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: SendConsentsRequest | None = None,
 ) -> Any:
     """Send consent request to candidate via email and/or SMS."""
@@ -1433,7 +1432,7 @@ async def withdraw_application(
     db: AsyncSessionDep,
     client: ClientDep,
     user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: WithdrawRequest | None = None,
 ) -> Any:
     """Withdraw/cancel the application link for a candidate."""
@@ -1464,7 +1463,7 @@ async def withdraw_consents(
     db: AsyncSessionDep,
     client: ClientDep,
     user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: WithdrawRequest | None = None,
 ) -> Any:
     """Withdraw/cancel the consent link for a candidate."""
@@ -1495,7 +1494,7 @@ async def reject_application(
     db: AsyncSessionDep,
     client: ClientDep,
     user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: RejectApplicationRequest | None = None,
 ) -> Any:
     """Reject a submitted application."""
@@ -1524,7 +1523,7 @@ async def reject_application(
 async def get_candidate_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get full driver application data for a candidate."""
 
@@ -1571,7 +1570,7 @@ async def get_psp_pev_comparison(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Compare PSP inspection carriers (last 3 years) to PEV employment history."""
     from fleetmule_core.services.psp_employment_service import (
@@ -1603,7 +1602,7 @@ async def get_psp_pev_comparison(
 async def add_psp_pev_employer(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: PspPevAddEmployerRequest,
 ) -> Any:
     """Add a missing PSP carrier to employment history and create a PEV request."""
@@ -1700,7 +1699,7 @@ def _build_application_response(app) -> dict:
 async def update_candidate_application(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: DriverApplicationUpdate,
 ) -> Any:
     """Update driver application fields (manager edit)."""
@@ -1789,7 +1788,7 @@ async def update_candidate_application(
 async def add_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     collection: CollectionName,
     body: dict[str, Any] = Body(...),
 ) -> Any:
@@ -1874,7 +1873,7 @@ async def add_application_entry(
 async def update_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     collection: CollectionName,
     entry_id: int,
     body: dict[str, Any] = Body(...),
@@ -1950,7 +1949,7 @@ async def update_application_entry(
 async def delete_application_entry(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     collection: CollectionName,
     entry_id: int,
 ) -> Any:
@@ -2049,7 +2048,7 @@ async def delete_application_entry(
 async def export_candidate_application_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Response:
     """Generate and return a PDF of the candidate's application."""
     from fleetmule_core.services.docs.pdf import pdf_service
@@ -2098,7 +2097,7 @@ async def export_candidate_application_pdf(
 async def export_candidate_consent_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     client: ClientDep,
     consent_type: ConsentType = Query(..., description="Consent form type to export"),
 ) -> StreamingResponse:
@@ -2286,7 +2285,7 @@ async def run_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate an MVR check using the carrier's configured default provider.
@@ -2363,7 +2362,7 @@ async def order_tazworks_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Order an MVR through TazWorks.
 
@@ -2389,7 +2388,7 @@ async def order_starpoint_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Order an MVR through StarPoint Screening.
 
@@ -2446,7 +2445,7 @@ async def get_accusource_mvr_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return AccuSource MVR order form defaults for a candidate.
 
@@ -2481,7 +2480,7 @@ async def order_accusource_mvr(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: AccuSourceMvrOrderBody | None = Body(default=None),
 ) -> Any:
     """Order an MVR through AccuSource SourceDirect V2.
@@ -2610,7 +2609,7 @@ async def run_background_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     background_tasks: BackgroundTasks,
 ) -> Any:
     """Initiate a background check."""
@@ -2668,7 +2667,7 @@ async def run_background_check(
 async def query_clearinghouse_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Run an FMCSA Clearinghouse check for this candidate.
@@ -2792,7 +2791,7 @@ async def query_clearinghouse_check(
 )
 async def get_clearinghouse_check_status(
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     task_id: str,
 ) -> Any:
     """Poll the status of a dispatched Clearinghouse check."""
@@ -2833,7 +2832,7 @@ async def get_clearinghouse_check_status(
 async def retry_clearinghouse_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Retry a failed or stale Clearinghouse check. Returns 202 Accepted."""
@@ -2932,7 +2931,7 @@ async def retry_clearinghouse_check(
 async def cancel_clearinghouse_check(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: ClearinghouseQueryRequest | None = None,
 ) -> Any:
     """Cancel an in-flight Clearinghouse check.
@@ -2996,7 +2995,7 @@ async def cancel_clearinghouse_check(
 async def get_mvr_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current MVR verification status."""
     return VerificationResult(
@@ -3019,7 +3018,7 @@ async def get_mvr_status(
 async def refresh_mvr_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Poll the MVR provider for the latest order status and update the DB."""
     if not candidate.mvr_order_id:
@@ -3036,6 +3035,32 @@ async def refresh_mvr_status(
         return candidate
 
     provider = (candidate.mvr_provider or "").strip().lower()
+
+    if provider == "tazworks":
+        # Seen live (Sky Express, 2026-09-17): a pending MVRCheck.com order
+        # from before that service became unavailable can no longer be
+        # looked up — the status call answers 403 and this route answered
+        # 502, which the web renders as a red failure with no way out. Say
+        # what happened and what to do instead. The carrier's *current*
+        # provider is what they should re-order with; a carrier still set
+        # to tazworks gets the same guidance.
+        from fleetmule_core.models.carrier import Carrier as _Carrier
+        from fleetmule_core.services.provider_defaults import (
+            resolve_default_providers,
+        )
+
+        carrier = await _Carrier.find(db, candidate.client_id)
+        active = resolve_default_providers(carrier.settings if carrier else None)["mvr"]
+        if active != "tazworks":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This MVR order was placed with MVRCheck.com, which is "
+                    "temporarily unavailable, so its status can no longer be "
+                    "retrieved. Cancel the stale order on the MVR step and "
+                    "re-run the MVR with your current provider."
+                ),
+            )
 
     if provider == "starpoint":
         from fleetmule_core.integrations.starpoint.failures import (
@@ -3228,7 +3253,7 @@ async def refresh_mvr_status(
 async def get_background_check_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current background check verification status."""
     report_url = None
@@ -3255,7 +3280,7 @@ async def get_background_check_status(
 async def get_clearinghouse_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current FMCSA Clearinghouse query status."""
     return VerificationResult(
@@ -3280,7 +3305,7 @@ async def cdl_review(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: CdlReviewUpdate,
 ) -> Any:
     """Record CDL review result."""
@@ -3311,7 +3336,7 @@ async def send_insurance_notification(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Send insurance notification emails for a candidate."""
     try:
@@ -3343,7 +3368,7 @@ async def record_insurance_response(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: InsuranceNotificationResponseRequest,
 ) -> Any:
     """Record insurance company's response for a candidate."""
@@ -3380,7 +3405,7 @@ async def test_medstop_login(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
 ) -> MedStopLoginTestResponse:
     """Probe MedStop login using carrier credentials.
@@ -3480,7 +3505,7 @@ async def find_medstop_applicant(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
 ) -> MedStopFindApplicantResponse:
     """Login to MedStop, search by last name, and resolve the applicant match.
@@ -3560,7 +3585,7 @@ async def find_medstop_applicant(
 async def get_medstop_registration_prefill(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> MedStopRegistrationPrefillResponse:
     """Return FleetMule defaults for the MedStop New Applicant registration form."""
     from fleetmule_core.services.medstop_service import build_registration_prefill
@@ -3614,7 +3639,7 @@ async def validate_medstop_zip(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopZipLookupRequest,
 ) -> MedStopZipLookupResponse:
@@ -3687,7 +3712,7 @@ async def register_medstop_applicant(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopRegisterApplicantRequest,
 ) -> MedStopRegisterApplicantResponse:
@@ -3780,7 +3805,7 @@ async def register_medstop_applicant(
 async def get_medstop_schedule_prefill(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: MedStopSchedulePrefillRequest,
 ) -> MedStopSchedulePrefillResponse:
     """Defaults for the MedStop schedule sheet (phone/email/ZIP + applicant id)."""
@@ -3827,7 +3852,7 @@ async def search_medstop_locations(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopLocationSearchRequest,
 ) -> MedStopLocationSearchResponse:
@@ -3905,7 +3930,7 @@ async def search_medstop_locations(
 async def get_medstop_location_detail(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     location_id: str,
 ) -> MedStopLocationDetailResponse:
@@ -3964,7 +3989,7 @@ async def _create_medstop_test_request_impl(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
@@ -4079,7 +4104,7 @@ async def order_medstop_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
@@ -4103,7 +4128,7 @@ async def create_medstop_test_request(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCreateTestRequestBody,
 ) -> MedStopCreateTestRequestResponse:
@@ -4132,7 +4157,7 @@ async def list_medstop_billing_addresses(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     employer_id: str = Query(..., min_length=1),
 ) -> MedStopBillingAddressListResponse:
@@ -4200,7 +4225,7 @@ async def get_accusource_drug_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return AccuSource full-profile drug order form defaults for a candidate.
 
@@ -4236,7 +4261,7 @@ async def order_accusource_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: AccuSourceDrugOrderBody | None = Body(default=None),
 ) -> Any:
     """Order an AccuSource SourceDirect V2 drug screen for a candidate.
@@ -4337,7 +4362,7 @@ async def get_quest_drug_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return Quest ESP admin order form defaults for a candidate."""
     from dataclasses import asdict
@@ -4367,7 +4392,7 @@ async def order_quest_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: QuestDrugOrderBody | None = Body(default=None),
 ) -> Any:
     """Create a Quest ESP drug order (collection site selected on the order form)."""
@@ -4480,7 +4505,7 @@ async def get_i3screen_drug_prefill(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return i3screen admin order form defaults for a candidate."""
     from dataclasses import asdict
@@ -4512,7 +4537,7 @@ async def order_i3screen_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: I3ScreenDrugOrderBody | None = Body(default=None),
 ) -> Any:
     """Create an i3screen drug order. Values are normalized to the Ordering API spec."""
@@ -4627,7 +4652,7 @@ async def list_i3screen_collection_sites(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: I3ScreenSiteSearchBody | None = Body(default=None),
 ) -> Any:
     """Search i3screen collection sites for this candidate's open case.
@@ -4684,7 +4709,7 @@ async def schedule_i3screen_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: I3ScreenScheduleBody = Body(...),
 ) -> Any:
     """Book the candidate's i3screen case at the chosen collection site.
@@ -4768,7 +4793,7 @@ async def get_quest_drug_ui_url(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return a short-lived Quest DisplayURL (open immediately in the browser).
 
@@ -4853,7 +4878,7 @@ async def get_quest_drug_document(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     doc_type: str,
 ) -> Any:
     """Stream a Quest document (e.g. QPassport) via GetDocument."""
@@ -4923,7 +4948,7 @@ async def cancel_quest_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Cancel a Quest order while Ordered/Scheduled (CancelOrder SOAP)."""
     from fleetmule_core.integrations.quest_esp import QuestEspError
@@ -4996,7 +5021,7 @@ async def list_quest_collection_sites(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     is_dot: bool = True,
     state: str | None = None,
     q: str | None = None,
@@ -5133,7 +5158,7 @@ async def cancel_medstop_test_request(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     settings: SettingsDep,
     body: MedStopCancelTestRequestBody,
 ) -> MedStopCancelTestRequestResponse:
@@ -5182,7 +5207,7 @@ async def schedule_drug_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: DrugTestScheduleRequest,
     background_tasks: BackgroundTasks,
 ) -> Any:
@@ -5220,7 +5245,7 @@ async def record_drug_test_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: DrugTestResultRequest,
 ) -> Any:
     """Record drug test result (passed/failed/cancelled).
@@ -5255,7 +5280,7 @@ async def run_psp(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Initiate a PSP (Pre-Employment Screening Program) check."""
     await ensure_can_charge(db, client.id)
@@ -5442,7 +5467,7 @@ async def regenerate_psp_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Regenerate the PSP PDF report.
 
@@ -5580,7 +5605,7 @@ async def backfill_mvr_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Backfill the MVR PDF for a previously-completed order (per stored provider)."""
     from fleetmule_core.integrations.accusource import (
@@ -5755,7 +5780,7 @@ async def backfill_drug_pdf(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Backfill drug-report PDF explicitly per provider (AccuSource only today)."""
     from fleetmule_core.integrations.accusource import (
@@ -5867,7 +5892,7 @@ async def backfill_drug_pdf(
 async def get_psp_status(
     db: AsyncSessionDep,
     current_user: CurrentUser,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Get current PSP verification status and aggregate stats."""
     return VerificationResult(
@@ -5892,7 +5917,7 @@ async def get_psp_status(
     openapi_extra=agent_action(NO_SIDE_EFFECT),
 )
 async def refresh_psp(
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return the cached PSP result without issuing a new FMCSA order.
 
@@ -5919,7 +5944,7 @@ async def complete_step_manually(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Manually mark any hiring pipeline step as complete."""
@@ -5965,7 +5990,7 @@ async def undo_step_completion(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: MarkStepCompleteRequest,
 ) -> Any:
     """Clear a hiring pipeline step's completion marker."""
@@ -5997,7 +6022,7 @@ async def schedule_orientation(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: OrientationScheduleRequest,
 ) -> Any:
     """Schedule orientation for a candidate."""
@@ -6022,7 +6047,7 @@ async def record_orientation_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: OrientationResultRequest,
 ) -> Any:
     """Record orientation result (completed or no_show).
@@ -6118,7 +6143,7 @@ async def schedule_road_test(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: RoadTestScheduleRequest,
 ) -> Any:
     """Schedule road test for a candidate."""
@@ -6143,7 +6168,7 @@ async def record_road_test_result(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: RoadTestResultRequest,
 ) -> Any:
     """Record road test result (passed or failed).
@@ -6231,7 +6256,7 @@ async def send_sms(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     body: SendSmsRequest,
 ) -> Any:
     """Send an SMS to the candidate using a hiring template."""
@@ -6286,7 +6311,7 @@ async def create_flag(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
     flag_in: HiringFlagCreate,
 ) -> Any:
     """Flag a candidate with a reason."""
@@ -6420,7 +6445,7 @@ _CANDIDATE_STAGES = {"lead", "screening", "background_check", "offer", "onboardi
 async def get_cdl_documents(
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Return CDL Front/Back document presigned view URLs for the candidate."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
@@ -6482,7 +6507,7 @@ async def ai_cdl_review(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Run AI review of candidate's CDL documents. Returns structured review."""
     from fleetmule_core.integrations.s3.s3_service import get_s3_service
@@ -6652,7 +6677,7 @@ async def ai_review_step(
     step_id: str,
     db: AsyncSessionDep,
     client: ClientDep,
-    candidate: DriverDep,
+    candidate: CandidateDep,
 ) -> Any:
     """Trigger async AI review for a screening step (MVR, PSP, Clearinghouse).
 
