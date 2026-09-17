@@ -160,7 +160,9 @@ class DefaultProvidersSettings(SQLModel):
     Fleetmule at all; every ordering endpoint for it returns an error.
     """
 
-    mvr: Literal["tazworks", "quest", "accusource", "disabled"] = "tazworks"
+    mvr: Literal["tazworks", "quest", "accusource", "starpoint", "disabled"] = (
+        "tazworks"
+    )
     drug_test: Literal["medstop", "quest", "accusource", "i3screen", "disabled"] = (
         "medstop"
     )
@@ -170,7 +172,9 @@ class DefaultProvidersUpdate(SQLModel):
     """Partial update for screening provider defaults (unset fields ignored)."""
 
     model_config = ConfigDict(extra="ignore")
-    mvr: Literal["tazworks", "quest", "accusource", "disabled"] | None = None
+    mvr: Literal["tazworks", "quest", "accusource", "starpoint", "disabled"] | None = (
+        None
+    )
     drug_test: (
         Literal["medstop", "quest", "accusource", "i3screen", "disabled"] | None
     ) = None
