@@ -1102,7 +1102,14 @@ async def restore_candidate(
     candidate_id: int,
 ) -> Any:
     """Restore an archived candidate by clearing ``archived_at`` and ``archived_reason``."""
-    candidate = await hiring_service.find_by_id_for_client(db, candidate_id, client.id)
+    try:
+        candidate = await hiring_service.find_by_id_for_client(
+            db, candidate_id, client.id
+        )
+    except DomainNotFound:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Candidate not found"
+        ) from None
     try:
         return await hiring_service.restore_candidate(
             db, actor=current_user, client_id=client.id, candidate=candidate

@@ -2,6 +2,7 @@
 Integration tests for the candidate advance endpoint.
 """
 
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -221,6 +222,68 @@ class TestUndoCandidateStep:
         )
 
         assert resp.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# POST /{candidate_id}/restore
+# ---------------------------------------------------------------------------
+
+
+class TestRestoreCandidate:
+    """Test POST /api/v1/carriers/{client_id}/candidates/{candidate_id}/restore"""
+
+    @pytest.mark.asyncio
+    async def test_restores_an_archived_candidate(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        c = await _make_client_with_membership(db, admin_user, usdot="RSC10001")
+        candidate = await _make_candidate(db, c.id)
+        candidate.archived_at = datetime.now(UTC)
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/{candidate.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["archived_at"] is None
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_candidate_is_404(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The lookup raised a domain ``NotFound`` nothing caught, so the route
+        answered 500 where every other candidate route answers 404."""
+        c = await _make_client_with_membership(db, admin_user, usdot="RSC10002")
+
+        resp = await client.post(
+            f"/api/v1/carriers/{c.id}/candidates/999999/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Candidate not found"
+
+    @pytest.mark.asyncio
+    async def test_another_carriers_candidate_is_404_and_stays_archived(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        mine = await _make_client_with_membership(db, admin_user, usdot="RSC10003")
+        theirs = await _make_client_with_membership(db, admin_user, usdot="RSC10004")
+        candidate = await _make_candidate(db, theirs.id)
+        candidate.archived_at = datetime.now(UTC)
+        await candidate.save(db)
+
+        resp = await client.post(
+            f"/api/v1/carriers/{mine.id}/candidates/{candidate.id}/restore",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Candidate not found"
+        await db.refresh(candidate)
+        assert candidate.archived_at is not None
 
 
 # ---------------------------------------------------------------------------
