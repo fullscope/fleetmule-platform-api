@@ -16,6 +16,7 @@ endpoints are for).
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -67,6 +68,19 @@ from src.services.unifiedchat_service.inbox_channels import (
 from src.settings.settings import get_settings
 
 logger = structlog.get_logger(__name__)
+
+#: Whether the pinned ``fleetmule-core`` carries the screening-account vault
+#: (ticket 1-3's core release, mounted behind the same window as
+#: ``_PORTAL_LOGIN_IN_CORE`` in ``src/api/v1/api.py``). ``_starpoint_status``
+#: reports ``not_connected`` rather than importing a module that is not there
+#: yet — a carrier cannot have selected "starpoint" as its MVR provider at a
+#: pin whose ``provider_defaults`` does not offer it either, so this is never
+#: reached with a non-empty ``selected_for`` in that window anyway, but the
+#: guard is what makes that true by construction rather than by accident.
+_SCREENING_ACCOUNTS_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.screening_account_service")
+    is not None
+)
 
 # Permit hub keys, in the order they appear on ``HUB_CONNECTOR_KEYS``.
 _PERMIT_KEY_BY_TYPE: dict[PermitType, str] = {
@@ -318,6 +332,56 @@ async def _medstop_status(
         status="needs_attention",
         detail="MedStop credentials are not configured for this carrier",
         meta=meta,
+    )
+
+
+async def _starpoint_status(
+    db: AsyncSession, client_id: int, carrier_settings: dict | None
+) -> HubConnectorStatus:
+    """StarPoint — carrier-vaulted login, never auto-connected (like MedStop)."""
+    selection = _screening_selection(carrier_settings)
+    selected_for = [k for k in ("mvr",) if selection.get(k) == "starpoint"]
+    meta = {"selected_for": selected_for}
+
+    if not selected_for or not _SCREENING_ACCOUNTS_IN_CORE:
+        return HubConnectorStatus(key="starpoint", status="not_connected", meta=meta)
+
+    from fleetmule_core.models.carrier_screening_account import ScreeningAccountStatus
+    from fleetmule_core.services.screening_account_service import (
+        get_screening_account,
+        screening_account_configured_from_row,
+    )
+
+    # One read of the row, not two: screening_account_configured() re-fetches
+    # internally, and this caller needs the row's own fields (status,
+    # last_error) regardless, so fetch once and replicate its "configured"
+    # check (row exists, not disabled, and complete) over the same instance.
+    account = await get_screening_account(db, client_id, "starpoint")
+    configured = (
+        account is not None
+        and account.status != ScreeningAccountStatus.disabled
+        and screening_account_configured_from_row(account)
+    )
+    if not configured:
+        return HubConnectorStatus(
+            key="starpoint",
+            status="needs_attention",
+            detail=(
+                "No Starpoint account for this carrier. Add your customer "
+                "number, username and password under Settings → "
+                "Integrations → Screening."
+            ),
+            meta=meta,
+        )
+
+    if account.status == ScreeningAccountStatus.verified:
+        return HubConnectorStatus(key="starpoint", status="connected", meta=meta)
+
+    detail = account.last_error or (
+        "Test the Starpoint login under Settings → Integrations → Screening."
+    )
+    return HubConnectorStatus(
+        key="starpoint", status="needs_attention", detail=detail, meta=meta
     )
 
 
@@ -598,6 +662,11 @@ async def collect_hub_status(db: AsyncSession, client: Carrier) -> HubStatusRead
     )
     connectors.append(
         await _safe("medstop", lambda: _medstop_status(db, client.id, client.settings))
+    )
+    connectors.append(
+        await _safe(
+            "starpoint", lambda: _starpoint_status(db, client.id, client.settings)
+        )
     )
 
     permit_rows = await _load_permit_configs(db, client.id)
