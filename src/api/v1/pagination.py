@@ -44,6 +44,7 @@ def apply_sorting(
     sort_params: SortParams,
     allowed_columns: dict[str, Any],
     default_column: Any = None,
+    nulls_last: frozenset[str] = frozenset(),
 ) -> Any:
     """Apply ORDER BY to a select statement based on validated sort params.
 
@@ -55,22 +56,32 @@ def apply_sorting(
             orders by each in turn, all in the requested direction.
         default_column: Column to sort by if sort_by is None or not in
             allowed_columns.
+        nulls_last: Names in ``allowed_columns`` whose rows without a value
+            sort after every row with one, in both directions. PostgreSQL
+            otherwise puts NULLs first on a descending sort and SQLite first on
+            an ascending one, so the two disagree and the first page of a
+            sorted list is the rows that have no value at all.
 
     Returns:
         The select statement with ORDER BY applied (or unchanged if no
         column could be resolved).
     """
     column = None
+    last = False
     if sort_params.sort_by and sort_params.sort_by in allowed_columns:
         column = allowed_columns[sort_params.sort_by]
+        last = sort_params.sort_by in nulls_last
     elif default_column is not None:
         column = default_column
 
     if column is not None:
         columns = column if isinstance(column, tuple) else (column,)
         if sort_params.sort_order == "asc":
-            stmt = stmt.order_by(*(c.asc() for c in columns))
+            ordered = [c.asc() for c in columns]
         else:
-            stmt = stmt.order_by(*(c.desc() for c in columns))
+            ordered = [c.desc() for c in columns]
+        if last:
+            ordered = [o.nulls_last() for o in ordered]
+        stmt = stmt.order_by(*ordered)
 
     return stmt

@@ -120,10 +120,12 @@ async def list_drivers(
             "status": Driver.status,
             "driver_type": Driver.driver_type,
             "source": Driver.source,
+            "license_expiry": Driver.license_expiry,
             "date_of_hire": Driver.date_of_hire,
             "archived_at": Driver.archived_at,
         },
         default_column=Driver.created_at,
+        nulls_last=frozenset({"license_expiry", "date_of_hire"}),
     )
 
     async def transform(items: list) -> list:

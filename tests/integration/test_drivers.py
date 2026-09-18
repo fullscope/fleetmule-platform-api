@@ -229,6 +229,59 @@ class TestDriversListEndpoint:
         assert desc_numbers == ["C300", "B200", "A100"]
 
     @pytest.mark.asyncio
+    async def test_list_drivers_sort_by_license_expiry_puts_unknown_last(
+        self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
+    ):
+        """The web's CDL column sorts by ``license_expiry``.
+
+        It was not an allowed column, so the request fell back to creation
+        order and the table looked sorted by nothing. A driver with no expiry
+        on file goes last either way, rather than heading one of the two.
+        """
+        test_client = Client(
+            name="Sort By Expiry Test",
+            usdot_number="2929293",
+            driver_count=3,
+            vehicle_count=0,
+        )
+        await test_client.save(db)
+        await UserClientMembership(
+            user_id=admin_user.id, client_id=test_client.id, access_scope="full"
+        ).save(db)
+        await auto_assign_carrier_owner(db, user=admin_user, carrier=test_client)
+
+        # Created out of expiry order, so creation order is not the answer.
+        for first_name, expiry in [
+            ("Later", datetime(2029, 1, 23, tzinfo=UTC)),
+            ("Unknown", None),
+            ("Sooner", datetime(2026, 10, 1, tzinfo=UTC)),
+        ]:
+            await Driver(
+                client_id=test_client.id,
+                first_name=first_name,
+                last_name="Sort",
+                license_expiry=expiry,
+                status="active",
+                driver_type="company",
+                lifecycle_stage=LifecycleStage.active,
+            ).save(db)
+
+        orders = {}
+        for direction in ("asc", "desc"):
+            resp = await client.get(
+                f"/api/v1/carriers/{test_client.id}/drivers/",
+                params={"sort_by": "license_expiry", "sort_order": direction},
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            assert resp.status_code == 200
+            orders[direction] = [d["first_name"] for d in resp.json()["items"]]
+
+        assert orders == {
+            "asc": ["Sooner", "Later", "Unknown"],
+            "desc": ["Later", "Sooner", "Unknown"],
+        }
+
+    @pytest.mark.asyncio
     async def test_list_drivers_sort_by_name_orders_alphabetically(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):
