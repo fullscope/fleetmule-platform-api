@@ -81,6 +81,7 @@ from src.deps.rbac import (
     require_system_permission,
 )
 from src.schemas.carrier import (
+    CarrierClosedRead,
     CarrierCreate,
     CarrierMemberAssignRole,
     CarrierMemberInvite,
@@ -384,20 +385,31 @@ async def create_carrier(
     the carrier row is rolled back and no orphan is left in the DB.
     """
 
-    # Pre-flight uniqueness checks — USDOT and MC numbers are uniquely indexed
-    # at the DB level (``ix_clients_usdot_number``, ``ix_clients_mc_number``).
-    # Without an explicit check Postgres raises ``IntegrityError`` inside
-    # ``db.flush()`` which bubbles up as an opaque 500.
+    # Pre-flight uniqueness checks. USDOT is uniquely indexed at the DB level
+    # (``ix_carriers_usdot_number``); without an explicit check Postgres
+    # raises ``IntegrityError`` inside ``db.flush()`` which bubbles up as an
+    # opaque 500. MC has no unique index, so this check is the only thing
+    # keeping MC numbers unique — best-effort, a race can still slip past it.
     #
     # The 409 names the field that collided and echoes the value the caller
     # just submitted, so the message is actionable without a support ticket.
-    # That is not an enumeration oracle: the endpoint is gated on
-    # ``system.carriers.create``, so the caller is an authenticated operator,
-    # and a USDOT/MC number is public FMCSA registry data they typed in
-    # themselves. We still do not name the carrier already holding the number
-    # — carrier visibility is membership-scoped (see ``list_carriers``) and
-    # the caller may hold no role on it.
-    def _duplicate_detail(label: str, value: str) -> str:
+    # That trade is deliberate, and it reverses bd8c6c6's generic message: it
+    # *does* make this route an oracle for "is this USDOT/MC registered on
+    # Fleetmule". ``system.carriers.create`` is granted to every system role
+    # down to ``user`` (see research.py), so any authenticated account can ask.
+    # What leaks is platform membership, not the FMCSA registry fact. We accept
+    # that for the UX, and still do not name the carrier holding the number —
+    # carrier visibility is membership-scoped (see ``list_carriers``) and the
+    # caller may hold no role on it.
+    def _duplicate_detail(label: str, value: str, *, closed: bool = False) -> str:
+        if closed:
+            # A closed carrier keeps its number (the unique index covers
+            # soft-deleted rows) and can never be joined, so "ask to be
+            # added" would be a dead end.
+            return (
+                f"{label} {value} belongs to a carrier that has been closed on "
+                "Fleetmule. Contact support to reopen it or release the number."
+            )
         return (
             f"{label} {value} is already registered to another carrier on "
             "Fleetmule. Check the number for a typo, or ask an administrator "
@@ -407,9 +419,7 @@ async def create_carrier(
     usdot = (carrier_in.usdot_number or "").strip()
     mc = (carrier_in.mc_number or "").strip() if carrier_in.mc_number else ""
     if usdot:
-        existing = (
-            await db.execute(select(Client.id).where(Client.usdot_number == usdot))
-        ).first()
+        existing = await _find_number_holder(db, Client.usdot_number, usdot)
         if existing:
             log.warning(
                 "carrier_create_conflict",
@@ -419,12 +429,12 @@ async def create_carrier(
             )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=_duplicate_detail("USDOT number", usdot),
+                detail=_duplicate_detail(
+                    "USDOT number", usdot, closed=existing.deleted_at is not None
+                ),
             )
     if mc:
-        existing_mc = (
-            await db.execute(select(Client.id).where(Client.mc_number == mc))
-        ).first()
+        existing_mc = await _find_number_holder(db, Client.mc_number, mc)
         if existing_mc:
             log.warning(
                 "carrier_create_conflict",
@@ -434,31 +444,32 @@ async def create_carrier(
             )
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=_duplicate_detail("MC number", mc),
+                detail=_duplicate_detail(
+                    "MC number", mc, closed=existing_mc.deleted_at is not None
+                ),
             )
 
     # Use db.add + db.flush so carrier.id is populated without committing.
     carrier = Client(**carrier_in.model_dump())
     db.add(carrier)
+    # Read before the flush: the rollback below expires every loaded object,
+    # and reloading current_user from inside the except fails under asyncio.
+    user_id = current_user.id
     try:
         await db.flush()  # populates carrier.id without committing
     except IntegrityError as exc:
         # Race-condition safety net — if two requests slip past the pre-check
         # above between the SELECT and the INSERT, Postgres still rejects the
         # duplicate. Translate the low-level DB error into the same 409 so the
-        # UI doesn't see a 500, naming the field from the violated index when
-        # Postgres tells us which one it was.
+        # UI doesn't see a 500, naming USDOT when it is the index violated.
         await db.rollback()
-        orig = str(getattr(exc, "orig", exc)).lower()
         log.warning(
             "carrier_create_integrity_error",
             error=str(getattr(exc, "orig", exc)),
-            user_id=current_user.id,
+            user_id=user_id,
         )
-        if "usdot" in orig:
+        if _is_usdot_violation(exc):
             detail = _duplicate_detail("USDOT number", usdot)
-        elif "mc_number" in orig:
-            detail = _duplicate_detail("MC number", mc)
         else:
             detail = (
                 "Couldn't create this carrier — one of its details is already "
@@ -580,6 +591,34 @@ async def update_carrier(
     return await _build_carrier_read(db, carrier)
 
 
+async def _find_number_holder(db: AsyncSessionDep, column, value: str):
+    """Return ``(id, deleted_at)`` of the carrier holding *value*, closed or not."""
+    return (
+        await db.execute(select(Client.id, Client.deleted_at).where(column == value))
+    ).first()
+
+
+#: Postgres names the violated index; SQLite (the test DB) names the column.
+_USDOT_UNIQUE_INDEX = "ix_carriers_usdot_number"
+_USDOT_SQLITE_MESSAGE = "UNIQUE constraint failed: carriers.usdot_number"
+
+
+def _is_usdot_violation(exc: IntegrityError) -> bool:
+    """Whether *exc* is the USDOT unique index and not some other constraint.
+
+    Matches the constraint name asyncpg reports, not a substring of the error
+    text, so a rename of the index fails ``test_carriers_router`` rather than
+    silently degrading to the generic message.
+    """
+    orig = getattr(exc, "orig", None)
+    # SQLAlchemy's asyncpg adapter chains the driver's own exception.
+    driver_exc = getattr(orig, "__cause__", None) or orig
+    constraint = getattr(driver_exc, "constraint_name", None)
+    if constraint is not None:
+        return constraint == _USDOT_UNIQUE_INDEX
+    return _USDOT_SQLITE_MESSAGE in str(orig)
+
+
 async def _get_carrier_for_closing(
     db: AsyncSessionDep,
     current_user: User,
@@ -630,7 +669,7 @@ async def _get_carrier_for_closing(
 
 @router.post(
     "/{carrier_id}/archive",
-    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=CarrierClosedRead,
     dependencies=[Depends(require_system_permission("system.carriers.delete"))],
     operation_id="archive_carrier",
 )
@@ -638,14 +677,16 @@ async def archive_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     carrier_id: int,
-) -> None:
+) -> CarrierClosedRead:
     """Archive a carrier, deactivate its stranded members, tear down billing.
 
     To the rest of the platform an archived carrier is gone exactly as a
     deleted one is (``deleted_at`` is set; see ``Carrier.deleted_at``); only
     the admin carrier list tells them apart. Members with no role on another
-    live carrier are deactivated, except ``super_admin``/``admin`` accounts.
-    Same permission rule and billing teardown as :func:`delete_carrier`.
+    live carrier are deactivated, except ``super_admin``/``admin`` accounts —
+    the caller included, which the response reports so the client can sign
+    them out. Same permission rule and billing teardown as
+    :func:`delete_carrier`.
     """
     carrier = await _get_carrier_for_closing(
         db,
@@ -666,11 +707,19 @@ async def archive_carrier(
     )
 
     await _teardown_billing_on_delete(db, carrier_id=carrier_id, owner_id=owner_id)
+    return _closed_read(deactivated, current_user)
+
+
+def _closed_read(deactivated: list[int], current_user: User) -> CarrierClosedRead:
+    return CarrierClosedRead(
+        deactivated_user_ids=deactivated,
+        caller_deactivated=current_user.id in deactivated,
+    )
 
 
 @router.delete(
     "/{carrier_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=CarrierClosedRead,
     dependencies=[Depends(require_system_permission("system.carriers.delete"))],
     operation_id="delete_carrier",
 )
@@ -678,7 +727,7 @@ async def delete_carrier(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     carrier_id: int,
-) -> None:
+) -> CarrierClosedRead:
     """Soft-delete a carrier by setting deleted_at, then tear down billing.
 
     The carrier row and all linked data (drivers, documents, etc.) are
@@ -687,7 +736,10 @@ async def delete_carrier(
     it from archived to deleted.
 
     Members with no role on another live carrier are deactivated, except
-    ``super_admin``/``admin`` accounts and service accounts.
+    ``super_admin``/``admin`` accounts and service accounts — the caller
+    included, so a carrier owner deleting their only carrier closes their own
+    account. This is new: before archiving existed, DELETE deactivated nobody.
+    The response lists who was deactivated and whether the caller was.
 
     Billing teardown (best-effort, never fails the delete): the orphaned
     permit-card assignment is removed, and if this was the owner's **last**
@@ -714,6 +766,7 @@ async def delete_carrier(
     )
 
     await _teardown_billing_on_delete(db, carrier_id=carrier_id, owner_id=owner_id)
+    return _closed_read(deactivated, current_user)
 
 
 async def _disable_scheduled_tasks_on_delete(

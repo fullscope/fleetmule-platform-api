@@ -1,11 +1,13 @@
 """Integration tests for archiving a carrier and what archive/delete do to users.
 
 Covers:
-- POST /api/v1/carriers/{id}/archive: 204, sets archived_at *and* deleted_at,
-  hides the carrier like a delete, 404 on a second archive, owner/staff only.
-- DELETE on an archived carrier moves it to deleted.
-- Archive and delete deactivate members with no other live carrier, and leave
-  alone members of another live carrier and super_admin/admin accounts.
+- POST /api/v1/carriers/{id}/archive: 200, sets archived_at *and* deleted_at,
+  hides the carrier like a delete, 404 on a second archive or on a deleted
+  carrier, owner/staff only.
+- DELETE on an archived carrier moves it to deleted; on a deleted one, 404.
+- Archive and delete deactivate members with no other live carrier — the
+  caller included, which the response reports — and leave alone members of
+  another live carrier and super_admin/admin accounts.
 - GET /api/v1/admin/carriers ``status`` filter (active by default) and field.
 - GET /api/v1/admin/stats/hierarchy ``status`` filter and field.
 - GET /api/v1/admin/users ``is_active`` filter.
@@ -98,7 +100,7 @@ class TestArchiveCarrier:
         resp = await client.post(
             f"/api/v1/carriers/{carrier_id}/archive", headers=_auth(super_admin_token)
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
 
         row = await _reload(db, Client, carrier_id)
         assert row.archived_at is not None
@@ -140,7 +142,39 @@ class TestArchiveCarrier:
         resp = await client.post(
             f"/api/v1/carriers/{carrier.id}/archive", headers=_auth(owner)
         )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
+        # The owner's only carrier: archiving it closes their own account,
+        # and the response says so for the client to sign them out.
+        assert resp.json() == {
+            "deactivated_user_ids": [owner.id],
+            "caller_deactivated": True,
+        }
+        assert (await _reload(db, User, owner.id)).is_active is False
+        me = await client.get("/api/v1/users/me", headers=_auth(owner))
+        assert me.status_code in (401, 403)
+
+    @pytest.mark.asyncio
+    async def test_closing_a_deleted_carrier_is_404_and_keeps_it_deleted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        super_admin_token: str,
+    ):
+        carrier = await _make_carrier(db, name="Already Gone")
+        carrier_id = carrier.id
+        await db.commit()
+        headers = _auth(super_admin_token)
+        url = f"/api/v1/carriers/{carrier_id}"
+
+        assert (await client.delete(url, headers=headers)).status_code == 200
+        deleted_at = (await _reload(db, Client, carrier_id)).deleted_at
+
+        assert (await client.delete(url, headers=headers)).status_code == 404
+        assert (await client.post(f"{url}/archive", headers=headers)).status_code == 404
+
+        row = await _reload(db, Client, carrier_id)
+        assert row.deleted_at == deleted_at
+        assert row.archived_at is None
 
     @pytest.mark.asyncio
     async def test_deleting_an_archived_carrier_marks_it_deleted(
@@ -158,12 +192,12 @@ class TestArchiveCarrier:
                 f"/api/v1/carriers/{carrier_id}/archive",
                 headers=_auth(super_admin_token),
             )
-        ).status_code == 204
+        ).status_code == 200
         assert (
             await client.delete(
                 f"/api/v1/carriers/{carrier_id}", headers=_auth(super_admin_token)
             )
-        ).status_code == 204
+        ).status_code == 200
 
         row = await _reload(db, Client, carrier_id)
         assert row.deleted_at is not None
@@ -205,7 +239,11 @@ class TestClosingCarrierDeactivatesUsers:
             resp = await client.delete(
                 f"/api/v1/carriers/{ids[0]}", headers=_auth(super_admin_token)
             )
-        assert resp.status_code == 204
+        assert resp.status_code == 200
+        assert resp.json() == {
+            "deactivated_user_ids": [ids[1]],
+            "caller_deactivated": False,
+        }
 
         assert (await _reload(db, User, ids[1])).is_active is False
         assert (await _reload(db, User, ids[2])).is_active is True
