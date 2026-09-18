@@ -280,6 +280,21 @@ Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carri
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
+A list route that sorts should take `sort_params_for(<its allowed_columns>)`
+rather than the bare `SortParams`, so the `sort_by` description a caller
+reads — and the tool schema a model reads — names exactly the columns it
+accepts; any other value still falls back silently to the default. The driver
+and candidate lists do; the rest still carry the bare `SortParams` and a
+description that names nothing.
+
+The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
+ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and
+`license_expiry` (`src/api/v1/person_date_params.py`, fm-core's
+`PersonDateFilters`). At a fleetmule-core pin that predates them,
+`PERSON_DATE_FILTERS_IN_CORE` leaves the lists with no date parameters and no
+issue-date sort — exactly as before — so the app still boots; the tests carry
+`requires_eng677_core`. Delete both with the pin bump past that release.
+
 VIN decode answers at two paths and both are real. `vin_router` is mounted under prefix `/vehicles` and its route path repeats the segment, so the historical spelling is the doubled `/api/v1/vehicles/vehicles/vin-decode`; `/api/v1/vehicles/vin-decode` is registered alongside it as an alias for callers that write the URL by hand. Neither may be removed: the doubled one is what the committed agent tool manifest carries and `fleetmule-agents` consumes that manifest by pin, so it stays the only one in the OpenAPI schema — the alias is `include_in_schema=False` so the manifest sees one route rather than two tools for one call. When `fleetmule-agents` is next re-released off a regenerated manifest, the doubled path can become the alias and the tidy one the documented route.
 
 Until ENG-643 only the doubled path existed and the tidy one 404'd, which is what stopped the add-vehicle form filling Model. It ran that way unnoticed because the caller treats a failed decode as "the card's own fields stand" — `fleetmule-platform-web` now says so in the scan banner, but a 404 here is still easy to miss from this side. There is no server span for it: the `http_request` structlog record is the only place in Logfire it appears, carrying `attributes->>'path'`, `status_code` and `user_agent`.

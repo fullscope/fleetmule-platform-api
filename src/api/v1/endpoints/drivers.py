@@ -7,6 +7,7 @@ from fleetmule_core.db.utils import PERSON_SEARCH_DESCRIPTION
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.document import DocumentStatus, EntityDocument, EntityType
+from fleetmule_core.models.driver import Driver
 from fleetmule_core.schemas.driver import DriverAnnualReviewRequest
 from fleetmule_core.services import driver_service, fleet_service
 from sqlalchemy import func
@@ -20,7 +21,16 @@ from src.api.deps import (
     DriverDep,
     get_uc_dispatcher,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.api.v1.pagination import (
+    FleetPage,
+    apply_sorting,
+    paginate,
+    sort_params_for,
+)
+from src.api.v1.person_date_params import (
+    LICENSE_ISSUE_DATE_COLUMN,
+    PersonDateRangeParams,
+)
 from src.deps.rbac import require_carrier_permission
 from src.schemas.driver import (
     CDLScanResult,
@@ -48,6 +58,40 @@ router = APIRouter()
 
 MAX_CDL_FILE_SIZE = 10 * 1024 * 1024  # 10 MB
 
+# What ``sort_by`` accepts on the list, and — through ``DriverSortParams`` —
+# what its description tells a caller it accepts.
+_DRIVER_SORT_COLUMNS: dict[str, Any] = {
+    "created_at": Driver.created_at,
+    # Name as displayed ("First Last"), case-insensitive; id keeps
+    # drivers sharing a name in a stable order across pages.
+    "name": (
+        func.lower(Driver.first_name),
+        func.lower(Driver.last_name),
+        Driver.id,
+    ),
+    "first_name": Driver.first_name,
+    "last_name": Driver.last_name,
+    "lifecycle_stage": Driver.lifecycle_stage,
+    "license_number": Driver.license_number,
+    "license_state": Driver.license_state,
+    "license_expiry": Driver.license_expiry,
+    **(
+        {"license_issue_date": LICENSE_ISSUE_DATE_COLUMN}
+        if LICENSE_ISSUE_DATE_COLUMN is not None
+        else {}
+    ),
+    "date_of_birth": Driver.date_of_birth,
+    "status": Driver.status,
+    "driver_type": Driver.driver_type,
+    "source": Driver.source,
+    "date_of_hire": Driver.date_of_hire,
+    "archived_at": Driver.archived_at,
+}
+_DRIVER_DATE_SORTS = frozenset(
+    {"license_expiry", "license_issue_date", "date_of_birth", "date_of_hire"}
+)
+DriverSortParams = sort_params_for(_DRIVER_SORT_COLUMNS)
+
 
 @router.get(
     "/",
@@ -58,7 +102,8 @@ async def list_drivers(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    sort: SortParams = Depends(),
+    sort: DriverSortParams = Depends(),
+    dates: PersonDateRangeParams = Depends(),
     search: str | None = Query(
         None, max_length=200, description=PERSON_SEARCH_DESCRIPTION
     ),
@@ -84,8 +129,9 @@ async def list_drivers(
     - ``clearinghouse_status`` — FMCSA Clearinghouse query status
     - ``mvr_status`` — provider-agnostic MVR screening status
     """
-    from fleetmule_core.models.driver import Driver, DriverStatus, LifecycleStage
+    from fleetmule_core.models.driver import DriverStatus, LifecycleStage
 
+    date_filters = dates.service_kwargs()
     stage_enum = LifecycleStage(lifecycle_stage) if lifecycle_stage else None
     status_enum = DriverStatus(driver_status) if driver_status else None
 
@@ -99,33 +145,14 @@ async def list_drivers(
         archived_only=archived_only,
         driver_type=driver_type,
         recruiter_user_id=recruiter_user_id,
+        **date_filters,
     )
     stmt = apply_sorting(
         stmt,
         sort,
-        allowed_columns={
-            "created_at": Driver.created_at,
-            # Name as displayed ("First Last"), case-insensitive; id keeps
-            # drivers sharing a name in a stable order across pages.
-            "name": (
-                func.lower(Driver.first_name),
-                func.lower(Driver.last_name),
-                Driver.id,
-            ),
-            "first_name": Driver.first_name,
-            "last_name": Driver.last_name,
-            "lifecycle_stage": Driver.lifecycle_stage,
-            "license_number": Driver.license_number,
-            "license_state": Driver.license_state,
-            "status": Driver.status,
-            "driver_type": Driver.driver_type,
-            "source": Driver.source,
-            "license_expiry": Driver.license_expiry,
-            "date_of_hire": Driver.date_of_hire,
-            "archived_at": Driver.archived_at,
-        },
+        allowed_columns=_DRIVER_SORT_COLUMNS,
         default_column=Driver.created_at,
-        nulls_last=frozenset({"license_expiry", "date_of_hire"}),
+        nulls_last=_DRIVER_DATE_SORTS,
     )
 
     async def transform(items: list) -> list:
@@ -721,6 +748,7 @@ async def scan_cdl(
         license_state=cdl_data.state,
         license_class=cdl_data.cdl_class,
         license_expiry=str(exp) if exp else None,
+        license_issue_date=(str(cdl_data.issue_date) if cdl_data.issue_date else None),
         endorsements=cdl_data.endorsements,
         confidence_score=cdl_data.confidence_score,
         document_type=doc_validation.document_type,

@@ -79,6 +79,9 @@ class DriverListItemExtended(SQLModel):
     license_number: str | None = None
     license_state: str | None = None
     license_expiry: datetime | None = None
+    license_issue_date: date | None = None
+    # No date_of_birth: a list is a bulk read, and a DOB is served one record at
+    # a time. The list still filters and sorts by it.
     date_of_hire: datetime | None = None
     is_reviewed: bool = False
     moved_to_active_at: datetime | None = None

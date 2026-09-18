@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
 
@@ -37,6 +38,30 @@ class SortParams:
         default="desc",
         description="Sort direction: asc or desc",
     )
+
+
+def sort_params_for(
+    columns: Iterable[str], default: str = "created_at"
+) -> type[SortParams]:
+    """``SortParams`` whose ``sort_by`` description names the columns it takes.
+
+    That description is what OpenAPI, the MCP server and the agent tool
+    manifest show a caller. "Column to sort by" leaves a model to guess, and a
+    guess that misses sorts by ``default`` without saying so. Pass the same
+    mapping the endpoint hands ``apply_sorting`` so the two cannot differ.
+    """
+    names = ", ".join(columns)
+
+    @dataclass
+    class _SortParams(SortParams):
+        sort_by: str | None = Query(
+            default=None,
+            description=(
+                f"Column to sort by: {names}. Any other value sorts by {default}."
+            ),
+        )
+
+    return _SortParams
 
 
 def apply_sorting(
