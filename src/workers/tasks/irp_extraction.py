@@ -77,6 +77,8 @@ async def _run_extraction(
     )
     from sqlmodel import select
 
+    from src.services.permit_document_service import filed_under_another_record
+
     async with get_async_db() as db:
         # ── Load or create the IRP data record ────────────────────────────────
         stmt = (
@@ -100,7 +102,10 @@ async def _run_extraction(
 
         if document_id is not None:
             document = await EntityDocument.find(db, document_id)
-            if document is None:
+            # Repeats the route's checks: a record written before the route had
+            # them can still name another carrier's document, or one filed
+            # under another record.
+            if document is None or document.client_id != client_id:
                 logger.warning(
                     "irp_extraction_document_not_found",
                     document_id=document_id,
@@ -113,6 +118,22 @@ async def _run_extraction(
                 irp_data.extracted_at = datetime.now(UTC)
                 await irp_data.save(db)
                 return {"success": False, "error": "Document not found"}
+            if filed_under_another_record(document, vehicle_id=vehicle_id):
+                logger.warning(
+                    "irp_extraction_document_filed_elsewhere",
+                    document_id=document_id,
+                    vehicle_id=vehicle_id,
+                )
+                irp_data.raw_extracted_data = {
+                    "error": f"Document {document_id} is filed under another record"
+                }
+                irp_data.extraction_confidence = 0.0
+                irp_data.extracted_at = datetime.now(UTC)
+                await irp_data.save(db)
+                return {
+                    "success": False,
+                    "error": "Document is filed under another record",
+                }
 
             # Attempt to load bytes from the document's S3 key or stored bytes.
             # EntityDocument stores the S3 key; we do a best-effort fetch here.

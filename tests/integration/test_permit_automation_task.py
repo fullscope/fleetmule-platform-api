@@ -489,6 +489,41 @@ class TestRunAutomationFailure:
         assert result["success"] is False
 
 
+class TestRunAutomationVehicleScope:
+    """A permit naming another carrier's vehicle never reaches a portal."""
+
+    async def test_another_carriers_vehicle_fails_before_the_portal(self, db):
+        """A permit written before the route checked the id still names it."""
+        carrier = await _create_carrier(db, usdot="8999006")
+        other = await _create_carrier(db, usdot="8999007")
+        foreign_vehicle = await _create_vehicle(db, other.id)
+        permit = await _create_permit(db, carrier.id, foreign_vehicle.id)
+        permit_id = permit.id
+
+        @asynccontextmanager
+        async def mock_get_async_db():
+            yield db
+
+        with (
+            patch(
+                "src.workers.tasks.permit_automation.get_async_db",
+                mock_get_async_db,
+            ),
+            patch(
+                "src.workers.tasks.permit_automation._get_automation_class",
+            ) as get_automation_class,
+        ):
+            from src.workers.tasks.permit_automation import _run_automation
+
+            result = await _run_automation(permit_id)
+
+        updated = await db.get(VehiclePermit, permit_id)
+        assert updated.status == PermitStatus.failed
+        assert updated.error_message == "Vehicle not found"
+        assert result == {"success": False, "error": "Vehicle not found"}
+        get_automation_class.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Tests: _get_automation_class
 # ---------------------------------------------------------------------------

@@ -23,6 +23,23 @@ from src.services.permit_document_types import (
 logger = structlog.get_logger()
 
 
+def filed_under_another_record(document: EntityDocument, *, vehicle_id: int) -> bool:
+    """Whether ``document`` is filed under a record other than ``vehicle_id``.
+
+    A document read into a vehicle's own data may be filed under that vehicle,
+    under the carrier, or under nothing yet (an upload awaiting its link). One
+    filed under another vehicle, a driver or an inspection describes that
+    record, so reading it copies that record's details onto this vehicle. The
+    carrier check is the caller's, since it decides whether the id may be
+    acknowledged at all.
+    """
+    if document.entity_id is None or document.entity_type == EntityType.carrier:
+        return False
+    return not (
+        document.entity_type == EntityType.vehicle and document.entity_id == vehicle_id
+    )
+
+
 async def supersede_existing_permit_documents(
     db: AsyncSession,
     *,
