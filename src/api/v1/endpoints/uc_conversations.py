@@ -13,7 +13,7 @@ from fleetmule_core.models.uc_conversation import ConversationStatus, UcConversa
 from fleetmule_core.models.uc_conversation_member import UcConversationMember
 from fleetmule_core.models.uc_conversation_participant import UcConversationParticipant
 from fleetmule_core.models.uc_inbox import UcInbox
-from fleetmule_core.models.uc_message import ChannelType, UcMessage
+from fleetmule_core.models.uc_message import ChannelType, MessageType, UcMessage
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import has_carrier_permission
 from fleetmule_core.schemas.task import TaskRead
@@ -444,9 +444,17 @@ def _search_clause(q: str):
     """SQL clause: the conversation matches free-text search term *q*.
 
     Matches, case-insensitively, the contact's name, email, or phone number,
-    or the Telegram group title. The phone is also compared digits-only so
+    the Telegram group title, or the text of any message in the conversation
+    (system activity rows excluded). The phone is also compared digits-only so
     "(347) 968" finds "+13479682822". Uses EXISTS rather than a join so it
-    composes with the contact-type joins without duplicating rows.
+    composes with the contact-type joins without duplicating rows; each
+    EXISTS is correlated to ``UcConversation`` only, because the blocked /
+    contact-type filters put ``uc_contacts`` in the outer FROM and plain
+    auto-correlation would then strip it out of the subquery.
+
+    The message match is a per-conversation walk of the
+    ``uc_messages.conversation_id`` index with an unindexed ILIKE, so its cost
+    grows with the message volume of the scoped conversations.
     """
     contact_match = [
         UcContact.name.icontains(q, autoescape=True),
@@ -460,9 +468,16 @@ def _search_clause(q: str):
         )
     return sa.or_(
         UcConversation.telegram_chat_title.icontains(q, autoescape=True),
-        sa.exists().where(
-            UcContact.id == UcConversation.contact_id, sa.or_(*contact_match)
-        ),
+        sa.exists()
+        .where(UcContact.id == UcConversation.contact_id, sa.or_(*contact_match))
+        .correlate(UcConversation),
+        sa.exists()
+        .where(
+            UcMessage.conversation_id == UcConversation.id,
+            UcMessage.message_type != MessageType.activity,
+            UcMessage.content.icontains(q, autoescape=True),
+        )
+        .correlate(UcConversation),
     )
 
 
@@ -613,7 +628,8 @@ async def list_conversations(
     By default, blocked contacts' conversations are excluded.
 
     q: free-text search over the contact's name, email, and phone number (also
-    matched digits-only, ignoring formatting) and the Telegram group title.
+    matched digits-only, ignoring formatting), the Telegram group title, and
+    the text of the conversation's messages. Combines with every other filter.
     """
 
     stmt = _filtered_conversation_stmt(
