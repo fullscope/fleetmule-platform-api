@@ -2366,9 +2366,7 @@ class TestLinkedEntityLabel:
 
         carrier = await _make_carrier(db, "9993001")
         await _add_membership(db, admin_user, carrier)
-        driver = Driver(
-            client_id=carrier.id, first_name="James", last_name="Smith"
-        )
+        driver = Driver(client_id=carrier.id, first_name="James", last_name="Smith")
         await driver.save(db)
         await _make_task(
             db,
@@ -2401,9 +2399,7 @@ class TestLinkedEntityLabel:
 
         carrier = await _make_carrier(db, "9993002")
         await _add_membership(db, admin_user, carrier)
-        candidate = Driver(
-            client_id=carrier.id, first_name="Donna", last_name="Brown"
-        )
+        candidate = Driver(client_id=carrier.id, first_name="Donna", last_name="Brown")
         await candidate.save(db)
         await _make_task(
             db,
