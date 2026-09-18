@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, status
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.integrations.s3.s3_service import get_s3_service
 from fleetmule_core.models.dispute import Dispute, Lawyer
+from fleetmule_core.models.driver import Driver
 from fleetmule_core.models.subtask import Subtask
 from fleetmule_core.models.task import Task, TaskPriority, TaskStatus
 from fleetmule_core.models.task_attachment import TaskAttachment
@@ -73,6 +74,9 @@ async def _inject_subtask_counts(db: AsyncSessionDep, task: Task) -> None:
 
 
 LINKED_DISPUTE = "dispute"
+LINKED_DRIVER = "driver"
+# A candidate id is a driver id — candidates are drivers in a hiring stage.
+LINKED_CANDIDATE = "candidate"
 
 
 async def _assert_dispute_link_owned(
@@ -148,10 +152,82 @@ async def _inject_dispute_summaries(
         object.__setattr__(task, "dispute_lawyer_name", lawyer_name)
 
 
+async def _inject_linked_entity_labels(
+    db: AsyncSessionDep, client_id: int, tasks: list[Task]
+) -> None:
+    """Stamp a human name for whatever each task is linked to.
+
+    Without this the UI can only render "Driver #121", which names a database
+    row rather than a person — the id is meaningless to a recruiter and is not
+    what they would search for.
+
+    Batched by type: one query for every driver across the whole page, one for
+    every dispute, rather than a lookup per task. A candidate id *is* a driver
+    id (candidates are drivers in a hiring stage — see
+    ``/carriers/{client_id}/candidates/{driver_id}/pev``), so both link types
+    resolve against ``drivers``.
+
+    Every query is scoped by ``client_id`` for the same reason
+    ``_inject_dispute_summaries`` is: a task carrying a foreign id must not be
+    able to pull another carrier's driver name onto this response.
+    """
+    driver_ids = {
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type in (LINKED_DRIVER, LINKED_CANDIDATE)
+        and t.linked_entity_id is not None
+    }
+    dispute_ids = {
+        t.linked_entity_id
+        for t in tasks
+        if t.linked_entity_type == LINKED_DISPUTE and t.linked_entity_id is not None
+    }
+
+    driver_names: dict[int, str] = {}
+    if driver_ids:
+        rows = await db.execute(
+            select(Driver.id, Driver.first_name, Driver.last_name).where(
+                Driver.client_id == client_id,
+                Driver.id.in_(driver_ids),
+            )
+        )
+        for did, first, last in rows.all():
+            if did is None:
+                continue
+            name = f"{first or ''} {last or ''}".strip()
+            if name:
+                driver_names[did] = name
+
+    dispute_labels: dict[int, str] = {}
+    if dispute_ids:
+        rows = await db.execute(
+            select(Dispute.id, Dispute.violation_code).where(
+                Dispute.client_id == client_id,
+                Dispute.id.in_(dispute_ids),
+            )
+        )
+        for did, code in rows.all():
+            if did is not None and code:
+                dispute_labels[did] = code
+
+    for task in tasks:
+        if task.linked_entity_id is None:
+            continue
+        if task.linked_entity_type in (LINKED_DRIVER, LINKED_CANDIDATE):
+            label = driver_names.get(task.linked_entity_id)
+        elif task.linked_entity_type == LINKED_DISPUTE:
+            label = dispute_labels.get(task.linked_entity_id)
+        else:
+            label = None
+        if label:
+            object.__setattr__(task, "linked_entity_label", label)
+
+
 async def _enrich_task_read(db: AsyncSessionDep, task: Task) -> None:
     """Populate the non-column fields a single-task response serializes."""
     await _inject_subtask_counts(db, task)
     await _inject_dispute_summaries(db, task.client_id, [task])
+    await _inject_linked_entity_labels(db, task.client_id, [task])
 
 
 async def _apply_reply_task_completion(
@@ -311,6 +387,7 @@ async def list_tasks(
             object.__setattr__(item, "subtask_count", total)
             object.__setattr__(item, "subtask_completed_count", completed)
         await _inject_dispute_summaries(db, client.id, result.items)
+        await _inject_linked_entity_labels(db, client.id, result.items)
 
     return result
 
@@ -437,6 +514,7 @@ async def get_task(
         sum(1 for s in subtasks if s.is_completed),
     )
     await _inject_dispute_summaries(db, client.id, [task_detail])
+    await _inject_linked_entity_labels(db, client.id, [task_detail])
     return task_detail
 
 

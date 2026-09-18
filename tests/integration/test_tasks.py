@@ -2342,3 +2342,151 @@ class TestTaskDisputeEnrichment:
         assert data.get("dispute_opened_at") is None
         assert data.get("dispute_due_date") is None
         assert data.get("dispute_lawyer_name") is None
+
+
+class TestLinkedEntityLabel:
+    """`TaskRead.linked_entity_label` — the name behind a task's link chip.
+
+    `linked_entity_*` is polymorphic and carries no foreign key, so a task can
+    hold any id at all. These tests pin the two things that follow from that:
+    the name is resolved for this carrier's own rows, and a row belonging to
+    another carrier is never named even when its id is stored on the task.
+    """
+
+    @pytest.mark.asyncio
+    async def test_driver_link_is_named(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A task linked to one of the carrier's drivers carries their name."""
+        from fleetmule_core.models.driver import Driver
+
+        carrier = await _make_carrier(db, "9993001")
+        await _add_membership(db, admin_user, carrier)
+        driver = Driver(client_id=carrier.id, first_name="James", last_name="Smith")
+        await driver.save(db)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Renew MVR",
+            linked_entity_type="driver",
+            linked_entity_id=driver.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["linked_entity_label"] == "James Smith"
+
+    @pytest.mark.asyncio
+    async def test_candidate_link_resolves_against_drivers(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A candidate id is a driver id — candidates are drivers in a hiring
+        stage, so the label comes from the same table."""
+        from fleetmule_core.models.driver import Driver
+
+        carrier = await _make_carrier(db, "9993002")
+        await _add_membership(db, admin_user, carrier)
+        candidate = Driver(client_id=carrier.id, first_name="Donna", last_name="Brown")
+        await candidate.save(db)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Onboard candidate",
+            linked_entity_type="candidate",
+            linked_entity_id=candidate.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        assert response.json()["items"][0]["linked_entity_label"] == "Donna Brown"
+
+    @pytest.mark.asyncio
+    async def test_foreign_carriers_driver_is_never_named(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """The tenant-isolation case, and the reason the lookup is scoped.
+
+        A task holding another carrier's driver id must not pull that driver's
+        name onto this carrier's response. Nothing at the database level stops
+        the id being stored, so the scoping in the query is the only guard.
+        """
+        from fleetmule_core.models.driver import Driver
+
+        other = await _make_carrier(db, "9993003", name="Other Carrier LLC")
+        foreign_driver = Driver(
+            client_id=other.id, first_name="Secret", last_name="Person"
+        )
+        await foreign_driver.save(db)
+
+        carrier = await _make_carrier(db, "9993004")
+        await _add_membership(db, admin_user, carrier)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Task with a foreign link",
+            linked_entity_type="driver",
+            linked_entity_id=foreign_driver.id,
+        )
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        item = response.json()["items"][0]
+        assert item["linked_entity_label"] is None
+        body = response.text
+        assert "Secret" not in body and "Person" not in body
+
+    @pytest.mark.asyncio
+    async def test_dangling_and_unlinked_tasks_are_null(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """A link to a row that no longer exists, and no link at all, both
+        leave the field null so the UI can fall back to the id."""
+        carrier = await _make_carrier(db, "9993005")
+        await _add_membership(db, admin_user, carrier)
+        await _make_task(
+            db,
+            carrier.id,
+            title="Dangling link",
+            linked_entity_type="driver",
+            linked_entity_id=999_999,
+        )
+        await _make_task(db, carrier.id, title="No link at all")
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/tasks/",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200
+        items = response.json()["items"]
+        assert len(items) == 2
+        assert all(i["linked_entity_label"] is None for i in items)
