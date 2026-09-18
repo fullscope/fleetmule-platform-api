@@ -456,10 +456,11 @@ class TestConversationIdentityIsExplicit:
         assert second.status_code == 201
         assert first.json()["id"] != second.json()["id"]
 
-        listed = await client.get(url, headers=headers)
-        assert listed.status_code == 200
-        ids = {c["id"] for c in listed.json()}
-        assert {first.json()["id"], second.json()["id"]} <= ids
+        # Both are real rows. Read back one by one: the history list leaves out
+        # a conversation nobody has written in yet.
+        for created in (first, second):
+            fetched = await client.get(f"{url}/{created.json()['id']}", headers=headers)
+            assert fetched.status_code == 200
 
         # Same contract on the global route.
         g_first = await client.post(

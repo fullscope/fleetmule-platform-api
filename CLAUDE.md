@@ -280,6 +280,13 @@ Deep-nested: `/carriers/{client_id}/vehicles/{vehicle_id}/pm-schedules`, `/carri
 UnifiedChat: `/unifiedchat/{conversations,contacts,inboxes,messages,attachments,ws}` + `/unifiedchat/webhooks/{telegram,agentmail,sms,calls}`
 Chat (mounted directly on `app`, not under `api_router`): `/api/v1/carriers/{client_id}/chat/conversations`, `/api/v1/chat`, `/api/v1/users/me/...` (preferences)
 
+The chat conversation lists are the history a person goes back through, since
+every chat entry without `?c=` starts a new conversation in fm-web. So they
+leave out conversations with no messages, sort by the newest message
+(`last_message_at` — `updated_at` only moves when the model changes), and title
+an untitled conversation from its first user message; all three are derived on
+read. `…/messages?tail=true` returns the newest page, still oldest first.
+
 A list route that sorts should take `sort_params_for(<its allowed_columns>)`
 rather than the bare `SortParams`, so the `sort_by` description a caller
 reads — and the tool schema a model reads — names exactly the columns it

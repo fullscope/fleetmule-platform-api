@@ -57,7 +57,7 @@ from fleetmule_core.services.chat.models_registry import get_model_info
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlmodel import select
+from sqlmodel import func, select
 
 import src.settings as _settings_module
 from src.api.deps import AsyncSessionDep, ClientDep, CurrentUser
@@ -618,11 +618,17 @@ class ConversationCreate(BaseModel):
 
 class ConversationRead(BaseModel):
     id: UUID
+    #: The title it was given, else the start of the first thing the user
+    #: asked — the web client never names a conversation, so without the
+    #: fallback every row in the history list read "Untitled".
     title: str | None
     model_spec: str | None
     archived_at: datetime | None
     created_at: datetime
     updated_at: datetime | None
+    #: When its newest message was written — what the history list sorts by.
+    #: ``updated_at`` moves only when the model changes, so it cannot.
+    last_message_at: datetime | None = None
 
 
 class MessageRead(BaseModel):
@@ -771,6 +777,116 @@ class GlobalConversationRead(BaseModel):
     archived_at: datetime | None
     created_at: datetime
     updated_at: datetime | None
+    last_message_at: datetime | None = None
+
+
+# ── Conversation history ──────────────────────────────────────────────────────
+#
+# Every chat entry that does not name a conversation starts a new one (fm-web
+# ``ChatPage``), so the list is the only way back to an earlier thread. It
+# therefore leaves out the conversations nobody wrote in — one is created on
+# every visit and they pushed real threads out of the page — sorts by the
+# newest message rather than by creation, and titles each from its first
+# question. All three are derived when read, so every existing conversation
+# gets them without a backfill.
+
+_TITLE_CHARS = 80
+# How much of the first message the title is cut from. A message can hold a
+# pasted document, and only its opening is ever shown; the margin covers the
+# whitespace the title collapses.
+_TITLE_SOURCE_CHARS = 400
+
+
+def _last_message_at() -> Any:
+    return (
+        select(func.max(ChatMessage.created_at))
+        .where(ChatMessage.conversation_id == ChatConversation.id)
+        .correlate(ChatConversation)
+        .scalar_subquery()
+    )
+
+
+def _first_user_message() -> Any:
+    return (
+        select(func.substr(ChatMessage.content, 1, _TITLE_SOURCE_CHARS))
+        .where(
+            ChatMessage.conversation_id == ChatConversation.id,
+            ChatMessage.role == "user",
+        )
+        .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+        .limit(1)
+        .correlate(ChatConversation)
+        .scalar_subquery()
+    )
+
+
+def _display_title(conv: ChatConversation, first_message: str | None) -> str | None:
+    if conv.title:
+        return conv.title
+    text = " ".join((first_message or "").split())
+    if not text:
+        return None
+    if len(text) <= _TITLE_CHARS:
+        return text
+    return text[: _TITLE_CHARS - 1].rstrip() + "…"
+
+
+async def _conversation_rows(
+    db: AsyncSession,
+    *where: Any,
+    only_with_messages: bool,
+    limit: int | None = None,
+    offset: int = 0,
+) -> list[tuple[ChatConversation, datetime | None, str | None]]:
+    """``(conversation, last_message_at, display title)``, newest activity first."""
+    last_at = _last_message_at()
+    stmt = select(
+        ChatConversation,
+        last_at.label("last_message_at"),
+        _first_user_message().label("first_message"),
+    ).where(*where)
+    if only_with_messages:
+        stmt = stmt.where(last_at.is_not(None))
+    stmt = stmt.order_by(last_at.desc(), ChatConversation.created_at.desc())
+    if limit is not None:
+        stmt = stmt.limit(limit).offset(offset)
+    rows = (await db.exec(stmt)).all()
+    return [
+        (conv, last_message_at, _display_title(conv, first_message))
+        for conv, last_message_at, first_message in rows
+    ]
+
+
+async def _page_of_messages(
+    db: AsyncSession,
+    conversation_id: UUID,
+    *,
+    limit: int,
+    offset: int,
+    tail: bool,
+) -> list[ChatMessage]:
+    """Messages oldest first; ``tail`` takes the page from the newest end."""
+    stmt = select(ChatMessage).where(ChatMessage.conversation_id == conversation_id)
+    if not tail:
+        stmt = (
+            stmt.order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return list((await db.exec(stmt)).all())
+    stmt = (
+        stmt.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+        .limit(limit)
+        .offset(offset)
+    )
+    return list(reversed((await db.exec(stmt)).all()))
+
+
+_TAIL_DESCRIPTION = (
+    "Return the newest `limit` messages (still oldest first) instead of the "
+    "oldest, so a long conversation opens on its latest turns. With it, "
+    "`offset` counts back from the newest message."
+)
 
 
 # ── Conversation endpoints ────────────────────────────────────────────────────
@@ -811,30 +927,30 @@ async def list_conversations(
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
 ) -> Any:
-    """List the current user's non-archived conversations for this client."""
-    stmt = (
-        select(ChatConversation)
-        .where(
-            ChatConversation.client_id == client.id,
-            ChatConversation.user_id == current_user.id,
-            ChatConversation.archived_at.is_(None),
-        )
-        .order_by(ChatConversation.created_at.desc())
-        .limit(limit)
-        .offset(offset)
+    """List the current user's non-archived conversations for this client.
+
+    Only conversations with at least one message, newest activity first.
+    """
+    rows = await _conversation_rows(
+        db,
+        ChatConversation.client_id == client.id,
+        ChatConversation.user_id == current_user.id,
+        ChatConversation.archived_at.is_(None),
+        only_with_messages=True,
+        limit=limit,
+        offset=offset,
     )
-    result = await db.exec(stmt)
-    convs = result.all()
     return [
         ConversationRead(
             id=c.id,
-            title=c.title,
+            title=title,
             model_spec=c.model_spec,
             archived_at=c.archived_at,
             created_at=c.created_at,
             updated_at=c.updated_at,
+            last_message_at=last_at,
         )
-        for c in convs
+        for c, last_at, title in rows
     ]
 
 
@@ -849,13 +965,20 @@ async def get_conversation(
     conv = await _get_conversation_or_404(
         db, conversation_id, client.id, current_user.id
     )
+    rows = await _conversation_rows(
+        db, ChatConversation.id == conv.id, only_with_messages=False
+    )
+    # Empty only if it was deleted between the two reads: answer from the row
+    # already held rather than raising.
+    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
     return ConversationRead(
         id=conv.id,
-        title=conv.title,
+        title=title,
         model_spec=conv.model_spec,
         archived_at=conv.archived_at,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
+        last_message_at=last_at,
     )
 
 
@@ -869,19 +992,13 @@ async def list_messages(
     current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    tail: bool = Query(default=False, description=_TAIL_DESCRIPTION),
 ) -> Any:
     """List messages in a conversation, oldest first."""
     await _get_conversation_or_404(db, conversation_id, client.id, current_user.id)
-
-    stmt = (
-        select(ChatMessage)
-        .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.asc())
-        .limit(limit)
-        .offset(offset)
+    msgs = await _page_of_messages(
+        db, conversation_id, limit=limit, offset=offset, tail=tail
     )
-    result = await db.exec(stmt)
-    msgs = result.all()
     return [_message_read(m) for m in msgs]
 
 
@@ -1078,28 +1195,30 @@ async def list_global_conversations(
 ) -> Any:
     """List current user's global conversations (client_id IS NULL).
 
+    Only conversations with at least one message, newest activity first.
     Archived conversations are excluded unless ``include_archived=true`` is passed.
     """
-    stmt = select(ChatConversation).where(
+    where = [
         ChatConversation.client_id.is_(None),
         ChatConversation.user_id == current_user.id,
-    )
+    ]
     if not include_archived:
-        stmt = stmt.where(ChatConversation.archived_at.is_(None))
-    stmt = stmt.order_by(ChatConversation.created_at.desc()).limit(limit).offset(offset)
-    result = await db.exec(stmt)
-    convs = result.all()
+        where.append(ChatConversation.archived_at.is_(None))
+    rows = await _conversation_rows(
+        db, *where, only_with_messages=True, limit=limit, offset=offset
+    )
     return [
         GlobalConversationRead(
             id=c.id,
             user_id=c.user_id,
-            title=c.title,
+            title=title,
             model_spec=c.model_spec,
             archived_at=c.archived_at,
             created_at=c.created_at,
             updated_at=c.updated_at,
+            last_message_at=last_at,
         )
-        for c in convs
+        for c, last_at, title in rows
     ]
 
 
@@ -1113,14 +1232,21 @@ async def get_global_conversation(
 ) -> Any:
     """Fetch a single global conversation by ID."""
     conv = await _get_global_conversation_or_404(db, conversation_id, current_user.id)
+    rows = await _conversation_rows(
+        db, ChatConversation.id == conv.id, only_with_messages=False
+    )
+    # Empty only if it was deleted between the two reads: answer from the row
+    # already held rather than raising.
+    _, last_at, title = rows[0] if rows else (conv, None, conv.title)
     return GlobalConversationRead(
         id=conv.id,
         user_id=conv.user_id,
-        title=conv.title,
+        title=title,
         model_spec=conv.model_spec,
         archived_at=conv.archived_at,
         created_at=conv.created_at,
         updated_at=conv.updated_at,
+        last_message_at=last_at,
     )
 
 
@@ -1134,19 +1260,13 @@ async def list_global_messages(
     current_user: CurrentUser,
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    tail: bool = Query(default=False, description=_TAIL_DESCRIPTION),
 ) -> Any:
     """List messages in a global conversation, oldest first."""
     await _get_global_conversation_or_404(db, conversation_id, current_user.id)
-
-    stmt = (
-        select(ChatMessage)
-        .where(ChatMessage.conversation_id == conversation_id)
-        .order_by(ChatMessage.created_at.asc())
-        .limit(limit)
-        .offset(offset)
+    msgs = await _page_of_messages(
+        db, conversation_id, limit=limit, offset=offset, tail=tail
     )
-    result = await db.exec(stmt)
-    msgs = result.all()
     return [_message_read(m) for m in msgs]
 
 
