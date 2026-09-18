@@ -723,11 +723,7 @@ async def get_vehicle(
     vehicle_id: int,
 ) -> Vehicle:
     """Dependency for ensuring vehicle exists and belongs to client."""
-    vehicle = await Vehicle.find(db, vehicle_id)
-    if vehicle is None or vehicle.client_id != client.id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
-        )
+    vehicle = await _carrier_vehicle(db, client, vehicle_id)
     if vehicle.archived_at is not None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Vehicle is archived"
@@ -736,6 +732,22 @@ async def get_vehicle(
 
 
 VehicleDep = Annotated[Vehicle, Depends(get_vehicle)]
+
+
+async def _carrier_vehicle(
+    db: AsyncSession, client: Client, vehicle_id: int
+) -> Vehicle:
+    """The vehicle ``vehicle_id`` names, if it belongs to ``client``; else 404.
+
+    ``VehicleDep`` without its archived refusal, for a route that must still
+    reach an archived vehicle's records.
+    """
+    vehicle = await Vehicle.find(db, vehicle_id)
+    if vehicle is None or vehicle.client_id != client.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Vehicle not found"
+        )
+    return vehicle
 
 
 async def get_document(
@@ -829,14 +841,23 @@ CredentialDep = Annotated[ClientCredential, Depends(get_credential)]
 async def get_pm_schedule(
     client: ClientDep,
     db: AsyncSessionDep,
+    vehicle_id: int,
     pm_schedule_id: int,
 ) -> PMSchedule:
-    """Dependency for ensuring PM schedule exists and belongs to client."""
+    """Dependency for ensuring PM schedule exists and belongs to the path's vehicle."""
+    # Not VehicleDep: its archived-vehicle refusal would stop update and delete,
+    # which worked on an archived vehicle before this checked the vehicle at all,
+    # leaving its schedules removable only by restoring the vehicle first.
+    vehicle = await _carrier_vehicle(db, client, vehicle_id)
     schedule = await PMSchedule.find(db, pm_schedule_id)
-    if schedule is None or schedule.client_id != client.id:
+    if (
+        schedule is None
+        or schedule.client_id != vehicle.client_id
+        or schedule.vehicle_id != vehicle.id
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="PM schedule not found",
+            detail="PM schedule not found on this vehicle",
         )
     return schedule
 

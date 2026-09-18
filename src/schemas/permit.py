@@ -31,7 +31,6 @@ def _coerce_int_none(v: int | None, default: int = 0) -> int:
 
 
 class VehiclePermitCreate(SQLModel):
-    vehicle_id: int
     permit_type: PermitType
     state_code: str | None = None
     notes: str | None = None

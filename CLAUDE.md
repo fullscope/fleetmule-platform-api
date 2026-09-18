@@ -175,6 +175,8 @@ UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, i
 
 Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
 
+A dependency for a resource nested under another in its path resolves the parent and checks the child against it (`TaskAttachmentDep` takes `TaskDep`; `PMScheduleDep` resolves its vehicle without `VehicleDep`'s archived refusal, so a schedule on an archived vehicle can still be updated or deleted): checked against the carrier alone, `/vehicles/999/pm-schedules/3` acted on schedule 3 whichever vehicle it belonged to.
+
 ### Request Flow
 
 1. Middleware (execution order, outermost → innermost): `RBACCacheMiddleware` → `ProxyHeadersMiddleware` → `RequestIDMiddleware` → `AccessLogMiddleware` → `CORSMiddleware` → `SessionMiddleware`. `RBACCacheMiddleware` provides a per-request RBAC permission cache (see `docs/rbac-v2/policy.md`).
@@ -704,6 +706,14 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
   should not be allowed, mark the fields that matter `required` instead; do not
   leave the route uncallable.
+- **Every `{placeholder}` in a tagged route's path is a declared parameter, and
+  no body field shares a parameter's name.** The manifest flattens body fields
+  over parameters, so a clash strips the parameter's location and the agent
+  tool files the value as a body field; an undeclared placeholder is never
+  offered at all. Either way the tool cannot fill the URL and answers every call
+  with an error before any request is sent, so
+  `generate_agent_tool_manifest.py` refuses to build. `{client_id}` is exempt:
+  `fleetmule-agents` fills it from the run's carrier.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
