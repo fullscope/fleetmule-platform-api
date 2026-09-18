@@ -1,3 +1,4 @@
+import logging
 import time
 import uuid
 
@@ -15,21 +16,33 @@ _REDACTED = "<redacted>"
 #: Path prefixes whose URL carries a bearer credential, and which segment after
 #: the prefix that credential is.
 #:
-#: Several public surfaces authenticate with an unguessable token *in the path*
-#: — that is the whole access-control model for a binder link handed to a
-#: roadside inspector, an application link emailed to a driver applicant, and an
-#: e-signature link sent to a signer.  Logging the raw path therefore writes a
-#: working credential into the log store in plaintext, where it stays valid
-#: until the link expires and is readable by anyone with log access.  The route
-#: shape is what makes a log line useful; the secret is not.
+#: Several surfaces authenticate with an unguessable token *in the path* — that
+#: is the whole access-control model for a binder link handed to a roadside
+#: inspector, an application link emailed to a driver applicant, an e-signature
+#: link sent to a signer and a portal sign-in grant, and it is how a telematics
+#: provider's webhook finds its integration.  Logging the raw path therefore
+#: writes a working credential into the log store in plaintext, where it stays
+#: valid until the link expires — a webhook token never does — and is readable
+#: by anyone with log access.  The route shape is what makes a log line useful;
+#: the secret is not.  ``TestEveryTokenRouteIsRedacted`` walks the app's routes:
+#: a path parameter named like a credential has to be classified as one or not,
+#: every credential has to come out redacted, and nothing else may.
 #:
-#: Longest prefix first — ``sign/package`` has to be tested before ``sign``, or
-#: the shorter rule redacts the package UUID and leaves the signer token.
-_SECRET_PATH_SEGMENTS: tuple[tuple[tuple[str, ...], int], ...] = (
+#: Longest prefix first — ``sign/package`` has to be tested before ``sign`` and
+#: ``apply/start`` before ``apply``, or the shorter rule redacts the segment
+#: beside the credential and leaves the credential.  A rule with no offset names
+#: a static route under a credential prefix, ``apply/config``, and wins the same
+#: way: otherwise its literal segment is logged as though it were a token.
+_SECRET_PATH_SEGMENTS: tuple[tuple[tuple[str, ...], int | None], ...] = (
     (("api", "v1", "public", "binder"), 0),
+    (("api", "v1", "public", "apply", "start"), 0),
+    (("api", "v1", "public", "apply", "config"), None),
     (("api", "v1", "public", "apply"), 0),
+    (("api", "v1", "public", "portal-login"), 0),
     (("api", "v1", "public", "sign", "package"), 1),
     (("api", "v1", "public", "sign"), 1),
+    (("api", "v1", "webhooks", "motive"), 0),
+    (("api", "v1", "webhooks", "samsara"), 0),
 )
 
 
@@ -49,6 +62,8 @@ def redact_path(path: str) -> str:
     for prefix, offset in _SECRET_PATH_SEGMENTS:
         if tuple(parts[: len(prefix)]) != prefix:
             continue
+        if offset is None:
+            return path
         index = len(prefix) + offset
         if index >= len(parts):
             # The prefix matched but the credential segment is not there — a
@@ -60,6 +75,51 @@ def redact_path(path: str) -> str:
         return leading + "/".join(parts) + trailing
 
     return path
+
+
+class RedactLoggedPaths(logging.Filter):
+    """Redact a request path a library writes through its own logger.
+
+    ``AccessLogMiddleware`` redacts the path it logs, but two libraries log the
+    same path again: uvicorn's access line, which goes to stdout, and slowapi's
+    rate-limit warning, which also reaches Logfire.  Both pass the path as a
+    %-format argument, so every string argument that is a path goes through
+    :func:`redact_path` here.  Its query string is withheld as well — a webhook's
+    ``?secret=`` and an OAuth callback's ``code`` travel there, and the access
+    middleware never logs one.
+
+    Installed on the logger, not a handler, so every handler sees the redacted
+    record.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(_redact_logged_path(arg) for arg in record.args)
+        return True
+
+
+def _redact_logged_path(arg: object) -> object:
+    if not isinstance(arg, str) or not arg.startswith("/"):
+        return arg
+    path, query_mark, _ = arg.partition("?")
+    return redact_path(path) + (f"?{_REDACTED}" if query_mark else "")
+
+
+#: Loggers that write a request path of their own, outside AccessLogMiddleware.
+_PATH_LOGGING_LIBRARIES = ("uvicorn.access", "slowapi")
+_LOGGED_PATH_REDACTION = RedactLoggedPaths()
+
+
+def redact_library_paths() -> None:
+    """Install :class:`RedactLoggedPaths` on every library logger that logs a path.
+
+    Safe to call more than once: the filter is one shared instance, and
+    ``addFilter`` does not add it twice.  uvicorn configures its loggers before
+    it imports the app, and a later ``dictConfig`` replaces handlers but keeps
+    filters, so installing it during app start-up sticks.
+    """
+    for name in _PATH_LOGGING_LIBRARIES:
+        logging.getLogger(name).addFilter(_LOGGED_PATH_REDACTION)
 
 
 class RequestIDMiddleware:
