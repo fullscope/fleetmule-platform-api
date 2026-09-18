@@ -2579,6 +2579,18 @@
             ],
             "title": "License Expiry"
           },
+          "license_issue_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Issue Date"
+          },
           "license_number": {
             "anyOf": [
               {
@@ -3595,6 +3607,18 @@
               }
             ],
             "title": "License Expiry"
+          },
+          "license_issue_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Issue Date"
           },
           "license_number": {
             "anyOf": [
@@ -11083,7 +11107,7 @@
         "type": "object"
       },
       "path": "/api/v1/carriers/{client_id}/compliance/basics/percentiles",
-      "summary": "SearchMule SMS BASIC percentiles + intervention thresholds."
+      "summary": "SMS BASIC percentiles + intervention thresholds."
     },
     {
       "agent_domains": [
@@ -16614,6 +16638,62 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "date_of_birth_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people born on or after this date (YYYY-MM-DD). People with no date of birth on file are left out.",
+            "title": "Date Of Birth From",
+            "x-param-in": "query"
+          },
+          "date_of_birth_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people born on or before this date (YYYY-MM-DD). People with no date of birth on file are left out.",
+            "title": "Date Of Birth To",
+            "x-param-in": "query"
+          },
+          "date_of_hire_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people hired on or after this date (YYYY-MM-DD). People with no hire date on file are left out.",
+            "title": "Date Of Hire From",
+            "x-param-in": "query"
+          },
+          "date_of_hire_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people hired on or before this date (YYYY-MM-DD). People with no hire date on file are left out.",
+            "title": "Date Of Hire To",
+            "x-param-in": "query"
+          },
           "env": {
             "anyOf": [
               {
@@ -16630,6 +16710,62 @@
               }
             ],
             "title": "Env",
+            "x-param-in": "query"
+          },
+          "license_expiry_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL expires on or after this date (YYYY-MM-DD). People with no CDL expiry on file are left out.",
+            "title": "License Expiry From",
+            "x-param-in": "query"
+          },
+          "license_expiry_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL expires on or before this date (YYYY-MM-DD). People with no CDL expiry on file are left out.",
+            "title": "License Expiry To",
+            "x-param-in": "query"
+          },
+          "license_issue_date_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL on file was issued on or after this date (YYYY-MM-DD). People with no issue date on file are left out. A renewed licence shows its renewal date, not the first one issued.",
+            "title": "License Issue Date From",
+            "x-param-in": "query"
+          },
+          "license_issue_date_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL on file was issued on or before this date (YYYY-MM-DD). People with no issue date on file are left out. A renewed licence shows its renewal date, not the first one issued.",
+            "title": "License Issue Date To",
             "x-param-in": "query"
           },
           "page": {
@@ -16683,7 +16819,7 @@
                 "type": "null"
               }
             ],
-            "description": "Column to sort by",
+            "description": "Column to sort by: created_at, first_name, last_name, lifecycle_stage, source, archived_at, date_of_birth, date_of_hire, license_expiry, license_issue_date. Any other value sorts by created_at.",
             "title": "Sort By",
             "x-param-in": "query"
           },
@@ -18084,6 +18220,62 @@
             "type": "integer",
             "x-param-in": "path"
           },
+          "date_of_birth_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people born on or after this date (YYYY-MM-DD). People with no date of birth on file are left out.",
+            "title": "Date Of Birth From",
+            "x-param-in": "query"
+          },
+          "date_of_birth_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people born on or before this date (YYYY-MM-DD). People with no date of birth on file are left out.",
+            "title": "Date Of Birth To",
+            "x-param-in": "query"
+          },
+          "date_of_hire_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people hired on or after this date (YYYY-MM-DD). People with no hire date on file are left out.",
+            "title": "Date Of Hire From",
+            "x-param-in": "query"
+          },
+          "date_of_hire_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people hired on or before this date (YYYY-MM-DD). People with no hire date on file are left out.",
+            "title": "Date Of Hire To",
+            "x-param-in": "query"
+          },
           "driver_status": {
             "anyOf": [
               {
@@ -18130,6 +18322,62 @@
             "default": false,
             "title": "Include Archived",
             "type": "boolean",
+            "x-param-in": "query"
+          },
+          "license_expiry_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL expires on or after this date (YYYY-MM-DD). People with no CDL expiry on file are left out.",
+            "title": "License Expiry From",
+            "x-param-in": "query"
+          },
+          "license_expiry_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL expires on or before this date (YYYY-MM-DD). People with no CDL expiry on file are left out.",
+            "title": "License Expiry To",
+            "x-param-in": "query"
+          },
+          "license_issue_date_from": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL on file was issued on or after this date (YYYY-MM-DD). People with no issue date on file are left out. A renewed licence shows its renewal date, not the first one issued.",
+            "title": "License Issue Date From",
+            "x-param-in": "query"
+          },
+          "license_issue_date_to": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Only people whose CDL on file was issued on or before this date (YYYY-MM-DD). People with no issue date on file are left out. A renewed licence shows its renewal date, not the first one issued.",
+            "title": "License Issue Date To",
             "x-param-in": "query"
           },
           "lifecycle_stage": {
@@ -18195,7 +18443,7 @@
                 "type": "null"
               }
             ],
-            "description": "Column to sort by",
+            "description": "Column to sort by: created_at, name, first_name, last_name, lifecycle_stage, license_number, license_state, license_expiry, license_issue_date, date_of_birth, status, driver_type, source, date_of_hire, archived_at. Any other value sorts by created_at.",
             "title": "Sort By",
             "x-param-in": "query"
           },
@@ -30088,6 +30336,18 @@
             ],
             "title": "License Expiry"
           },
+          "license_issue_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Issue Date"
+          },
           "license_number": {
             "anyOf": [
               {
@@ -34043,6 +34303,18 @@
               }
             ],
             "title": "License Expiry"
+          },
+          "license_issue_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "License Issue Date"
           },
           "license_number": {
             "anyOf": [

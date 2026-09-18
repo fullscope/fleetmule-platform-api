@@ -14,6 +14,7 @@ Vercel AI frames to decouple route logic from pydantic-ai internals.
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -61,14 +62,23 @@ async def _make_conversation(
     db: AsyncSession,
     client_id: int,
     user_id: int,
-    title: str = "Test conversation",
+    title: str | None = "Test conversation",
+    *,
+    messages: tuple[tuple[str, str], ...] = (),
 ) -> ChatConversation:
+    """A conversation holding ``messages`` as ``(role, content)`` pairs.
+
+    A listing test must give it one: the history list leaves out
+    conversations nobody wrote in.
+    """
     conv = ChatConversation(
         client_id=client_id,
         user_id=user_id,
         title=title,
     )
     await conv.save(db)
+    for role, content in messages:
+        await ChatMessage(conversation_id=conv.id, role=role, content=content).save(db)
     return conv
 
 
@@ -229,9 +239,17 @@ class TestListConversations:
         await _add_membership(db, super_admin_user, carrier)
 
         # admin_user's conversation
-        await _make_conversation(db, carrier.id, admin_user.id, "Admin conv")
+        await _make_conversation(
+            db, carrier.id, admin_user.id, "Admin conv", messages=(("user", "hi"),)
+        )
         # super_admin_user's conversation (should NOT appear in admin_user's list)
-        await _make_conversation(db, carrier.id, super_admin_user.id, "Super conv")
+        await _make_conversation(
+            db,
+            carrier.id,
+            super_admin_user.id,
+            "Super conv",
+            messages=(("user", "hi"),),
+        )
 
         response = await client.get(
             f"/api/v1/carriers/{carrier.id}/chat/conversations",
@@ -242,6 +260,174 @@ class TestListConversations:
         items = response.json()
         assert len(items) == 1
         assert items[0]["title"] == "Admin conv"
+
+
+class TestConversationHistory:
+    """The history list is the only way back to an earlier thread (ENG-677).
+
+    Every chat entry that does not name a conversation starts a new one, so a
+    list that showed those empty threads, sorted by creation and all titled
+    "Untitled", read to the customer as Molly keeping no history at all.
+    """
+
+    async def _conversation(
+        self, db, carrier, user, title, *stamped: tuple[str, str, datetime]
+    ) -> ChatConversation:
+        conv = await _make_conversation(db, carrier.id, user.id, title)
+        for role, content, at in stamped:
+            await ChatMessage(
+                conversation_id=conv.id, role=role, content=content, created_at=at
+            ).save(db)
+        return conv
+
+    async def _list(self, client, carrier, token) -> list[dict]:
+        resp = await client.get(
+            f"/api/v1/carriers/{carrier.id}/chat/conversations",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        return resp.json()
+
+    async def test_the_list_is_the_threads_written_in_newest_activity_first(
+        self, client, db, admin_user, admin_token, test_settings
+    ):
+        _chat_enabled_settings(test_settings)
+        carrier = await _make_carrier(db, "CH0067701")
+        await _add_membership(db, admin_user, carrier)
+        await self._conversation(db, carrier, admin_user, "Opened, never used")
+        await self._conversation(
+            db,
+            carrier,
+            admin_user,
+            "Old thread, recent reply",
+            ("user", "hi", datetime(2026, 9, 1, tzinfo=UTC)),
+            ("assistant", "hello", datetime(2026, 9, 17, tzinfo=UTC)),
+        )
+        await self._conversation(
+            db,
+            carrier,
+            admin_user,
+            "Newer thread, quiet since",
+            ("user", "hi", datetime(2026, 9, 10, tzinfo=UTC)),
+        )
+
+        items = await self._list(client, carrier, admin_token)
+
+        assert [i["title"] for i in items] == [
+            "Old thread, recent reply",
+            "Newer thread, quiet since",
+        ]
+        assert items[0]["last_message_at"].startswith("2026-09-17")
+
+    async def test_an_untitled_thread_is_named_by_its_first_question(
+        self, client, db, admin_user, admin_token, test_settings
+    ):
+        _chat_enabled_settings(test_settings)
+        carrier = await _make_carrier(db, "CH0067702")
+        await _add_membership(db, admin_user, carrier)
+        # Followed by a pasted document: the title reads only its opening.
+        question = "What is   the DOB of\nEzekiel Nkezabera? " + "x" * 20_000
+        await self._conversation(
+            db,
+            carrier,
+            admin_user,
+            None,
+            ("user", question, datetime(2026, 9, 1, tzinfo=UTC)),
+            ("user", "and his hire date?", datetime(2026, 9, 2, tzinfo=UTC)),
+        )
+
+        [item] = await self._list(client, carrier, admin_token)
+
+        assert item["title"].startswith("What is the DOB of Ezekiel Nkezabera? x")
+        assert item["title"].endswith("…")
+        assert len(item["title"]) == 80
+
+    async def test_a_given_title_wins_and_get_agrees_with_the_list(
+        self, client, db, admin_user, admin_token, test_settings
+    ):
+        _chat_enabled_settings(test_settings)
+        carrier = await _make_carrier(db, "CH0067703")
+        await _add_membership(db, admin_user, carrier)
+        conv = await self._conversation(
+            db,
+            carrier,
+            admin_user,
+            "COI check",
+            ("user", "compare this certificate", datetime(2026, 9, 3, tzinfo=UTC)),
+        )
+
+        [listed] = await self._list(client, carrier, admin_token)
+        fetched = (
+            await client.get(
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+        ).json()
+
+        assert listed["title"] == fetched["title"] == "COI check"
+        assert listed["last_message_at"] == fetched["last_message_at"]
+
+    async def test_a_long_thread_opens_on_its_newest_messages(
+        self, client, db, admin_user, admin_token, test_settings
+    ):
+        _chat_enabled_settings(test_settings)
+        carrier = await _make_carrier(db, "CH0067704")
+        await _add_membership(db, admin_user, carrier)
+        conv = await self._conversation(
+            db,
+            carrier,
+            admin_user,
+            "Long",
+            *[
+                ("user", f"message {n}", datetime(2026, 9, 1, 0, n, tzinfo=UTC))
+                for n in range(6)
+            ],
+        )
+        url = f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}/messages"
+        headers = {"Authorization": f"Bearer {admin_token}"}
+
+        head = (await client.get(url, params={"limit": 3}, headers=headers)).json()
+        tail = (
+            await client.get(url, params={"limit": 3, "tail": True}, headers=headers)
+        ).json()
+
+        assert [m["content"] for m in head] == ["message 0", "message 1", "message 2"]
+        assert [m["content"] for m in tail] == ["message 3", "message 4", "message 5"]
+
+        # With ``tail``, ``offset`` counts back from the newest end.
+        earlier = (
+            await client.get(
+                url, params={"limit": 3, "offset": 3, "tail": True}, headers=headers
+            )
+        ).json()
+        assert [m["content"] for m in earlier] == [
+            "message 0",
+            "message 1",
+            "message 2",
+        ]
+
+    async def test_a_thread_deleted_mid_read_still_answers(
+        self, client, db, admin_user, admin_token, test_settings
+    ):
+        """The derived title and stamp come from a second read, which another
+        tab's delete can empty between the two."""
+        _chat_enabled_settings(test_settings)
+        carrier = await _make_carrier(db, "CH0067705")
+        await _add_membership(db, admin_user, carrier)
+        conv = await self._conversation(db, carrier, admin_user, "Named thread")
+
+        with patch(
+            "src.routes.chat._conversation_rows", AsyncMock(return_value=[])
+        ) as gone:
+            fetched = await client.get(
+                f"/api/v1/carriers/{carrier.id}/chat/conversations/{conv.id}",
+                headers={"Authorization": f"Bearer {admin_token}"},
+            )
+            gone.assert_awaited_once()
+
+        assert fetched.status_code == 200
+        assert fetched.json()["title"] == "Named thread"
+        assert fetched.json()["last_message_at"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -266,7 +452,14 @@ class TestArchiveConversation:
         carrier = await _make_carrier(db, "CH0000005")
         await _add_membership(db, admin_user, carrier)
 
-        conv = await _make_conversation(db, carrier.id, admin_user.id, "To archive")
+        conv = await _make_conversation(
+            db, carrier.id, admin_user.id, "To archive", messages=(("user", "hi"),)
+        )
+        # A second, live thread, so the list below is not empty whatever
+        # happens to the archived one.
+        await _make_conversation(
+            db, carrier.id, admin_user.id, "Still here", messages=(("user", "hi"),)
+        )
 
         # Archive it
         resp = await client.delete(
@@ -285,8 +478,8 @@ class TestArchiveConversation:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert list_resp.status_code == 200
-        ids = [item["id"] for item in list_resp.json()]
-        assert str(conv.id) not in ids
+        titles = [item["title"] for item in list_resp.json()]
+        assert titles == ["Still here"]
 
 
 # ---------------------------------------------------------------------------

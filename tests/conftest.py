@@ -80,6 +80,20 @@ requires_agent_policy_core = pytest.mark.skipif(
     reason="fleetmule-core pin predates the agent autonomy policy",
 )
 
+#: Whether the pinned ``fleetmule-core`` carries ENG-677's release: the date
+#: filters on the people lists, ``drivers.license_issue_date``, and a
+#: ``RetryingModel`` that moves on after a timed-out attempt instead of retrying
+#: it. One release, so one marker, keyed on its module having shipped. Delete it
+#: in the commit that moves the pin past that release, with
+#: ``PERSON_DATE_FILTERS_IN_CORE`` in ``src/api/v1/person_date_params.py``.
+ENG677_IN_CORE = (
+    importlib.util.find_spec("fleetmule_core.services.person_date_filters") is not None
+)
+requires_eng677_core = pytest.mark.skipif(
+    not ENG677_IN_CORE,
+    reason="fleetmule-core pin predates ENG-677's release",
+)
+
 #: Whether the pinned ``fleetmule-core`` carries the autonomy trust loop, which
 #: is what writes ``ResolvedAgentPolicy.autonomy_lowered``. The schema reads
 #: that field through a ``getattr`` fallback so the endpoint keeps working at an

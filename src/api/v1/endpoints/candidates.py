@@ -87,7 +87,16 @@ from src.api.deps import (
     SettingsDep,
     get_uc_dispatcher,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.api.v1.pagination import (
+    FleetPage,
+    apply_sorting,
+    paginate,
+    sort_params_for,
+)
+from src.api.v1.person_date_params import (
+    LICENSE_ISSUE_DATE_COLUMN,
+    PersonDateRangeParams,
+)
 from src.deps.rbac import require_carrier_permission
 from src.schemas.application_link import ApplicationLinkRead, ApplicationLinkUpdate
 from src.schemas.billing import BalanceAlert
@@ -555,6 +564,31 @@ def format_remaining_time(seconds: int) -> str:
     return f"{secs} second{'s' if secs > 1 else ''}"
 
 
+# What ``sort_by`` accepts on the list, and — through ``CandidateSortParams`` —
+# what its description tells a caller it accepts.
+_CANDIDATE_SORT_COLUMNS: dict[str, Any] = {
+    "created_at": Driver.created_at,
+    "first_name": Driver.first_name,
+    "last_name": Driver.last_name,
+    "lifecycle_stage": Driver.lifecycle_stage,
+    "source": Driver.source,
+    "archived_at": Driver.archived_at,
+    "date_of_birth": Driver.date_of_birth,
+    "date_of_hire": Driver.date_of_hire,
+    "license_expiry": Driver.license_expiry,
+    **(
+        {"license_issue_date": LICENSE_ISSUE_DATE_COLUMN}
+        if LICENSE_ISSUE_DATE_COLUMN is not None
+        else {}
+    ),
+}
+# The same four dates the list filters on, so one set of names answers both.
+_CANDIDATE_DATE_SORTS = frozenset(
+    {"date_of_birth", "date_of_hire", "license_expiry", "license_issue_date"}
+)
+CandidateSortParams = sort_params_for(_CANDIDATE_SORT_COLUMNS)
+
+
 @router.get(
     "/", response_model=FleetPage[CandidateListItem], operation_id="list_candidates"
 )
@@ -562,7 +596,8 @@ async def list_candidates(
     db: AsyncSessionDep,
     current_user: CurrentUser,
     client: ClientDep,
-    sort: SortParams = Depends(),
+    sort: CandidateSortParams = Depends(),
+    dates: PersonDateRangeParams = Depends(),
     stage: str | None = None,
     status_filter: str | None = None,
     search: str | None = Query(
@@ -585,19 +620,14 @@ async def list_candidates(
         search=search,
         archived_only=archived_only,
         recruiter_user_id=recruiter_user_id,
+        **dates.service_kwargs(),
     )
     stmt = apply_sorting(
         stmt,
         sort,
-        allowed_columns={
-            "created_at": Driver.created_at,
-            "first_name": Driver.first_name,
-            "last_name": Driver.last_name,
-            "lifecycle_stage": Driver.lifecycle_stage,
-            "source": Driver.source,
-            "archived_at": Driver.archived_at,
-        },
+        allowed_columns=_CANDIDATE_SORT_COLUMNS,
         default_column=Driver.created_at,
+        nulls_last=_CANDIDATE_DATE_SORTS,
     )
     return await paginate(db, stmt)
 
@@ -6420,6 +6450,7 @@ async def scan_cdl(
         license_state=cdl_data.state,
         license_class=cdl_data.cdl_class,
         license_expiry=str(exp) if exp else None,
+        license_issue_date=(str(cdl_data.issue_date) if cdl_data.issue_date else None),
         endorsements=cdl_data.endorsements,
         confidence_score=cdl_data.confidence_score,
         document_type=doc_validation.document_type,
