@@ -356,6 +356,8 @@ app.conf.include = [
     "src.workers.tasks.quickmanage_poll",
     # Driver composite score recompute (nightly batch + on-demand single-driver)
     "src.workers.tasks.driver_scoring_sync",
+    # CarrierOK SMS snapshot refresh (lazy, per-DOT; never a fleet sweep)
+    "src.workers.tasks.carrierok_sms_refresh",
     # Billing — topup receipt PDF generation + email
     "src.workers.tasks.topup_receipt",
     # Billing — daily delinquency-flow scan

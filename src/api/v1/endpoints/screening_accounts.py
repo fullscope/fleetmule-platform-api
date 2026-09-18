@@ -186,7 +186,44 @@ async def upsert_screening_account_route(
         provider=provider.value,
         user_id=current_user.id,
     )
+
+    if provider == ScreeningAccountProvider.starpoint:
+        await _lift_starpoint_login_cooldown(client.id)
+
     return ScreeningAccountRead(**public_view(account))
+
+
+async def _lift_starpoint_login_cooldown(client_id: int) -> None:
+    """Newly saved credentials are a new login attempt, not a retry of the
+    one the breaker is guarding against — lift it so the carrier can test
+    (and order) straight away instead of waiting out the window on a
+    password they have already corrected. Best-effort: a Redis hiccup here
+    must not fail the save that just committed."""
+    try:
+        from fleetmule_core.integrations.starpoint.client import (
+            clear_login_cooldown,
+        )
+    except ImportError:  # pragma: no cover - older fleetmule-core pin
+        return
+
+    redis = _get_redis_client()
+    if redis is None:
+        return
+    try:
+        if await clear_login_cooldown(redis, client_id):
+            logger.info(
+                "screening_account_login_cooldown_lifted",
+                client_id=client_id,
+                provider=ScreeningAccountProvider.starpoint.value,
+            )
+    except Exception:
+        logger.warning(
+            "screening_account_login_cooldown_lift_failed",
+            client_id=client_id,
+            exc_info=True,
+        )
+    finally:
+        await redis.aclose()
 
 
 @router.delete(

@@ -36,6 +36,7 @@ from fleetmule_core.models.fleet_maintenance import (
     MaintenanceAlert,
     MaintenanceAlertSeverity,
     MaintenanceAlertType,
+    PMSchedule,
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.rbac.carrier_role_service import auto_assign_carrier_owner
@@ -402,6 +403,108 @@ class TestPMSchedules:
         )
 
         assert response.status_code == 404
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method", ["put", "delete"])
+    @pytest.mark.parametrize(
+        ("path_vehicle", "detail"),
+        [
+            pytest.param(
+                "sibling", "PM schedule not found on this vehicle", id="sibling_vehicle"
+            ),
+            pytest.param("deleted", "Vehicle not found", id="deleted_vehicle"),
+        ],
+    )
+    async def test_pm_schedule_under_another_vehicle_returns_404(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        method: str,
+        path_vehicle: str,
+        detail: str,
+    ):
+        """The schedule is checked against the URL's vehicle, not only the carrier."""
+        tc = await _make_client(db, "PM700001", "PM Wrong Vehicle")
+        await _add_membership(db, admin_user, tc)
+        owner = await _make_vehicle(db, tc.id, "PM-WV-OWNER")
+        other = await _make_vehicle(db, tc.id, "PM-WV-OTHER")
+        other_id = other.id
+        if path_vehicle == "deleted":
+            await other.delete(db)
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{owner.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Oil Change", "interval_miles": 25000},
+        )
+        schedule_id = create_resp.json()["id"]
+
+        kwargs = {"json": {"interval_miles": 999}} if method == "put" else {}
+        response = await client.request(
+            method.upper(),
+            f"/api/v1/carriers/{tc.id}/vehicles/{other_id}/pm-schedules/{schedule_id}",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            **kwargs,
+        )
+
+        assert response.status_code == 404
+        assert response.json()["detail"] == detail
+        listed = await client.get(
+            f"/api/v1/carriers/{tc.id}/vehicles/{owner.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert [(s["id"], s["interval_miles"]) for s in listed.json()] == [
+            (schedule_id, 25000)
+        ]
+
+    @pytest.mark.asyncio
+    async def test_pm_schedule_on_archived_vehicle_can_still_be_updated_and_deleted(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """Unlike list and create, update and delete do not refuse an archived
+        vehicle: they never did, and refusing them would leave its schedules
+        removable only by restoring the vehicle first."""
+        tc = await _make_client(db, "PM800001", "PM Archived Vehicle")
+        await _add_membership(db, admin_user, tc)
+        vehicle = await _make_vehicle(db, tc.id, "PM-ARCHIVED")
+        create_resp = await client.post(
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules",
+            headers={"Authorization": f"Bearer {admin_token}"},
+            json={"service_name": "Oil Change", "interval_miles": 25000},
+        )
+        schedule_id = create_resp.json()["id"]
+        vehicle.archived_at = datetime.now(UTC)
+        await vehicle.save(db)
+        url = (
+            f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules/{schedule_id}"
+        )
+        headers = {"Authorization": f"Bearer {admin_token}"}
+        schedules = f"/api/v1/carriers/{tc.id}/vehicles/{vehicle.id}/pm-schedules"
+
+        listed = await client.get(schedules, headers=headers)
+        assert listed.status_code == 400
+        assert listed.json()["detail"] == "Vehicle is archived"
+        created = await client.post(
+            schedules,
+            headers=headers,
+            json={"service_name": "Tire Rotation", "interval_miles": 10000},
+        )
+        assert created.status_code == 400
+        assert created.json()["detail"] == "Vehicle is archived"
+
+        updated = await client.put(url, headers=headers, json={"interval_miles": 999})
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["interval_miles"] == 999
+
+        deleted = await client.delete(url, headers=headers)
+        assert deleted.status_code == 204, deleted.text
+        db.expire_all()
+        assert await PMSchedule.find(db, schedule_id) is None
 
 
 # ---------------------------------------------------------------------------

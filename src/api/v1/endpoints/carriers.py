@@ -577,6 +577,7 @@ async def update_carrier(
     carrier: CarrierDep,
 ) -> Any:
     """Update a carrier."""
+    previous_usdot = (carrier.usdot_number or "").strip()
     update_data = carrier_update.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(carrier, field, value)
@@ -587,6 +588,12 @@ async def update_carrier(
         db, carrier.id, pausable=system_automations_pausable(carrier)
     )
     await db.commit()
+
+    new_usdot = (carrier.usdot_number or "").strip()
+    if previous_usdot != new_usdot:
+        from src.api.v1.endpoints.compliance import invalidate_basics_caches
+
+        invalidate_basics_caches(previous_usdot, new_usdot)
 
     return await _build_carrier_read(db, carrier)
 

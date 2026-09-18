@@ -883,6 +883,7 @@ class TestCreatePermitErrorHardening:
         carrier = await _make_carrier(db, "Create Permit Hardening Carrier")
         await _give_access(db, user, carrier)
         token = _token(user)
+        vehicle = await _make_fleet_vehicle(db, carrier.id, "HARD-PERMIT-001")
 
         with patch(
             "src.api.v1.endpoints.permits.VehiclePermit.save",
@@ -890,11 +891,8 @@ class TestCreatePermitErrorHardening:
             side_effect=RuntimeError("simulated DB save failure on permit"),
         ):
             response = await client.post(
-                f"/api/v1/carriers/{carrier.id}/permits/vehicles/9999",
-                json={
-                    "vehicle_id": 9999,
-                    "permit_type": "oregon",
-                },
+                f"/api/v1/carriers/{carrier.id}/permits/vehicles/{vehicle.id}",
+                json={"permit_type": "oregon"},
                 headers={"Authorization": f"Bearer {token}"},
             )
 

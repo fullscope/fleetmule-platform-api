@@ -288,6 +288,89 @@ class TestScreeningAccountCrud:
     """CRUD behaviour: creation, dedup on repeated PUT, secret exclusion."""
 
     @pytest.mark.asyncio
+    async def test_saving_credentials_lifts_the_login_cooldown(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        """A wrong-password test login opens a 30-min breaker; a carrier who
+        then saves corrected credentials must be able to log in (and order)
+        immediately — seen live: an MVR order three minutes after the fix
+        still got 429 for the rest of the window."""
+        from fleetmule_core.integrations.starpoint.client import login_cooldown_key
+
+        carrier = await _make_carrier(db, admin_user, usdot="9510099")
+
+        class _FakeRedis:
+            def __init__(self) -> None:
+                self.store = {login_cooldown_key(carrier.id): "1"}
+                self.closed = False
+
+            async def delete(self, key: str) -> int:
+                return 1 if self.store.pop(key, None) is not None else 0
+
+            async def aclose(self) -> None:
+                self.closed = True
+
+        fake = _FakeRedis()
+        monkeypatch.setattr(
+            "src.api.v1.endpoints.screening_accounts._get_redis_client",
+            lambda: fake,
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/{_ACCOUNT_URL}",
+            json={
+                "account_number": "12345",
+                "username": "carrier_user",
+                "password": "CorrectedPass!",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+        assert login_cooldown_key(carrier.id) not in fake.store
+        assert fake.closed is True
+
+    @pytest.mark.asyncio
+    async def test_a_redis_failure_never_fails_the_save(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+        monkeypatch,
+    ):
+        carrier = await _make_carrier(db, admin_user, usdot="9510098")
+
+        class _BrokenRedis:
+            async def delete(self, key: str) -> int:
+                raise ConnectionError("redis down")
+
+            async def aclose(self) -> None:
+                pass
+
+        monkeypatch.setattr(
+            "src.api.v1.endpoints.screening_accounts._get_redis_client",
+            lambda: _BrokenRedis(),
+        )
+
+        response = await client.put(
+            f"/api/v1/carriers/{carrier.id}/{_ACCOUNT_URL}",
+            json={
+                "account_number": "12345",
+                "username": "carrier_user",
+                "password": "CorrectedPass!",
+            },
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+
+        assert response.status_code == 200, response.text
+
+    @pytest.mark.asyncio
     async def test_get_missing_account_returns_404(
         self, client: AsyncClient, db: AsyncSession, admin_user: User, admin_token: str
     ):

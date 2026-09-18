@@ -173,7 +173,9 @@ All resources are scoped to a `client_id` (carrier/company). `ClientDep` depende
 
 UnifiedChat scoping (`get_uc_carrier_scope()`) returns a `UcScope(carrier_ids, include_null)` tuple. `carrier_ids` is the explicit `user_carrier_roles` membership list (same as every other carrier dep — no admin bypass). `include_null` is `True` only for `super_admin`/`admin`, granting them visibility of `carrier_id IS NULL` rows in `uc_contacts`, `uc_conversations`, `uc_inboxes`, `uc_messages`, and `uc_attachments` (the platform primary inbox). Non-admins never see NULL-carrier rows.
 
-Resource-specific dependencies (`DriverDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s.
+Resource-specific dependencies (`DriverDep`, `CandidateDep`, `VehicleDep`, `DocumentDep`, `TaskDep`, etc.) validate that the resource belongs to the client and handle 404s. `DriverDep` and `CandidateDep` load the same `drivers` row but each names only its own path id — `{driver_id}` or `{candidate_id}` — because a dependency declaring both publishes the other as a query parameter on every route, and the agent tool manifest then offers the model two ids for one record.
+
+A dependency for a resource nested under another in its path resolves the parent and checks the child against it (`TaskAttachmentDep` takes `TaskDep`; `PMScheduleDep` resolves its vehicle without `VehicleDep`'s archived refusal, so a schedule on an archived vehicle can still be updated or deleted): checked against the carrier alone, `/vehicles/999/pm-schedules/3` acted on schedule 3 whichever vehicle it belonged to.
 
 ### Request Flow
 
@@ -686,7 +688,7 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
 - Session uses `expire_on_commit=False` — objects remain usable after commit
 
 ### Endpoints
-- Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep`, `AsyncSessionDep`
+- Use typed dependencies: `CurrentUser`, `ClientDep`, `DriverDep` (driver routes) / `CandidateDep` (candidate routes), `AsyncSessionDep`
 - `CurrentUser` checks `is_active` — use it for all authenticated endpoints
 - `CurrentAnyUser` skips active check — avoid unless specifically needed
 - Carrier-tier permission gates: `dependencies=[Depends(require_carrier_permission("domain.action"))]`
@@ -704,6 +706,14 @@ Migrations also live in `fleetmule-core/alembic/`. Never add Alembic migrations 
   `archive_vehicle` and `start_inventory_fetch`. Where a bare call genuinely
   should not be allowed, mark the fields that matter `required` instead; do not
   leave the route uncallable.
+- **Every `{placeholder}` in a tagged route's path is a declared parameter, and
+  no body field shares a parameter's name.** The manifest flattens body fields
+  over parameters, so a clash strips the parameter's location and the agent
+  tool files the value as a body field; an undeclared placeholder is never
+  offered at all. Either way the tool cannot fill the URL and answers every call
+  with an error before any request is sent, so
+  `generate_agent_tool_manifest.py` refuses to build. `{client_id}` is exempt:
+  `fleetmule-agents` fills it from the run's carrier.
 
 ### Schemas
 - Naming: `{Model}Create`, `{Model}Update`, `{Model}Read` in `src/schemas/`
@@ -728,6 +738,8 @@ See [`docs/rbac-v2/policy.md`](../../docs/rbac-v2/policy.md) for the full policy
 ### Logging
 - Use `structlog.get_logger()` throughout — JSON in prod, colored console in dev
 - User context auto-bound via `structlog.contextvars.bind_contextvars()` in auth dependencies
+- A route that authenticates with a token in its path needs an entry in `_SECRET_PATH_SEGMENTS` (`src/middleware/logging_middleware.py`), or the access log writes a working credential in plaintext. `TestEveryTokenRouteIsRedacted` fails on a credential path parameter that comes out unredacted, on a parameter named like a credential that nobody has classified, and on a rule that redacts anything but a credential.
+- uvicorn's access line and slowapi's rate-limit warning log the path through loggers of their own. `RedactLoggedPaths`, installed by `setup_global_logging`, redacts them the same way and withholds the query string; a library found logging a request path joins `_PATH_LOGGING_LIBRARIES`.
 
 ### Linting (Ruff)
 - Line length: 88, target: py312
