@@ -24,6 +24,8 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.settings import ModelSettings
 
+from tests.conftest import requires_eng677_core
+
 # ---------------------------------------------------------------------------
 # Helpers / fixtures
 # ---------------------------------------------------------------------------
@@ -170,36 +172,36 @@ class TestRetryingModelRequest:
         mock_logger.warning.assert_not_called()
         patch_sleep.assert_not_awaited()
 
-    async def test_httpx_timeout_is_retryable(
+    @requires_eng677_core
+    async def test_httpx_timeout_is_not_retried(
         self, patch_sleep: AsyncMock, mock_logger: MagicMock
     ):
-        """httpx.TimeoutException triggers the retry loop."""
-        expected = _make_response()
+        """A timed-out attempt re-raises at once, so the chain moves to its next
+        leg: the attempt has already spent the whole budget (ENG-677)."""
         wrapped = _MockWrapped()
         wrapped.request = AsyncMock(
-            side_effect=[httpx.TimeoutException("timed out"), expected]
+            side_effect=[httpx.TimeoutException("timed out"), _make_response()]
         )
 
         model = RetryingModel(wrapped, max_attempts=3, backoff_ms=50.0)
-        result = await model.request([], None, None)
+        with pytest.raises(httpx.TimeoutException):
+            await model.request([], None, None)
 
-        assert result is expected
-        assert wrapped.request.await_count == 2
-        assert mock_logger.warning.call_count == 1
+        assert wrapped.request.await_count == 1
+        patch_sleep.assert_not_awaited()
 
-    async def test_asyncio_timeout_is_retryable(
+    @requires_eng677_core
+    async def test_asyncio_timeout_is_not_retried(
         self, patch_sleep: AsyncMock, mock_logger: MagicMock
     ):
-        """asyncio.TimeoutError triggers the retry loop."""
-        expected = _make_response()
         wrapped = _MockWrapped()
-        wrapped.request = AsyncMock(side_effect=[TimeoutError(), expected])
+        wrapped.request = AsyncMock(side_effect=[TimeoutError(), _make_response()])
 
         model = RetryingModel(wrapped, max_attempts=3, backoff_ms=50.0)
-        result = await model.request([], None, None)
+        with pytest.raises(TimeoutError):
+            await model.request([], None, None)
 
-        assert result is expected
-        assert wrapped.request.await_count == 2
+        assert wrapped.request.await_count == 1
 
     async def test_unexpected_model_behavior_is_retryable(
         self, patch_sleep: AsyncMock, mock_logger: MagicMock

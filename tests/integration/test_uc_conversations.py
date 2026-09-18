@@ -398,6 +398,169 @@ class TestListConversations:
         assert phone_resp.status_code == 200
         assert len(phone_resp.json()) == 1
 
+    async def test_search_matches_contact_name_email_and_phone(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?q= searches the whole conversation set server-side by contact name,
+        email, or phone — phone ignoring formatting."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        fazliddin = await _make_contact(
+            db,
+            name="Fazliddin Mukhtorov",
+            email="fazl@example.com",
+            phone_number="+13479682822",
+        )
+        frank = await _make_contact(
+            db, name="Frank Davis", email="frank@driver.io", phone_number=None
+        )
+        faz_conv = await _make_conversation(db, inbox.id, fazliddin.id)
+        frank_conv = await _make_conversation(db, inbox.id, frank.id)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        async def ids_for(q: str) -> set[int]:
+            resp = await ac.get(BASE + "/", params={"q": q}, headers=headers)
+            assert resp.status_code == 200
+            return {row["id"] for row in resp.json()}
+
+        assert await ids_for("mukhtorov") == {faz_conv.id}
+        assert await ids_for("FRANK@driver") == {frank_conv.id}
+        assert await ids_for("(347) 968-28") == {faz_conv.id}
+        assert await ids_for("+1347968") == {faz_conv.id}
+        assert await ids_for("   ") == {faz_conv.id, frank_conv.id}
+        assert await ids_for("nobody") == set()
+        # LIKE wildcards in the term are literal, not "match anything".
+        assert await ids_for("%") == set()
+
+    async def test_search_matches_telegram_group_title(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        contact = await _make_contact(db, name="Someone")
+        group = await _make_conversation(db, inbox.id, contact.id)
+        group.telegram_chat_title = "Dispatch Night Shift"
+        await group.save(db)
+        await _make_conversation(db, inbox.id, contact.id)
+
+        resp = await ac.get(
+            BASE + "/",
+            params={"q": "night shift"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()] == [group.id]
+
+    async def test_counts_honor_search(self, uc_client: tuple, db: AsyncSession):
+        """Tab badges reflect the search so they match the filtered list."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        match = await _make_contact(db, name="Guy Eugene")
+        other = await _make_contact(db, name="Sneh Patel")
+        await _make_conversation(db, inbox.id, match.id)
+        await _make_conversation(db, inbox.id, other.id)
+
+        resp = await ac.get(
+            BASE + "/counts",
+            params={"q": "eugene"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["all"] == 1
+
+    async def test_search_matches_message_content(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """?q= finds words said anywhere in the conversation, not only in the
+        latest message — but not in system activity rows."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        said = await _make_conversation(
+            db, inbox.id, (await _make_contact(db, name="Ann")).id
+        )
+        await _make_message(db, said.id, inbox.id, content="Trailer 42 has a flat")
+        await _make_message(db, said.id, inbox.id, content="ok thanks")
+        activity = await _make_conversation(
+            db, inbox.id, (await _make_contact(db, name="Bob")).id
+        )
+        await _make_message(
+            db,
+            activity.id,
+            inbox.id,
+            content="Flat tire workflow assigned",
+            message_type="activity",
+        )
+
+        resp = await ac.get(
+            BASE + "/",
+            params={"q": "FLAT"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()] == [said.id]
+
+    async def test_search_combines_with_contact_type(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        """q inside a contact-type section: the contact join and the search
+        EXISTS both reference uc_contacts and must not cancel each other out."""
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        guest_match = await _make_conversation(
+            db, inbox.id, (await _make_contact(db, name="Guy Eugene")).id
+        )
+        await _make_conversation(
+            db, inbox.id, (await _make_contact(db, name="Sneh Patel")).id
+        )
+        client_match = await _make_conversation(
+            db,
+            inbox.id,
+            (await _make_contact(db, name="Eugene Logistics", is_guest=False)).id,
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+
+        for contact_type, expected in (
+            ("guest", guest_match.id),
+            ("client", client_match.id),
+        ):
+            params = {"q": "eugene", "contact_type": contact_type}
+            resp = await ac.get(BASE + "/", params=params, headers=headers)
+            assert resp.status_code == 200
+            assert [row["id"] for row in resp.json()] == [expected]
+
+            counts = await ac.get(BASE + "/counts", params=params, headers=headers)
+            assert counts.status_code == 200
+            assert counts.json()["all"] == 1
+
+    async def test_search_combines_with_blocked_only(
+        self, uc_client: tuple, db: AsyncSession
+    ):
+        ac, _, token = uc_client
+        inbox = await _make_inbox(db)
+        blocked_match = await _make_conversation(
+            db,
+            inbox.id,
+            (await _make_contact(db, name="Spam Eugene", is_blocked=True)).id,
+        )
+        await _make_conversation(
+            db,
+            inbox.id,
+            (await _make_contact(db, name="Spam Other", is_blocked=True)).id,
+        )
+        await _make_conversation(
+            db, inbox.id, (await _make_contact(db, name="Guy Eugene")).id
+        )
+        headers = {"Authorization": f"Bearer {token}"}
+        params = {"q": "eugene", "blocked_only": "true"}
+
+        resp = await ac.get(BASE + "/", params=params, headers=headers)
+        assert resp.status_code == 200
+        assert [row["id"] for row in resp.json()] == [blocked_match.id]
+
+        counts = await ac.get(BASE + "/counts", params=params, headers=headers)
+        assert counts.status_code == 200
+        assert counts.json()["all"] == 1
+
 
 # ---------------------------------------------------------------------------
 # TestGetConversation

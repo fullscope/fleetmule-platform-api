@@ -44,7 +44,7 @@ def normalize_email(email: str | None) -> str | None:
 _PHONE_SEPARATORS = ("+", "-", "(", ")", " ", ".", "/", "\u00a0")
 
 
-def _digits_only(column):
+def digits_only(column):
     """Portable digits-only SQL expression for a free-text phone column.
 
     Nested ``replace()`` rather than ``regexp_replace`` because the test suite
@@ -94,7 +94,7 @@ def phone_column_matches(column, phone: str | None):
     digits = phone_match_digits(normalized)
     if not digits:
         return None
-    return sa.or_(column == normalized, _digits_only(column).in_(digits))
+    return sa.or_(column == normalized, digits_only(column).in_(digits))
 
 
 async def find_driver_for_phone(
@@ -131,7 +131,7 @@ async def find_driver_for_phone(
         .where(
             Driver.client_id == carrier_id,
             Driver.phone.is_not(None),
-            _digits_only(Driver.phone).in_(candidates),
+            digits_only(Driver.phone).in_(candidates),
         )
         .order_by(Driver.id.asc())
     )
