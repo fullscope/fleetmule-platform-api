@@ -65,6 +65,7 @@ from src.services.unifiedchat_service.calls.operator_identity import (
     user_id_from_identity,
 )
 from src.services.unifiedchat_service.calls.recording_auth import (
+    is_twilio_media_url,
     resolve_recording_auth,
 )
 from src.services.unifiedchat_service.conversation_member_service import add_member
@@ -574,6 +575,12 @@ async def get_call_recording(
 
     recording_url = data.get("call_recording_url")
     if not recording_url:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
+    # The URL is read off the message's attributes, which a message sent before
+    # the send route refused these keys may have had written by its sender:
+    # the credentials go to Twilio or nowhere.
+    if not is_twilio_media_url(recording_url):
+        logger.warning("twilio_recording_proxy_foreign_url", call_sid=call_sid)
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND)
 
     auth_sid, auth_secret = await resolve_recording_auth(db, message)

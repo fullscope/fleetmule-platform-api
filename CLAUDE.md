@@ -677,6 +677,17 @@ marks a message that arrived from a provider — ingest leaves it unset, every s
 path records the sender — which is how code tells the two kinds apart on rows
 written before the allowlist existed.
 
+Code that fetches what the attributes name still checks it, because rows
+written before the allowlist carry whatever their sender wrote, and a new write
+path is one forgotten check away from the same:
+
+- **Provider credentials go only to the provider's own hosts.** The recording
+  proxy and `RingCentralService.fetch_recording_media` check the URL
+  (`calls/recording_auth.is_twilio_media_url`, `_is_own_media_url`) before
+  attaching Basic auth or a bearer token. Without that check a message naming
+  its own `call_recording_url` received the Twilio keys — the platform's, for
+  an inbox with none of its own.
+
 ### MCP Server (src/mcp/)
 
 A FastMCP server is mounted at `settings.MCP_PATH`. It exposes the FastAPI app's tool-eligible routes as MCP tools via `FastMCP.from_fastapi`. Two auth paths:
