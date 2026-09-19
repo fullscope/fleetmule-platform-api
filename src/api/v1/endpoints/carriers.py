@@ -21,6 +21,7 @@ from fastapi import (
     Query,
     status,
 )
+from fleetmule_core.constants.required_documents import new_carrier_settings
 from fleetmule_core.exceptions import Conflict
 from fleetmule_core.models.carrier import Carrier as Client
 from fleetmule_core.models.carrier import UserClientMembership
@@ -424,7 +425,9 @@ async def create_carrier(
             )
 
     # Use db.add + db.flush so carrier.id is populated without committing.
-    carrier = Client(**carrier_in.model_dump())
+    # ``new_carrier_settings`` pins the carrier to the current required-documents
+    # baseline; carriers created before it keep resolving the legacy lists.
+    carrier = Client(**carrier_in.model_dump(), settings=new_carrier_settings())
     db.add(carrier)
     try:
         await db.flush()  # populates carrier.id without committing

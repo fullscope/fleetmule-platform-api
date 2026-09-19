@@ -1520,9 +1520,9 @@ class TestRequiredDocumentTypesEndpoint:
         admin_user: User,
         admin_token: str,
     ):
-        """Client with no settings returns the global DEFAULT_REQUIRED_DOCUMENTS constant."""
+        """A carrier with no settings predates baselines: it gets the legacy lists."""
         from fleetmule_core.constants.required_documents import (
-            DEFAULT_REQUIRED_DOCUMENTS,
+            LEGACY_REQUIRED_DOCUMENTS,
         )
 
         c = await _make_client_with_carrier_owner_access(
@@ -1536,7 +1536,7 @@ class TestRequiredDocumentTypesEndpoint:
 
         assert resp.status_code == 200
         data = resp.json()
-        assert data == DEFAULT_REQUIRED_DOCUMENTS
+        assert data == LEGACY_REQUIRED_DOCUMENTS
 
     @pytest.mark.asyncio
     async def test_required_types_with_client_override(
@@ -1548,7 +1548,7 @@ class TestRequiredDocumentTypesEndpoint:
     ):
         """Client with a driver override returns custom driver list; other keys fall back to globals."""
         from fleetmule_core.constants.required_documents import (
-            DEFAULT_REQUIRED_DOCUMENTS,
+            LEGACY_REQUIRED_DOCUMENTS,
         )
         from sqlalchemy.orm.attributes import flag_modified
 
@@ -1575,13 +1575,13 @@ class TestRequiredDocumentTypesEndpoint:
         assert data["driver"] == ["Custom Doc 1", "Custom Doc 2"]
 
         # All other entity types should fall back to global defaults
-        assert data["vehicle"] == DEFAULT_REQUIRED_DOCUMENTS["vehicle"]
-        assert data["truck"] == DEFAULT_REQUIRED_DOCUMENTS["truck"]
-        assert data["trailer"] == DEFAULT_REQUIRED_DOCUMENTS["trailer"]
+        assert data["vehicle"] == LEGACY_REQUIRED_DOCUMENTS["vehicle"]
+        assert data["truck"] == LEGACY_REQUIRED_DOCUMENTS["truck"]
+        assert data["trailer"] == LEGACY_REQUIRED_DOCUMENTS["trailer"]
         assert data["global_driver"] == []
         assert data["global_vehicle"] == []
-        assert data["carrier"] == DEFAULT_REQUIRED_DOCUMENTS["carrier"]
-        assert data["candidate"] == DEFAULT_REQUIRED_DOCUMENTS["candidate"]
+        assert data["carrier"] == LEGACY_REQUIRED_DOCUMENTS["carrier"]
+        assert data["candidate"] == LEGACY_REQUIRED_DOCUMENTS["candidate"]
 
     @pytest.mark.asyncio
     async def test_required_types_global_lists(
@@ -1593,7 +1593,7 @@ class TestRequiredDocumentTypesEndpoint:
     ):
         """Global driver/vehicle lists are returned alongside entity defaults."""
         from fleetmule_core.constants.required_documents import (
-            DEFAULT_REQUIRED_DOCUMENTS,
+            LEGACY_REQUIRED_DOCUMENTS,
         )
         from sqlalchemy.orm.attributes import flag_modified
 
@@ -1618,8 +1618,8 @@ class TestRequiredDocumentTypesEndpoint:
         data = resp.json()
         assert data["global_driver"] == ["Fleet Handbook"]
         assert data["global_vehicle"] == ["Fleet Permit"]
-        assert data["driver"] == DEFAULT_REQUIRED_DOCUMENTS["driver"]
-        assert data["truck"] == DEFAULT_REQUIRED_DOCUMENTS["truck"]
+        assert data["driver"] == LEGACY_REQUIRED_DOCUMENTS["driver"]
+        assert data["truck"] == LEGACY_REQUIRED_DOCUMENTS["truck"]
 
     @pytest.mark.asyncio
     async def test_required_types_legacy_vehicle_copies_to_truck_and_trailer(
