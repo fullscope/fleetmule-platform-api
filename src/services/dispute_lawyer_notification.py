@@ -44,6 +44,11 @@ from fleetmule_core.models.uc_inbox import UcInbox, UcInboxType
 from fleetmule_core.models.uc_message import ChannelType
 from fleetmule_core.models.user import User
 from fleetmule_core.services.docs.pdf import pdf_service
+from fleetmule_core.services.email_templates import (
+    Cta,
+    render_branded_email,
+    sanitize_display_name,
+)
 from fleetmule_core.settings import get_settings
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -620,15 +625,39 @@ def _build_email_body(
     sender_email: str | None,
     attached_filenames: list[str] | None = None,
 ) -> tuple[str, str]:
-    """Return (plain_text_body, html_body) for the lawyer notification email."""
+    """Return (plain_text_body, html_body) for the lawyer notification email.
+
+    ``html_body`` is wrapped in Fleetmule's branded layout
+    (``render_branded_email``) — logo header, a "Review Dispute" CTA button
+    mirroring the portal link already in the copy, and the standard footer.
+    This sender is transactional (a lawyer has just been assigned to a
+    dispute) so it carries no List-Unsubscribe headers — naturally true here
+    since the UnifiedChat mailbox-provider transport this sender goes
+    through never adds them regardless of what ``render_branded_email``
+    outputs.
+
+    ``render_branded_email`` also returns a plain-text alternative, but it
+    is **not** forwarded to the recipient: this sender is dispatched via
+    UnifiedChat's ``SendEmailService``/mailbox-provider transport
+    (``compliance_channel``-style ``send_text`` -> ``_dispatch_send`` ->
+    each provider's ``send_unifiedchat_email``), and that whole chain's
+    signature carries only ``body_html`` — no provider in
+    ``services/unifiedchat_service/providers/`` accepts a text/plain part.
+    ``text_body`` below is used solely as the UnifiedChat message's
+    ``content`` (the conversation list-view preview), not as a MIME
+    text/plain alternative. Wiring a real text/plain part through that
+    transport touches ``SendEmailService`` and every mailbox provider and is
+    out of scope for this content-only migration.
+    """
     import html as _html
 
     raw_summary = dispute.summary or "(no summary provided)"
     raw_actor = sender_email or "Fleetmule"
     attached = attached_filenames or []
+    lawyer_display_name = sanitize_display_name(lawyer.name)
 
     text_lines = [
-        f"Hello {lawyer.name},",
+        f"Hello {lawyer_display_name},",
         "",
         f"You have been assigned to assist with FMCSA violation dispute #{dispute.id}.",
         "",
@@ -653,11 +682,10 @@ def _build_email_body(
     ]
     text_body = "\n".join(text_lines)
 
-    safe_lawyer_name = _html.escape(lawyer.name)
+    safe_lawyer_name = _html.escape(lawyer_display_name)
     safe_summary = _html.escape(raw_summary)
     safe_message = _html.escape(message) if message else ""
     safe_actor = _html.escape(raw_actor)
-    safe_url = _html.escape(portal_url)
 
     message_block = (
         f"<p><strong>Message:</strong><br>{safe_message}</p>" if safe_message else ""
@@ -675,11 +703,19 @@ def _build_email_body(
         f"<p><strong>Summary:</strong><br>{safe_summary}</p>"
         f"{message_block}"
         f"{attachments_block}"
-        f"<p>Please review the case and respond at "
-        f"<a href='{safe_url}'>{safe_url}</a>.</p>"
+        f"<p>Please review the case and respond using the button below.</p>"
         f"<p>You can reply to this thread or contact us at "
         f"<a href='mailto:{safe_actor}'>{safe_actor}</a>.</p>"
         f"<p>Thank you,<br>Fleetmule Compliance Team</p>"
     )
 
-    return text_body, html_body
+    rendered = render_branded_email(
+        title=f"Dispute #{dispute.id} Assigned",
+        body_html=html_body,
+        cta=Cta(label="Review Dispute", url=portal_url),
+        # The body invites the lawyer to reply on-thread, so the footer must
+        # not say "do not reply". Requires fleetmule-core > v0.73.0 (reply_ok).
+        reply_ok=True,
+    )
+
+    return text_body, rendered.html
