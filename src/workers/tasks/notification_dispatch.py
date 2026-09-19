@@ -15,6 +15,8 @@ respected.
 
 from __future__ import annotations
 
+import hashlib
+
 import structlog
 from fleetmule_core.models.uc_automation_rule import UcAutomationRule
 from fleetmule_core.services.notification_automation_service import (
@@ -31,6 +33,7 @@ from src.services.telegram_destination_service import (
     get_connected_chat_ids,
 )
 from src.settings import settings
+from src.utils.email_errors import is_idempotency_conflict
 from src.workers.async_bridge import get_async_db, run_async
 from src.workers.celery_app import app
 
@@ -40,6 +43,74 @@ logger = structlog.get_logger()
 # ---------------------------------------------------------------------------
 # Email dispatch
 # ---------------------------------------------------------------------------
+
+
+def _notification_email_idempotency_key(
+    *, event_type: str, user_id: int, payload: dict
+) -> str:
+    """Build a Resend idempotency key that is a function of the body.
+
+    ``f"notif:{event_type}:{user_id}:{entity_id}"`` (the previous scheme)
+    omits ``title``/``message``/``ai_summary`` — everything
+    ``build_notification_email_html`` actually renders — so two *different*
+    notifications sharing an event type, user and entity collide on one key
+    with different bodies, which Resend rejects (EMAIL-DELIV-B). Worse,
+    a missing ``entity_id`` fell back to the literal string ``"na"``, so
+    every entity-less notification of that type for that user collapsed
+    onto a single key too.
+
+    Prefers the payload's own ``dedup_key`` when the sender set one
+    (``NotificationPayload.dedup_key`` — already unique to the occurrence and
+    carrier-scoped per fleetmule-core's own notification-dedup contract).
+    Otherwise falls back to a sha256 digest that covers every field
+    ``_send_notification_email_async`` actually renders into the email:
+    ``title``/``message``/``ai_summary`` (the body), ``entity_name`` (in the
+    subject), ``action_url`` (the CTA href) and ``client_id`` (resolves to
+    ``carrier_name``, which prefixes the subject and appears in "on behalf
+    of" copy — hashing the id rather than the resolved name avoids an extra
+    DB call here and is equally distinguishing, since the id determines the
+    name). The same notification content (a genuine retry, since Celery's
+    ``autoretry_for`` redelivers the identical ``payload`` dict) always
+    produces the same key, and any change to anything rendered into the
+    email always produces a different one. ``entity_id`` no longer defaults
+    to a shared sentinel — it simply is not part of the key unless a caller
+    set ``dedup_key`` or it shows up in the content hash below.
+    """
+    dedup_key = payload.get("dedup_key")
+    if dedup_key:
+        basis = f"notif:{event_type}:{user_id}:dedup:{dedup_key}"
+        if len(basis) > 256:
+            # A long sender-supplied dedup_key would otherwise be silently
+            # truncated by the final `basis[:256]` below — two different
+            # long keys that happen to share the same first ~230 characters
+            # would then collide on one Resend key. Hash the dedup_key
+            # itself instead so the whole string participates, not just its
+            # prefix; this only fires for the rare long key (the digest
+            # branch below is already always short).
+            dedup_digest = hashlib.sha256(dedup_key.encode("utf-8")).hexdigest()[:32]
+            basis = f"notif:{event_type}:{user_id}:dk:{dedup_digest}"
+    else:
+        canonical = "\x1f".join(
+            [
+                event_type,
+                str(user_id),
+                str(payload.get("client_id") or ""),
+                str(payload.get("entity_type") or ""),
+                str(
+                    payload.get("entity_id")
+                    if payload.get("entity_id") is not None
+                    else ""
+                ),
+                payload.get("entity_name") or "",
+                payload.get("title") or "",
+                payload.get("message") or "",
+                payload.get("ai_summary") or "",
+                payload.get("action_url") or "",
+            ]
+        )
+        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        basis = f"notif:{event_type}:{user_id}:{digest}"
+    return basis[:256]
 
 
 @app.task(
@@ -135,8 +206,9 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
             entity_name=payload.get("entity_name"),
         )
 
-        entity_id = payload.get("entity_id", "na")
-        idempotency_key = f"notif:{event_type.value}:{user_id}:{entity_id}"
+        idempotency_key = _notification_email_idempotency_key(
+            event_type=event_type.value, user_id=user_id, payload=payload
+        )
 
         email_service = get_default_email_service()
         try:
@@ -147,6 +219,19 @@ async def _send_notification_email_async(user_id: int, payload: dict) -> None:
                 idempotency_key=idempotency_key,
             )
         except Exception as exc:
+            if is_idempotency_conflict(exc):
+                # A body-mismatch rejection means the email was never sent
+                # and never retried — data loss, not a generic delivery
+                # error. Logged under its own name so it is alertable
+                # separately from every other send failure (EMAIL-DELIV-B).
+                logger.error(
+                    "resend_idempotency_key_collision",
+                    user_id=user_id,
+                    event_type=event_type.value,
+                    idempotency_key=idempotency_key,
+                    error=str(exc),
+                )
+                raise
             # Import ApiError lazily to avoid a hard dependency on agentmail at
             # module-level (provider may be resend or mock in some environments).
             try:

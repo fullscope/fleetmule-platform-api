@@ -252,8 +252,11 @@ class TestSendNotificationEmailAsync:
         mock_carrier = _make_mock_carrier(carrier_id=1, name="Happy Carrier")
 
         mock_db = MagicMock()
-        # db.get is called twice: once for User, once for Client
-        mock_db.get = AsyncMock(side_effect=[mock_user, mock_carrier])
+        # db.get is called twice per send (User, then Client); this test
+        # sends twice to compare the keys of two different notifications.
+        mock_db.get = AsyncMock(
+            side_effect=[mock_user, mock_carrier, mock_user, mock_carrier]
+        )
 
         mock_email_service = MagicMock()
         mock_email_service.send_notification_email = MagicMock()
@@ -264,11 +267,24 @@ class TestSendNotificationEmailAsync:
             client_id=1,
             entity_id=entity_id,
         )
+        # A second, materially different notification on the same
+        # (event_type, user_id, entity_id) triple — the shape the old coarse
+        # key scheme collided on.
+        other_payload = _make_payload(
+            event_type=event_type,
+            client_id=1,
+            entity_id=entity_id,
+            title="Different title",
+            message="Different message body.",
+        )
 
         with (
             patch(
                 "src.workers.tasks.notification_dispatch.get_async_db",
-                return_value=_db_ctx(mock_db),
+                # A fresh context manager per call — the async-generator-backed
+                # one `_db_ctx` returns is single-use, and this test sends
+                # twice.
+                side_effect=lambda: _db_ctx(mock_db),
             ),
             patch(
                 "fleetmule_core.integrations.email.get_default_email_service",
@@ -295,12 +311,21 @@ class TestSendNotificationEmailAsync:
             ),
         ):
             await _send_notification_email_async(user_id, payload)
+            await _send_notification_email_async(user_id, other_payload)
 
-        mock_email_service.send_notification_email.assert_called_once()
-        call_kwargs = mock_email_service.send_notification_email.call_args.kwargs
-        assert call_kwargs["to"] == "happy@example.com"
-        expected_key = f"notif:{event_type}:{user_id}:{entity_id}"
-        assert call_kwargs["idempotency_key"] == expected_key
+        assert mock_email_service.send_notification_email.call_count == 2
+        call1, call2 = mock_email_service.send_notification_email.call_args_list
+        assert call1.kwargs["to"] == "happy@example.com"
+        assert call2.kwargs["to"] == "happy@example.com"
+
+        # Assert the documented prefix rather than recomputing the hash with
+        # the function under test (that would be tautological).
+        prefix = f"notif:{event_type}:{user_id}:"
+        assert call1.kwargs["idempotency_key"].startswith(prefix)
+        assert call2.kwargs["idempotency_key"].startswith(prefix)
+        # Two different notifications on the same (event_type, user_id,
+        # entity_id) triple must never share a key.
+        assert call1.kwargs["idempotency_key"] != call2.kwargs["idempotency_key"]
 
     async def test_email_forwards_entity_name_to_subject_builder(self):
         """ENG-530: entity_name must reach the subject builder so notices for
@@ -360,6 +385,163 @@ class TestSendNotificationEmailAsync:
 
         mock_builder.assert_called_once()
         assert mock_builder.call_args.kwargs["entity_name"] == "Jane Driver"
+
+
+# ---------------------------------------------------------------------------
+# _notification_email_idempotency_key tests (EMAIL-DELIV-B, root cause 2)
+#
+# Old scheme: f"notif:{event_type}:{user_id}:{entity_id}" — omitted
+# title/message/ai_summary (everything the email body is actually built
+# from) and defaulted a missing entity_id to the literal "na", collapsing
+# every entity-less notification of that type/user onto one key. Two
+# different notifications sharing that triple got the same Resend
+# idempotency key with different bodies -> 400, and the second was never
+# delivered.
+# ---------------------------------------------------------------------------
+
+
+class TestNotificationEmailIdempotencyKey:
+    def _key(self, **overrides) -> str:
+        from src.workers.tasks.notification_dispatch import (
+            _notification_email_idempotency_key,
+        )
+
+        payload = {
+            "title": "Title",
+            "message": "Message",
+            "entity_id": 42,
+            "entity_type": "driver",
+        }
+        payload.update(overrides.pop("payload", {}))
+        return _notification_email_idempotency_key(
+            event_type=overrides.pop("event_type", "candidate_application_submitted"),
+            user_id=overrides.pop("user_id", 7),
+            payload=payload,
+        )
+
+    def test_identical_content_produces_identical_key(self):
+        """A genuine retry (Celery redelivers the same payload dict) must
+        reuse the same key so Resend sees a matching body."""
+        k1 = self._key()
+        k2 = self._key()
+        assert k1 == k2
+
+    def test_different_title_produces_different_key(self):
+        k1 = self._key(payload={"title": "First notice"})
+        k2 = self._key(payload={"title": "Second notice"})
+        assert k1 != k2
+
+    def test_different_message_produces_different_key(self):
+        k1 = self._key(payload={"message": "Body one"})
+        k2 = self._key(payload={"message": "Body two"})
+        assert k1 != k2
+
+    def test_different_ai_summary_produces_different_key(self):
+        k1 = self._key(payload={"ai_summary": "Summary one"})
+        k2 = self._key(payload={"ai_summary": "Summary two"})
+        assert k1 != k2
+
+    def test_two_distinct_notifications_same_triple_do_not_collide(self):
+        """Two DIFFERENT notifications sharing (event_type, user_id,
+        entity_id) — the exact shape that collided under the old scheme —
+        must never share a key."""
+        k1 = self._key(
+            payload={"title": "Screening ordered", "message": "MVR ordered."}
+        )
+        k2 = self._key(
+            payload={"title": "Screening completed", "message": "MVR came back."}
+        )
+        assert k1 != k2
+
+    def test_entity_less_notifications_no_longer_share_the_na_sentinel(self):
+        """Missing entity_id must not fall back to a shared ``"na"`` key —
+        two different entity-less notifications for the same user/event get
+        different keys, and neither embeds the old sentinel."""
+        k1 = self._key(
+            payload={
+                "entity_id": None,
+                "entity_type": None,
+                "title": "Digest ready",
+                "message": "Your daily digest is ready.",
+            }
+        )
+        k2 = self._key(
+            payload={
+                "entity_id": None,
+                "entity_type": None,
+                "title": "Balance low",
+                "message": "Your balance has gone negative.",
+            }
+        )
+        assert k1 != k2
+        assert ":na" not in k1
+        assert ":na" not in k2
+
+    def test_dedup_key_is_preferred_when_present(self):
+        """A sender-supplied ``dedup_key`` (already carrier-scoped and unique
+        to the occurrence per fleetmule-core's notification service) wins
+        over the content hash."""
+        key = self._key(
+            payload={"dedup_key": "brief:7:2026-09-19"},
+            event_type="daily_brief_ready",
+            user_id=3,
+        )
+        assert key == "notif:daily_brief_ready:3:dedup:brief:7:2026-09-19"
+
+    def test_key_is_bounded_at_256_chars(self):
+        key = self._key(
+            payload={"title": "T" * 500, "message": "M" * 500, "ai_summary": "A" * 500}
+        )
+        assert len(key) <= 256
+
+    def test_different_action_url_produces_different_key(self):
+        """``action_url`` is the email's CTA href — rendered content, and
+        must be covered by the hash like title/message/ai_summary."""
+        k1 = self._key(payload={"action_url": "/carriers/1/hiring/42"})
+        k2 = self._key(payload={"action_url": "/carriers/1/hiring/99"})
+        assert k1 != k2
+
+    def test_different_entity_name_produces_different_key(self):
+        """``entity_name`` appears in the rendered subject."""
+        k1 = self._key(payload={"entity_name": "Jane Driver"})
+        k2 = self._key(payload={"entity_name": "John Driver"})
+        assert k1 != k2
+
+    def test_different_client_id_produces_different_key(self):
+        """``client_id`` resolves to ``carrier_name``, which prefixes the
+        subject and appears in "on behalf of" copy — two notifications that
+        are otherwise textually identical but for different carriers must
+        not collide."""
+        k1 = self._key(payload={"client_id": 1})
+        k2 = self._key(payload={"client_id": 2})
+        assert k1 != k2
+
+    def test_dedup_key_over_256_chars_is_hashed_not_truncated(self):
+        """A long sender-supplied ``dedup_key`` must not be silently
+        truncated by the trailing ``basis[:256]`` — two different long keys
+        sharing the same prefix (differing only past the truncation point)
+        would otherwise collide on one Resend idempotency key."""
+        long_prefix = "x" * 250
+        dedup_key_a = f"{long_prefix}-AAAA-tail-one"
+        dedup_key_b = f"{long_prefix}-BBBB-tail-two"
+
+        naive_basis_a = f"notif:evt:1:dedup:{dedup_key_a}"
+        assert len(naive_basis_a) > 256, "fixture must exceed the 256-char bound"
+        assert naive_basis_a[:256] == (f"notif:evt:1:dedup:{dedup_key_b}"[:256]), (
+            "fixture must share every character up to the 256-char truncation point"
+        )
+
+        key_a = self._key(
+            payload={"dedup_key": dedup_key_a}, event_type="evt", user_id=1
+        )
+        key_b = self._key(
+            payload={"dedup_key": dedup_key_b}, event_type="evt", user_id=1
+        )
+
+        assert key_a != key_b
+        assert len(key_a) <= 256
+        assert len(key_b) <= 256
+        assert key_a.startswith("notif:evt:1:dk:")
 
 
 # ---------------------------------------------------------------------------

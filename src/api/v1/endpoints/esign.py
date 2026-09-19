@@ -2523,8 +2523,6 @@ async def create_agreement(
                 MessageRejectedError,
             )
 
-            from src.utils.email_compat import idem_kwargs
-
             signers_to_email = (
                 created_signers
                 if effective_signer_order_mode == "parallel"
@@ -2540,7 +2538,7 @@ async def create_agreement(
                         agreement_title=agreement_title,
                         signing_url=signing_url,
                         client_name=client.name,
-                        **idem_kwargs(
+                        idempotency_key=(
                             f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:req"
                         ),
                     )
@@ -2794,8 +2792,6 @@ async def notify_esign_agreement(
             MessageRejectedError,
         )
 
-        from src.utils.email_compat import idem_kwargs
-
         notified_count = 0
         for signer_to_email in signers_to_email:
             signing_url = f"{settings.FRONTEND_BASE_URL}/sign/{agreement.uuid}/{signer_to_email.token}"
@@ -2807,7 +2803,7 @@ async def notify_esign_agreement(
                     agreement_title=agreement_title,
                     signing_url=signing_url,
                     client_name=client.name,
-                    **idem_kwargs(
+                    idempotency_key=(
                         f"esign:agr:{agreement.id}:sgn:{signer_to_email.id}:notify:{ts}"
                     ),
                 )
@@ -3727,8 +3723,6 @@ async def create_package(
                 MessageRejectedError,
             )
 
-            from src.utils.email_compat import idem_kwargs
-
             # Flush so all agreements and signers have DB-assigned ids and tokens.
             await db.flush()
 
@@ -3756,7 +3750,7 @@ async def create_package(
                             agreement_title=agr_title,
                             signing_url=individual_signing_url,
                             client_name=client.name,
-                            **idem_kwargs(
+                            idempotency_key=(
                                 f"esign:agr:{pkg_agr.id}:sgn:{agr_signer.id}:req"
                             ),
                         )
@@ -3790,8 +3784,6 @@ async def create_package(
                     MessageRejectedError,
                 )
 
-                from src.utils.email_compat import idem_kwargs
-
                 try:
                     email_service.send_esign_package_request(
                         signer_name=signer_name,
@@ -3801,7 +3793,7 @@ async def create_package(
                         document_names=template_names,
                         signing_url=signing_url,
                         client_name=client.name,
-                        **idem_kwargs(f"esign:pkg:{package.id}:req"),
+                        idempotency_key=f"esign:pkg:{package.id}:req",
                     )
                 except MessageRejectedError as exc:
                     logger.warning(
@@ -4057,8 +4049,6 @@ async def notify_esign_package(
             MessageRejectedError,
         )
 
-        from src.utils.email_compat import idem_kwargs
-
         notified_count = 0
 
         if is_parallel:
@@ -4095,7 +4085,7 @@ async def notify_esign_package(
                         agreement_title=agr_title,
                         signing_url=individual_signing_url,
                         client_name=client.name,
-                        **idem_kwargs(
+                        idempotency_key=(
                             f"esign:agr:{agr.id}:sgn:{signer.id}:notify:{ts}"
                         ),
                     )
@@ -4161,7 +4151,7 @@ async def notify_esign_package(
                     document_names=document_names,
                     signing_url=signing_url,
                     client_name=client.name,
-                    **idem_kwargs(f"esign:pkg:{package.id}:notify:{ts}"),
+                    idempotency_key=f"esign:pkg:{package.id}:notify:{ts}",
                 )
             except MessageRejectedError as exc:
                 logger.warning(
