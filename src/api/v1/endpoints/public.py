@@ -880,6 +880,8 @@ async def patch_consents(
             app_email = body.send_copy_email
             if not app_email:
                 return
+            import hashlib
+
             from fleetmule_core.integrations.email import get_email_service
             from fleetmule_core.services.docs.pdf import pdf_service
 
@@ -890,7 +892,17 @@ async def patch_consents(
                 logger.debug("client_name_lookup_failed", exc_info=True)
                 client_name = "your carrier"
             driver_name = f"{driver.first_name} {driver.last_name}"
-            signed_date = datetime.now(UTC).strftime("%Y-%m-%d")
+            # Pin the visible "signed" date to the stored signature record's
+            # own timestamp rather than wall-clock time at send time — a
+            # fixed per-driver idempotency key (below) combined with
+            # `datetime.now(UTC)` here regenerated a different PDF body on
+            # every retry within Resend's 24h idempotency window, which
+            # Resend rejects as a body mismatch (EMAIL-DELIV-B). `updated_at`
+            # only moves when the application row actually changes (e.g. a
+            # genuine re-signing); a bare retry of the same submission does
+            # not touch it.
+            signed_at = app.updated_at or app.created_at or datetime.now(UTC)
+            signed_date = signed_at.strftime("%Y-%m-%d")
             pdf_bytes = pdf_service.generate_all_consents_pdf(
                 driver_name=driver_name,
                 signature_name=app.signature_name or driver_name,
@@ -906,17 +918,60 @@ async def patch_consents(
                     else None
                 ),
             )
-            from src.utils.email_compat import idem_kwargs
+
+            # The idempotency key must be a function of the *inputs* that
+            # determine the signing, not of the rendered bytes: fleetmule-core's
+            # PDF writer currently stamps a wall-clock `/CreationDate` and a
+            # per-run `/ID` (confirmed empirically — two calls with identical
+            # arguments produce different bytes), so keying on `pdf_bytes`
+            # would mint a fresh key on every attempt and defeat idempotency
+            # entirely (a genuine retry would never dedupe against itself).
+            # Keying on the deterministic fields the PDF is built from means a
+            # true retry of the same signing (same `signed_date`, signature,
+            # SSN, license, recipient) reuses the same key, and a materially
+            # different signing always gets a different one. fleetmule-core is
+            # separately making the renderer byte-stable (reportlab
+            # `invariant` mode); once that ships, a retry's body will also
+            # match and Resend will dedupe cleanly. Until then a genuine retry
+            # still hits Resend's body-mismatch rejection exactly as before
+            # the fix — no regression, and critically no duplicate SSN-bearing
+            # PDF is sent (`is_idempotency_conflict` below still classifies
+            # that rejection distinctly from a generic send failure).
+            canonical = "\x1f".join(
+                [
+                    signed_date,
+                    app.signature_name or driver_name,
+                    app.signature_data or "",
+                    app.ssn_decrypted or "",
+                    driver.license_number or "",
+                    app_email,
+                ]
+            )
+            digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+            idempotency_key = f"public:consent:{driver.id}:confirm:{digest}"
 
             get_email_service().send_consents_confirmation(
                 driver,
                 client_name,
                 pdf_bytes,
                 to_email=app_email,
-                **idem_kwargs(f"public:consent:{driver.id}:confirm"),
+                idempotency_key=idempotency_key,
             )
-        except Exception:
-            logger.exception("consent_email_failed", driver_id=driver.id)
+        except Exception as exc:
+            from src.utils.email_errors import is_idempotency_conflict
+
+            if is_idempotency_conflict(exc):
+                # A body-mismatch rejection means the email was never sent
+                # and never retried — data loss, not a generic delivery
+                # error. Logged under its own name so it is alertable
+                # separately from every other send failure (EMAIL-DELIV-B).
+                logger.error(
+                    "resend_idempotency_key_collision",
+                    driver_id=driver.id,
+                    error=str(exc),
+                )
+            else:
+                logger.exception("consent_email_failed", driver_id=driver.id)
 
     background_tasks.add_task(_send_consent_email)
 
@@ -1864,6 +1919,9 @@ async def sign_application(
             app_email = signature_in.send_copy_email
             if not app_email:
                 return
+            import hashlib
+            import json
+
             from fleetmule_core.integrations.email import get_email_service
             from fleetmule_core.services.docs.pdf import pdf_service
 
@@ -1900,17 +1958,68 @@ async def sign_application(
             pdf_bytes = pdf_service.generate_application_pdf(
                 app_data=res, driver_name=driver_name
             )
-            from src.utils.email_compat import idem_kwargs
+
+            # Same reasoning as the consent-confirmation path above
+            # (EMAIL-DELIV-B): key on the deterministic inputs the PDF is
+            # built from, not on `pdf_bytes` — fleetmule-core's renderer is
+            # not currently byte-stable, so a bytes-based key would mint a
+            # new key on every attempt and never dedupe. ``created_at`` /
+            # ``updated_at`` are stripped from the hashed payload since they
+            # are DB bookkeeping, not signing content.
+            #
+            # Unlike the consent path, this key is NOT pinned to be stable
+            # across a retry: `res` carries `app_obj.submitted_at`, which
+            # `sign_application` sets fresh to `datetime.now(UTC)` on every
+            # call (above, at the top of this endpoint) — there is no stored
+            # signing timestamp to pin it to the way `app.updated_at` pins
+            # the consent path. So the key moves with the body on every
+            # attempt, by construction. That is still safe: the invariant
+            # this fix guarantees is "same body -> same key, different body
+            # -> different key", never "every retry must dedupe" — a moving
+            # key can never produce Resend's body-mismatch rejection (the key
+            # is only ever reused when the body is unchanged), it just means
+            # a double-submit here sends two emails instead of being
+            # deduped. That matches this endpoint's existing double-submit
+            # behavior everywhere else (activity log, notifications, etc. all
+            # fire again too) rather than being a new regression.
+            def _strip_volatile(obj: object) -> object:
+                if isinstance(obj, dict):
+                    return {
+                        k: _strip_volatile(v)
+                        for k, v in obj.items()
+                        if k not in {"created_at", "updated_at"}
+                    }
+                if isinstance(obj, list):
+                    return [_strip_volatile(v) for v in obj]
+                return obj
+
+            canonical = json.dumps(_strip_volatile(res), sort_keys=True, default=str)
+            digest = hashlib.sha256(
+                (canonical + "\x1f" + app_email).encode("utf-8")
+            ).hexdigest()[:32]
+            idempotency_key = f"public:app:{driver.id}:confirm:{digest}"
 
             get_email_service().send_application_confirmation(
                 driver,
                 client_name,
                 pdf_bytes,
                 to_email=app_email,
-                **idem_kwargs(f"public:app:{driver.id}:confirm"),
+                idempotency_key=idempotency_key,
             )
-        except Exception:
-            logger.exception("application_email_failed", driver_id=driver.id)
+        except Exception as exc:
+            from src.utils.email_errors import is_idempotency_conflict
+
+            if is_idempotency_conflict(exc):
+                # See consent-confirmation path above (EMAIL-DELIV-B): a
+                # body-mismatch rejection is data loss, not a generic
+                # delivery error, and must be alertable on its own.
+                logger.error(
+                    "resend_idempotency_key_collision",
+                    driver_id=driver.id,
+                    error=str(exc),
+                )
+            else:
+                logger.exception("application_email_failed", driver_id=driver.id)
 
     background_tasks.add_task(_send_application_email)
 
@@ -3758,8 +3867,6 @@ async def sign_esign_document(
             for sc in signer_email_copies:
                 if sc["send_copy_email"]:
                     try:
-                        from src.utils.email_compat import idem_kwargs
-
                         await asyncio.get_running_loop().run_in_executor(
                             None,
                             partial(
@@ -3769,7 +3876,7 @@ async def sign_esign_document(
                                 agreement_title=agreement_title,
                                 client_name=client_name,
                                 pdf_bytes=signed_pdf_bytes,
-                                **idem_kwargs(
+                                idempotency_key=(
                                     f"esign:agr:{agreement.id}:sgn:{sc['id']}:copy"
                                 ),
                             ),
@@ -3822,8 +3929,6 @@ async def sign_esign_document(
             # Send next-signer email (non-blocking). Wrap in try/except so that
             # an email failure after commit does not return a 500 to the signer.
             try:
-                from src.utils.email_compat import idem_kwargs
-
                 await asyncio.get_running_loop().run_in_executor(
                     None,
                     partial(
@@ -3833,7 +3938,7 @@ async def sign_esign_document(
                         agreement_title=agreement_title,
                         signing_url=signing_url,
                         client_name=next_signer_carrier_name,
-                        **idem_kwargs(
+                        idempotency_key=(
                             f"esign:agr:{agreement.id}:sgn:{next_signer.id}:req"
                         ),
                     ),

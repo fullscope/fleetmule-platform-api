@@ -1,6 +1,7 @@
 """Integration tests for the self-service password-reset flow."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock, patch
 
 import jwt
 import pytest
@@ -46,6 +47,26 @@ class TestForgotPassword:
 
         assert response.status_code == 202
         assert "reset link" in response.json()["detail"].lower()
+
+    @pytest.mark.asyncio
+    async def test_sends_email_with_idempotency_key(
+        self, client: AsyncClient, test_user: User
+    ):
+        """EMAIL-DELIV-B A4: the reset email must carry an idempotency_key
+        (previously missing, which fired
+        ``resend_send_missing_idempotency_key``)."""
+        mock_email = MagicMock()
+
+        with patch(
+            "fleetmule_core.integrations.email.get_email_service",
+            return_value=mock_email,
+        ):
+            response = await client.post(FORGOT_URL, json={"email": test_user.email})
+
+        assert response.status_code == 202
+        mock_email.send_notification_email.assert_called_once()
+        call_kwargs = mock_email.send_notification_email.call_args.kwargs
+        assert call_kwargs["idempotency_key"].startswith(f"pwreset:{test_user.id}:")
 
     @pytest.mark.asyncio
     async def test_rejects_invalid_email_shape(self, client: AsyncClient):

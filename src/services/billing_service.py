@@ -416,8 +416,6 @@ async def notify_billing_owner_low_balance(
     throttled to once per recipient per day through a date-stamped idempotency
     key so repeated clicks can't spam them. Returns the number of people emailed.
     """
-    from src.utils.email_compat import idem_kwargs  # noqa: PLC0415
-
     owner = await balance_service.resolve_billing_owner(db, carrier_id)
     if owner is None:
         logger.warning("notify_owner_no_owner", carrier_id=carrier_id)
@@ -464,7 +462,7 @@ async def notify_billing_owner_low_balance(
                 html=html,
                 from_email=from_email,
                 # Per-recipient, per-day key — throttles each address separately.
-                **idem_kwargs(f"balance-nudge:{recipient.id}:{today}"),
+                idempotency_key=f"balance-nudge:{recipient.id}:{today}",
             )
             notified += 1
         except Exception:

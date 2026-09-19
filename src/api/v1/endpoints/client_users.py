@@ -267,13 +267,11 @@ async def invite_client_user(
             try:
                 from fleetmule_core.integrations.email import get_email_service
 
-                from src.utils.email_compat import idem_kwargs
-
                 get_email_service().send_user_invite(
                     to_email=user.email,
                     first_name=user.first_name,
                     temporary_password=raw_password,
-                    **idem_kwargs(f"client_user:invite:{client.id}:user:{user.id}"),
+                    idempotency_key=f"client_user:invite:{client.id}:user:{user.id}",
                 )
             except Exception:
                 log.exception("client_user_invite_email_failed", user_id=user.id)
