@@ -687,6 +687,9 @@ path is one forgotten check away from the same:
   attaching Basic auth or a bearer token. Without that check a message naming
   its own `call_recording_url` received the Twilio keys — the platform's, for
   an inbox with none of its own.
+- **The inbox voice pipeline listens only where `sender_id is None`**
+  (`conversation/voice_transcription.py`), for the recordings it fetches and
+  for the transcription record it trusts.
 
 ### MCP Server (src/mcp/)
 
