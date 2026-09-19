@@ -8,6 +8,23 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 # job title never fails an otherwise-valid send.
 _SIGNATURE_FIELD_MAX_LEN = 100
 
+#: The ``content_attributes`` a sender may supply, and the type of each. Every
+#: other key on a message's attributes is the platform's own — provider ids,
+#: attachment locations and cached download URLs, call recordings — and is read
+#: back as the platform's word: the attachment and recording proxies fetch what
+#: those name, some with provider credentials, and return the bytes. The send
+#: services store what they are given, so a key allowed here is a key a sender
+#: can plant.
+SENDER_CONTENT_ATTRIBUTES: dict[str, type] = {
+    # The message being answered: a Telegram reply, and the quote the inbox shows.
+    "reply_to_message": dict,
+    # Email threading header.
+    "in_reply_to": str,
+    "subject": str,
+    # A rich email body; persisted and rendered through the inbox's sanitiser.
+    "body_html": str,
+}
+
 
 class MessageCreate(BaseModel):
     content: str | None = None
@@ -27,6 +44,50 @@ class MessageCreate(BaseModel):
     include_sender_name: bool = False
     # Sender's role label, used as the second line of the appended signature.
     sender_role: str | None = None
+
+    @field_validator("content_attributes")
+    @classmethod
+    def _only_sender_attributes(cls, value: dict | None) -> dict | None:
+        """Refuse any attribute a sender does not supply (``SENDER_CONTENT_ATTRIBUTES``).
+
+        Refused rather than dropped: the agent can call this route, and a key
+        quietly discarded reads to it as a key that was set.
+        """
+        if not value:
+            return value
+        unknown = sorted(set(value) - SENDER_CONTENT_ATTRIBUTES.keys())
+        if unknown:
+            raise ValueError(
+                "content_attributes accepts only "
+                f"{', '.join(sorted(SENDER_CONTENT_ATTRIBUTES))}; "
+                f"not {', '.join(unknown)}"
+            )
+        for key, expected in SENDER_CONTENT_ATTRIBUTES.items():
+            if key in value and not isinstance(value[key], expected):
+                raise ValueError(
+                    f"content_attributes.{key} must be "
+                    f"{'an object' if expected is dict else 'a string'}"
+                )
+        return value
+
+    @field_validator("message_type")
+    @classmethod
+    def _outgoing_only(cls, value: str) -> str:
+        # A message somebody sends is outgoing. Taking the caller's word would
+        # let them file an inbound message the contact never sent — which the
+        # autopilot and the inbox analysis then act on as the contact's.
+        if value != MessageType.outgoing:
+            raise ValueError("This route sends messages; message_type is outgoing")
+        return value
+
+    @field_validator("content_type")
+    @classmethod
+    def _text_only(cls, value: str) -> str:
+        # Files go through ``/file``, which stores what it uploaded; a text
+        # message labelled a call or a recording is a forged one.
+        if value != ContentType.text:
+            raise ValueError("This route sends text; send files through /file")
+        return value
 
     @field_validator("sender_name", "sender_role")
     @classmethod
