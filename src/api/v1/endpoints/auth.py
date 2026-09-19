@@ -318,12 +318,21 @@ async def forgot_password(
         f"?token={urllib.parse.quote(token, safe='')}"
     )
     try:
+        import hashlib
+
         from fleetmule_core.integrations.email import get_email_service
 
+        # Each call mints a brand-new token (embeds its own `exp`), so this
+        # key is effectively unique per request — it exists to stop
+        # `resend_send_missing_idempotency_key` from firing here, not to
+        # dedupe retries (there is nothing stable to dedupe on: a resend on
+        # retry is the intended behavior for "forgot password").
+        token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
         get_email_service().send_notification_email(
             to=user.email,
             subject="Reset your Fleetmule password",
             html=_password_reset_email_html(user.first_name, reset_url),
+            idempotency_key=f"pwreset:{user.id}:{token_fingerprint}",
         )
         logger.info("password_reset_email_sent", user_id=user.id)
     except Exception as exc:
