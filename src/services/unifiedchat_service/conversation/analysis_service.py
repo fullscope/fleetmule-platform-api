@@ -996,6 +996,17 @@ class ConversationAnalysisService:
         due_date = proposed.due_date or (
             datetime.now(UTC).date() + timedelta(days=DEFAULT_AI_TASK_DUE_DAYS)
         )
+        # The model names the message by id, and it can name one it was never
+        # shown — another thread's, or none at all, which the foreign key
+        # rejects and fails the run. Only a message this run read is kept.
+        source_message_id = proposed.source_message_id
+        if source_message_id is not None and source_message_id not in message_by_id:
+            logger.info(
+                "conversation_analysis_source_message_not_in_batch",
+                conversation_id=conversation.id,
+                proposed_source_message_id=source_message_id,
+            )
+            source_message_id = None
         task = Task(
             client_id=carrier_id,
             title=proposed.title,
@@ -1011,7 +1022,7 @@ class ConversationAnalysisService:
             created_by=None,
             created_source=TaskCreatedSource.ai_agent,
             source_conversation_id=conversation.id,
-            source_message_id=proposed.source_message_id,
+            source_message_id=source_message_id,
             ai_dedup_key=dedup_key or None,
         )
         await task.save(self.db)

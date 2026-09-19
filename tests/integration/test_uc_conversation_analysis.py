@@ -326,6 +326,45 @@ class TestTaskCreation:
         ).all()
         assert {s.title for s in subs} == {"CDL", "medical card", "SSN card"}
 
+    async def test_source_message_is_kept_only_if_the_run_was_shown_it(
+        self, db: AsyncSession
+    ):
+        """The model names the task's source message by id. One it was shown
+        is kept; one from another thread is dropped rather than stored, since
+        a task pointing into a thread it did not come from sends whoever opens
+        it to the wrong message."""
+        _other_conv, other_msg = await _make_conversation_with_message(db)
+        conv, msg = await _make_conversation_with_message(db)
+        service, _ = _make_service(db)
+
+        shown = ProposedTask(
+            title="Collect CDL", dedup_key="collect-cdl-shown", source_message_id=msg.id
+        )
+        with _patch_agent(_output(shown)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+        foreign = ProposedTask(
+            title="Verify MVR",
+            dedup_key="verify-mvr-foreign",
+            source_message_id=other_msg.id,
+        )
+        with _patch_agent(_output(foreign)):
+            await service.process(
+                {"conversation_id": conv.id, "trigger_message_id": msg.id}
+            )
+
+        by_key = {
+            t.ai_dedup_key: t
+            for t in (
+                await db.exec(
+                    select(Task).where(Task.source_conversation_id == conv.id)
+                )
+            ).all()
+        }
+        assert by_key["collect-cdl-shown"].source_message_id == msg.id
+        assert by_key["verify-mvr-foreign"].source_message_id is None
+
     async def test_creates_ai_task_with_provenance_and_subtasks(self, db: AsyncSession):
         conv, msg = await _make_conversation_with_message(db)
         service, dispatcher = _make_service(db)
