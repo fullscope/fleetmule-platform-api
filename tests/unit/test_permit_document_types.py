@@ -116,16 +116,9 @@ class TestPermitDocTypeAliases:
         could never appear on a vehicle — it would be dead config."""
         from fleetmule_core.constants.required_documents import (
             DEFAULT_REQUIRED_DOCUMENTS,
-            LEGACY_REQUIRED_DOCUMENTS,
         )
 
-        # Either baseline counts: carriers created before the current one still
-        # resolve the legacy vehicle list, which is where these aliases live.
-        vehicle_docs = {
-            d.lower()
-            for defaults in (LEGACY_REQUIRED_DOCUMENTS, DEFAULT_REQUIRED_DOCUMENTS)
-            for d in defaults["vehicle"]
-        }
+        vehicle_docs = {d.lower() for d in DEFAULT_REQUIRED_DOCUMENTS["vehicle"]}
         for aliases in PERMIT_DOC_TYPE_ALIASES.values():
             for alias in aliases:
                 assert alias.lower() in vehicle_docs
