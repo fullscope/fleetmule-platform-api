@@ -3,6 +3,7 @@
 import re
 from datetime import UTC, datetime
 from io import BytesIO
+from unittest.mock import MagicMock, patch
 
 import pytest
 import stripe
@@ -12,6 +13,7 @@ from fleetmule_core.models.carrier_role import CarrierRole
 from fleetmule_core.models.user import SystemRoleEnum, User
 from fleetmule_core.models.user_carrier_role import UserCarrierRole
 from fleetmule_core.services.billing import balance_service
+from fleetmule_core.services.email_templates import BRANDED_FOOTER_MARKER
 from httpx import AsyncClient
 from openpyxl import load_workbook
 from sqlmodel import select
@@ -1381,3 +1383,56 @@ class TestHistoryExports:
         carrier_width = re.search(r"<th class='' width='([^']+)'>Carrier<", items)
         assert carrier_width, "Carrier header is missing its width"
         assert f"<td class='' width='{carrier_width.group(1)}'></td>" in items
+
+
+class TestReceiptEmailContent:
+    """EMAIL-DELIV-C: the receipt email is rendered through the branded layout."""
+
+    async def test_receipt_email_is_branded_and_unsubscribable_false(
+        self, db: AsyncSession, test_user
+    ):
+        from src.services import billing_service
+
+        topup = Topup(
+            user_id=test_user.id,
+            amount_cents=12345,
+            status=TopupStatus.succeeded,
+            receipt_number="FM-RCPT-0001",
+        )
+        await topup.save(db)
+
+        mock_email = MagicMock()
+        mock_email.get_inbox = MagicMock(return_value="notifications@fleetmule.com")
+        mock_email._send_email_raw = MagicMock(return_value=True)
+
+        with (
+            patch(
+                "src.services.billing_service.receipt_service.build_receipt_pdf",
+                return_value=b"%PDF-fake",
+            ),
+            patch(
+                "src.services.billing_service.get_s3_service",
+                return_value=MagicMock(upload_file=MagicMock(return_value=True)),
+            ),
+            patch(
+                "src.services.billing_service.get_email_service",
+                return_value=mock_email,
+            ),
+        ):
+            await billing_service.generate_and_deliver_receipt(db, topup)
+
+        assert mock_email._send_email_raw.call_count == 1
+        call_kwargs = mock_email._send_email_raw.call_args.kwargs
+        assert call_kwargs["to"] == test_user.email
+
+        # Branded wrapper + text alternative reach the provider, the original
+        # copy (amount, receipt number) survives verbatim, and a receipt is
+        # transactional-critical — never unsubscribable.
+        assert BRANDED_FOOTER_MARKER in call_kwargs["html"]
+        assert "$123.45" in call_kwargs["html"]
+        assert "FM-RCPT-0001" in call_kwargs["html"]
+        assert call_kwargs["text"]
+        assert "$123.45" in call_kwargs["text"]
+        assert call_kwargs["unsubscribable"] is False
+        # The attachment path is untouched by the wrapper migration.
+        assert call_kwargs["attachments"][0]["filename"] == "FM-RCPT-0001.pdf"

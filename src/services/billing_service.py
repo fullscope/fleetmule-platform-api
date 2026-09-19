@@ -11,6 +11,7 @@ if the user clicks before the worker has finished.
 from __future__ import annotations
 
 import asyncio
+import html
 from datetime import UTC, datetime
 
 import stripe
@@ -26,6 +27,11 @@ from fleetmule_core.models.billing import (
 )
 from fleetmule_core.models.user import User
 from fleetmule_core.services.billing import balance_service, receipt_service
+from fleetmule_core.services.email_templates import (
+    Cta,
+    render_branded_email,
+    sanitize_display_name,
+)
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
@@ -45,10 +51,12 @@ async def _find_topup_by_intent(
 
 def _receipt_email_html(topup: Topup, receipt_number: str) -> str:
     amount = f"${topup.amount_cents / 100:,.2f}"
+    safe_amount = html.escape(amount)
+    safe_receipt_number = html.escape(receipt_number)
     return (
         f"<p>Thanks for your payment.</p>"
-        f"<p>Your balance top-up of <strong>{amount}</strong> was successful. "
-        f"Your receipt (<strong>{receipt_number}</strong>) is attached as a PDF "
+        f"<p>Your balance top-up of <strong>{safe_amount}</strong> was successful. "
+        f"Your receipt (<strong>{safe_receipt_number}</strong>) is attached as a PDF "
         f"and is also available to download from your account billing history.</p>"
     )
 
@@ -151,7 +159,8 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
 
     email_service = get_email_service()
     subject = f"Your Fleetmule receipt {receipt_number}"
-    html = _receipt_email_html(topup, receipt_number)
+    body_html = _receipt_email_html(topup, receipt_number)
+    rendered = render_branded_email(title=subject, body_html=body_html)
     from_email = email_service.get_inbox("notifications")
     attachments = [{"filename": f"{receipt_number}.pdf", "content": pdf_bytes}]
 
@@ -164,11 +173,15 @@ async def generate_and_deliver_receipt(db: AsyncSession, topup: Topup) -> None:
                 email_service._send_email_raw,
                 to=recipient.email,
                 subject=subject,
-                html=html,
+                html=rendered.html,
+                text=rendered.text,
                 from_email=from_email,
                 attachments=attachments,
                 # Per-recipient key so each address is deduped independently.
                 idempotency_key=f"topup-receipt-{topup.id}-{recipient.id}",
+                # A billing receipt is transactional-critical — never carries
+                # List-Unsubscribe headers.
+                unsubscribable=False,
             )
             sent_any = True
         except Exception:
@@ -385,19 +398,25 @@ async def maybe_trigger_auto_topup(
     return None
 
 
-def _low_balance_email_html(balance_cents: int, requester_name: str) -> str:
-    owed = f"${abs(balance_cents) / 100:,.2f}"
+def _low_balance_notify_link() -> str:
     from src.settings.settings import get_settings  # noqa: PLC0415
 
     base = (get_settings().FRONTEND_BASE_URL or "").rstrip("/")
-    link = f"{base}/settings/balance" if base else "/settings/balance"
+    return f"{base}/settings/balance" if base else "/settings/balance"
+
+
+def _low_balance_email_html(balance_cents: int, requester_name: str, link: str) -> str:
+    owed = f"${abs(balance_cents) / 100:,.2f}"
+    safe_owed = html.escape(owed)
+    safe_requester_name = html.escape(requester_name)
+    safe_link = html.escape(link)
     return (
-        f"<p>{requester_name} ran a screening that left your Fleetmule prepaid "
+        f"<p>{safe_requester_name} ran a screening that left your Fleetmule prepaid "
         f"balance negative.</p>"
-        f"<p>Your balance is currently <strong>-{owed}</strong>. New paid "
+        f"<p>Your balance is currently <strong>-{safe_owed}</strong>. New paid "
         f"screenings (MVR, PSP, Clearinghouse) may be paused until you add "
         f"funds.</p>"
-        f'<p><a href="{link}">Add funds</a> from your billing settings to '
+        f'<p><a href="{safe_link}">Add funds</a> from your billing settings to '
         f"restore your balance.</p>"
     )
 
@@ -436,14 +455,20 @@ async def notify_billing_owner_low_balance(
 
     today = datetime.now(UTC).date().isoformat()
     email_service = get_email_service()
-    requester_name = (
+    requester_name = sanitize_display_name(
         " ".join(
             p for p in [requested_by.first_name, requested_by.last_name] if p
         ).strip()
         or requested_by.email
     )
     subject = "Action needed: your Fleetmule balance is negative"
-    html = _low_balance_email_html(balance_cents, requester_name)
+    link = _low_balance_notify_link()
+    body_html = _low_balance_email_html(balance_cents, requester_name, link)
+    rendered = render_branded_email(
+        title=subject,
+        body_html=body_html,
+        cta=Cta(label="Add funds", url=link),
+    )
     from_email = email_service.get_inbox("notifications")
 
     recipients = await balance_service.billing_manager_users(db, owner.id)
@@ -459,10 +484,16 @@ async def notify_billing_owner_low_balance(
                 email_service._send_email_raw,
                 to=recipient.email,
                 subject=subject,
-                html=html,
+                html=rendered.html,
+                text=rendered.text,
                 from_email=from_email,
                 # Per-recipient, per-day key — throttles each address separately.
                 idempotency_key=f"balance-nudge:{recipient.id}:{today}",
+                # A balance-status alert, not a receipt — unsubscribe headers
+                # are allowed like any other status notification.
+                # Account-status alert, not marketing: an opt-out would silently
+                # suppress the only warning before screenings pause.
+                unsubscribable=False,
             )
             notified += 1
         except Exception:
