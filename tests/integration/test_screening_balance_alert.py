@@ -27,6 +27,7 @@ from fleetmule_core.rbac.carrier_role_service import (
     auto_assign_carrier_owner,
 )
 from fleetmule_core.services.billing import balance_service
+from fleetmule_core.services.email_templates import BRANDED_FOOTER_MARKER
 from fleetmule_core.services.psp_service.base import PspOrderResult
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -206,8 +207,20 @@ class TestNotifyOwnerEndpoint:
         assert resp.status_code == 200
         assert resp.json()["notified"] == 1
         assert mock_email._send_email_raw.call_count == 1
-        sent_to = mock_email._send_email_raw.call_args.kwargs["to"]
+        call_kwargs = mock_email._send_email_raw.call_args.kwargs
+        sent_to = call_kwargs["to"]
         assert sent_to == admin_user.email
+
+        # EMAIL-DELIV-C: rendered through the branded layout (marker + a
+        # plain-text alternative reaches the provider), the original key
+        # copy survives the migration verbatim, and this status
+        # notification — unlike a receipt — is explicitly unsubscribable.
+        assert BRANDED_FOOTER_MARKER in call_kwargs["html"]
+        assert "ran a screening that left your Fleetmule prepaid" in call_kwargs["html"]
+        assert "/settings/balance" in call_kwargs["html"]
+        assert call_kwargs["text"]
+        assert "ran a screening that left your Fleetmule prepaid" in call_kwargs["text"]
+        assert call_kwargs["unsubscribable"] is False
 
     @pytest.mark.asyncio
     async def test_notify_owner_noop_when_balance_positive(
