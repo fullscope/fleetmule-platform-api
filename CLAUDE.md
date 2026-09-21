@@ -290,9 +290,31 @@ read. `…/messages?tail=true` returns the newest page, still oldest first.
 A list route that sorts should take `sort_params_for(<its allowed_columns>)`
 rather than the bare `SortParams`, so the `sort_by` description a caller
 reads — and the tool schema a model reads — names exactly the columns it
-accepts; any other value still falls back silently to the default. The driver
-and candidate lists do; the rest still carry the bare `SortParams` and a
-description that names nothing.
+accepts; any other value still falls back silently to the default. The driver,
+candidate and vehicle lists do; the rest still carry the bare `SortParams` and a
+description that names nothing. The vehicle list is what that costs when it is
+missing: production has the fleet agent asking it to sort by `updated_at`, a
+column the bare description named neither way, getting `created_at` without
+being told, and reporting creation order as recency (ENG-809).
+
+A nullable column in such a mapping also belongs in the route's `nulls_last`
+set. PostgreSQL leads a descending sort with the rows that have no value and
+SQLite leads an ascending one, so the suite orders the opposite way from
+production and no behavioural test can show it — `test_vehicles.py`'s
+`test_every_nullable_sort_column_orders_its_nulls_last` compares the two sets
+in both directions instead.
+
+The vehicle list's `search` reaches a unit's notes and its `has_notes` filter
+selects the units carrying one, both from fleetmule-core. At a pin that
+predates them, `VEHICLE_NOTES_IN_CORE` (`endpoints/vehicles.py`) leaves
+`search` describing itself as it did and swaps `VehicleNotesParams` for a
+dependency with no fields, so the route offers no `has_notes` at all. Absence
+rather than a refusal, because that parameter is what `fleetmule-agents` keys
+Molly's notes routing on (`platform/fleet.py::unit_notes_in_manifest`): a
+schema offering a filter the service cannot run would turn the routing on and
+make every call fail. The guard, `VehicleNotesParams` and
+`requires_eng809_core` all go with the pin bump — the comment on the guard
+lists them.
 
 The driver and candidate lists take inclusive `<date>_from` / `<date>_to`
 ranges on `date_of_birth`, `date_of_hire`, `license_issue_date` and

@@ -1,12 +1,16 @@
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fleetmule_core.db import utils as core_db_utils
 from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import (
     VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+    Vehicle,
     VehicleStatus,
     VehicleType,
 )
@@ -20,7 +24,7 @@ from src.api.deps import (
     CurrentUser,
     VehicleDep,
 )
-from src.api.v1.pagination import FleetPage, SortParams, apply_sorting, paginate
+from src.api.v1.pagination import FleetPage, apply_sorting, paginate, sort_params_for
 from src.deps.rbac import require_carrier_permission
 from src.schemas.vehicle import (
     VehicleAssignmentCreate,
@@ -40,6 +44,106 @@ router = APIRouter()
 # Mounted without an ``agent:*`` tag: a sub-agent cannot be sent an attachment,
 # so a multipart upload advertised there would be a tool nothing could call.
 scan_router = APIRouter()
+
+
+#: fleetmule-core's account of what the vehicle list's ``search`` matches, or
+#: ``None`` on a pin that predates the unit-notes search (ENG-809) — where the
+#: search matches unit number and VIN as before and describes itself as it did.
+#: Keyed on the constant rather than a module, because the release adds no new
+#: one for ``find_spec`` to see — the same shape as
+#: ``person_date_params.LICENSE_ISSUE_DATE_COLUMN``, which waits on a different
+#: release and is not retired by this one.
+#:
+#: The pin bump that carries the notes search retires all of it: import the
+#: description from ``fleetmule_core.db.utils`` directly, drop
+#: ``VEHICLE_NOTES_IN_CORE`` and ``_NoVehicleNotesParams``, take
+#: ``_VehicleNotesParams``' ``has_notes`` back into the handler signature, and
+#: remove ``requires_eng809_core`` from ``tests/conftest.py``.
+VEHICLE_SEARCH_DESCRIPTION: str | None = getattr(
+    core_db_utils, "VEHICLE_SEARCH_DESCRIPTION", None
+)
+VEHICLE_NOTES_IN_CORE = VEHICLE_SEARCH_DESCRIPTION is not None
+
+
+@dataclass
+class _VehicleNotesParams:
+    """The list's notes filter, as its own dependency so it can disappear.
+
+    At a core without the filter the list takes no ``has_notes`` at all,
+    rather than taking one and refusing or ignoring it. That matters beyond
+    tidiness: the parameter is what ``fleetmule-agents`` keys its prompt on
+    (``platform/fleet.py::unit_notes_in_manifest``), so a schema that offers
+    it while the service cannot honour it turns the routing on and makes every
+    call fail. Absent, the two sides agree by construction.
+    """
+
+    has_notes: bool | None = Query(
+        None,
+        description=(
+            "Filter by whether the unit carries a note (true = has one). "
+            "A note is where a carrier records why a unit came or went, so "
+            "this is how to list the units something has been written about. "
+            "A note that is blank or only whitespace counts as none."
+        ),
+    )
+
+    def service_kwargs(self) -> dict[str, Any]:
+        return {} if self.has_notes is None else {"has_notes": self.has_notes}
+
+
+@dataclass
+class _NoVehicleNotesParams:
+    """What the list takes at a core without the filter: nothing."""
+
+    def service_kwargs(self) -> dict[str, Any]:
+        return {}
+
+
+VehicleNotesParams: type = (
+    _VehicleNotesParams if VEHICLE_NOTES_IN_CORE else _NoVehicleNotesParams
+)
+
+
+# What ``sort_by`` accepts on the list, and — through ``VehicleSortParams`` —
+# what its description tells a caller it accepts. The bare ``SortParams``
+# described itself as "Column to sort by" and named nothing, so a model
+# guessed: production has it asking for ``updated_at``, getting ``created_at``
+# without being told, and reporting creation order as recency (ENG-809).
+#
+# ``permits`` is sortable too but only for a carrier with permit portals
+# configured, so it is added per-request below rather than here; it is named
+# in the description because a caller that cannot see it will never try it.
+_PERMITS_SORT_KEY = "permits"
+
+_VEHICLE_SORT_COLUMNS: dict[str, Any] = {
+    "created_at": Vehicle.created_at,
+    "updated_at": Vehicle.updated_at,
+    "unit_number": Vehicle.unit_number,
+    "type": Vehicle.type,
+    "status": Vehicle.status,
+    "vin": Vehicle.vin,
+    "odometer_miles": Vehicle.odometer_miles,
+    "archived_at": Vehicle.archived_at,
+    "has_chains": Vehicle.has_chains,
+    # The last time the unit was switched back to active — "which units came
+    # back recently", the structured half of the history a note records.
+    "moved_to_active_at": Vehicle.moved_to_active_at,
+}
+
+# Every nullable column above, and the test holds it to exactly that — no
+# carve-outs, so a nullable column added later fails until somebody decides.
+# PostgreSQL leads a descending sort with the rows that have no value while
+# SQLite leads an ascending one, so the suite orders the opposite way from
+# production and no *behavioural* test here could show the bug — it would
+# assert production's version of it. "Highest odometer" opens with every truck
+# that has no reading, "most recently back in service" with the units that
+# never left. ``test_every_nullable_sort_column_orders_its_nulls_last``
+# compares the two sets instead.
+_VEHICLE_NULLS_LAST = frozenset(
+    {"vin", "odometer_miles", "archived_at", "updated_at", "moved_to_active_at"}
+)
+
+VehicleSortParams = sort_params_for([*_VEHICLE_SORT_COLUMNS, _PERMITS_SORT_KEY])
 
 
 class ArchiveReason(BaseModel):
@@ -260,21 +364,31 @@ async def _attach_permit_counts(
     dependencies=[Depends(require_carrier_permission("fleet.view"))],
     operation_id="list_vehicles",
 )
+# The docstring is this route's MCP tool description, so it stays true at every
+# pin: only the response fields, which are unconditional. Which filters reach
+# the notes belongs on ``search`` and ``has_notes``, which vanish with the
+# parameters where core cannot honour them, as a docstring cannot.
 async def list_vehicles(
     client: ClientDep,
     db: AsyncSessionDep,
-    sort: SortParams = Depends(),
+    sort: VehicleSortParams = Depends(),
     type: VehicleType | None = None,
     status: VehicleStatus | None = None,
-    search: str | None = Query(None, max_length=200),
+    search: str | None = Query(
+        None, max_length=200, description=VEHICLE_SEARCH_DESCRIPTION
+    ),
     archived_only: bool = False,
     has_chains: bool | None = Query(
         None, description="Filter by winter-chain tag (true = tagged)."
     ),
+    notes: VehicleNotesParams = Depends(),
 ):
-    """List all vehicles for a carrier."""
-    from fleetmule_core.models.driver import Vehicle
+    """List all vehicles for a carrier.
 
+    Each row carries the unit's ``notes`` — where a carrier records an
+    owner-operator leaving and coming back — and ``moved_to_active_at``, which
+    ``sort_by`` accepts and which dates the *latest* return and no earlier one.
+    """
     stmt = await fleet_service.list_vehicles_stmt(
         client_id=client.id,
         type=type,
@@ -282,6 +396,7 @@ async def list_vehicles(
         search=search,
         archived_only=archived_only,
         has_chains=has_chains,
+        **notes.service_kwargs(),
     )
 
     # Permit-count plumbing (denominator + document_type map), computed once and
@@ -290,24 +405,18 @@ async def list_vehicles(
     permit_doctype_map = _permit_doctype_map(active_permit_types)
     permit_total = len(active_permit_types)
 
-    allowed_columns = {
-        "created_at": Vehicle.created_at,
-        "unit_number": Vehicle.unit_number,
-        "type": Vehicle.type,
-        "status": Vehicle.status,
-        "vin": Vehicle.vin,
-        "odometer_miles": Vehicle.odometer_miles,
-        "archived_at": Vehicle.archived_at,
-        "has_chains": Vehicle.has_chains,
-    }
+    allowed_columns = dict(_VEHICLE_SORT_COLUMNS)
     if permit_doctype_map:
-        allowed_columns["permits"] = _permit_count_expr(client.id, permit_doctype_map)
+        allowed_columns[_PERMITS_SORT_KEY] = _permit_count_expr(
+            client.id, permit_doctype_map
+        )
 
     stmt = apply_sorting(
         stmt,
         sort,
         allowed_columns=allowed_columns,
         default_column=Vehicle.created_at,
+        nulls_last=_VEHICLE_NULLS_LAST,
     )
 
     async def transform(items: list) -> list:
