@@ -29,6 +29,10 @@ from fleetmule_core.services import compliance_service
 from fleetmule_core.services.basic_measure_service import (
     compute_inspection_total_severity_weight,
 )
+from fleetmule_core.services.basics_history_window import (
+    DEFAULT_HISTORY_MONTHS,
+    MAX_HISTORY_MONTHS,
+)
 from fleetmule_core.services.compliance_service import (
     AlertAcknowledgmentError,
     DocumentSlotCounts,
@@ -61,11 +65,13 @@ from src.schemas.compliance import (
     AlertRead,
     AlertSummary,
     BasicCsaTrend,
+    BasicMeasureHistoryPoint,
     BasicPercentileScore,
     BasicPredictionAssumptions,
     BasicPredictionMonth,
     BasicPredictionResponse,
     BasicsByVinResponse,
+    BasicsMeasureHistoryResponse,
     BasicTrendWindow,
     CarrierProfileRead,
     CarrierSafetyOverview,
@@ -149,6 +155,7 @@ def invalidate_basics_caches(*dot_numbers: str) -> None:
         clear_sms_output_cache,
     )
     from fleetmule_core.integrations.searchmule import (
+        clear_basics_history_cache,
         clear_basics_percentiles_cache,
     )
 
@@ -161,6 +168,10 @@ def invalidate_basics_caches(*dot_numbers: str) -> None:
         _basics_cache.pop(dot, None)
         clear_sms_output_cache(dot)
         clear_basics_percentiles_cache(dot)
+        # Held for 30 minutes like the percentile cache, so a sync that skips
+        # it leaves the History tab showing pre-sync numbers while every other
+        # tab has moved.
+        clear_basics_history_cache(dot)
 
 
 async def _with_carrierok_sms_overlay(
@@ -1055,6 +1066,72 @@ async def get_basics_by_vin(
             )
             for r in rows
         ],
+    )
+
+
+@router.get(
+    "/basics/history",
+    response_model=BasicsMeasureHistoryResponse,
+    dependencies=[Depends(require_carrier_permission("compliance.view"))],
+    operation_id="get_basics_measure_history",
+)
+async def get_basics_measure_history(
+    current_user: CurrentUser,
+    client: ClientDep,
+    db: AsyncSessionDep,
+    months: int = Query(
+        DEFAULT_HISTORY_MONTHS,
+        ge=1,
+        le=MAX_HISTORY_MONTHS,
+        description="Calendar months of history to return, ending at the "
+        "newest month the answering source reported.",
+    ),
+) -> BasicsMeasureHistoryResponse:
+    """Monthly SMS BASIC *measures*, oldest first.
+
+    Prefers the persisted CarrierOK snapshot (FMCSA-published, never fetched
+    over HTTP on this path — a miss enqueues a background refresh). Falls back
+    to SearchMule's computed monthly snapshots, the same precedence
+    ``/basics/percentiles`` uses. ``provenance`` says which answered, and the
+    two are never spliced together.
+
+    Measures only: neither source gives a percentile for every month.
+    """
+    if not client.usdot_number:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Client has no DOT number configured",
+        )
+
+    from fleetmule_core.services.basics_history_service import (
+        get_basic_measure_history,
+    )
+
+    history = await get_basic_measure_history(
+        db,
+        dot_number=client.usdot_number,
+        months=months,
+    )
+    if not history.points:
+        return BasicsMeasureHistoryResponse(
+            carrier_id=client.id,
+            window_months=months,
+        )
+
+    return BasicsMeasureHistoryResponse(
+        carrier_id=client.id,
+        window_months=months,
+        points=[
+            BasicMeasureHistoryPoint(
+                period=point.period,
+                snapshot_date=point.snapshot_date,
+                measures=point.measures,
+            )
+            for point in history.points
+        ],
+        source=history.source,
+        provenance=history.provenance,
+        available=True,
     )
 
 
