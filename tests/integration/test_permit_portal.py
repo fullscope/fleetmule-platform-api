@@ -3735,6 +3735,12 @@ class TestGetInventorySnapshotEndpoint:
     ):
         """Snapshot returns the latest run + its units, unmatched sorted first."""
         carrier = await _create_carrier(db, admin_user, "9934002")
+        # A match is re-checked against the live fleet, so it needs a real
+        # in-service vehicle behind it.
+        vehicle = Vehicle(
+            client_id=carrier.id, vin="1HGCM82633A123456", unit_number="T-1"
+        )
+        await vehicle.save(db)
         fetch = PermitInventoryFetch(
             client_id=carrier.id,
             permit_type=PermitType.kentucky,
@@ -3750,7 +3756,7 @@ class TestGetInventorySnapshotEndpoint:
             vin="1HGCM82633A123456",
             unit_number="T-1",
             is_matched=True,
-            matched_vehicle_id=1234,
+            matched_vehicle_id=vehicle.id,
         )
         await matched.save(db)
         unmatched = PermitPortalVehicle(
@@ -3776,7 +3782,7 @@ class TestGetInventorySnapshotEndpoint:
         assert data["vehicles"][0]["is_matched"] is False
         assert data["vehicles"][0]["vin"] == "2FMDK3GC4BB222222"
         assert data["vehicles"][1]["is_matched"] is True
-        assert data["vehicles"][1]["matched_vehicle_id"] == 1234
+        assert data["vehicles"][1]["matched_vehicle_id"] == vehicle.id
 
     @pytest.mark.asyncio
     async def test_snapshot_matched_unit_reflects_fleet_unit_number(
@@ -3906,6 +3912,100 @@ class TestGetInventorySnapshotEndpoint:
         assert data["fleet_tractors_total"] == 2
         # Only the unmatched active tractor is missing from the portal.
         assert data["fleet_tractors_missing"] == 1
+
+    @pytest.mark.asyncio
+    async def test_snapshot_footer_counts_reconcile_with_the_live_fleet(
+        self,
+        client: AsyncClient,
+        db: AsyncSession,
+        admin_user: User,
+        admin_token: str,
+    ):
+        """ "N in fleet" minus trailers equals the fleet tractors on the portal.
+
+        The screen read "12 in fleet" beside "70 of 79 fleet tractors not in
+        portal" (9 on portal): matches were trusted as stored at fetch time
+        while the reverse count is live, trailers counted on one side only, and
+        two portal rows could both claim one truck.
+        """
+        carrier = await _create_carrier(db, admin_user, "9934006")
+        tractor = Vehicle(
+            client_id=carrier.id,
+            vin="1HGCM82633A123456",
+            unit_number="T-1",
+            type=VehicleType.tractor,
+        )
+        await tractor.save(db)
+        trailer = Vehicle(
+            client_id=carrier.id,
+            vin="3TRAILERVIN000001",
+            unit_number="TR-1",
+            type=VehicleType.trailer,
+        )
+        await trailer.save(db)
+        # Matched when the portal was fetched, parked since.
+        parked = Vehicle(
+            client_id=carrier.id,
+            vin="5PARKEDVIN0000001",
+            unit_number="T-2",
+            type=VehicleType.tractor,
+        )
+        await parked.save(db)
+
+        fetch = PermitInventoryFetch(
+            client_id=carrier.id,
+            permit_type=PermitType.kentucky,
+            status=PermitFetchStatus.completed,
+            total_count=4,
+            matched_count=4,
+        )
+        await fetch.save(db)
+        rows = [
+            ("1HGCM82633A123456", "T-1", tractor.id),
+            # Same truck again, claimed through the unit-number fallback.
+            ("9OTHERVIN00000001", "T-1", tractor.id),
+            ("3TRAILERVIN000001", "TR-1", trailer.id),
+            ("5PARKEDVIN0000001", "T-2", parked.id),
+        ]
+        for vin, unit, vid in rows:
+            await PermitPortalVehicle(
+                fetch_id=fetch.id,
+                client_id=carrier.id,
+                permit_type=PermitType.kentucky,
+                vin=vin,
+                unit_number=unit,
+                is_matched=True,
+                matched_vehicle_id=vid,
+            ).save(db)
+        parked.status = "inactive"
+        await parked.save(db)
+
+        response = await client.get(
+            f"/api/v1/carriers/{carrier.id}/permits/portal/inventory/vehicles"
+            "?permit_type=kentucky",
+            headers={"Authorization": f"Bearer {admin_token}"},
+        )
+        assert response.status_code == 200
+        data = response.json()
+        by_vin = {v["vin"]: v for v in data["vehicles"]}
+
+        assert by_vin["1HGCM82633A123456"]["is_matched"] is True
+        assert by_vin["1HGCM82633A123456"]["matched_vehicle_type"] == "tractor"
+        assert by_vin["9OTHERVIN00000001"]["is_matched"] is False
+        assert by_vin["9OTHERVIN00000001"]["matched_vehicle_id"] is None
+        assert by_vin["3TRAILERVIN000001"]["matched_vehicle_type"] == "trailer"
+        assert by_vin["5PARKEDVIN0000001"]["is_matched"] is False
+        # Lapsed matches sort with the unmatched.
+        assert [v["is_matched"] for v in data["vehicles"]] == [False, False, True, True]
+
+        matched = [v for v in data["vehicles"] if v["is_matched"]]
+        tractors_on_portal = [
+            v for v in matched if v["matched_vehicle_type"] == "tractor"
+        ]
+        assert data["fleet_tractors_total"] == 1
+        assert len(tractors_on_portal) == (
+            data["fleet_tractors_total"] - data["fleet_tractors_missing"]
+        )
 
     @pytest.mark.asyncio
     async def test_snapshot_viewer_can_access(
