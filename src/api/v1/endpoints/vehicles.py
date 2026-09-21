@@ -1,5 +1,6 @@
 import asyncio
 from datetime import UTC, date, datetime
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
@@ -7,6 +8,7 @@ from fleetmule_core.exceptions import NotFound as DomainNotFound
 from fleetmule_core.exceptions import ValidationError as DomainValidationError
 from fleetmule_core.models.driver import (
     VEHICLE_UNIT_NUMBER_MAX_LENGTH,
+    Vehicle,
     VehicleStatus,
     VehicleType,
 )
@@ -40,6 +42,32 @@ router = APIRouter()
 # Mounted without an ``agent:*`` tag: a sub-agent cannot be sent an attachment,
 # so a multipart upload advertised there would be a tool nothing could call.
 scan_router = APIRouter()
+
+
+# What ``sort_by`` accepts on the vehicle list. Hoisted out of the handler so
+# the nullable columns can be named beside it and held to it by a test.
+#
+# ``permits`` is sortable too but only for a carrier with permit portals
+# configured, so it is added per-request below rather than here.
+_VEHICLE_SORT_COLUMNS: dict[str, Any] = {
+    "created_at": Vehicle.created_at,
+    "unit_number": Vehicle.unit_number,
+    "type": Vehicle.type,
+    "status": Vehicle.status,
+    "vin": Vehicle.vin,
+    "odometer_miles": Vehicle.odometer_miles,
+    "archived_at": Vehicle.archived_at,
+    "has_chains": Vehicle.has_chains,
+}
+
+# Every nullable column above, and the test holds it to exactly that — no
+# carve-outs, so a nullable column added later fails until somebody decides.
+# PostgreSQL leads a descending sort with the rows that have no value while
+# SQLite leads an ascending one, so the suite orders the opposite way from
+# production and no behavioural test here could show the bug: "highest
+# odometer" opens with every truck that has no reading, and sorting by VIN
+# opens with the units that have none on file.
+_VEHICLE_NULLS_LAST = frozenset({"vin", "odometer_miles", "archived_at"})
 
 
 class ArchiveReason(BaseModel):
@@ -273,8 +301,6 @@ async def list_vehicles(
     ),
 ):
     """List all vehicles for a carrier."""
-    from fleetmule_core.models.driver import Vehicle
-
     stmt = await fleet_service.list_vehicles_stmt(
         client_id=client.id,
         type=type,
@@ -290,16 +316,7 @@ async def list_vehicles(
     permit_doctype_map = _permit_doctype_map(active_permit_types)
     permit_total = len(active_permit_types)
 
-    allowed_columns = {
-        "created_at": Vehicle.created_at,
-        "unit_number": Vehicle.unit_number,
-        "type": Vehicle.type,
-        "status": Vehicle.status,
-        "vin": Vehicle.vin,
-        "odometer_miles": Vehicle.odometer_miles,
-        "archived_at": Vehicle.archived_at,
-        "has_chains": Vehicle.has_chains,
-    }
+    allowed_columns = dict(_VEHICLE_SORT_COLUMNS)
     if permit_doctype_map:
         allowed_columns["permits"] = _permit_count_expr(client.id, permit_doctype_map)
 
@@ -308,6 +325,7 @@ async def list_vehicles(
         sort,
         allowed_columns=allowed_columns,
         default_column=Vehicle.created_at,
+        nulls_last=_VEHICLE_NULLS_LAST,
     )
 
     async def transform(items: list) -> list:

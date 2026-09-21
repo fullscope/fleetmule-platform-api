@@ -414,6 +414,29 @@ class TestVehiclesListEndpoint:
         assert unit_numbers.index("T-AL-1006") < unit_numbers.index("QA-TEST-002")
 
 
+class TestVehiclesListSortNulls:
+    def test_every_nullable_sort_column_orders_its_nulls_last(self):
+        """A nullable sort column without nulls_last leads a descending page
+        on PostgreSQL with the rows that have no value — and SQLite orders the
+        opposite way, so no behavioural test in this suite could show it.
+
+        Compared as sets in both directions: one-way containment passes over
+        exactly the gap that matters, a nullable column nobody listed.
+        """
+        from src.api.v1.endpoints.vehicles import (
+            _VEHICLE_NULLS_LAST,
+            _VEHICLE_SORT_COLUMNS,
+        )
+
+        nullable = {
+            name
+            for name, column in _VEHICLE_SORT_COLUMNS.items()
+            if getattr(column, "nullable", False)
+        }
+        assert nullable, "no column read as nullable — the probe is wrong"
+        assert nullable == set(_VEHICLE_NULLS_LAST)
+
+
 # ---------------------------------------------------------------------------
 # TestVehiclesCreateEndpoint
 # ---------------------------------------------------------------------------
