@@ -38,7 +38,14 @@ COLUMN_WORDS = {
     "vehicles.make": "make",
     "vehicles.model": "model",
     "vehicles.license_plate": "license plate",
+    "vehicles.notes": "notes",
 }
+
+# Columns the description mentions that the predicates deliberately do NOT
+# match. A scope decision, not a derivation: the test below pins it to exactly
+# the mapped columns the SQL leaves out, so moving one in or out forces the
+# decision to be made again rather than drifting.
+NOT_MATCHED = frozenset({"drivers.middle_name"})
 
 
 def _sql(conditions) -> str:
@@ -70,6 +77,15 @@ class TestPaletteSearchParity:
                 f"{column} is searchable but PALETTE_SEARCH_DESCRIPTION never "
                 f"mentions it, so callers cannot know to use it"
             )
+
+    def test_the_unmatched_columns_are_exactly_the_disclaimed_one(self):
+        """The other direction, which the test above cannot see. A column that
+        quietly stops being searched leaves prose promising a match that is
+        gone — and a real record then reads as absent, which is the whole
+        failure this pairing exists to prevent."""
+        searched = _columns(_sql(_driver_search_conditions("02/01/1994")))
+        searched |= _columns(_sql(_vehicle_search_conditions("TRK-1")))
+        assert set(COLUMN_WORDS) - searched == NOT_MATCHED
 
     def test_middle_name_is_disclaimed_and_really_unsearched(self):
         """Both halves matter: prose that disclaims a matched column sends
