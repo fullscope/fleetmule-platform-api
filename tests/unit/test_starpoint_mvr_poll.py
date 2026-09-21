@@ -629,6 +629,98 @@ class TestCompleteStarpointMvr:
         assert mock_ai_review.delay.call_count == 1
         mock_service.get_order_report_pdf.assert_awaited_once()
 
+    async def test_report_for_someone_else_is_refused_and_explained(self):
+        """An adopted order matched on name only; the report header says who
+        it is really about. A contradicting DOB/licence is never filed."""
+        import datetime as dt
+
+        from src.services import starpoint_mvr_completion as mod
+        from src.services.starpoint_mvr_completion import complete_starpoint_mvr
+
+        driver = _mock_completion_driver()
+        driver.mvr_status = "pending"
+        driver.date_of_birth = dt.date(1988, 11, 27)
+        driver.license_number = "010500006"
+        mock_service = MagicMock()
+        mock_service.get_order_report_pdf = AsyncMock(return_value=b"%PDF-1.4 fake")
+        report = MagicMock()
+        report.is_pending_placeholder = False
+        report.date_of_birth = dt.date(1975, 2, 2)  # somebody else
+        report.license_number_searched = "010500006"
+        recorded = []
+
+        async def _record(db, drv, fields):
+            recorded.append(fields)
+
+        with (
+            patch(
+                "src.services.starpoint_mvr_completion.parse_mvr_pdf",
+                return_value=report,
+            ),
+            patch(
+                "src.services.starpoint_mvr_completion.derive_mvr_verdict",
+                return_value=("clear", "pass"),
+            ),
+            patch(
+                "src.services.starpoint_mvr_completion.attach_screening_report"
+            ) as attach,
+            patch.object(mod, "_record_identity_mismatch", _record),
+        ):
+            await complete_starpoint_mvr(
+                _mock_completion_db(),
+                driver,
+                status_row={"status": "complete"},
+                service=mock_service,
+            )
+
+        attach.assert_not_called()
+        assert driver.mvr_status == "error"
+        assert driver.mvr_result is None
+        assert driver.mvr_report_document_id is None
+        assert recorded == [["date_of_birth"]]
+        driver.save.assert_awaited()
+
+    async def test_matching_identity_files_the_report(self):
+        import datetime as dt
+
+        from src.services.starpoint_mvr_completion import complete_starpoint_mvr
+
+        driver = _mock_completion_driver()
+        driver.mvr_status = "pending"
+        driver.date_of_birth = dt.date(1988, 11, 27)
+        driver.license_number = "0105-00006"  # as typed on the application
+        mock_service = MagicMock()
+        mock_service.get_order_report_pdf = AsyncMock(return_value=b"%PDF-1.4 fake")
+        report = MagicMock()
+        report.is_pending_placeholder = False
+        report.date_of_birth = dt.date(1988, 11, 27)
+        report.license_number_searched = "010500006"
+
+        with (
+            patch(
+                "src.services.starpoint_mvr_completion.parse_mvr_pdf",
+                return_value=report,
+            ),
+            patch(
+                "src.services.starpoint_mvr_completion.derive_mvr_verdict",
+                return_value=("clear", "pass"),
+            ),
+            patch(
+                "src.services.starpoint_mvr_completion.attach_screening_report",
+                AsyncMock(return_value=(MagicMock(), 777)),
+            ),
+            patch("src.workers.tasks.screening_ai_review.run_screening_ai_review"),
+        ):
+            await complete_starpoint_mvr(
+                _mock_completion_db(),
+                driver,
+                status_row={"status": "complete"},
+                service=mock_service,
+            )
+
+        assert driver.mvr_status == "clear"
+        assert driver.mvr_report_document_id == 777
+
     async def test_pdf_unavailable_leaves_the_driver_pending_for_retry(self):
         """Complete per Search.aspx but the PDF could not be fetched this pass:
         the driver stays ``pending`` (no ``mvr_completed_at``, no document)
