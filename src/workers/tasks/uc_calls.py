@@ -207,8 +207,49 @@ async def _process_call_status_async(payload: dict):
             await redis.aclose()
 
 
+async def _announce_message_updated(session_factory, message) -> None:
+    """Dispatch MESSAGE_UPDATED for a call message whose attributes changed.
+
+    Carries ``content_attributes``, which is what an open thread renders from
+    and what the conversation analysis listener takes as new content.
+    """
+    from redis.asyncio import Redis
+
+    from src.events.dispatcher import UcEventDispatcher
+    from src.events.listeners import register_listeners
+    from src.events.types import UcEventType
+    from src.settings import settings
+
+    redis = Redis.from_url(settings.REDIS_URL)
+    try:
+        dispatcher = UcEventDispatcher(
+            redis=redis, db_session_factory=session_factory, celery=None
+        )
+        register_listeners(dispatcher)
+        await dispatcher.dispatch(
+            UcEventType.MESSAGE_UPDATED,
+            {
+                "carrier_id": message.carrier_id,
+                "conversation_id": message.conversation_id,
+                "message_id": message.id,
+                "status": message.status,
+                "content_attributes": message.content_attributes,
+                "event": UcEventType.MESSAGE_UPDATED.value,
+            },
+        )
+    finally:
+        await redis.aclose()
+
+
 async def _process_call_recording_async(payload: dict):
-    """Attach the voicemail recording URL to the call message."""
+    """Attach the voicemail recording URL to the call message.
+
+    Marks the call ``voicemail`` — ``recording_url`` alone does not say it,
+    since RingCentral keeps its call recordings in the same field — and
+    announces the update: the inbox analysis listens to a voicemail when it
+    runs, and nothing else would start a run for a call that was already
+    analysed while it rang.
+    """
     call_sid = payload.get("CallSid")
     recording_url = payload.get("RecordingUrl")
     recording_duration = payload.get("RecordingDuration")
@@ -219,7 +260,7 @@ async def _process_call_recording_async(payload: dict):
     from fleetmule_core.models.uc_message import UcMessage
     from sqlmodel import select
 
-    async with get_async_db_with_factory() as (db, _):
+    async with get_async_db_with_factory() as (db, session_factory):
         result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
         message = result.first()
         if not message:
@@ -229,6 +270,7 @@ async def _process_call_recording_async(payload: dict):
         attrs = dict(message.content_attributes or {})
         data = dict(attrs.get("data") or {})
         data["recording_url"] = recording_url
+        data["voicemail"] = True
         try:
             data["recording_duration"] = (
                 int(recording_duration) if recording_duration else None
@@ -243,6 +285,7 @@ async def _process_call_recording_async(payload: dict):
             call_sid=call_sid,
             message_id=message.id,
         )
+        await _announce_message_updated(session_factory, message)
 
 
 async def _process_call_recording_url_async(payload: dict):
@@ -265,14 +308,8 @@ async def _process_call_recording_url_async(payload: dict):
         return
 
     from fleetmule_core.models.uc_message import UcMessage
-    from redis.asyncio import Redis
     from sqlalchemy.orm.attributes import flag_modified
     from sqlmodel import select
-
-    from src.events.dispatcher import UcEventDispatcher
-    from src.events.listeners import register_listeners
-    from src.events.types import UcEventType
-    from src.settings import settings
 
     async with get_async_db_with_factory() as (db, session_factory):
         result = await db.exec(select(UcMessage).where(UcMessage.source_id == call_sid))
@@ -299,25 +336,7 @@ async def _process_call_recording_url_async(payload: dict):
         flag_modified(message, "content_attributes")
         await message.save(db)
 
-        redis = Redis.from_url(settings.REDIS_URL)
-        try:
-            dispatcher = UcEventDispatcher(
-                redis=redis, db_session_factory=session_factory, celery=None
-            )
-            register_listeners(dispatcher)
-            await dispatcher.dispatch(
-                UcEventType.MESSAGE_UPDATED,
-                {
-                    "carrier_id": message.carrier_id,
-                    "conversation_id": message.conversation_id,
-                    "message_id": message.id,
-                    "status": message.status,
-                    "content_attributes": attrs,
-                    "event": UcEventType.MESSAGE_UPDATED.value,
-                },
-            )
-        finally:
-            await redis.aclose()
+        await _announce_message_updated(session_factory, message)
 
         logger.info(
             "call_recording_url_attached",

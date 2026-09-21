@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import structlog
@@ -554,7 +555,16 @@ class RingCentralService:
         ``recording_uri`` is the absolute URL RC sends in the webhook
         payload (``content`` field on the recording resource). It already
         contains the account scope so we only attach the bearer token.
+
+        Callers read it off the call message's ``content_attributes``, which a
+        message sent before the send route refused these keys may carry as its
+        sender wrote them, so the URL is checked before a token is minted for
+        it: the bearer token goes to RingCentral or nowhere.
         """
+        if not self._is_own_media_url(recording_uri):
+            raise RingCentralDeliveryError(
+                "Refusing to fetch a recording from outside RingCentral"
+            )
         token = await self._get_access_token()
         async with httpx.AsyncClient(timeout=_DEFAULT_TIMEOUT) as client:
             response = await client.get(
@@ -566,6 +576,16 @@ class RingCentralService:
                 f"RingCentral recording fetch failed: {response.status_code}"
             )
         return response.content
+
+    def _is_own_media_url(self, url: str) -> bool:
+        """RingCentral's own host over HTTPS: its API server, or its media host."""
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        server_host = (urlsplit(self.server_url).hostname or "").lower()
+        return parts.scheme == "https" and (
+            host.endswith(".ringcentral.com")
+            or (bool(server_host) and host == server_host)
+        )
 
     async def fetch_call_transcript(self, recording_id: str) -> dict[str, Any]:
         """Fetch the AI-generated transcript for a recording, if available.
