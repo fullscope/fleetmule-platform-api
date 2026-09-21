@@ -1370,6 +1370,28 @@ class TestSanitizeClearinghouseError:
         )
         assert self._sanitize(raw) == raw
 
+    def test_portal_warning_is_shown_verbatim_without_marker(self):
+        portal_text = (
+            "This driver information does not match any entries in the "
+            "Clearinghouse database. Please verify you have entered the "
+            "information correctly and re-submit. If the CDL number has special "
+            "characters (such as spaces or hyphens), try entering the number "
+            "with or without those characters, as requirements vary by State."
+        )
+        raw = "FMCSA Clearinghouse portal warning: " + portal_text
+        assert self._sanitize(raw) == portal_text
+
+    def test_portal_warning_other_than_mismatch_is_shown_verbatim(self):
+        raw = "FMCSA Clearinghouse portal warning: The CDL number format is invalid."
+        assert self._sanitize(raw) == "The CDL number format is invalid."
+
+    def test_empty_portal_warning_is_genericized(self):
+        assert self._sanitize("FMCSA Clearinghouse portal warning:   ") == (
+            "The automated check could not complete due to a technical "
+            "issue with the Clearinghouse portal. Please retry or run the "
+            "query manually."
+        )
+
     def test_whitelist_cancelled_passes_through_unchanged(self):
         raw = "FMCSA Clearinghouse full query cancelled on the portal"
         assert self._sanitize(raw) == raw
