@@ -130,6 +130,29 @@ async def complete_starpoint_mvr(
 
     mvr_status, mvr_result = derive_mvr_verdict(report)
 
+    # 4b. Identity. An adopted order was matched on the applicant's *name*
+    # alone (the search grid carries nothing else), so a common name can
+    # resolve to somebody else's report. The report header names its own
+    # applicant; when that contradicts the driver on a field both sides
+    # have, the report is never filed — the step goes to ``error`` with an
+    # activity entry saying why, and the recruiter re-orders after Undo.
+    # Skipped entirely on a core without the header fields (pin window).
+    mismatched = _identity_mismatch(report, driver)
+    if mismatched:
+        logger.error(
+            "starpoint_mvr_report_identity_mismatch",
+            driver_id=driver.id,
+            order_id=driver.mvr_order_id,
+            fields=mismatched,
+        )
+        driver.mvr_status = "error"
+        driver.mvr_result = None
+        driver.mvr_completed_at = datetime.now(UTC)
+        driver.mvr_report_url = None
+        await driver.save(db)
+        await _record_identity_mismatch(db, driver, mismatched)
+        return
+
     if mvr_status == "pending":
         # derive_mvr_verdict returns this for report.is_pending_placeholder —
         # leave the driver (and any prior document) untouched; the next pass
@@ -303,3 +326,48 @@ async def complete_starpoint_mvr(
 
 
 __all__ = ["complete_starpoint_mvr"]
+
+
+def _identity_mismatch(report: Any, driver: Driver) -> list[str]:
+    """Fields on which the report contradicts the driver, or ``[]``.
+
+    ``report`` is ``None`` when the PDF could not be parsed (nothing to
+    compare), and the comparison itself lives in core — an older core pin
+    without it means no check, never a refusal.
+    """
+    if report is None:
+        return []
+    try:
+        from fleetmule_core.integrations.starpoint.parse import (
+            report_identity_mismatch,
+        )
+    except ImportError:  # pragma: no cover - older fleetmule-core pin
+        return []
+    return report_identity_mismatch(
+        report,
+        date_of_birth=getattr(driver, "date_of_birth", None),
+        license_number=getattr(driver, "license_number", None),
+    )
+
+
+async def _record_identity_mismatch(
+    db: AsyncSession, driver: Driver, mismatched: list[str]
+) -> None:
+    """Explain the ``error`` in the candidate's activity history — the one
+    place a recruiter looks — without writing either side's values."""
+    from fleetmule_core.models.candidate import CandidateActivity
+
+    labels = {"date_of_birth": "date of birth", "license_number": "licence number"}
+    what = " and ".join(labels.get(f, f) for f in mismatched)
+    activity = CandidateActivity(
+        driver_id=driver.id,
+        type="mvr_report_identity_mismatch",
+        description=(
+            f"StarPoint order {driver.mvr_order_id} returned a report whose "
+            f"{what} does not match this candidate, so it was not filed. "
+            "Undo the MVR step and re-run it to place a fresh order."
+        ),
+        metadata_={"order_id": driver.mvr_order_id, "fields": mismatched},
+        actor_id=None,
+    )
+    await activity.save(db)
