@@ -263,6 +263,15 @@ def _raise_starpoint_operation_error(exc: Exception) -> Never:
     ``DomainValidationError`` whose message happens to say the right words.
     """
     summary = exc.summary
+    # The HTTP status alone is what the access log keeps; the portal's own
+    # words and our category are what a support engineer needs afterwards.
+    logger.warning(
+        "starpoint_operation_failed",
+        category=summary.category,
+        title=summary.title,
+        detail=(summary.detail or "")[:300],
+        evidence=summary.evidence,
+    )
     if summary.category == "login_cooldown":
         retry_after = (summary.evidence or {}).get("retry_after_seconds")
         headers = {"Retry-After": str(retry_after)} if retry_after else None
