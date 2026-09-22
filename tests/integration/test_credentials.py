@@ -957,33 +957,44 @@ class TestAccusourceCredentialsStatus:
         assert response.json()["configured"] is False
 
     @pytest.mark.asyncio
-    async def test_configured_from_this_carrier_vault_only(
+    async def test_configured_from_this_carrier_integration_only(
         self,
         client: AsyncClient,
         db: AsyncSession,
         admin_user: User,
         admin_token: str,
     ):
+        """Credentials now live on ``carrier_integrations``, not the vault.
+
+        A vault row for this carrier must no longer make AccuSource look
+        configured — otherwise a stale pre-migration row would keep answering
+        for a carrier who has not connected AccuSource here.
+        """
+        from fleetmule_core.db.encryption import get_encryption_service
+        from fleetmule_core.models.carrier_integration import (
+            CarrierIntegration,
+            IntegrationProvider,
+        )
+
         carrier = await _create_client_with_membership(db, admin_user, "9800002")
         other = await _create_client_with_membership(db, admin_user, "9800003")
-        await _create_credential(
-            db,
-            other.id,
-            admin_user.id,
-            portal_name="accusource",
-            username="other-id",
-            password="other-secret",
-            status=CredentialStatus.verified,
+
+        # Another carrier's credentials must not leak into this one's status.
+        other_row = CarrierIntegration(
+            client_id=other.id,
+            provider=IntegrationProvider.accusource,
+            api_token_encrypted=get_encryption_service().encrypt("other-secret"),
+            settings={"accusource_client_id": "other-id"},
         )
-        await _create_credential(
-            db,
-            carrier.id,
-            admin_user.id,
-            portal_name="accusource",
-            username="vault-id",
-            password="vault-secret",
-            status=CredentialStatus.verified,
+        await other_row.save(db)
+
+        row = CarrierIntegration(
+            client_id=carrier.id,
+            provider=IntegrationProvider.accusource,
+            api_token_encrypted=get_encryption_service().encrypt("the-secret"),
+            settings={"accusource_client_id": "the-id"},
         )
+        await row.save(db)
 
         mock_as = MagicMock()
         mock_as.is_configured.return_value = True

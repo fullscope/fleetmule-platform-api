@@ -17,9 +17,11 @@ from fleetmule_core.integrations.samsara.samsara_service import (
     get_samsara_service,
 )
 from fleetmule_core.models.carrier_integration import (
+    TELEMATICS_PROVIDERS,
     CarrierIntegration,
     IntegrationStatus,
     TelematicsProvider,
+    is_screening_provider,
 )
 from fleetmule_core.services import (
     datatruck_sync_service,
@@ -58,7 +60,22 @@ async def _get_integration(
     client: ClientDep,
     integration_id: int,
 ) -> CarrierIntegration:
-    """Load a CarrierIntegration by id and verify it belongs to the carrier."""
+    """Load a telematics CarrierIntegration and verify it belongs to the carrier.
+
+    ``carrier_integrations`` holds screening providers (AccuSource, Quest,
+    MedStop) alongside the telematics ones, but every route in this module
+    assumes the telematics shape: one API token in ``api_token_encrypted``, a
+    provider dispatch that falls through to Samsara, webhook management. Handed
+    a screening row, ``validate`` would decrypt that carrier's AccuSource client
+    secret or MedStop password and send it to Samsara as a bearer token.
+
+    So the family check lives here rather than in each route — one gate for
+    GET/PATCH/DELETE/validate/sync/webhook, and the next route added to this
+    module inherits it. Screening rows are managed through
+    ``/integrations/screening/{provider}``.
+
+    404 rather than 403: to a caller of *this* router the id does not exist.
+    """
     result = await db.exec(
         select(CarrierIntegration).where(
             CarrierIntegration.id == integration_id,
@@ -66,7 +83,7 @@ async def _get_integration(
         )
     )
     integration = result.first()
-    if integration is None:
+    if integration is None or is_screening_provider(integration.provider):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Integration not found",
@@ -244,9 +261,19 @@ async def list_integrations(
     current_user: CurrentUser,
     client: ClientDep,
 ) -> Any:
-    """List all integrations for this carrier."""
+    """List this carrier's telematics/TMS integrations.
+
+    Filtered to the telematics family: screening providers share this table but
+    are not telematics connectors, and this route is ``agent:safety``-tagged —
+    an unfiltered list would put AccuSource/Quest/MedStop rows into a telematics
+    agent's tool result. Screening state comes from
+    ``GET /integrations/screening/``.
+    """
     result = await db.exec(
-        select(CarrierIntegration).where(CarrierIntegration.client_id == client.id)
+        select(CarrierIntegration).where(
+            CarrierIntegration.client_id == client.id,
+            CarrierIntegration.provider.in_(TELEMATICS_PROVIDERS),
+        )
     )
     rows = list(result.all())
 
@@ -278,7 +305,21 @@ async def create_integration(
     client: ClientDep,
     integration_in: CarrierIntegrationCreate,
 ) -> Any:
-    """Create a new carrier integration. The API token is encrypted at rest."""
+    """Create a new telematics integration. The API token is encrypted at rest."""
+    if is_screening_provider(integration_in.provider):
+        # This route writes one opaque api_token and none of the per-vendor
+        # fields a screening provider requires, so it would create a row that
+        # looks connected and can never resolve. Those go through
+        # PUT /integrations/screening/{provider}, which validates against the
+        # provider's field spec.
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"'{integration_in.provider}' is a screening provider. "
+                "Connect it under Settings → Integrations → Screening."
+            ),
+        )
+
     if integration_in.provider == TelematicsProvider.motive:
         # Motive rows are created by the Motive connect endpoint when the
         # API key is saved. Allowing a generic create here would block the
